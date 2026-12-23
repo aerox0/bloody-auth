@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { Pool } from "pg";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   closeDatabaseFixture,
@@ -9,6 +11,7 @@ import {
   migrateReference,
   startReference,
 } from "../harness/peer.js";
+import type { Profile } from "../harness/profile.js";
 import { defaultProfile } from "../profiles/default.js";
 
 afterAll(async () => {
@@ -80,6 +83,119 @@ describe("isolated reference pair", () => {
     expect(tablesB).toEqual(tablesA);
     expect(signedInEmail).toBe(fixture.user.email);
     expect(remaining.rows).toHaveLength(0);
+    expect(livePeers.size).toBe(0);
+  });
+
+  it("sanitizes direct call errors without losing safe details", async () => {
+    await withDatabase(async (url) => {
+      await migrateReference(defaultProfile, url);
+      const peer = await startReference(defaultProfile, url);
+      const secret = defaultProfile.keys.secret;
+      const password = new URL(url).password;
+      const failure = await peer
+        .direct("fixture.fail", {
+          message: `synthetic direct failure ${url} ${secret}`,
+        })
+        .then(
+          () => {
+            throw new Error("expected direct call to fail");
+          },
+          (error: unknown) => error as Error,
+        );
+      expect(failure.message).toContain("synthetic direct failure");
+      expect(failure.message).toContain("[redacted]");
+      expect(failure.message).not.toContain(url);
+      expect(failure.message).not.toContain(password);
+      expect(failure.message).not.toContain(secret);
+    });
+    expect(livePeers.size).toBe(0);
+  });
+
+  it("sanitizes migration errors without losing safe details", async () => {
+    const canary = `canary_${randomBytes(8).toString("hex")}`;
+    const migrationProfile: Profile = {
+      ...defaultProfile,
+      keys: { secret: canary },
+      options: {
+        ...defaultProfile.options,
+        plugins: [
+          {
+            id: "migration-canary",
+            schema: {
+              migration_canary: {
+                fields: {
+                  name: { type: "string", required: true },
+                  [canary]: { type: "string", required: true },
+                },
+              },
+            },
+          },
+        ],
+      },
+    };
+    let databaseName = "";
+    const failure = await withDatabase(async (url) => {
+      databaseName = new URL(url).pathname.slice(1);
+      const setupPool = new Pool({ connectionString: url, max: 1 });
+      try {
+        await setupPool.query(
+          `CREATE TABLE "migration_canary" ("id" text primary key not null, "name" text not null)`,
+        );
+        await setupPool.query(
+          `INSERT INTO "migration_canary" ("id", "name") VALUES ('row-1', 'synthetic')`,
+        );
+      } finally {
+        await setupPool.end();
+      }
+      await migrateReference(migrationProfile, url);
+    }).then(
+      () => {
+        throw new Error("expected migration to fail");
+      },
+      (error: unknown) => error as Error,
+    );
+    const remaining = await queryAdmin(
+      "SELECT datname FROM pg_database WHERE datname = $1",
+      [databaseName],
+    );
+    expect(failure.message).toContain("Cannot add required column");
+    expect(failure.message).toContain("migration_canary");
+    expect(failure.message).toContain("[redacted]");
+    expect(failure.message).not.toContain(canary);
+    expect(remaining.rows).toHaveLength(0);
+    expect(livePeers.size).toBe(0);
+  });
+
+  it("passes Headers instances and plain headers over private IPC", async () => {
+    const fixture = defaultProfile.fixture();
+    await withDatabase(async (url) => {
+      await migrateReference(defaultProfile, url);
+      const peer = await startReference(defaultProfile, url);
+      const response = await fetch(
+        `${peer.url}${defaultProfile.basePath}/sign-up/email`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name: fixture.user.name,
+            email: fixture.user.email,
+            password: fixture.user.password,
+          }),
+        },
+      );
+      await response.text();
+      expect(response.status).toBe(200);
+      const cookie = response.headers.getSetCookie()[0];
+      expect(cookie).toBeTruthy();
+      const fromHeaders = (await peer.direct("getSession", {
+        headers: new Headers({ cookie: cookie! }),
+      })) as { user?: { email?: string } } | null;
+      const fromPlain = (await peer.direct("getSession", {
+        headers: { cookie: cookie! },
+      })) as { user?: { email?: string } } | null;
+      expect(fromHeaders?.user?.email).toBe(fixture.user.email);
+      expect(fromPlain?.user?.email).toBe(fixture.user.email);
+    });
     expect(livePeers.size).toBe(0);
   });
 });

@@ -58,6 +58,87 @@ function assertLoopbackPostgresUrl(url: string): void {
   }
 }
 
+function redactionSecrets(
+  url: string,
+  profile: Pick<Profile, "keys">,
+): string[] {
+  const secrets = new Set<string>();
+  if (url) secrets.add(url);
+  if (profile.keys.secret) secrets.add(profile.keys.secret);
+  try {
+    const password = new URL(url).password;
+    if (password) {
+      secrets.add(password);
+      const decoded = decodeURIComponent(password);
+      if (decoded) secrets.add(decoded);
+    }
+  } catch {
+    // URL validation runs before secrets are built on the normal paths.
+  }
+  return [...secrets]
+    .filter((secret) => secret.length > 0)
+    .sort((a, b) => b.length - a.length);
+}
+
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  let redacted = text;
+  for (const secret of secrets) {
+    redacted = redacted.split(secret).join("[redacted]");
+  }
+  return redacted;
+}
+
+function redactError(error: unknown, secrets: readonly string[]): Error {
+  if (error instanceof Error) {
+    const sanitized = Object.create(Object.getPrototypeOf(error)) as Error;
+    sanitized.name = error.name;
+    sanitized.message = redactSecrets(error.message, secrets);
+    if (typeof error.stack === "string") {
+      sanitized.stack = redactSecrets(error.stack, secrets);
+    }
+    return sanitized;
+  }
+  return new Error(redactSecrets(String(error), secrets));
+}
+
+function normalizeDirectHeaders(headers: unknown): unknown {
+  if (headers instanceof Headers) {
+    return [...headers.entries()];
+  }
+  if (Array.isArray(headers)) {
+    for (const entry of headers) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string"
+      ) {
+        throw new TypeError(
+          "direct headers array entries must be [name, value] string pairs",
+        );
+      }
+    }
+    return headers;
+  }
+  if (isRecord(headers)) {
+    const prototype = Object.getPrototypeOf(headers);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError(
+        "direct headers must be a Headers instance, string pairs, or a plain string map",
+      );
+    }
+    for (const value of Object.values(headers)) {
+      if (typeof value !== "string") {
+        throw new TypeError("direct headers map values must be strings");
+      }
+    }
+    return headers;
+  }
+  throw new TypeError(
+    "direct headers must be a Headers instance, string pairs, or a plain string map",
+  );
+}
+
 async function pinnedCloneRoot(): Promise<string> {
   const pinned = await pin("../../better-auth");
   validatePin(pinned);
@@ -85,32 +166,37 @@ export async function migrateReference(
   url: string,
 ): Promise<void> {
   assertLoopbackPostgresUrl(url);
-  const cloneRoot = await pinnedCloneRoot();
-  const cloneRequire = createRequire(
-    resolve(cloneRoot, "packages/better-auth/package.json"),
-  );
-  const migrationEntry = cloneRequire.resolve("better-auth/db/migration");
-  const { getMigrations } = (await import(
-    pathToFileURL(migrationEntry).href
-  )) as {
-    getMigrations: (
-      options: Record<string, unknown>,
-    ) => Promise<{ runMigrations(): Promise<void> }>;
-  };
-
-  const pool = new Pool({ connectionString: url, max: 2 });
-  pool.on("error", () => {});
+  const secrets = redactionSecrets(url, profile);
   try {
-    const config = referenceProfile(profile);
-    const options = referenceAuthOptions(
-      config,
-      databaseOption(pool, config.schema, cloneRequire),
+    const cloneRoot = await pinnedCloneRoot();
+    const cloneRequire = createRequire(
+      resolve(cloneRoot, "packages/better-auth/package.json"),
     );
-    await getMigrations(options).then((migrations) =>
-      migrations.runMigrations(),
-    );
-  } finally {
-    await pool.end();
+    const migrationEntry = cloneRequire.resolve("better-auth/db/migration");
+    const { getMigrations } = (await import(
+      pathToFileURL(migrationEntry).href
+    )) as {
+      getMigrations: (
+        options: Record<string, unknown>,
+      ) => Promise<{ runMigrations(): Promise<void> }>;
+    };
+
+    const pool = new Pool({ connectionString: url, max: 2 });
+    pool.on("error", () => {});
+    try {
+      const config = referenceProfile(profile);
+      const options = referenceAuthOptions(
+        config,
+        databaseOption(pool, config.schema, cloneRequire),
+      );
+      await getMigrations(options).then((migrations) =>
+        migrations.runMigrations(),
+      );
+    } finally {
+      await pool.end();
+    }
+  } catch (error) {
+    throw redactError(error, secrets);
   }
 }
 
@@ -160,19 +246,8 @@ export async function startReference(
     readyReject = reject;
   });
 
-  const redact = (text: string): string => {
-    let redacted = text;
-    for (const secret of [url, profile.keys.secret]) {
-      if (secret) redacted = redacted.split(secret).join("[redacted]");
-    }
-    try {
-      const password = new URL(url).password;
-      if (password) redacted = redacted.split(password).join("[redacted]");
-    } catch {
-      // The URL was already validated before the worker was spawned.
-    }
-    return redacted;
-  };
+  const secrets = redactionSecrets(url, profile);
+  const redact = (text: string): string => redactSecrets(text, secrets);
   const appendBounded = (current: string, chunk: Buffer): string =>
     (current + chunk.toString("utf8")).slice(-8192);
 
@@ -240,11 +315,15 @@ export async function startReference(
       }
       const errorRecord = isRecord(message.error) ? message.error : {};
       const error = new Error(
-        typeof errorRecord.message === "string"
-          ? errorRecord.message
-          : "Reference direct call failed",
+        redact(
+          typeof errorRecord.message === "string"
+            ? errorRecord.message
+            : "Reference direct call failed",
+        ),
       );
-      if (typeof errorRecord.name === "string") error.name = errorRecord.name;
+      if (typeof errorRecord.name === "string") {
+        error.name = redact(errorRecord.name);
+      }
       entry.reject(error);
     }
   });
@@ -284,6 +363,15 @@ export async function startReference(
         if (typeof input !== "object" || input === null || Array.isArray(input)) {
           throw new TypeError("direct input must be an object");
         }
+        const payload: Record<string, unknown> = {
+          ...(input as Record<string, unknown>),
+        };
+        if (
+          Object.prototype.hasOwnProperty.call(payload, "headers") &&
+          payload.headers !== undefined
+        ) {
+          payload.headers = normalizeDirectHeaders(payload.headers);
+        }
         if (exited) throw new Error("Reference peer is closed");
         const id = nextId++;
         return await new Promise<unknown>((resolve, reject) => {
@@ -293,17 +381,24 @@ export async function startReference(
           }, DIRECT_TIMEOUT_MS);
           pending.set(id, { resolve, reject, timer });
           try {
-            child.send({ type: "direct", id, operation, input }, (error) => {
-              if (error) {
-                clearTimeout(timer);
-                pending.delete(id);
-                reject(error);
-              }
-            });
+            child.send(
+              { type: "direct", id, operation, input: payload },
+              (error) => {
+                if (error) {
+                  clearTimeout(timer);
+                  pending.delete(id);
+                  reject(new Error(redact(error.message)));
+                }
+              },
+            );
           } catch (error) {
             clearTimeout(timer);
             pending.delete(id);
-            reject(error);
+            reject(
+              error instanceof Error
+                ? new Error(redact(error.message))
+                : new Error(redact(String(error))),
+            );
           }
         });
       },
@@ -499,6 +594,11 @@ async function runReferenceWorker(): Promise<void> {
             value = result.rows.map(
               (row: { table_name: string }) => row.table_name,
             );
+          } else if (message.operation === "fixture.fail") {
+            if (typeof message.input.message !== "string") {
+              throw new Error("fixture.fail requires a string message");
+            }
+            throw new Error(message.input.message);
           } else {
             if (
               !Object.prototype.hasOwnProperty.call(
