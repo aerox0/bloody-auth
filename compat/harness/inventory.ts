@@ -45,8 +45,131 @@ const COMPANION_PACKAGES = [
   "stripe",
 ] as const;
 
-const SECURITY_TEST_PATTERN =
-  /(security|server-only|origin|csrf|rate-limit|trusted-origin|session-refresh|revoke|refresh-access-token|metadata-refresh).*\.test\.ts$/;
+const REQUIRED_SECURITY_TESTS: ReadonlyArray<{
+  path: string;
+  checkpoint: string;
+}> = [
+  {
+    path: "packages/better-auth/src/api/middlewares/origin-check.test.ts",
+    checkpoint: "better-auth/src/api/routes security",
+  },
+  {
+    path: "packages/better-auth/src/api/rate-limiter/rate-limiter.test.ts",
+    checkpoint: "better-auth/src/api/routes rate limits",
+  },
+  {
+    path: "packages/better-auth/src/api/server-only-endpoints.test.ts",
+    checkpoint: "better-auth/src/api/index server-only operations",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/account.test.ts",
+    checkpoint: "better-auth/src/api/routes accounts",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/cookie-cache-fallback.test.ts",
+    checkpoint: "better-auth/src/cookies cache authority",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/email-verification.test.ts",
+    checkpoint: "better-auth/src/api/routes email verification",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/password.test.ts",
+    checkpoint: "better-auth/src/api/routes password recovery",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/session-api.test.ts",
+    checkpoint: "better-auth/src/api/routes session authority",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/sign-in.test.ts",
+    checkpoint: "better-auth/src/api/routes sign-in",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/sign-out.test.ts",
+    checkpoint: "better-auth/src/api/routes sign-out",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/sign-up.test.ts",
+    checkpoint: "better-auth/src/api/routes sign-up",
+  },
+  {
+    path: "packages/better-auth/src/api/routes/update-user.test.ts",
+    checkpoint: "better-auth/src/api/routes account lifecycle",
+  },
+  {
+    path: "packages/better-auth/src/auth/trusted-origins.test.ts",
+    checkpoint: "better-auth/src/api/routes trusted origins",
+  },
+  {
+    path: "packages/better-auth/src/client/session-refresh.test.ts",
+    checkpoint: "better-auth/src/client session refresh",
+  },
+  {
+    path: "packages/better-auth/src/cookies/cookies.test.ts",
+    checkpoint: "better-auth/src/cookies",
+  },
+  {
+    path: "packages/better-auth/src/crypto/password.test.ts",
+    checkpoint: "better-auth/src/crypto password hashing",
+  },
+  {
+    path: "packages/better-auth/src/crypto/purpose.test.ts",
+    checkpoint: "better-auth/src/crypto purpose keys",
+  },
+  {
+    path: "packages/better-auth/src/crypto/secret-rotation.test.ts",
+    checkpoint: "better-auth/src/crypto secret rotation",
+  },
+  {
+    path: "packages/better-auth/src/oauth2/account-key.test.ts",
+    checkpoint: "better-auth/src/oauth2 account keys",
+  },
+  {
+    path: "packages/better-auth/src/oauth2/link-account.test.ts",
+    checkpoint: "better-auth/src/oauth2 account linking",
+  },
+  {
+    path: "packages/better-auth/src/oauth2/state.test.ts",
+    checkpoint: "better-auth/src/oauth2 state",
+  },
+  {
+    path: "packages/better-auth/src/oauth2/utils.test.ts",
+    checkpoint: "better-auth/src/oauth2 utils",
+  },
+  {
+    path: "packages/better-auth/src/plugins/two-factor/two-factor.security.test.ts",
+    checkpoint: "better-auth/src/plugins two-factor security",
+  },
+  {
+    path: "packages/cimd/src/cross-origin-jwks-uri.test.ts",
+    checkpoint: "cimd cross-origin JWKS",
+  },
+  {
+    path: "packages/cimd/src/metadata-refresh.test.ts",
+    checkpoint: "cimd metadata refresh",
+  },
+  {
+    path: "packages/core/src/oauth2/refresh-access-token.test.ts",
+    checkpoint: "core/src/oauth2 refresh tokens",
+  },
+  {
+    path: "packages/oauth-provider/src/cross-origin-jwks-uri.test.ts",
+    checkpoint: "oauth-provider cross-origin JWKS",
+  },
+  {
+    path: "packages/oauth-provider/src/revoke.test.ts",
+    checkpoint: "oauth-provider revocation",
+  },
+  {
+    path: "packages/passkey/src/passkey-origin.test.ts",
+    checkpoint: "passkey origin checks",
+  },
+  {
+    path: "packages/sso/src/linking/org-assignment.security.test.ts",
+    checkpoint: "sso org assignment security",
+  },
+];
 
 type SourceInfo = {
   abs: string;
@@ -440,6 +563,180 @@ async function resolveLocalModule(
   return null;
 }
 
+type ImportBinding = {
+  moduleSpecifier: string;
+  importedName: string;
+  line: number;
+  namespace: boolean;
+};
+
+function importBindingsFor(source: SourceInfo): Map<string, ImportBinding> {
+  const bindings = new Map<string, ImportBinding>();
+  for (const statement of source.sf.statements) {
+    if (!ts.isImportDeclaration(statement)) continue;
+    if (!statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) {
+      continue;
+    }
+    const moduleSpecifier = statement.moduleSpecifier.text;
+    const line = lineOf(source, statement);
+    const clause = statement.importClause;
+    if (!clause) continue;
+    if (clause.name) {
+      bindings.set(clause.name.text, {
+        moduleSpecifier,
+        importedName: "default",
+        line,
+        namespace: false,
+      });
+    }
+    if (clause.namedBindings) {
+      if (ts.isNamedImports(clause.namedBindings)) {
+        for (const specifier of clause.namedBindings.elements) {
+          bindings.set(specifier.name.text, {
+            moduleSpecifier,
+            importedName: (specifier.propertyName ?? specifier.name).text,
+            line,
+            namespace: false,
+          });
+        }
+      } else if (ts.isNamespaceImport(clause.namedBindings)) {
+        bindings.set(clause.namedBindings.name.text, {
+          moduleSpecifier,
+          importedName: "*",
+          line,
+          namespace: true,
+        });
+      }
+    }
+  }
+  return bindings;
+}
+
+type ResolutionContext = {
+  root: string;
+  workspaceModuleCache: Map<string, string | null>;
+  manifestCache: Map<string, unknown | null>;
+};
+
+function createResolutionContext(root: string): ResolutionContext {
+  return {
+    root,
+    workspaceModuleCache: new Map(),
+    manifestCache: new Map(),
+  };
+}
+
+const WORKSPACE_PACKAGE_PREFIXES: ReadonlyArray<[string, string]> = [
+  ["@better-auth/core", "core"],
+  ["@better-auth/api-key", "api-key"],
+  ["@better-auth/cimd", "cimd"],
+  ["@better-auth/electron", "electron"],
+  ["@better-auth/expo", "expo"],
+  ["@better-auth/i18n", "i18n"],
+  ["@better-auth/mcp", "mcp"],
+  ["@better-auth/oauth-provider", "oauth-provider"],
+  ["@better-auth/passkey", "passkey"],
+  ["@better-auth/scim", "scim"],
+  ["@better-auth/sso", "sso"],
+  ["@better-auth/stripe", "stripe"],
+  ["better-auth", "better-auth"],
+];
+
+async function readPackageManifest(
+  ctx: ResolutionContext,
+  packageDir: string,
+): Promise<unknown | null> {
+  const cached = ctx.manifestCache.get(packageDir);
+  if (cached !== undefined) return cached;
+  try {
+    const text = await readFile(join(packageDir, "package.json"), "utf8");
+    const manifest: unknown = JSON.parse(text);
+    ctx.manifestCache.set(packageDir, manifest);
+    return manifest;
+  } catch {
+    ctx.manifestCache.set(packageDir, null);
+    return null;
+  }
+}
+
+async function resolveWorkspaceModule(
+  ctx: ResolutionContext,
+  specifier: string,
+): Promise<string | null> {
+  if (ctx.workspaceModuleCache.has(specifier)) {
+    return ctx.workspaceModuleCache.get(specifier) ?? null;
+  }
+  let result: string | null = null;
+  for (const [prefix, dir] of WORKSPACE_PACKAGE_PREFIXES) {
+    if (specifier !== prefix && !specifier.startsWith(`${prefix}/`)) continue;
+    const rest = specifier === prefix ? "" : specifier.slice(prefix.length + 1);
+    const subpath = rest ? `./${rest}` : ".";
+    const packageDir = join(ctx.root, "packages", dir);
+    const manifest = await readPackageManifest(ctx, packageDir);
+    if (
+      typeof manifest === "object" &&
+      manifest !== null &&
+      "exports" in manifest &&
+      typeof manifest.exports === "object" &&
+      manifest.exports !== null
+    ) {
+      const exportsMap = manifest.exports as Record<string, unknown>;
+      let target = packageExportTarget(exportsMap[subpath]);
+      if (!target) {
+        for (const [pattern, entry] of Object.entries(exportsMap)) {
+          const star = pattern.indexOf("*");
+          if (star === -1) continue;
+          const before = pattern.slice(0, star);
+          const after = pattern.slice(star + 1);
+          if (
+            !subpath.startsWith(before) ||
+            !subpath.endsWith(after) ||
+            subpath.length < before.length + after.length
+          ) {
+            continue;
+          }
+          const capture = subpath.slice(
+            before.length,
+            subpath.length - after.length,
+          );
+          const candidate = packageExportTarget(entry);
+          if (candidate) target = candidate.replace("*", capture);
+          break;
+        }
+      }
+      if (target) {
+        const abs = resolve(packageDir, target);
+        if (await isFile(abs)) result = abs;
+      }
+    }
+    break;
+  }
+  ctx.workspaceModuleCache.set(specifier, result);
+  return result;
+}
+
+type ResolvedModule = { kind: "local"; abs: string } | { kind: "external" };
+
+async function resolveModuleForSpecifier(
+  ctx: ResolutionContext,
+  fromSource: SourceInfo,
+  specifier: string,
+  line: number,
+): Promise<ResolvedModule> {
+  if (specifier.startsWith(".")) {
+    const abs = await resolveLocalModule(fromSource.abs, specifier);
+    if (!abs) {
+      throw new Error(
+        `Unresolved module ${specifier} at ${fromSource.rel}:${line}`,
+      );
+    }
+    return { kind: "local", abs };
+  }
+  const workspace = await resolveWorkspaceModule(ctx, specifier);
+  if (workspace) return { kind: "local", abs: workspace };
+  return { kind: "external" };
+}
+
 function findLocalVariable(
   sf: ts.SourceFile,
   name: string,
@@ -649,74 +946,715 @@ function endpointSchema(
   return sortedRecord(schema);
 }
 
-function collectPublicErrors(source: SourceInfo, root: ts.Node): string[] {
-  const errors = new Set<string>();
-  const addErrorReference = (expression: ts.Expression): boolean => {
-    const value = unwrapExpression(expression);
-    if (ts.isPropertyAccessExpression(value)) {
-      const objectText = normalizeText(value.expression.getText(source.sf));
+type ValueDeclaration = {
+  source: SourceInfo;
+  node: ts.Node;
+};
+
+type ErrorScanContext = {
+  resolution: ResolutionContext;
+  errorCache: Map<string, string[]>;
+  exportValueCache: Map<string, ValueDeclaration | "external" | null>;
+  importCache: Map<string, Map<string, ImportBinding>>;
+};
+
+function createErrorScanContext(root: string): ErrorScanContext {
+  return {
+    resolution: createResolutionContext(root),
+    errorCache: new Map(),
+    exportValueCache: new Map(),
+    importCache: new Map(),
+  };
+}
+
+function getImportBindings(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+): Map<string, ImportBinding> {
+  let bindings = ctx.importCache.get(source.abs);
+  if (!bindings) {
+    bindings = importBindingsFor(source);
+    ctx.importCache.set(source.abs, bindings);
+  }
+  return bindings;
+}
+
+function bindingNameIncludes(name: ts.BindingName, target: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === target;
+  for (const element of name.elements) {
+    if (ts.isOmittedExpression(element)) continue;
+    if (bindingNameIncludes(element.name, target)) return true;
+  }
+  return false;
+}
+
+function findTopLevelValueDeclaration(
+  source: SourceInfo,
+  name: string,
+  exportedOnly: boolean,
+): ts.Node | null {
+  for (const statement of source.sf.statements) {
+    if (exportedOnly && !hasExportModifier(statement)) continue;
+    if (
+      ts.isVariableStatement(statement) &&
+      ts.isVariableDeclarationList(statement.declarationList)
+    ) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (bindingNameIncludes(declaration.name, name)) {
+          return declaration;
+        }
+      }
+    } else if (
+      (ts.isFunctionDeclaration(statement) ||
+        ts.isClassDeclaration(statement)) &&
+      statement.name?.text === name
+    ) {
+      return statement;
+    } else if (
+      ts.isEnumDeclaration(statement) &&
+      statement.name.text === name
+    ) {
+      return statement;
+    }
+  }
+  return null;
+}
+
+async function resolveExportedValue(
+  ctx: ErrorScanContext,
+  absFile: string,
+  name: string,
+  seen = new Set<string>(),
+): Promise<ValueDeclaration | "external" | null> {
+  const cacheKey = `${absFile}#${name}`;
+  const cached = ctx.exportValueCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  if (seen.has(cacheKey)) return null;
+  const nextSeen = new Set(seen);
+  nextSeen.add(cacheKey);
+  const source = await getSource(absFile, ctx.resolution.root);
+  const direct = findTopLevelValueDeclaration(source, name, true);
+  if (direct) {
+    const result = { source, node: direct };
+    ctx.exportValueCache.set(cacheKey, result);
+    return result;
+  }
+  const bindings = getImportBindings(ctx, source);
+  let result: ValueDeclaration | "external" | null = null;
+  for (const statement of source.sf.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue;
+    if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+      for (const specifier of statement.exportClause.elements) {
+        if (specifier.isTypeOnly || specifier.name.text !== name) continue;
+        const localName = (specifier.propertyName ?? specifier.name).text;
+        if (
+          statement.moduleSpecifier &&
+          ts.isStringLiteral(statement.moduleSpecifier)
+        ) {
+          const mod = await resolveModuleForSpecifier(
+            ctx.resolution,
+            source,
+            statement.moduleSpecifier.text,
+            lineOf(source, statement),
+          );
+          if (mod.kind === "external") {
+            result = "external";
+            break;
+          }
+          const found = await resolveExportedValue(
+            ctx,
+            mod.abs,
+            localName,
+            nextSeen,
+          );
+          if (!found) {
+            throw new Error(
+              `Unresolved helper export ${name} from ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
+            );
+          }
+          result = found;
+          break;
+        }
+        const local = findTopLevelValueDeclaration(source, localName, false);
+        if (local) {
+          result = { source, node: local };
+          break;
+        }
+        const binding = bindings.get(localName);
+        if (binding) {
+          if (binding.namespace) {
+            result = "external";
+            break;
+          }
+          const mod = await resolveModuleForSpecifier(
+            ctx.resolution,
+            source,
+            binding.moduleSpecifier,
+            binding.line,
+          );
+          if (mod.kind === "external") {
+            result = "external";
+            break;
+          }
+          const found = await resolveExportedValue(
+            ctx,
+            mod.abs,
+            binding.importedName,
+            nextSeen,
+          );
+          if (!found) {
+            throw new Error(
+              `Unresolved helper export ${name} from ${binding.moduleSpecifier} at ${source.rel}:${lineOf(source, statement)}`,
+            );
+          }
+          result = found;
+          break;
+        }
+      }
+      if (result) break;
+    } else if (
+      !statement.exportClause &&
+      statement.moduleSpecifier &&
+      ts.isStringLiteral(statement.moduleSpecifier)
+    ) {
+      const mod = await resolveModuleForSpecifier(
+        ctx.resolution,
+        source,
+        statement.moduleSpecifier.text,
+        lineOf(source, statement),
+      );
+      if (mod.kind === "external") continue;
+      const found = await resolveExportedValue(
+        ctx,
+        mod.abs,
+        name,
+        nextSeen,
+      );
+      if (found) {
+        result = found;
+        break;
+      }
+    }
+  }
+  ctx.exportValueCache.set(cacheKey, result);
+  return result;
+}
+
+function findScopedLocalValue(node: ts.Node, name: string): ts.Node | null {
+  let current: ts.Node | undefined = node.parent;
+  while (current) {
+    let statements: ts.NodeArray<ts.Statement> | undefined;
+    if (ts.isSourceFile(current)) {
+      statements = current.statements;
+    } else if (ts.isBlock(current)) {
+      statements = current.statements;
+    } else if (
+      ts.isFunctionDeclaration(current) ||
+      ts.isFunctionExpression(current) ||
+      ts.isArrowFunction(current) ||
+      ts.isMethodDeclaration(current) ||
+      ts.isConstructorDeclaration(current) ||
+      ts.isGetAccessorDeclaration(current) ||
+      ts.isSetAccessorDeclaration(current)
+    ) {
+      for (const parameter of current.parameters) {
+        if (bindingNameIncludes(parameter.name, name)) return parameter;
+      }
+      const body = current.body;
+      if (body && ts.isBlock(body)) statements = body.statements;
+    }
+    if (statements) {
+      for (const statement of statements) {
+        if (
+          ts.isFunctionDeclaration(statement) &&
+          statement.name?.text === name
+        ) {
+          return statement;
+        }
+        if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) {
+            if (
+              bindingNameIncludes(declaration.name, name) &&
+              declaration.initializer
+            ) {
+              return declaration;
+            }
+          }
+        }
+        if (ts.isClassDeclaration(statement) && statement.name?.text === name) {
+          return statement;
+        }
+        if (ts.isEnumDeclaration(statement) && statement.name.text === name) {
+          return statement;
+        }
+      }
+    }
+    current = current.parent;
+  }
+  return null;
+}
+
+type BindingResolution =
+  | { kind: "local"; source: SourceInfo; node: ts.Node }
+  | { kind: "external" }
+  | { kind: "unresolved" };
+
+async function resolveBinding(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  siteNode: ts.Node,
+  name: string,
+): Promise<BindingResolution> {
+  const local = findScopedLocalValue(siteNode, name);
+  if (local) return { kind: "local", source, node: local };
+  const binding = getImportBindings(ctx, source).get(name);
+  if (!binding) return { kind: "unresolved" };
+  if (binding.namespace) return { kind: "external" };
+  const mod = await resolveModuleForSpecifier(
+    ctx.resolution,
+    source,
+    binding.moduleSpecifier,
+    binding.line,
+  );
+  if (mod.kind === "external") return { kind: "external" };
+  const found = await resolveExportedValue(
+    ctx,
+    mod.abs,
+    binding.importedName,
+    new Set(),
+  );
+  if (!found) {
+    throw new Error(
+      `Unresolved helper ${name} imported from ${binding.moduleSpecifier} at ${source.rel}:${binding.line}`,
+    );
+  }
+  if (found === "external") return { kind: "external" };
+  return { kind: "local", source: found.source, node: found.node };
+}
+
+function isErrorCodeObjectIdentifier(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  name: string,
+  siteNode: ts.Node,
+  seen = new Set<string>(),
+): boolean {
+  if (name === "BASE_ERROR_CODES" || name.endsWith("_ERROR_CODES")) {
+    return true;
+  }
+  const binding = getImportBindings(ctx, source).get(name);
+  if (binding) {
+    if (
+      binding.importedName === "BASE_ERROR_CODES" ||
+      binding.importedName.endsWith("_ERROR_CODES")
+    ) {
+      return true;
+    }
+  }
+  const key = `${source.abs}:${name}:${siteNode.pos}`;
+  if (seen.has(key)) return false;
+  const local =
+    findScopedLocalValue(siteNode, name) ??
+    findTopLevelValueDeclaration(source, name, false);
+  if (!local) return false;
+  if (ts.isVariableDeclaration(local) && local.initializer) {
+    const init = unwrapExpression(local.initializer);
+    if (ts.isIdentifier(init)) {
+      return isErrorCodeObjectIdentifier(
+        ctx,
+        source,
+        init.text,
+        local,
+        new Set([...seen, key]),
+      );
+    }
+    if (ts.isCallExpression(init)) {
+      const calleeText = normalizeText(init.expression.getText(source.sf));
       if (
-        objectText === "BASE_ERROR_CODES" ||
-        objectText.endsWith("_ERROR_CODES")
+        calleeText === "defineErrorCodes" ||
+        calleeText.endsWith(".defineErrorCodes")
       ) {
-        errors.add(value.name.text);
         return true;
       }
     }
-    return false;
-  };
-  const addErrorBody = (body: ts.Expression): boolean => {
-    if (addErrorReference(body)) return true;
-    const value = unwrapExpression(body);
-    if (!ts.isObjectLiteralExpression(value)) return false;
-    const properties = resolveObjectProperties(source.sf, value);
-    const code = properties.get("code");
-    if (!code) return false;
-    if (addErrorReference(code)) return true;
-    const literal = stringLiteralValue(code);
-    if (literal !== null) errors.add(literal);
-    return true;
-  };
+    if (ts.isPropertyAccessExpression(init)) {
+      if (errorCodeNameFromMember(ctx, source, init, local)) return true;
+    }
+  }
+  return false;
+}
 
-  function visit(node: ts.Node): void {
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapExpression(node.expression);
-      const calleeText = normalizeText(callee.getText(source.sf));
-      if (calleeText === "APIError.from" || calleeText === "APIError.fromStatus") {
-        const body = node.arguments[1];
-        if (body) {
-          addErrorBody(body);
-        } else {
-          const status = stringLiteralValue(node.arguments[0]);
-          if (status !== null) errors.add(status);
-        }
-      } else if (
-        ts.isPropertyAccessExpression(callee) &&
-        callee.name.text === "error" &&
-        ts.isIdentifier(callee.expression) &&
-        callee.expression.text === "ctx"
-      ) {
-        const literal = stringLiteralValue(node.arguments[0]);
-        if (literal !== null) errors.add(literal);
+function errorCodeNameFromMember(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  expression: ts.Expression,
+  siteNode: ts.Node,
+): string | null {
+  const value = unwrapExpression(expression);
+  if (!ts.isPropertyAccessExpression(value)) return null;
+  const object = unwrapExpression(value.expression);
+  if (
+    ts.isIdentifier(object) &&
+    isErrorCodeObjectIdentifier(ctx, source, object.text, siteNode)
+  ) {
+    return value.name.text;
+  }
+  if (ts.isPropertyAccessExpression(object)) {
+    const inner = errorCodeNameFromMember(ctx, source, object, siteNode);
+    if (inner) return inner;
+  }
+  return null;
+}
+
+function extractErrorCodeNames(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  expression: ts.Expression,
+  siteNode: ts.Node,
+  seen = new Set<string>(),
+): string[] {
+  const value = unwrapExpression(expression);
+  if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
+    return [value.text];
+  }
+  if (ts.isPropertyAccessExpression(value)) {
+    const code = errorCodeNameFromMember(ctx, source, value, siteNode);
+    if (code) return [code];
+  }
+  if (ts.isIdentifier(value)) {
+    const key = `${source.abs}:${value.text}:${siteNode.pos}`;
+    if (seen.has(key)) return [];
+    const local =
+      findScopedLocalValue(siteNode, value.text) ??
+      findTopLevelValueDeclaration(source, value.text, false);
+    if (local && ts.isVariableDeclaration(local) && local.initializer) {
+      return extractErrorCodeNames(
+        ctx,
+        source,
+        local.initializer,
+        local,
+        new Set([...seen, key]),
+      );
+    }
+  }
+  return [];
+}
+
+async function scanMiddlewareExpression(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  expression: ts.Expression,
+  errors: Set<string>,
+  visited: Set<string>,
+): Promise<void> {
+  const value = unwrapExpression(expression);
+  const target = ts.isCallExpression(value)
+    ? unwrapExpression(value.expression)
+    : value;
+  if (ts.isIdentifier(target)) {
+    const name = target.text;
+    const binding = await resolveBinding(ctx, source, value, name);
+    if (binding.kind === "local") {
+      await scanResolvedValue(ctx, binding.source, binding.node, errors, visited);
+      return;
+    }
+    if (binding.kind === "external") return;
+    throw new Error(
+      `Unresolved middleware error source ${name} at ${source.rel}:${lineOf(source, value)}`,
+    );
+  }
+  if (ts.isPropertyAccessExpression(target)) return;
+  await scanNodeErrors(ctx, source, value, errors, visited);
+}
+
+async function scanMiddlewareList(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  expression: ts.Expression,
+  errors: Set<string>,
+  visited: Set<string>,
+): Promise<void> {
+  const value = unwrapExpression(expression);
+  if (ts.isArrayLiteralExpression(value)) {
+    for (const element of value.elements) {
+      if (ts.isSpreadElement(element)) {
+        await scanMiddlewareExpression(
+          ctx,
+          source,
+          element.expression,
+          errors,
+          visited,
+        );
+      } else {
+        await scanMiddlewareExpression(ctx, source, element, errors, visited);
       }
-    } else if (ts.isNewExpression(node)) {
-      const calleeText = normalizeText(node.expression.getText(source.sf));
-      if (calleeText === "APIError") {
-        const body = node.arguments?.[1];
-        if (body) {
-          if (!addErrorBody(body)) {
-            const status = stringLiteralValue(node.arguments?.[0]);
-            if (status !== null) errors.add(status);
+    }
+    return;
+  }
+  await scanMiddlewareExpression(ctx, source, value, errors, visited);
+}
+
+const HELPER_SKIP_NAMES = new Set([
+  "createAuthEndpoint",
+  "createOAuthEndpoint",
+  "createAuthMiddleware",
+  "createMiddleware",
+  "createEndpoint",
+  "defineErrorCodes",
+  "APIError",
+]);
+
+function isEndpointDeclaration(node: ts.Node): boolean {
+  let found = false;
+  function visit(child: ts.Node): void {
+    if (found) return;
+    if (ts.isCallExpression(child)) {
+      const callee = unwrapExpression(child.expression);
+      if (ts.isIdentifier(callee) && callee.text === "createAuthEndpoint") {
+        found = true;
+        return;
+      }
+      if (ts.isIdentifier(callee) && callee.text === "createOAuthEndpoint") {
+        found = true;
+        return;
+      }
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "createAuthEndpoint"
+      ) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(child, visit);
+  }
+  visit(node);
+  return found;
+}
+
+async function scanResolvedValue(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  node: ts.Node,
+  errors: Set<string>,
+  visited: Set<string>,
+): Promise<void> {
+  if (isEndpointDeclaration(node)) return;
+  if (ts.isVariableDeclaration(node) && node.initializer) {
+    const init = unwrapExpression(node.initializer);
+    if (ts.isIdentifier(init)) {
+      const binding = await resolveBinding(ctx, source, node, init.text);
+      if (binding.kind === "local") {
+        await scanResolvedValue(
+          ctx,
+          binding.source,
+          binding.node,
+          errors,
+          visited,
+        );
+        return;
+      }
+    }
+  }
+  await scanNodeErrors(ctx, source, node, errors, visited);
+}
+
+async function scanNodeErrors(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  node: ts.Node,
+  errors: Set<string>,
+  visited: Set<string>,
+): Promise<void> {
+  const key = `${source.abs}:${node.pos}:${node.end}`;
+  if (visited.has(key)) return;
+  const cached = ctx.errorCache.get(key);
+  if (cached) {
+    for (const error of cached) errors.add(error);
+    return;
+  }
+  visited.add(key);
+  const localErrors = new Set<string>();
+  const calls: ts.CallExpression[] = [];
+  const newExpressions: ts.NewExpression[] = [];
+  const objectLiterals: ts.ObjectLiteralExpression[] = [];
+  function collect(child: ts.Node): void {
+    if (ts.isCallExpression(child)) calls.push(child);
+    else if (ts.isNewExpression(child)) newExpressions.push(child);
+    else if (ts.isObjectLiteralExpression(child)) objectLiterals.push(child);
+    ts.forEachChild(child, collect);
+  }
+  collect(node);
+
+  for (const call of calls) {
+    const callee = unwrapExpression(call.expression);
+    const calleeText = normalizeText(callee.getText(source.sf));
+    if (calleeText === "APIError.from" || calleeText === "APIError.fromStatus") {
+      const body = call.arguments[1];
+      if (body) {
+        const value = unwrapExpression(body);
+        if (ts.isObjectLiteralExpression(value)) {
+          const properties = resolveObjectProperties(source.sf, value);
+          const code = properties.get("code");
+          if (code) {
+            for (const error of extractErrorCodeNames(ctx, source, code, call)) {
+              localErrors.add(error);
+            }
           }
         } else {
-          const status = stringLiteralValue(node.arguments?.[0]);
-          if (status !== null) errors.add(status);
+          for (const error of extractErrorCodeNames(ctx, source, body, call)) {
+            localErrors.add(error);
+          }
+        }
+      } else {
+        const status = stringLiteralValue(call.arguments[0]);
+        if (status !== null) localErrors.add(status);
+      }
+      continue;
+    }
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === "error" &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "ctx"
+    ) {
+      const argument = call.arguments[0];
+      if (argument) {
+        for (const error of extractErrorCodeNames(ctx, source, argument, call)) {
+          localErrors.add(error);
+        }
+      }
+      continue;
+    }
+    if (
+      ts.isIdentifier(callee) &&
+      (callee.text === "createAuthMiddleware" ||
+        callee.text === "createMiddleware")
+    ) {
+      const first = call.arguments[0];
+      if (first) {
+        const properties = resolveObjectProperties(source.sf, first);
+        const use = properties.get("use");
+        if (use) {
+          await scanMiddlewareList(ctx, source, use, localErrors, visited);
+        }
+      }
+      continue;
+    }
+    if (ts.isIdentifier(callee)) {
+      const name = callee.text;
+      if (HELPER_SKIP_NAMES.has(name)) continue;
+      const binding = await resolveBinding(ctx, source, call, name);
+      if (binding.kind === "local") {
+        await scanResolvedValue(
+          ctx,
+          binding.source,
+          binding.node,
+          localErrors,
+          visited,
+        );
+      }
+    } else if (ts.isPropertyAccessExpression(callee)) {
+      const object = unwrapExpression(callee.expression);
+      if (ts.isIdentifier(object)) {
+        const binding = getImportBindings(ctx, source).get(object.text);
+        if (binding?.namespace) {
+          const mod = await resolveModuleForSpecifier(
+            ctx.resolution,
+            source,
+            binding.moduleSpecifier,
+            binding.line,
+          );
+          if (mod.kind === "local") {
+            const found = await resolveExportedValue(
+              ctx,
+              mod.abs,
+              callee.name.text,
+              new Set(),
+            );
+            if (found && found !== "external") {
+              await scanResolvedValue(
+                ctx,
+                found.source,
+                found.node,
+                localErrors,
+                visited,
+              );
+            }
+          }
         }
       }
     }
-    ts.forEachChild(node, visit);
   }
-  visit(root);
+
+  for (const expression of newExpressions) {
+    const calleeText = normalizeText(expression.expression.getText(source.sf));
+    if (calleeText !== "APIError") continue;
+    const body = expression.arguments?.[1];
+    let foundCode = false;
+    if (body) {
+      const value = unwrapExpression(body);
+      if (ts.isObjectLiteralExpression(value)) {
+        const properties = resolveObjectProperties(source.sf, value);
+        const code = properties.get("code");
+        if (code) {
+          for (const error of extractErrorCodeNames(
+            ctx,
+            source,
+            code,
+            expression,
+          )) {
+            localErrors.add(error);
+            foundCode = true;
+          }
+        }
+      } else {
+        for (const error of extractErrorCodeNames(
+          ctx,
+          source,
+          body,
+          expression,
+        )) {
+          localErrors.add(error);
+          foundCode = true;
+        }
+      }
+    }
+    if (!foundCode) {
+      const status = stringLiteralValue(expression.arguments?.[0]);
+      if (status !== null) localErrors.add(status);
+    }
+  }
+
+  for (const object of objectLiterals) {
+    const properties = resolveObjectProperties(source.sf, object);
+    if (!properties.has("message") || !properties.has("code")) continue;
+    const code = properties.get("code");
+    if (!code) continue;
+    for (const error of extractErrorCodeNames(ctx, source, code, object)) {
+      localErrors.add(error);
+    }
+  }
+
+  ctx.errorCache.set(key, [...localErrors].sort(compareStrings));
+  for (const error of localErrors) errors.add(error);
+}
+
+async function collectPublicErrors(
+  ctx: ErrorScanContext,
+  source: SourceInfo,
+  call: ts.CallExpression,
+  optionsArg: ts.Expression,
+): Promise<string[]> {
+  const errors = new Set<string>();
+  const visited = new Set<string>();
+  await scanNodeErrors(ctx, source, call, errors, visited);
+  const properties = resolveObjectProperties(source.sf, optionsArg);
+  const use = properties.get("use");
+  if (use) {
+    await scanMiddlewareList(ctx, source, use, errors, visited);
+  }
   return [...errors].sort(compareStrings);
 }
 
@@ -751,7 +1689,7 @@ function validateReviewedSources(
 
 type RowSink = (row: InventoryRow) => void;
 
-function addEndpointRows(options: {
+async function addEndpointRows(options: {
   source: SourceInfo;
   call: ts.CallExpression;
   feature: string;
@@ -762,7 +1700,8 @@ function addEndpointRows(options: {
   activation: string;
   optionsArg: ts.Expression;
   sink: RowSink;
-}): void {
+  errorContext: ErrorScanContext;
+}): Promise<void> {
   const {
     source,
     call,
@@ -774,9 +1713,15 @@ function addEndpointRows(options: {
     activation,
     optionsArg,
     sink,
+    errorContext,
   } = options;
   const schema = endpointSchema(source, optionsArg);
-  const publicErrors = collectPublicErrors(source, call);
+  const publicErrors = await collectPublicErrors(
+    errorContext,
+    source,
+    call,
+    optionsArg,
+  );
   const line = lineOf(source, call);
   const mode = visibility === "server-only" ? "library" : "http";
   for (const method of methods) {
@@ -797,14 +1742,15 @@ function addEndpointRows(options: {
   }
 }
 
-function scanEndpointSource(options: {
+async function scanEndpointSource(options: {
   source: SourceInfo;
   feature: string;
   defaultActivation: string;
   sink: RowSink;
   matchedRules: Set<string>;
   matchedConditionals: Set<string>;
-}): void {
+  errorContext: ErrorScanContext;
+}): Promise<void> {
   const {
     source,
     feature,
@@ -812,123 +1758,129 @@ function scanEndpointSource(options: {
     sink,
     matchedRules,
     matchedConditionals,
+    errorContext,
   } = options;
   const fileRules = REVIEWED_ENDPOINTS.filter((rule) => rule.file === source.rel);
   const conditionalRules = CONDITIONAL_ACTIVATIONS.filter(
     (rule) => rule.sourceFile === source.rel,
   );
+  const callNodes: ts.CallExpression[] = [];
+  function collect(node: ts.Node): void {
+    if (ts.isCallExpression(node) && endpointCallShape(node)) {
+      callNodes.push(node);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(source.sf);
 
-  function visit(node: ts.Node): void {
-    if (ts.isCallExpression(node)) {
-      const shape = endpointCallShape(node);
-      if (shape) {
-        const computedOperation = operationNameForCall(node);
-        const callText = normalizeText(node.getText(source.sf));
-        let resolvedOperation = computedOperation;
-        const operationRule = fileRules.find(
-          (rule) =>
-            rule.kind === "operation" &&
-            rule.matchOperation === computedOperation,
+  for (const node of callNodes) {
+    const shape = endpointCallShape(node);
+    if (!shape) continue;
+    const computedOperation = operationNameForCall(node);
+    const callText = normalizeText(node.getText(source.sf));
+    let resolvedOperation = computedOperation;
+    const operationRule = fileRules.find(
+      (rule) =>
+        rule.kind === "operation" &&
+        rule.matchOperation === computedOperation,
+    );
+    if (operationRule) {
+      matchedRules.add(operationRule.id);
+      resolvedOperation = operationRule.operation ?? resolvedOperation;
+    }
+
+    const pathText = shape.pathArg
+      ? normalizeText(shape.pathArg.getText(source.sf))
+      : null;
+    const pathRule = fileRules.find((rule) => {
+      if (rule.kind === "operation") return false;
+      if (rule.pathExpression !== pathText) return false;
+      if (rule.matchText && !callText.includes(normalizeText(rule.matchText))) {
+        return false;
+      }
+      return true;
+    });
+    if (pathRule) matchedRules.add(pathRule.id);
+    if (pathRule?.kind === "skip") {
+      // The wrapper helper is reviewed and intentionally not an endpoint.
+      continue;
+    }
+
+    let literalPath: string | null = null;
+    if (shape.pathArg === null) {
+      literalPath = "";
+    } else {
+      literalPath = stringLiteralValue(shape.pathArg);
+    }
+
+    if (literalPath === null) {
+      if (!pathRule || pathRule.kind !== "resolve") {
+        throw new Error(
+          `Unresolved endpoint path in ${source.rel}:${lineOf(source, node)}: ${pathText ?? "<missing>"}`,
         );
-        if (operationRule) {
-          matchedRules.add(operationRule.id);
-          resolvedOperation = operationRule.operation ?? resolvedOperation;
-        }
-
-        const pathText = shape.pathArg
-          ? normalizeText(shape.pathArg.getText(source.sf))
-          : null;
-        const pathRule = fileRules.find((rule) => {
-          if (rule.kind === "operation") return false;
-          if (rule.pathExpression !== pathText) return false;
-          if (rule.matchText && !callText.includes(normalizeText(rule.matchText))) {
-            return false;
-          }
-          return true;
-        });
-        if (pathRule) matchedRules.add(pathRule.id);
-        if (pathRule?.kind === "skip") {
-          // The wrapper helper is reviewed and intentionally not an endpoint.
-          return;
-        }
-
-        let literalPath: string | null = null;
-        if (shape.pathArg === null) {
-          literalPath = "";
-        } else {
-          literalPath = stringLiteralValue(shape.pathArg);
-        }
-
-        if (literalPath === null) {
-          if (!pathRule || pathRule.kind !== "resolve") {
-            throw new Error(
-              `Unresolved endpoint path in ${source.rel}:${lineOf(source, node)}: ${pathText ?? "<missing>"}`,
-            );
-          }
-          const targets = pathRule.targets ?? [
-            {
-              operation: pathRule.operation ?? computedOperation,
-              path: pathRule.path ?? "",
-              ...(pathRule.method ? { method: pathRule.method } : {}),
-              ...(pathRule.activation
-                ? { activation: pathRule.activation }
-                : {}),
-            },
-          ];
-          const methods = resolveMethods(source, shape.optionsArg);
-          for (const target of targets) {
-            const operation = target.operation;
-            const activation =
-              target.activation ??
-              conditionalActivationFor(
-                conditionalRules,
-                operation,
-                matchedConditionals,
-              ) ??
-              defaultActivation;
-            const targetMethods = target.method ? [target.method] : methods;
-            const visibility = endpointVisibility(source, shape, target.path);
-            addEndpointRows({
-              source,
-              call: node,
-              feature,
-              operation,
-              visibility,
-              path: target.path,
-              methods: targetMethods,
-              activation,
-              optionsArg: shape.optionsArg,
-              sink,
-            });
-          }
-          return;
-        }
-
-        const methods = resolveMethods(source, shape.optionsArg);
-        const visibility = endpointVisibility(source, shape, literalPath);
+      }
+      const targets = pathRule.targets ?? [
+        {
+          operation: pathRule.operation ?? computedOperation,
+          path: pathRule.path ?? "",
+          ...(pathRule.method ? { method: pathRule.method } : {}),
+          ...(pathRule.activation
+            ? { activation: pathRule.activation }
+            : {}),
+        },
+      ];
+      const methods = resolveMethods(source, shape.optionsArg);
+      for (const target of targets) {
+        const operation = target.operation;
         const activation =
+          target.activation ??
           conditionalActivationFor(
             conditionalRules,
-            resolvedOperation,
+            operation,
             matchedConditionals,
-          ) ?? defaultActivation;
-        addEndpointRows({
+          ) ??
+          defaultActivation;
+        const targetMethods = target.method ? [target.method] : methods;
+        const visibility = endpointVisibility(source, shape, target.path);
+        await addEndpointRows({
           source,
           call: node,
           feature,
-          operation: resolvedOperation,
+          operation,
           visibility,
-          path: literalPath,
-          methods,
+          path: target.path,
+          methods: targetMethods,
           activation,
           optionsArg: shape.optionsArg,
           sink,
+          errorContext,
         });
       }
+      continue;
     }
-    ts.forEachChild(node, visit);
+
+    const methods = resolveMethods(source, shape.optionsArg);
+    const visibility = endpointVisibility(source, shape, literalPath);
+    const activation =
+      conditionalActivationFor(
+        conditionalRules,
+        resolvedOperation,
+        matchedConditionals,
+      ) ?? defaultActivation;
+    await addEndpointRows({
+      source,
+      call: node,
+      feature,
+      operation: resolvedOperation,
+      visibility,
+      path: literalPath,
+      methods,
+      activation,
+      optionsArg: shape.optionsArg,
+      sink,
+      errorContext,
+    });
   }
-  visit(source.sf);
 }
 
 function conditionalActivationFor(
@@ -982,8 +1934,9 @@ function scanCoreEndpoints(options: {
   sink: RowSink;
   paths: Set<string>;
   http: Set<string>;
+  errorContext: ErrorScanContext;
 }): Promise<void> {
-  const { root, sink, paths, http } = options;
+  const { root, sink, paths, http, errorContext } = options;
   return (async () => {
     const apiDir = join(root, "packages/better-auth/src/api");
     const indexSource = await getSource(join(apiDir, "index.ts"), root);
@@ -1135,7 +2088,7 @@ function scanCoreEndpoints(options: {
       }
       const methods = resolveMethods(route.source, shape.optionsArg);
       const visibility = endpointVisibility(route.source, shape, path);
-      addEndpointRows({
+      await addEndpointRows({
         source: route.source,
         call,
         feature: "core",
@@ -1146,6 +2099,7 @@ function scanCoreEndpoints(options: {
         activation: "core",
         optionsArg: shape.optionsArg,
         sink,
+        errorContext,
       });
       if (visibility === "public") {
         paths.add(path);
@@ -1177,13 +2131,13 @@ async function pluginModuleDirs(root: string): Promise<string[]> {
   return [...dirs].sort(compareStrings);
 }
 
-type ExportInfo = {
+export type ExportInfo = {
   name: string;
   file: SourceInfo;
   kind: string;
 };
 
-async function collectExports(
+export async function collectExports(
   absFile: string,
   root: string,
   seenFiles = new Set<string>(),
@@ -1296,7 +2250,7 @@ async function collectExports(
               );
               if (!target) {
                 throw new Error(
-                  `Unresolved export module ${statement.moduleSpecifier.text} in ${source.rel}`,
+                  `Unresolved export module ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
                 );
               }
               const targetExports = await collectExports(
@@ -1309,7 +2263,7 @@ async function collectExports(
               );
               if (!found) {
                 throw new Error(
-                  `Unresolved export ${exportedName} from ${statement.moduleSpecifier.text} in ${source.rel}`,
+                  `Unresolved export ${exportedName} from ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
                 );
               }
               out.set(exportedName, { ...found, name: exportedName });
@@ -1322,7 +2276,7 @@ async function collectExports(
               const binding = importBindings.get(localName);
               if (!binding) {
                 throw new Error(
-                  `Unresolved local export ${localName} in ${source.rel}`,
+                  `Unresolved local export ${localName} at ${source.rel}:${lineOf(source, statement)}`,
                 );
               }
               if (!binding.moduleSpecifier.startsWith(".")) {
@@ -1338,7 +2292,7 @@ async function collectExports(
                 );
                 if (!target) {
                   throw new Error(
-                    `Unresolved local export module ${binding.moduleSpecifier} in ${source.rel}`,
+                    `Unresolved local export module ${binding.moduleSpecifier} at ${source.rel}:${lineOf(source, statement)}`,
                   );
                 }
                 const targetExports = await collectExports(
@@ -1351,7 +2305,7 @@ async function collectExports(
                 );
                 if (!found) {
                   throw new Error(
-                    `Unresolved local export ${localName} from ${binding.moduleSpecifier} in ${source.rel}`,
+                    `Unresolved local export ${localName} from ${binding.moduleSpecifier} at ${source.rel}:${lineOf(source, statement)}`,
                   );
                 }
                 out.set(exportedName, { ...found, name: exportedName });
@@ -1373,11 +2327,20 @@ async function collectExports(
         statement.moduleSpecifier &&
         ts.isStringLiteral(statement.moduleSpecifier)
       ) {
+        if (!statement.moduleSpecifier.text.startsWith(".")) {
+          throw new Error(
+            `Unresolved export * target ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
+          );
+        }
         const target = await resolveLocalModule(
           source.abs,
           statement.moduleSpecifier.text,
         );
-        if (!target) continue;
+        if (!target) {
+          throw new Error(
+            `Unresolved export * target ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
+          );
+        }
         const targetExports = await collectExports(
           target,
           root,
@@ -1390,6 +2353,22 @@ async function collectExports(
     }
   }
   return [...out.values()];
+}
+
+function packageExportTarget(entry: unknown): string | null {
+  if (typeof entry === "string") return entry;
+  if (typeof entry === "object" && entry !== null) {
+    const record = entry as Record<string, unknown>;
+    for (const key of ["dev-source", "import", "default", "types"]) {
+      const value = record[key];
+      if (typeof value === "string") return value;
+      if (typeof value === "object" && value !== null) {
+        const nested = packageExportTarget(value);
+        if (nested) return nested;
+      }
+    }
+  }
+  return null;
 }
 
 async function buildSocialInventory(
@@ -1541,36 +2520,309 @@ async function buildPresetInventory(
   return [...new Set(names)].sort(compareStrings);
 }
 
+type TypeDecl = {
+  name: string;
+  source: SourceInfo;
+  node: ts.TypeNode | ts.InterfaceDeclaration;
+  line: number;
+  exported: boolean;
+  typeParams: Set<string>;
+};
+
+type OptionTypeResolver = {
+  ctx: ResolutionContext;
+  localTypes: Map<string, Map<string, TypeDecl>>;
+  importBindings: Map<string, Map<string, ImportBinding>>;
+  exportedTypes: Map<string, TypeDecl | "external" | null>;
+};
+
 type OptionEntry = {
   path: string;
   type: string;
   line: number;
+  source: SourceInfo;
 };
 
 type OptionValueEntry = {
   path: string;
   value: string;
   line: number;
+  source: SourceInfo;
 };
 
-type OptionWalker = {
-  aliases: Map<string, { node: ts.TypeNode; line: number }>;
-  interfaces: Map<string, { node: ts.InterfaceDeclaration; line: number }>;
-};
+const BUILTIN_TYPE_NAMES = new Set([
+  "Array",
+  "ArrayLike",
+  "Awaited",
+  "BigInt",
+  "Boolean",
+  "Date",
+  "Error",
+  "Exclude",
+  "Extract",
+  "Function",
+  "Headers",
+  "InstanceType",
+  "Iterable",
+  "Map",
+  "NonNullable",
+  "Number",
+  "Object",
+  "Omit",
+  "Parameters",
+  "Partial",
+  "Pick",
+  "Promise",
+  "PromiseLike",
+  "Readonly",
+  "ReadonlyArray",
+  "Record",
+  "RegExp",
+  "Request",
+  "Required",
+  "Response",
+  "ReturnType",
+  "Set",
+  "String",
+  "Symbol",
+  "Uint8Array",
+  "URL",
+  "URLSearchParams",
+  "WeakMap",
+  "WeakSet",
+]);
 
-function extractStringLiterals(
+function localTypeDeclarations(
+  resolver: OptionTypeResolver,
+  source: SourceInfo,
+): Map<string, TypeDecl> {
+  const cached = resolver.localTypes.get(source.abs);
+  if (cached) return cached;
+  const declarations = new Map<string, TypeDecl>();
+  for (const statement of source.sf.statements) {
+    if (
+      ts.isTypeAliasDeclaration(statement) ||
+      ts.isInterfaceDeclaration(statement)
+    ) {
+      const typeParams = new Set(
+        (statement.typeParameters ?? []).map((param) => param.name.text),
+      );
+      declarations.set(statement.name.text, {
+        name: statement.name.text,
+        source,
+        node: ts.isTypeAliasDeclaration(statement) ? statement.type : statement,
+        line: lineOf(source, statement),
+        exported: hasExportModifier(statement),
+        typeParams,
+      });
+    }
+  }
+  resolver.localTypes.set(source.abs, declarations);
+  return declarations;
+}
+
+async function findExportedType(
+  resolver: OptionTypeResolver,
+  absFile: string,
+  name: string,
+  seen = new Set<string>(),
+): Promise<TypeDecl | "external" | null> {
+  const cacheKey = `${absFile}#${name}`;
+  const cached = resolver.exportedTypes.get(cacheKey);
+  if (cached !== undefined) return cached;
+  if (seen.has(cacheKey)) return null;
+  const nextSeen = new Set(seen);
+  nextSeen.add(cacheKey);
+  const source = await getSource(absFile, resolver.ctx.root);
+  const local = localTypeDeclarations(resolver, source);
+  const direct = local.get(name);
+  if (direct?.exported) {
+    resolver.exportedTypes.set(cacheKey, direct);
+    return direct;
+  }
+  let result: TypeDecl | "external" | null = null;
+  for (const statement of source.sf.statements) {
+    if (!ts.isExportDeclaration(statement)) continue;
+    if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+      for (const specifier of statement.exportClause.elements) {
+        if (specifier.name.text !== name) continue;
+        const localName = (specifier.propertyName ?? specifier.name).text;
+        if (
+          statement.moduleSpecifier &&
+          ts.isStringLiteral(statement.moduleSpecifier)
+        ) {
+          const mod = await resolveModuleForSpecifier(
+            resolver.ctx,
+            source,
+            statement.moduleSpecifier.text,
+            lineOf(source, statement),
+          );
+          if (mod.kind === "external") {
+            result = "external";
+            break;
+          }
+          const found = await findExportedType(
+            resolver,
+            mod.abs,
+            localName,
+            nextSeen,
+          );
+          if (!found) {
+            throw new Error(
+              `Unresolved option type export ${name} from ${statement.moduleSpecifier.text} at ${source.rel}:${lineOf(source, statement)}`,
+            );
+          }
+          result = found;
+          break;
+        }
+        const localDecl = local.get(localName);
+        if (localDecl) {
+          result = localDecl;
+          break;
+        }
+        const binding = importBindingsFor(source).get(localName);
+        if (binding) {
+          const mod = await resolveModuleForSpecifier(
+            resolver.ctx,
+            source,
+            binding.moduleSpecifier,
+            binding.line,
+          );
+          if (mod.kind === "external") {
+            result = "external";
+            break;
+          }
+          const found = await findExportedType(
+            resolver,
+            mod.abs,
+            binding.importedName,
+            nextSeen,
+          );
+          if (!found) {
+            throw new Error(
+              `Unresolved option type export ${name} from ${binding.moduleSpecifier} at ${source.rel}:${lineOf(source, statement)}`,
+            );
+          }
+          result = found;
+          break;
+        }
+      }
+      if (result) break;
+    } else if (
+      !statement.exportClause &&
+      statement.moduleSpecifier &&
+      ts.isStringLiteral(statement.moduleSpecifier)
+    ) {
+      const mod = await resolveModuleForSpecifier(
+        resolver.ctx,
+        source,
+        statement.moduleSpecifier.text,
+        lineOf(source, statement),
+      );
+      if (mod.kind === "external") continue;
+      const found = await findExportedType(
+        resolver,
+        mod.abs,
+        name,
+        nextSeen,
+      );
+      if (found) {
+        result = found;
+        break;
+      }
+    }
+  }
+  resolver.exportedTypes.set(cacheKey, result);
+  return result;
+}
+
+async function resolveOptionTypeReference(
+  resolver: OptionTypeResolver,
+  source: SourceInfo,
+  typeName: ts.EntityName,
+  line: number,
+  typeParams: Set<string>,
+): Promise<TypeDecl | "external" | "type-param"> {
+  if (ts.isQualifiedName(typeName)) {
+    const leftText = typeName.left.getText(source.sf);
+    const rootName = leftText.split(".")[0] ?? leftText;
+    if (typeParams.has(rootName)) return "type-param";
+    const binding = importBindingsFor(source).get(rootName);
+    if (binding?.namespace) {
+      const mod = await resolveModuleForSpecifier(
+        resolver.ctx,
+        source,
+        binding.moduleSpecifier,
+        binding.line,
+      );
+      if (mod.kind === "external") return "external";
+      const rightName = typeName.right.text;
+      const found = await findExportedType(resolver, mod.abs, rightName, new Set());
+      if (!found) {
+        throw new Error(
+          `Unresolved option type reference ${typeName.getText(source.sf)} at ${source.rel}:${line}`,
+        );
+      }
+      return found;
+    }
+    throw new Error(
+      `Unresolved option type reference ${typeName.getText(source.sf)} at ${source.rel}:${line}`,
+    );
+  }
+  const name = typeName.text;
+  if (typeParams.has(name)) return "type-param";
+  const local = localTypeDeclarations(resolver, source).get(name);
+  if (local) return local;
+  const binding = importBindingsFor(source).get(name);
+  if (binding) {
+    if (binding.namespace) {
+      throw new Error(
+        `Unresolved option type reference ${name} at ${source.rel}:${line}`,
+      );
+    }
+    const mod = await resolveModuleForSpecifier(
+      resolver.ctx,
+      source,
+      binding.moduleSpecifier,
+      binding.line,
+    );
+    if (mod.kind === "external") return "external";
+    const found = await findExportedType(
+      resolver,
+      mod.abs,
+      binding.importedName,
+      new Set(),
+    );
+    if (!found) {
+      throw new Error(
+        `Unresolved option type reference ${name} imported from ${binding.moduleSpecifier} at ${source.rel}:${line}`,
+      );
+    }
+    return found;
+  }
+  if (BUILTIN_TYPE_NAMES.has(name)) return "external";
+  throw new Error(
+    `Unresolved option type reference ${name} at ${source.rel}:${line}`,
+  );
+}
+
+async function extractStringLiterals(
   source: SourceInfo,
   typeNode: ts.TypeNode | undefined,
-  walker: OptionWalker,
+  resolver: OptionTypeResolver,
+  typeParams: Set<string>,
   seen = new Set<string>(),
-): string[] | null {
+): Promise<string[] | null> {
   if (!typeNode) return null;
   const node = unwrapType(typeNode);
   if (ts.isLiteralTypeNode(node)) {
     if (ts.isStringLiteral(node.literal)) return [node.literal.text];
     return null;
   }
-  if (node.kind === ts.SyntaxKind.UndefinedKeyword || node.kind === ts.SyntaxKind.NullKeyword) {
+  if (
+    node.kind === ts.SyntaxKind.UndefinedKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  ) {
     return null;
   }
   if (ts.isUnionTypeNode(node)) {
@@ -1583,39 +2835,55 @@ function extractStringLiterals(
       ) {
         continue;
       }
-      const extracted = extractStringLiterals(source, unwrapped, walker, seen);
+      const extracted = await extractStringLiterals(
+        source,
+        unwrapped,
+        resolver,
+        typeParams,
+        seen,
+      );
       if (extracted === null) return null;
       values.push(...extracted);
     }
     return values;
   }
   if (ts.isTypeReferenceNode(node)) {
-    const name = node.typeName.getText(source.sf);
-    if (walker.aliases.has(name) && !seen.has(name)) {
-      const alias = walker.aliases.get(name);
-      if (!alias) return null;
-      return extractStringLiterals(
-        source,
-        alias.node,
-        walker,
-        new Set([...seen, name]),
-      );
-    }
-    return null;
+    const resolved = await resolveOptionTypeReference(
+      resolver,
+      source,
+      node.typeName,
+      lineOf(source, node),
+      typeParams,
+    );
+    if (resolved === "external" || resolved === "type-param") return null;
+    if (ts.isInterfaceDeclaration(resolved.node)) return null;
+    const key = `${resolved.source.abs}#${resolved.name}`;
+    if (seen.has(key)) return null;
+    return extractStringLiterals(
+      resolved.source,
+      resolved.node,
+      resolver,
+      new Set([...typeParams, ...resolved.typeParams]),
+      new Set([...seen, key]),
+    );
   }
   return null;
 }
 
-function walkOptionType(options: {
+type WalkOptionState = {
+  resolver: OptionTypeResolver;
   source: SourceInfo;
-  typeNode: ts.TypeNode | undefined;
   path: string;
-  walker: OptionWalker;
   seen: Set<string>;
+  typeParams: Set<string>;
   entries: Map<string, OptionEntry>;
   values: Map<string, OptionValueEntry>;
-}): void {
-  const { source, typeNode, walker, seen } = options;
+};
+
+async function walkOptionType(
+  options: WalkOptionState & { typeNode: ts.TypeNode | undefined },
+): Promise<void> {
+  const { source, typeNode, resolver } = options;
   if (!typeNode) return;
   const node = unwrapType(typeNode);
   if (ts.isUnionTypeNode(node)) {
@@ -1627,52 +2895,70 @@ function walkOptionType(options: {
       ) {
         continue;
       }
-      walkOptionType({ ...options, typeNode: unwrapped });
+      await walkOptionType({ ...options, typeNode: unwrapped });
     }
     return;
   }
   if (ts.isIntersectionTypeNode(node)) {
     for (const member of node.types) {
-      walkOptionType({ ...options, typeNode: member });
+      await walkOptionType({ ...options, typeNode: member });
     }
     return;
   }
   if (ts.isTypeReferenceNode(node)) {
-    const name = node.typeName.getText(source.sf);
-    if (walker.aliases.has(name) && !seen.has(`T:${name}`)) {
-      const alias = walker.aliases.get(name);
-      if (!alias) return;
-      walkOptionType({
+    const resolved = await resolveOptionTypeReference(
+      resolver,
+      source,
+      node.typeName,
+      lineOf(source, node),
+      options.typeParams,
+    );
+    if (resolved === "external" || resolved === "type-param") return;
+    const key = `${resolved.source.abs}#${resolved.name}`;
+    if (options.seen.has(key)) return;
+    const seen = new Set(options.seen);
+    seen.add(key);
+    const typeParams = new Set([
+      ...options.typeParams,
+      ...resolved.typeParams,
+    ]);
+    if (ts.isInterfaceDeclaration(resolved.node)) {
+      await walkOptionMembers({
         ...options,
-        typeNode: alias.node,
-        seen: new Set([...seen, `T:${name}`]),
+        source: resolved.source,
+        members: resolved.node.members,
+        seen,
+        typeParams,
       });
-    } else if (walker.interfaces.has(name) && !seen.has(`I:${name}`)) {
-      const iface = walker.interfaces.get(name);
-      if (!iface) return;
-      walkOptionMembers({
+    } else {
+      await walkOptionType({
         ...options,
-        members: iface.node.members,
-        seen: new Set([...seen, `I:${name}`]),
+        source: resolved.source,
+        typeNode: resolved.node,
+        seen,
+        typeParams,
       });
     }
     return;
   }
   if (ts.isTypeLiteralNode(node)) {
-    walkOptionMembers({ ...options, members: node.members });
+    await walkOptionMembers({ ...options, members: node.members });
   }
 }
 
-function walkOptionMembers(options: {
-  source: SourceInfo;
-  members: ts.NodeArray<ts.TypeElement>;
-  path: string;
-  walker: OptionWalker;
-  seen: Set<string>;
-  entries: Map<string, OptionEntry>;
-  values: Map<string, OptionValueEntry>;
-}): void {
-  const { source, members, path, walker, seen, entries, values } = options;
+async function walkOptionMembers(
+  options: WalkOptionState & { members: ts.NodeArray<ts.TypeElement> },
+): Promise<void> {
+  const {
+    resolver,
+    source,
+    members,
+    path,
+    seen,
+    typeParams,
+    entries,
+    values,
+  } = options;
   for (const member of members) {
     if (!ts.isPropertySignature(member) || !member.name) continue;
     const key = propertyNameText(member.name);
@@ -1693,31 +2979,34 @@ function walkOptionMembers(options: {
         path: propPath,
         type: [...types].sort(compareStrings).join(" | "),
         line: existing.line,
+        source: existing.source,
       });
     } else {
-      entries.set(propPath, { path: propPath, type: typeText, line });
+      entries.set(propPath, { path: propPath, type: typeText, line, source });
     }
-    const allowed = extractStringLiterals(
+    const allowed = await extractStringLiterals(
       source,
       member.type,
-      walker,
+      resolver,
+      typeParams,
       new Set(),
     );
     if (allowed) {
       for (const value of [...new Set(allowed)].sort(compareStrings)) {
         const valuePath = `${propPath}=${value}`;
         if (!values.has(valuePath)) {
-          values.set(valuePath, { path: propPath, value, line });
+          values.set(valuePath, { path: propPath, value, line, source });
         }
       }
     }
     if (member.type) {
-      walkOptionType({
+      await walkOptionType({
+        resolver,
         source,
         typeNode: member.type,
         path: propPath,
-        walker,
         seen,
+        typeParams,
         entries,
         values,
       });
@@ -1725,56 +3014,58 @@ function walkOptionMembers(options: {
   }
 }
 
-async function buildOptionInventory(
-  root: string,
-  sink: RowSink,
-): Promise<void> {
+export async function collectOptionRows(root: string): Promise<InventoryRow[]> {
+  const resolver: OptionTypeResolver = {
+    ctx: createResolutionContext(root),
+    localTypes: new Map(),
+    importBindings: new Map(),
+    exportedTypes: new Map(),
+  };
   const source = await getSource(
     join(root, "packages/core/src/types/init-options.ts"),
     root,
   );
-  const walker: OptionWalker = {
-    aliases: new Map(),
-    interfaces: new Map(),
-  };
-  for (const statement of source.sf.statements) {
-    if (ts.isTypeAliasDeclaration(statement)) {
-      walker.aliases.set(statement.name.text, {
-        node: statement.type,
-        line: lineOf(source, statement),
-      });
-    } else if (ts.isInterfaceDeclaration(statement)) {
-      walker.interfaces.set(statement.name.text, {
-        node: statement,
-        line: lineOf(source, statement),
-      });
-    }
-  }
-  const rootType = walker.aliases.get("BetterAuthOptions")?.node;
-  if (!rootType) throw new Error("Could not find BetterAuthOptions type");
+  const local = localTypeDeclarations(resolver, source);
+  const rootDecl = local.get("BetterAuthOptions");
+  if (!rootDecl) throw new Error("Could not find BetterAuthOptions type");
   const entries = new Map<string, OptionEntry>();
   const values = new Map<string, OptionValueEntry>();
-  walkOptionType({
-    source,
-    typeNode: rootType,
-    path: "",
-    walker,
-    seen: new Set(),
-    entries,
-    values,
-  });
+  if (ts.isInterfaceDeclaration(rootDecl.node)) {
+    await walkOptionMembers({
+      resolver,
+      source,
+      members: rootDecl.node.members,
+      path: "",
+      seen: new Set(),
+      typeParams: rootDecl.typeParams,
+      entries,
+      values,
+    });
+  } else {
+    await walkOptionType({
+      resolver,
+      source,
+      typeNode: rootDecl.node,
+      path: "",
+      seen: new Set(),
+      typeParams: rootDecl.typeParams,
+      entries,
+      values,
+    });
+  }
 
+  const rows: InventoryRow[] = [];
   for (const entry of [...entries.values()].sort((a, b) =>
     compareStrings(a.path, b.path),
   )) {
-    sink({
+    rows.push({
       feature: "core",
       operation: `options.${entry.path}`,
       visibility: "public",
       method: "",
       path: "",
       mode: "option",
-      source: source.rel,
+      source: entry.source.rel,
       line: entry.line,
       activation: `options.${entry.path}`,
       schema: sortedRecord({ type: entry.type }),
@@ -1785,14 +3076,14 @@ async function buildOptionInventory(
   for (const entry of [...values.values()].sort((a, b) =>
     compareStrings(a.path + a.value, b.path + b.value),
   )) {
-    sink({
+    rows.push({
       feature: "core",
       operation: `options.${entry.path}=${entry.value}`,
       visibility: "public",
       method: "",
       path: "",
       mode: "allowed-value",
-      source: source.rel,
+      source: entry.source.rel,
       line: entry.line,
       activation: `options.${entry.path}=${entry.value}`,
       schema: sortedRecord({ value: entry.value }),
@@ -1801,20 +3092,27 @@ async function buildOptionInventory(
     });
   }
 
-  for (const [name, alias] of [...walker.aliases.entries()].sort((a, b) =>
+  for (const [name, alias] of [...local.entries()].sort((a, b) =>
     compareStrings(a[0], b[0]),
   )) {
-    const allowed = extractStringLiterals(source, alias.node, walker, new Set([name]));
+    if (ts.isInterfaceDeclaration(alias.node)) continue;
+    const allowed = await extractStringLiterals(
+      alias.source,
+      alias.node,
+      resolver,
+      alias.typeParams,
+      new Set([`${alias.source.abs}#${name}`]),
+    );
     if (!allowed || allowed.length === 0) continue;
     for (const value of [...new Set(allowed)].sort(compareStrings)) {
-      sink({
+      rows.push({
         feature: "core",
         operation: `${name}=${value}`,
         visibility: "public",
         method: "",
         path: "",
         mode: "allowed-value",
-        source: source.rel,
+        source: alias.source.rel,
         line: alias.line,
         activation: `type:${name}=${value}`,
         schema: sortedRecord({ type: name, value }),
@@ -1823,79 +3121,76 @@ async function buildOptionInventory(
       });
     }
   }
+  return rows;
 }
 
-async function buildSecurityTestInventory(
-  root: string,
-  sink: RowSink,
-): Promise<void> {
-  const packageRoots = [
-    join(root, "packages/better-auth/src"),
-    join(root, "packages/core/src"),
-    ...COMPANION_PACKAGES.map((pkg) => join(root, "packages", pkg, "src")),
-  ];
-  const seen = new Set<string>();
-  for (const directory of packageRoots) {
-    if (!(await isDirectory(directory))) continue;
-    const sources = await listSourceFiles(root, directory, true, (fileName) =>
-      SECURITY_TEST_PATTERN.test(fileName),
-    );
-    for (const source of sources) {
-      const base = source.rel.split("/").pop() ?? "";
-      if (!SECURITY_TEST_PATTERN.test(base)) continue;
-      if (seen.has(source.rel)) continue;
-      seen.add(source.rel);
-      const titles: string[] = [];
-      function visit(node: ts.Node): void {
-        if (ts.isCallExpression(node)) {
-          const callee = node.expression;
-          let matched = false;
-          if (
-            ts.isIdentifier(callee) &&
-            (callee.text === "it" || callee.text === "test")
-          ) {
-            matched = true;
-          } else if (
-            ts.isCallExpression(callee) &&
-            ts.isPropertyAccessExpression(callee.expression) &&
-            ts.isIdentifier(callee.expression.expression) &&
-            (callee.expression.expression.text === "it" ||
-              callee.expression.expression.text === "test") &&
-            callee.expression.name.text === "each"
-          ) {
-            matched = true;
-          } else if (
-            ts.isPropertyAccessExpression(callee) &&
-            ts.isIdentifier(callee.expression) &&
-            (callee.expression.text === "it" || callee.expression.text === "test") &&
-            (callee.name.text === "skip" || callee.name.text === "only")
-          ) {
-            matched = true;
-          }
-          if (matched) {
-            const title = stringLiteralValue(node.arguments[0]);
-            if (title !== null) titles.push(title);
-          }
-        }
-        ts.forEachChild(node, visit);
+function testTitles(source: SourceInfo): string[] {
+  const titles: string[] = [];
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      let matched = false;
+      if (
+        ts.isIdentifier(callee) &&
+        (callee.text === "it" || callee.text === "test")
+      ) {
+        matched = true;
+      } else if (
+        ts.isCallExpression(callee) &&
+        ts.isPropertyAccessExpression(callee.expression) &&
+        ts.isIdentifier(callee.expression.expression) &&
+        (callee.expression.expression.text === "it" ||
+          callee.expression.expression.text === "test") &&
+        callee.expression.name.text === "each"
+      ) {
+        matched = true;
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        (callee.expression.text === "it" || callee.expression.text === "test") &&
+        (callee.name.text === "skip" || callee.name.text === "only")
+      ) {
+        matched = true;
       }
-      visit(source.sf);
-      sink({
-        feature: "security",
-        operation: source.rel.replace(/^packages\//, ""),
-        visibility: "public",
-        method: "",
-        path: "",
-        mode: "security-test",
-        source: source.rel,
-        line: 1,
-        activation: "security-suite",
-        schema: sortedRecord({ tests: titles.join(" | ") }),
-        publicErrors: [],
-        status: "uncovered",
-      });
+      if (matched) {
+        const title = stringLiteralValue(node.arguments[0]);
+        if (title !== null) titles.push(title);
+      }
     }
+    ts.forEachChild(node, visit);
   }
+  visit(source.sf);
+  return titles;
+}
+
+export async function collectSecurityTestRows(
+  root: string,
+): Promise<InventoryRow[]> {
+  const rows: InventoryRow[] = [];
+  for (const required of REQUIRED_SECURITY_TESTS) {
+    const abs = join(root, required.path);
+    if (!(await isFile(abs))) {
+      throw new Error(
+        `Required checkpoint security test missing: ${required.path} (${required.checkpoint})`,
+      );
+    }
+    const source = await getSource(abs, root);
+    rows.push({
+      feature: "security",
+      operation: source.rel.replace(/^packages\//, ""),
+      visibility: "public",
+      method: "",
+      path: "",
+      mode: "security-test",
+      source: source.rel,
+      line: 1,
+      activation: "security-suite",
+      schema: sortedRecord({ tests: testTitles(source).join(" | ") }),
+      publicErrors: [],
+      status: "uncovered",
+    });
+  }
+  return rows;
 }
 
 function findServerOnlyNames(node: ts.Node): string[] | null {
@@ -1972,8 +3267,15 @@ export async function inventory(root: string): Promise<Inventory> {
   };
   const paths = new Set<string>();
   const http = new Set<string>();
+  const errorContext = createErrorScanContext(cloneRoot);
 
-  await scanCoreEndpoints({ root: cloneRoot, sink, paths, http });
+  await scanCoreEndpoints({
+    root: cloneRoot,
+    sink,
+    paths,
+    http,
+    errorContext,
+  });
 
   const pluginDirs = await pluginModuleDirs(cloneRoot);
   const pluginSources: SourceInfo[] = [];
@@ -2082,25 +3384,70 @@ export async function inventory(root: string): Promise<Inventory> {
       publicErrors: [],
       status: "uncovered",
     });
-    const indexFile = join(packageDir, "src/index.ts");
-    const exports = await collectExports(indexFile, cloneRoot);
-    for (const entry of [...exports].sort((a, b) =>
-      compareStrings(a.name, b.name),
-    )) {
+    const manifestExports =
+      typeof manifest === "object" &&
+      manifest !== null &&
+      "exports" in manifest &&
+      typeof manifest.exports === "object" &&
+      manifest.exports !== null
+        ? (manifest.exports as Record<string, unknown>)
+        : null;
+    const exportEntries = manifestExports
+      ? Object.keys(manifestExports)
+          .sort(compareStrings)
+          .map((subpath) => ({
+            subpath,
+            target: packageExportTarget(manifestExports[subpath]),
+          }))
+      : [{ subpath: ".", target: "./src/index.ts" }];
+    if (exportEntries.length === 0) {
+      throw new Error(`Companion package ${pkg} declares no exports`);
+    }
+    for (const { subpath, target } of exportEntries) {
+      if (!target) {
+        throw new Error(
+          `Unresolved companion export ${pkg} ${subpath}: missing dev-source target`,
+        );
+      }
+      const exportSource = resolve(packageDir, target);
+      if (!(await isFile(exportSource))) {
+        throw new Error(
+          `Unresolved companion export ${pkg} ${subpath}: ${target}`,
+        );
+      }
       sink({
         feature: pkg,
-        operation: entry.name,
+        operation: subpath,
         visibility: "public",
         method: "",
-        path: "",
-        mode: "package-export",
-        source: entry.file.rel,
+        path: subpath === "." ? "" : subpath,
+        mode: "package-subpath",
+        source: relativeSource(cloneRoot, exportSource),
         line: 1,
-        activation: `package:${pkg}.${entry.name}`,
-        schema: sortedRecord({ export: entry.kind }),
+        activation: `package:${pkg}${subpath === "." ? "" : `@${subpath}`}`,
+        schema: sortedRecord({ target }),
         publicErrors: [],
         status: "uncovered",
       });
+      const exports = await collectExports(exportSource, cloneRoot);
+      for (const entry of [...exports].sort((a, b) =>
+        compareStrings(a.name, b.name),
+      )) {
+        sink({
+          feature: pkg,
+          operation: entry.name,
+          visibility: "public",
+          method: "",
+          path: subpath === "." ? "" : subpath,
+          mode: "package-export",
+          source: entry.file.rel,
+          line: 1,
+          activation: `package:${pkg}${subpath === "." ? "" : `@${subpath}`}.${entry.name}`,
+          schema: sortedRecord({ export: entry.kind, subpath }),
+          publicErrors: [],
+          status: "uncovered",
+        });
+      }
     }
     const sources = await listSourceFiles(
       cloneRoot,
@@ -2124,26 +3471,28 @@ export async function inventory(root: string): Promise<Inventory> {
       if (!source.rel.startsWith(`packages/better-auth/src/plugins/${dir}/`)) {
         continue;
       }
-      scanEndpointSource({
+      await scanEndpointSource({
         source,
         feature: dir,
         defaultActivation: `plugin:${dir}`,
         sink,
         matchedRules,
         matchedConditionals,
+        errorContext,
       });
     }
   }
   for (const pkg of COMPANION_PACKAGES) {
     for (const source of companionSources) {
       if (!source.rel.startsWith(`packages/${pkg}/src/`)) continue;
-      scanEndpointSource({
+      await scanEndpointSource({
         source,
         feature: pkg,
         defaultActivation: `package:${pkg}`,
         sink,
         matchedRules,
         matchedConditionals,
+        errorContext,
       });
     }
   }
@@ -2162,8 +3511,8 @@ export async function inventory(root: string): Promise<Inventory> {
 
   const social = await buildSocialInventory(cloneRoot, sink);
   const presets = await buildPresetInventory(cloneRoot, sink);
-  await buildOptionInventory(cloneRoot, sink);
-  await buildSecurityTestInventory(cloneRoot, sink);
+  for (const row of await collectOptionRows(cloneRoot)) sink(row);
+  for (const row of await collectSecurityTestRows(cloneRoot)) sink(row);
 
   const seenKeys = new Map<string, InventoryRow>();
   for (const row of rows) {
