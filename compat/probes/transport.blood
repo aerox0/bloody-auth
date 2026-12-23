@@ -1,0 +1,520 @@
+namespace bloody_auth_probe
+
+@derive(std.Show)
+priv struct ProbeFailure {
+    msg: str,
+}
+
+@derive(sql.Row)
+pub struct SslRow {
+    pub ssl: bool,
+    pub version: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ProbeResult {
+    pub cookies: u64,
+    pub setCookies: Vec<str>,
+    pub trusted: bool,
+    pub wrongHost: bool,
+    pub wrongHostReason: str,
+    pub rolledBackRows: i64,
+    pub insertedRows: i64,
+    pub txAborted: bool,
+    pub dbTrusted: bool,
+    pub dbSsl: bool,
+    pub dbTlsVersion: str,
+    pub dbUntrustedRejected: bool,
+    pub dbUntrustedReason: str,
+    pub chunkedUnderLimitHeadBytes: u64,
+    pub chunkedOverLimitHeadBytes: u64,
+    pub chunkedUnderLimitStatus: u16,
+    pub chunkedOverLimitStatus: u16,
+}
+
+priv layer ProbeExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/cookies", 1u32)?
+        b.add(http.Method.Post, "/chunked", 2u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == 1u32 {
+            http.Outcome.Reply(
+                http.Response.text(200u16, "native-cookies")
+                    .with_added_header("Set-Cookie", "native_one=alpha; Path=/; HttpOnly")
+                    .with_added_header("Set-Cookie", "native_two=beta; Path=/; Secure"),
+            )
+        } else if req.route_id() == 2u32 {
+            let cookie: str = req.header("Cookie") ?? ""
+            let body: [u8] = req.body_bytes()
+            let body_ok: bool = std.bytes.eq(body, "chunked-body")
+            let cookie_ok: bool = cookie.starts_with("session=") && cookie.len() > 100u64
+            if cookie_ok && body_ok {
+                http.Outcome.Reply(http.Response.text(200u16, "ok"))
+            } else {
+                http.Outcome.Reply(http.Response.text(400u16, "bad"))
+            }
+        } else {
+            http.Outcome.Reply(http.Response.status(404u16))
+        }
+    }
+}
+
+priv fn env_required(name: str) -> str needs { std.sys.Env } fails { ProbeFailure } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fail ProbeFailure { msg: "missing environment variable ${name}" },
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ProbeFailure } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to read fixture file ${path}" },
+    }
+}
+
+priv fn parse_port(text: str) -> u16 fails { ProbeFailure } {
+    let value: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail ProbeFailure { msg: "invalid database port" },
+    }
+    if value == 0u64 || value > 65535u64 {
+        fail ProbeFailure { msg: "database port out of range" }
+    }
+    value.to_u16()
+}
+
+priv fn tls_server_from_files(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> tls.TlsServer fails { ProbeFailure } {
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), ["localhost"])?
+    } catch {
+        _ => fail ProbeFailure { msg: "invalid TLS server identity" },
+    }
+    let cfg: tls.ServerConfig = tls.ServerConfig {
+        identities: [identity],
+        alpn: ["http/1.1"],
+    }
+    try {
+        tls.TlsServer.from_config(cfg)?
+    } catch {
+        _ => fail ProbeFailure { msg: "invalid TLS server config" },
+    }
+}
+
+priv fn probe_http_client(
+    port: u16,
+) -> (u64, Vec<str>, bool, bool, str) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { ProbeFailure } {
+    let (cookies, set_cookies, trusted): (u64, Vec<str>, bool) = provide {
+        http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }),
+        http.DnsLookup,
+    } {
+        let response: http.ClientResponse = try {
+            http.Client.get("https://localhost:${port}/cookies")?
+        } catch {
+            _ => fail ProbeFailure { msg: "trusted TLS fetch failed" },
+        }
+        let values: Vec<str> = response.headers.get_all("Set-Cookie")
+        let count: u64 = values.len()
+        let trusted_ok: bool = response.status == 200u16 && count == 2u64
+        (count, values, trusted_ok)
+    }
+
+    let (wrong_host, wrong_reason): (bool, str) = provide {
+        http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }),
+        http.DnsLookup,
+    } {
+        let rejected: bool = false
+        let reason: str = "accepted"
+        try {
+            let _response: http.ClientResponse = http.Client.get("https://127.0.0.1:${port}/cookies")?
+            rejected = false
+            reason = "accepted"
+        } catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind, .. }, .. } => {
+                if kind is http.TlsErrorKind.HostnameMismatch {
+                    rejected = true
+                    reason = "HostnameMismatch"
+                } else {
+                    rejected = false
+                    reason = "OtherTls"
+                }
+            },
+            _ => {
+                rejected = false
+                reason = "Other"
+            },
+        }
+        (!rejected, reason)
+    }
+    (cookies, set_cookies, trusted, wrong_host, wrong_reason)
+}
+
+priv fn probe_http_tls(
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+) -> (u64, Vec<str>, bool, bool, str) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { ProbeFailure } {
+    let tls_srv: tls.TlsServer = tls_server_from_files(cert_pem, key_pem)?
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+    } catch {
+        _ => {
+            tls_srv.close()
+            fail ProbeFailure { msg: "failed to bind TLS probe server" }
+        },
+    }
+    defer handle.release()
+    let port: u16 = srv.port()
+    let h_cli: http.ServerHandle = handle.share()
+    defer h_cli.release()
+
+    let outcome: (bool, Result<(u64, Vec<str>, bool, bool, str), ProbeFailure>) = scope {
+        let t_cli = fork {
+            let client_outcome: Result<(u64, Vec<str>, bool, bool, str), ProbeFailure> = try {
+                let values: (u64, Vec<str>, bool, bool, str) = probe_http_client(port)?
+                Result.Ok(values)
+            } catch {
+                e => Result.Err(e),
+            }
+            h_cli.shutdown()
+            client_outcome
+        }
+        let s_res: bool = provide { ProbeExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let r: Option<()> = try srv.run_tls(move tls_srv)
+            r is .Some(())
+        }
+        let client_result: Result<(u64, Vec<str>, bool, bool, str), ProbeFailure> = match std.tasks.Task.join<Result<(u64, Vec<str>, bool, bool, str), ProbeFailure>, std.tasks.NoError>(move t_cli) {
+            .Ok(v) => v,
+            .Err { .. } => Result.Err(ProbeFailure { msg: "TLS client task failed" }),
+        }
+        (s_res, client_result)
+    }
+    let (server_ok, client_result) = outcome
+    if !server_ok {
+        fail ProbeFailure { msg: "TLS probe server exited with failure" }
+    }
+    match client_result {
+        .Ok(values) => values,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_aborted_insert() -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    let inserted: i64 = 0
+    let tx_res: Result<(), sql.Error> = try {
+        sql.tx(|mut t: sql.Tx| -> () {
+            let changes: i64 = t.exec(
+                sql"INSERT INTO probe_rows (id, note) VALUES (${1i64}, ${"rolled back"})",
+            )?
+            inserted = changes
+            fail sql.Error.Usage
+        })?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let aborted: bool = match tx_res {
+        .Err(sql.Error.Usage) => true,
+        _ => false,
+    }
+    (inserted, aborted)
+}
+
+priv fn probe_sql(
+    host: str,
+    port: u16,
+    user: str,
+    password: str,
+    database: str,
+    wrong_ca_path: str,
+) -> (i64, i64, bool, bool, bool, str, bool, str) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.TlsRoots,
+} fails { ProbeFailure, sql.Error } {
+    let cfg: pg.Config = pg.Config {
+        host: host.clone(),
+        port,
+        user: user.clone(),
+        password: password.clone(),
+        database: database.clone(),
+        sslmode: pg.SslMode.VerifyFull,
+        application_name: "bloody_auth_probe",
+    }
+    let pool_cfg: sql.pg.PoolConfig = sql.pg.PoolConfig.from_pg(cfg.clone())
+    let pool: sql.pg.Pool = try {
+        sql.pg.Pool.open(pool_cfg)?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to create PostgreSQL pool" },
+    }
+    defer sql.pg.Pool.close(pool)
+    let (db_ssl, db_version, inserted, aborted, rolled_back): (bool, str, i64, bool, i64) = provide {
+        sql.pg.Pooled(pool),
+    } {
+        try {
+            let _ = sql.exec("CREATE TABLE probe_rows (id integer PRIMARY KEY, note text NOT NULL)", [])?
+        } catch {
+            _ => fail ProbeFailure { msg: "failed to create probe table" },
+        }
+        let ssl_row: SslRow = try {
+            sql.query_one<SslRow>("SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])?
+        } catch {
+            _ => fail ProbeFailure { msg: "failed to query pg_stat_ssl" },
+        }
+        let (inserted, aborted): (i64, bool) = run_aborted_insert()?
+        let rolled_back: i64 = try {
+            sql.scalar<i64>("SELECT COUNT(*) FROM probe_rows", [])?
+        } catch {
+            _ => fail ProbeFailure { msg: "failed to count probe rows" },
+        }
+        (ssl_row.ssl, ssl_row.version ?? "", inserted, aborted, rolled_back)
+    }
+
+    let wrong_ca_pem: Vec<u8> = read_file(wrong_ca_path)?
+    let wrong_roots: tls.TrustStore = try {
+        tls.TrustStore.from_pem(wrong_ca_pem.view_of())?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to parse untrusted database CA" },
+    }
+    let rejected: bool = false
+    let reject_reason: str = "accepted"
+    try {
+        let conn: pg.Conn = pg.connect_with_roots(cfg.clone(), move wrong_roots)?
+        conn.close()
+        rejected = false
+        reject_reason = "accepted"
+    } catch {
+        err => match err {
+            pg.Error.Tls(detail) => {
+                if detail.contains("UnknownIssuer") {
+                    rejected = true
+                    reject_reason = "UnknownIssuer"
+                } else {
+                    rejected = false
+                    reject_reason = "OtherTls"
+                }
+            },
+            _ => {
+                rejected = false
+                reject_reason = "Other"
+            },
+        },
+    }
+    let db_trusted: bool = db_ssl && db_version.len() > 0u64
+    (
+        rolled_back,
+        inserted,
+        aborted,
+        db_trusted,
+        db_ssl,
+        db_version,
+        rejected,
+        reject_reason,
+    )
+}
+
+priv fn chunked_request_head(total: u64) -> str fails { ProbeFailure } {
+    let prefix: str = "POST /chunked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nCookie: session="
+    let suffix: str = "\r\n\r\n"
+    if total < prefix.len() + suffix.len() {
+        fail ProbeFailure { msg: "chunked request head size too small" }
+    }
+    let head: str = std.text.with_capacity(total)
+    head.push(prefix)
+    let pad: u64 = total - prefix.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < pad {
+        head.push("a")
+        i += 1u64
+    }
+    head.push(suffix)
+    if head.len() != total {
+        fail ProbeFailure { msg: "chunked request head size mismatch" }
+    }
+    head
+}
+
+priv fn raw_chunked_exchange(port: u16, head: str) -> (u16, str) needs {
+    std.sys.Net,
+} fails { ProbeFailure } {
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port), Option.None)?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to connect to plain probe server" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "${head}c\r\nchunked-body\r\n0\r\n\r\n"
+    try {
+        std.sys.Net.send(fd, request)?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to send chunked request" },
+    }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut reply, 4096u64)?
+        } catch {
+            _ => fail ProbeFailure { msg: "failed to read chunked reply" },
+        }
+        if n == 0u64 { break }
+        if reply.len() >= 65536u64 { break }
+    }
+    let text: str = try {
+        std.bytes.to_str(reply.view_of())?
+    } catch {
+        _ => fail ProbeFailure { msg: "chunked reply was not UTF-8" },
+    }
+    let status: u16 = if text.starts_with("HTTP/1.1 200") {
+        200u16
+    } else if text.starts_with("HTTP/1.1 431") {
+        431u16
+    } else {
+        0u16
+    }
+    (status, text)
+}
+
+priv fn probe_chunked() -> (u16, u16, u64, u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { ProbeFailure } {
+    let under_head: str = chunked_request_head(8192u64)?
+    let over_head: str = chunked_request_head(8193u64)?
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to bind plain probe server" },
+    }
+    defer handle.release()
+    let port: u16 = srv.port()
+    let h_cli: http.ServerHandle = handle.share()
+    defer h_cli.release()
+    let outcome: (bool, Result<(u16, u16, u64, u64), ProbeFailure>) = scope {
+        let t_cli = fork {
+            let client_outcome: Result<(u16, u16, u64, u64), ProbeFailure> = try {
+                let under: (u16, str) = raw_chunked_exchange(port, under_head.clone())?
+                let over: (u16, str) = raw_chunked_exchange(port, over_head.clone())?
+                Result.Ok((under.0, over.0, under_head.len(), over_head.len()))
+            } catch {
+                e => Result.Err(e),
+            }
+            h_cli.shutdown()
+            client_outcome
+        }
+        let s_res: bool = provide { ProbeExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let r: Option<()> = try srv.run()
+            r is .Some(())
+        }
+        let client_result: Result<(u16, u16, u64, u64), ProbeFailure> = match std.tasks.Task.join<Result<(u16, u16, u64, u64), ProbeFailure>, std.tasks.NoError>(move t_cli) {
+            .Ok(v) => v,
+            .Err { .. } => Result.Err(ProbeFailure { msg: "plain client task failed" }),
+        }
+        (s_res, client_result)
+    }
+    let (server_ok, client_result) = outcome
+    if !server_ok {
+        fail ProbeFailure { msg: "plain probe server exited with failure" }
+    }
+    match client_result {
+        .Ok(values) => values,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_probe() -> ProbeResult needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { ProbeFailure, sql.Error } {
+    let cert_path: str = env_required("BLOOD_PROBE_TLS_CERT")?
+    let key_path: str = env_required("BLOOD_PROBE_TLS_KEY")?
+    let cert_pem: Vec<u8> = read_file(cert_path)?
+    let key_pem: Vec<u8> = read_file(key_path)?
+    let (cookies, set_cookies, trusted, wrong_host, wrong_reason): (u64, Vec<str>, bool, bool, str) =
+        probe_http_tls(cert_pem, key_pem)?
+
+    let db_host: str = env_required("BLOOD_PROBE_DB_HOST")?
+    let db_port: u16 = parse_port(env_required("BLOOD_PROBE_DB_PORT")?)?
+    let db_user: str = env_required("BLOOD_PROBE_DB_USER")?
+    let db_password: str = env_required("BLOOD_PROBE_DB_PASSWORD")?
+    let db_name: str = env_required("BLOOD_PROBE_DB_NAME")?
+    let db_wrong_ca: str = env_required("BLOOD_PROBE_DB_WRONG_CA")?
+    let (rolled_back, inserted, aborted, db_trusted, db_ssl, db_version, untrusted_rejected, untrusted_reason): (i64, i64, bool, bool, bool, str, bool, str) =
+        probe_sql(db_host, db_port, db_user, db_password, db_name, db_wrong_ca)?
+
+    let (under_status, over_status, under_bytes, over_bytes): (u16, u16, u64, u64) = probe_chunked()?
+
+    ProbeResult {
+        cookies,
+        setCookies: set_cookies,
+        trusted,
+        wrongHost: wrong_host,
+        wrongHostReason: wrong_reason,
+        rolledBackRows: rolled_back,
+        insertedRows: inserted,
+        txAborted: aborted,
+        dbTrusted: db_trusted,
+        dbSsl: db_ssl,
+        dbTlsVersion: db_version,
+        dbUntrustedRejected: untrusted_rejected,
+        dbUntrustedReason: untrusted_reason,
+        chunkedUnderLimitHeadBytes: under_bytes,
+        chunkedOverLimitHeadBytes: over_bytes,
+        chunkedUnderLimitStatus: under_status,
+        chunkedOverLimitStatus: over_status,
+    }
+}
+
+pub fn transport() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { ProbeFailure, sql.Error, std.sys.IoError } {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        let ca_path: str = env_required("BLOOD_PROBE_TLS_CA")?
+        let ca_pem: Vec<u8> = read_file(ca_path)?
+        std.sys.TlsRoots.Test.set_pem(ca_pem)
+        let result: ProbeResult = run_probe()?
+        let encoded: str = std.json.encode(result)
+        let output: str = "${encoded}\n"
+        std.sys.Stdio.write_out(output)?
+    }
+    0u8
+}
