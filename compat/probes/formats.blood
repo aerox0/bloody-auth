@@ -29,6 +29,15 @@ pub struct FormatsResult {
     pub computedKeyHex: str,
     pub keyMatched: bool,
     pub structureMatched: bool,
+    pub operation: str,
+    pub computedHash: str,
+    pub verified: bool,
+    pub rejected: bool,
+    pub completed: u64,
+    pub peakActiveBytes: u64,
+    pub configuredBudgetBytes: u64,
+    pub derivationMemoryBytes: u64,
+    pub errorCode: str,
 }
 
 priv fn base_result(name: str, family: str) -> FormatsResult {
@@ -45,6 +54,58 @@ priv fn base_result(name: str, family: str) -> FormatsResult {
         computedKeyHex: "",
         keyMatched: false,
         structureMatched: false,
+        operation: "",
+        computedHash: "",
+        verified: false,
+        rejected: false,
+        completed: 0u64,
+        peakActiveBytes: 0u64,
+        configuredBudgetBytes: 0u64,
+        derivationMemoryBytes: 0u64,
+        errorCode: "",
+    }
+}
+
+priv service ProbeBudgetStats {
+    fn peak() -> u64
+}
+
+priv layer ProbeBudget: bloody_auth.PasswordKdfBudget, ProbeBudgetStats needs { bloody_auth.PasswordKdfBudget } {
+    let active_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let peak_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn acquire(bytes: u64) {
+        bloody_auth.PasswordKdfBudget.acquire(bytes)
+        let prev: u64 = active_bytes.fetch_add(bytes, std.sync.Ordering.AcqRel)
+        let now: u64 = prev + bytes
+        loop (seen: u64 = peak_bytes.load(std.sync.Ordering.Acquire)) {
+            if now <= seen {
+                break
+            }
+            let (_, ok) = peak_bytes.compare_exchange(
+                seen,
+                now,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                break
+            }
+            continue(seen)
+        }
+    }
+
+    fn release(bytes: u64) {
+        let _ = active_bytes.fetch_sub(bytes, std.sync.Ordering.AcqRel)
+        bloody_auth.PasswordKdfBudget.release(bytes)
+    }
+
+    fn limit() -> u64 {
+        bloody_auth.PasswordKdfBudget.limit()
+    }
+
+    fn peak() -> u64 {
+        peak_bytes.load(std.sync.Ordering.Acquire)
     }
 }
 
@@ -329,6 +390,126 @@ priv fn probe_oauth_purpose(case: FormatCase) -> FormatsResult fails { FormatsFa
     result
 }
 
+priv fn operation_result(name: str, operation: str) -> FormatsResult {
+    let result: FormatsResult = base_result(name, "operation")
+    result.operation = operation.clone()
+    result
+}
+
+priv fn probe_password_hash(
+    case: FormatCase,
+) -> FormatsResult needs { std.sys.Random } fails { FormatsFailure } {
+    let password: str = field_str(case.parameters, "password")?
+    let result: FormatsResult = operation_result(case.name.clone(), "password.hash")
+    try {
+        let hash: str = provide {
+            bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            bloody_auth.hash_password(password)?
+        }
+        result.status = "ok"
+        result.computedHash = hash
+        result.structureMatched = true
+    } catch {
+        e => {
+            result.status = "rejected"
+            result.rejected = true
+            result.errorCode = e.code
+        }
+    }
+    result
+}
+
+priv fn probe_password_verify(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let password: str = field_str(case.parameters, "password")?
+    let encoded: str = field_str(case.parameters, "encoded")?
+    let result: FormatsResult = operation_result(case.name.clone(), "password.verify")
+    try {
+        let verified: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            bloody_auth.verify_password(password, encoded)?
+        }
+        result.status = "ok"
+        result.verified = verified
+        result.matched = verified
+        result.structureMatched = true
+    } catch {
+        e => {
+            result.status = "rejected"
+            result.rejected = true
+            result.verified = false
+            result.matched = false
+            result.errorCode = e.code
+        }
+    }
+    result
+}
+
+priv fn probe_password_concurrency(
+    case: FormatCase,
+) -> FormatsResult needs { std.sys.Random, std.tasks.Tasks } fails { FormatsFailure } {
+    let password: str = field_str(case.parameters, "password")?
+    let tasks: u64 = field_u64(case.parameters, "tasks")?
+    let budget_derivations: u64 = field_u64(case.parameters, "budgetDerivations")?
+    if tasks == 0u64 || tasks > 8u64 {
+        fail FormatsFailure { msg: "invalid password concurrency task count" }
+    }
+    if budget_derivations == 0u64 || budget_derivations > 4u64 {
+        fail FormatsFailure { msg: "invalid password memory budget" }
+    }
+    let derivation_bytes: u64 = bloody_auth.PASSWORD_DERIVATION_MEMORY_BYTES
+    let budget_bytes: u64 = derivation_bytes * budget_derivations
+    let result: FormatsResult = operation_result(case.name.clone(), "password.concurrency")
+    let completed: u64 = 0u64
+    let peak: u64 = 0u64
+    let limit: u64 = 0u64
+    provide {
+        bloody_auth.PasswordKdfBudget.Limited(budget_bytes),
+        ProbeBudget,
+    } {
+        let outcomes: Vec<u8> = std.tasks.for_n_bounded<u8>(tasks, tasks, |_i: u64| -> u8 {
+            let ok: u8 = try {
+                let hash: str = bloody_auth.hash_password(password)?
+                if hash.len() == bloody_auth.PASSWORD_RECORD_LEN { 1u8 } else { 0u8 }
+            } catch {
+                _ => 0u8,
+            }
+            ok
+        })
+        for outcome in outcomes {
+            if outcome == 1u8 {
+                completed += 1u64
+            }
+        }
+        peak = ProbeBudgetStats.peak()
+        limit = bloody_auth.PasswordKdfBudget.limit()
+    }
+    result.status = if completed == tasks { "ok" } else { "failed" }
+    result.completed = completed
+    result.peakActiveBytes = peak
+    result.configuredBudgetBytes = limit
+    result.derivationMemoryBytes = derivation_bytes
+    result.matched = completed == tasks
+    result.structureMatched = completed == tasks
+    result
+}
+
+priv fn dispatch_operation(
+    case: FormatCase,
+) -> FormatsResult needs { std.sys.Random, std.tasks.Tasks } fails { FormatsFailure } {
+    let operation: str = field_str(case.parameters, "operation")?
+    if operation == "password.hash" {
+        probe_password_hash(case)?
+    } else if operation == "password.verify" {
+        probe_password_verify(case)?
+    } else if operation == "password.concurrency" {
+        probe_password_concurrency(case)?
+    } else {
+        fail FormatsFailure { msg: "unknown probe operation ${operation}" }
+    }
+}
+
 priv fn dispatch(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     if case.family == "password" {
         probe_password(case)
@@ -349,7 +530,7 @@ priv fn dispatch(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     }
 }
 
-pub fn formats() -> u8 needs { std.sys.Host } fails { FormatsFailure, std.sys.IoError } {
+pub fn formats() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { FormatsFailure, std.sys.IoError } {
     provide { std.sys.SystemStdio } {
         let input: std.bytes.Bytes = std.bytes.Bytes.new()
         loop {
@@ -368,7 +549,13 @@ pub fn formats() -> u8 needs { std.sys.Host } fails { FormatsFailure, std.sys.Io
         } catch {
             _ => fail FormatsFailure { msg: "invalid format case JSON" },
         }
-        let result: FormatsResult = dispatch(case)?
+        let result: FormatsResult = if case.family == "operation" {
+            provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+                dispatch_operation(case)?
+            }
+        } else {
+            dispatch(case)?
+        }
         let encoded: str = std.json.encode(result)
         let output: str = "${encoded}\n"
         std.sys.Stdio.write_out(output)?
