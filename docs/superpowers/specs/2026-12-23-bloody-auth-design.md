@@ -1,16 +1,16 @@
 # Bloody Auth design
 
-Draft for review · 23 December 2026
+Approved · 23 December 2026 · [Implementation plan](../plans/2026-12-23-bloody-auth.md)
 
 ## What a successful switch looks like
 
 A user signs in to Better Auth. The next request lands on Bloody Auth and the same frontend shows the same signed-in user. They change their password and register a passkey. Traffic goes back to Better Auth. The new credentials work, revoked credentials stay revoked, and the user never has to migrate their account. The same test must pass with the servers reversed.
 
-The agreed target is **a pure Blood library and a standalone server sharing one implementation**, with Blood's typed SQL facilities and PostgreSQL only. Existing Better Auth frontend SDKs and their plugins keep working. Both backends can serve live traffic against the same database, read each other's cookies and complete each other's in-progress flows. Full first-party feature parity and security parity are goals to verify. The repository currently contains only the starter package and this design.
+The agreed target is **a pure Blood library and a standalone server sharing one implementation**, with Blood's typed SQL facilities and PostgreSQL only. Existing Better Auth frontend SDKs and their plugins keep working. Both backends can serve live traffic against the same database, read each other's cookies and complete each other's in-progress flows. Full first-party feature parity and security parity are goals to verify. At design approval, the repository contained only the starter package and this design.
 
-### Decisions and proposals
+### Decisions
 
-We agreed on the runtime, database, two-way compatibility, and library plus server. The release baseline, configuration format, extension design, testing criteria and delivery order below are proposals.
+We agreed on the runtime, database, two-way compatibility, and library plus server. The approved design also sets the initial release baseline, configuration format, extension design, testing criteria and delivery order.
 
 Use [Better Auth v1.7.31](https://github.com/better-auth/better-auth/tree/4428f08025f4183537a6c29fc924d994a9f974a1) at `4428f08025f4183537a6c29fc924d994a9f974a1` as the first reference, with its locked dependencies and matching published SDK. Start on Blood 0.0.19. Keep the upstream checkout outside the package. Record both revisions and the tested PostgreSQL version in every compatibility report. Add older SDK versions to the published matrix only after testing them. Never infer compatibility with all 1.x versions from one release.
 
@@ -116,13 +116,13 @@ Include every [bundled module](https://github.com/better-auth/better-auth/blob/v
 | Integrations | Stripe including webhooks, Expo and Electron server behavior, CAPTCHA providers, Have I Been Pwned, localization, OpenAPI and test utilities |
 | Clients | Published vanilla, React, Vue, Svelte, Solid and Lynx clients, SSR cookie propagation and framework-specific session behavior. Reuse upstream clients and test against both backends. |
 
-The proposed boundary is the pinned repository. Track external products such as [Agent Auth](https://github.com/better-auth/better-auth/blob/v1.7.31/docs/content/docs/plugins/agent-auth.mdx), hosted infrastructure and third-party integrations separately. Their implementations need independent version pins before any parity claim. Distribution, telemetry and vendor release automation are outside the authentication feature set.
+The coverage boundary is the pinned repository. Track external products such as [Agent Auth](https://github.com/better-auth/better-auth/blob/v1.7.31/docs/content/docs/plugins/agent-auth.mdx), hosted infrastructure and third-party integrations separately. Their implementations need independent version pins before any parity claim. Distribution, telemetry and vendor release automation are outside the authentication feature set.
 
 ## Acceptance and delivery
 
 Build a versioned coverage matrix from the upstream registries and tests. Each row identifies the reference source, feature, configuration, client or server entry, allowed methods, expected errors, side effects, fixtures and test result. New upstream entries must appear as uncovered until verified. Include negative and cross-feature cases such as two-factor sign-in followed by organization switching, a revoked session with a cache cookie, and an admin ban during refresh.
 
-### Proposed rule for full parity
+### Rule for full parity
 
 1. Cover every in-scope operation, provider, plugin and documented option. Exercise defaults and every distinct mode, with valid, invalid and boundary cases for values such as timeouts. Test permitted and denied behavior where applicable. Missing or skipped cases remain open.
 2. For settings that interact through a route, hook, table or credential, test every valid pair of modes. Record incompatible combinations and test their rejection. Publish the exact combinations exercised so the coverage claim is reproducible.
