@@ -9,6 +9,8 @@ import {
   referenceAuthOptions,
   referenceProfile,
   type Profile,
+  type ProfileDeliveryFixture,
+  type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
 import { pin, validatePin } from "./reference.js";
@@ -18,13 +20,58 @@ const TSX_CLI = resolve(COMPAT_ROOT, "node_modules/tsx/dist/cli.mjs");
 const READY_TIMEOUT_MS = 30_000;
 const DIRECT_TIMEOUT_MS = 15_000;
 
+export type PeerEffectEvent =
+  | {
+      kind: "hook";
+      name: string;
+      data?: unknown;
+    }
+  | {
+      kind: "delivery";
+      name: string;
+      channel: string;
+      target: string;
+      url: string;
+      data?: unknown;
+    };
+
+export type PeerEffectListener = (event: PeerEffectEvent) => void;
+
 export type Peer = {
   url: string;
   direct(operation: string, input: object): Promise<unknown>;
+  onEffect(listener: PeerEffectListener): () => void;
   close(): Promise<void>;
 };
 
 export const livePeers = new Set<Peer>();
+
+function parsePeerEffectEvent(value: unknown): PeerEffectEvent | null {
+  if (!isRecord(value)) return null;
+  if (value.kind === "hook" && typeof value.name === "string") {
+    const event: PeerEffectEvent = { kind: "hook", name: value.name };
+    if (value.data !== undefined) event.data = value.data;
+    return event;
+  }
+  if (
+    value.kind === "delivery" &&
+    typeof value.name === "string" &&
+    typeof value.channel === "string" &&
+    typeof value.target === "string" &&
+    typeof value.url === "string"
+  ) {
+    const event: PeerEffectEvent = {
+      kind: "delivery",
+      name: value.name,
+      channel: value.channel,
+      target: value.target,
+      url: value.url,
+    };
+    if (value.data !== undefined) event.data = value.data;
+    return event;
+  }
+  return null;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -227,6 +274,7 @@ export async function startReference(
   let nextId = 1;
   let peerRef: Peer | null = null;
   let closePromise: Promise<void> | null = null;
+  const effectListeners = new Set<PeerEffectListener>();
   let exitResolve!: () => void;
   const exitPromise = new Promise<void>((resolve) => {
     exitResolve = resolve;
@@ -267,6 +315,7 @@ export async function startReference(
     if (exited) return;
     exited = true;
     if (peerRef) livePeers.delete(peerRef);
+    effectListeners.clear();
     rejectPending(error);
     readyReject(error);
     exitResolve();
@@ -302,6 +351,14 @@ export async function startReference(
           `Reference peer failed to initialize: ${redact(message.message)}`,
         ),
       );
+      return;
+    }
+    if (message.type === "effect") {
+      const event = parsePeerEffectEvent(message.effect);
+      if (!event) return;
+      for (const listener of [...effectListeners]) {
+        listener(event);
+      }
       return;
     }
     if (message.type === "result" && typeof message.id === "number") {
@@ -402,9 +459,19 @@ export async function startReference(
           }
         });
       },
+      onEffect(listener) {
+        if (typeof listener !== "function") {
+          throw new TypeError("effect listener must be a function");
+        }
+        effectListeners.add(listener);
+        return () => {
+          effectListeners.delete(listener);
+        };
+      },
       async close() {
         if (closePromise) return closePromise;
         closePromise = (async () => {
+          effectListeners.clear();
           if (!exited) {
             try {
               child.send({ type: "shutdown" });
@@ -530,9 +597,102 @@ async function runReferenceWorker(): Promise<void> {
             workerConfig.profile.schema,
             cloneRequire,
           );
-          const auth = betterAuth(
-            referenceAuthOptions(workerConfig.profile, database),
+          const options = referenceAuthOptions(
+            workerConfig.profile,
+            database,
           );
+          const effects = workerConfig.profile.effects;
+          const hookFixtures: ProfileHookFixture[] = Array.isArray(
+            effects?.hooks,
+          )
+            ? [...effects.hooks]
+            : [];
+          const deliveryFixtures: ProfileDeliveryFixture[] = Array.isArray(
+            effects?.deliveries,
+          )
+            ? [...effects.deliveries]
+            : [];
+          if (hookFixtures.length > 0) {
+            for (const fixture of hookFixtures) {
+              if (
+                !isRecord(fixture) ||
+                fixture.hook !== "user.create.after" ||
+                typeof fixture.name !== "string" ||
+                fixture.name.length === 0
+              ) {
+                throw new Error("Unsupported hook fixture");
+              }
+            }
+            const databaseHooks = isRecord(options.databaseHooks)
+              ? { ...options.databaseHooks }
+              : {};
+            const userHooks = isRecord(databaseHooks.user)
+              ? { ...databaseHooks.user }
+              : {};
+            const createHooks = isRecord(userHooks.create)
+              ? { ...userHooks.create }
+              : {};
+            createHooks.after = async (user: unknown) => {
+              for (const fixture of hookFixtures) {
+                send({
+                  type: "effect",
+                  effect: {
+                    kind: "hook",
+                    name: fixture.name,
+                    data: { user },
+                  },
+                });
+              }
+            };
+            userHooks.create = createHooks;
+            databaseHooks.user = userHooks;
+            options.databaseHooks = databaseHooks;
+          }
+          if (deliveryFixtures.length > 0) {
+            for (const fixture of deliveryFixtures) {
+              if (
+                !isRecord(fixture) ||
+                fixture.delivery !== "emailVerification" ||
+                typeof fixture.name !== "string" ||
+                fixture.name.length === 0 ||
+                fixture.channel !== "email"
+              ) {
+                throw new Error("Unsupported delivery fixture");
+              }
+            }
+            const emailVerification = isRecord(options.emailVerification)
+              ? { ...options.emailVerification }
+              : {};
+            emailVerification.sendVerificationEmail = async (
+              data: unknown,
+            ) => {
+              if (
+                !isRecord(data) ||
+                typeof data.url !== "string" ||
+                typeof data.token !== "string" ||
+                !isRecord(data.user)
+              ) {
+                throw new Error("Invalid email verification fixture payload");
+              }
+              const target =
+                typeof data.user.email === "string" ? data.user.email : "";
+              for (const fixture of deliveryFixtures) {
+                send({
+                  type: "effect",
+                  effect: {
+                    kind: "delivery",
+                    name: fixture.name,
+                    channel: fixture.channel,
+                    target,
+                    url: data.url,
+                    data: { token: data.token, user: data.user },
+                  },
+                });
+              }
+            };
+            options.emailVerification = emailVerification;
+          }
+          const auth = betterAuth(options);
           authApi = auth.api;
           const handler = toNodeHandler(auth);
           server = createServer((request, response) => {

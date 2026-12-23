@@ -16,12 +16,7 @@ import {
   type SideId,
   type TestProxy,
 } from "./proxy.js";
-import {
-  attachPairRecorder,
-  createPairRecorder,
-  type DeliveryEffectInput,
-  type HookEffectInput,
-} from "./trace.js";
+import { attachPairRecorder, createPairRecorder } from "./trace.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
@@ -39,8 +34,6 @@ export type Pair = {
   page: import("playwright").Page;
   route(side: Side): Promise<void>;
   requests: readonly ProxyRequest[];
-  recordHook(effect: HookEffectInput): void;
-  recordDelivery(effect: DeliveryEffectInput): void;
 };
 
 let sdkBundlePromise: Promise<string> | null = null;
@@ -173,6 +166,7 @@ async function runScenario(
 
     let db: Pool | null = null;
     let browser: Browser | null = null;
+    const effectUnsubscribes: Array<() => void> = [];
     let failed = false;
     let runError: unknown;
     try {
@@ -204,6 +198,10 @@ async function runScenario(
         origin: profile.origin,
       });
       await recorder.installSdkCapture();
+      effectUnsubscribes.push(
+        peerA.onEffect((event) => recorder.observeEffect("a", event)),
+        peerB.onEffect((event) => recorder.observeEffect("b", event)),
+      );
 
       const sideA: Side = {
         ...recorder.wrapHttpClient("a", proxy.side("a")),
@@ -235,8 +233,6 @@ async function runScenario(
           proxy.route(id);
         },
         requests: proxy.requests,
-        recordHook: (effect) => recorder.recordHook(effect),
-        recordDelivery: (effect) => recorder.recordDelivery(effect),
       };
       attachPairRecorder(pair, recorder);
       await run(pair);
@@ -246,6 +242,13 @@ async function runScenario(
     }
 
     const cleanupErrors: unknown[] = [];
+    for (const unsubscribe of effectUnsubscribes.splice(0).reverse()) {
+      try {
+        unsubscribe();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
     if (browser) {
       try {
         await browser.close();

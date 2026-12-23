@@ -1,6 +1,7 @@
 import type { Page } from "playwright";
 import type { Pool } from "pg";
 import type { Pair } from "./pair.js";
+import type { PeerEffectEvent } from "./peer.js";
 import { CORE_TABLES, type Profile } from "./profile.js";
 import type { SideClient, SideId } from "./proxy.js";
 
@@ -76,28 +77,21 @@ export type ActionTrace = {
 
 export type HookEffect = {
   name: string;
+  peer: SideId;
   data?: unknown;
-  afterAction: number;
-};
-
-export type HookEffectInput = {
-  name: string;
-  data?: unknown;
+  sequence: number;
+  actionIndex: number;
 };
 
 export type DeliveryEffect = {
+  name: string;
   channel: string;
   target: string;
   url: string;
+  peer: SideId;
   data?: unknown;
-  afterAction: number;
-};
-
-export type DeliveryEffectInput = {
-  channel: string;
-  target: string;
-  url: string;
-  data?: unknown;
+  sequence: number;
+  actionIndex: number;
 };
 
 export type DateRule = {
@@ -105,9 +99,15 @@ export type DateRule = {
   toleranceMs: number;
 };
 
+export type UrlRule = {
+  pattern: string;
+  randomQueryParams: readonly string[];
+};
+
 export type Normalization = {
   random: readonly string[];
   dates: readonly DateRule[];
+  urls: readonly UrlRule[];
 };
 
 export type Trace = {
@@ -181,6 +181,8 @@ function randomFieldPatterns(): string[] {
     "effects/hooks/*/data/session/id",
     "effects/hooks/*/data/session/userId",
     "effects/hooks/*/data/session/token",
+    "effects/deliveries/*/data/token",
+    "effects/deliveries/*/data/user/id",
   ];
   for (const name of SESSION_COOKIE_NAMES) {
     patterns.push(`actions/*/cookies/${name}/value`);
@@ -204,6 +206,8 @@ function dateRules(): DateRule[] {
   for (const column of ["createdAt", "updatedAt"] as const) {
     add(`actions/*/body/value/user/${column}`);
     add(`actions/*/sdk/value/data/user/${column}`);
+    add(`effects/hooks/*/data/user/${column}`);
+    add(`effects/deliveries/*/data/user/${column}`);
   }
   for (const column of ["expiresAt", "createdAt", "updatedAt"] as const) {
     add(`actions/*/body/value/session/${column}`);
@@ -223,11 +227,21 @@ function dateRules(): DateRule[] {
 
 const RANDOM_PATTERNS = randomFieldPatterns();
 const DATE_RULES = dateRules();
+const URL_RULES: readonly UrlRule[] = [
+  {
+    pattern: "effects/deliveries/*/url",
+    randomQueryParams: ["token"],
+  },
+];
 
 function createNormalization(): Normalization {
   return {
     random: [...RANDOM_PATTERNS],
     dates: DATE_RULES.map((rule) => ({ ...rule })),
+    urls: URL_RULES.map((rule) => ({
+      pattern: rule.pattern,
+      randomQueryParams: [...rule.randomQueryParams],
+    })),
   };
 }
 
@@ -506,8 +520,7 @@ export type PairRecorder = {
     direct: (operation: string, input: object) => Promise<unknown>,
   ): (operation: string, input: object) => Promise<unknown>;
   installSdkCapture(): Promise<void>;
-  recordHook(effect: HookEffectInput): void;
-  recordDelivery(effect: DeliveryEffectInput): void;
+  observeEffect(peer: SideId, event: PeerEffectEvent): void;
   snapshot(): Promise<Trace>;
 };
 
@@ -525,6 +538,8 @@ class Recorder implements PairRecorder {
   private readonly deliveries: DeliveryEffect[] = [];
   private readonly pendingSdk = new Map<number, StartedAction>();
   private nextSdkId = 1;
+  private effectSequence = 0;
+  private activeActionIndex: number | null = null;
   private readonly secrets: readonly string[];
 
   constructor(private readonly options: RecorderOptions) {
@@ -553,7 +568,14 @@ class Recorder implements PairRecorder {
     };
     if (request) action.request = request;
     this.actions.push(action);
+    this.activeActionIndex = action.index;
     return { action, before };
+  }
+
+  private finishActive(action: ActionTrace): void {
+    if (this.activeActionIndex === action.index) {
+      this.activeActionIndex = null;
+    }
   }
 
   private async finishHttp(
@@ -572,6 +594,7 @@ class Recorder implements PairRecorder {
     );
     started.action.database = diffSnapshots(started.before, after);
     started.action.error = null;
+    this.finishActive(started.action);
   }
 
   private async finishFailure(
@@ -584,6 +607,7 @@ class Recorder implements PairRecorder {
     );
     started.action.database = diffSnapshots(started.before, after);
     started.action.error = this.redact(errorMessage(error));
+    this.finishActive(started.action);
   }
 
   private async finishDirect(
@@ -597,6 +621,7 @@ class Recorder implements PairRecorder {
     started.action.body = observeValue(result);
     started.action.database = diffSnapshots(started.before, after);
     started.action.error = null;
+    this.finishActive(started.action);
   }
 
   private async beginSdk(operation: string): Promise<number> {
@@ -633,6 +658,7 @@ class Recorder implements PairRecorder {
       started.action.error = this.redact(message);
       started.action.sdk = observeValue({ error: { name, message } });
     }
+    this.finishActive(started.action);
   }
 
   wrapHttpClient(side: SideId, client: SideClient): SideClient {
@@ -834,42 +860,31 @@ class Recorder implements PairRecorder {
     });
   }
 
-  recordHook(effect: HookEffectInput): void {
-    if (
-      !isRecord(effect) ||
-      typeof effect.name !== "string" ||
-      effect.name.length === 0
-    ) {
-      throw new TypeError("Hook effect name must be a non-empty string");
-    }
-    const entry: HookEffect = {
-      name: effect.name,
-      afterAction: this.actions.length,
-    };
-    if (effect.data !== undefined) entry.data = effect.data;
-    this.hooks.push(entry);
-  }
-
-  recordDelivery(effect: DeliveryEffectInput): void {
-    if (
-      !isRecord(effect) ||
-      typeof effect.channel !== "string" ||
-      effect.channel.length === 0 ||
-      typeof effect.target !== "string" ||
-      typeof effect.url !== "string" ||
-      effect.url.length === 0
-    ) {
-      throw new TypeError(
-        "Delivery effect requires channel, target and url strings",
-      );
+  observeEffect(peer: SideId, event: PeerEffectEvent): void {
+    this.effectSequence += 1;
+    const actionIndex =
+      this.activeActionIndex ?? this.actions.length;
+    if (event.kind === "hook") {
+      const entry: HookEffect = {
+        name: event.name,
+        peer,
+        sequence: this.effectSequence,
+        actionIndex,
+      };
+      if (event.data !== undefined) entry.data = event.data;
+      this.hooks.push(entry);
+      return;
     }
     const entry: DeliveryEffect = {
-      channel: effect.channel,
-      target: effect.target,
-      url: effect.url,
-      afterAction: this.actions.length,
+      name: event.name,
+      channel: event.channel,
+      target: event.target,
+      url: event.url,
+      peer,
+      sequence: this.effectSequence,
+      actionIndex,
     };
-    if (effect.data !== undefined) entry.data = effect.data;
+    if (event.data !== undefined) entry.data = event.data;
     this.deliveries.push(entry);
   }
 
@@ -956,6 +971,16 @@ function dateRuleFor(
   normalization: Normalization,
 ): DateRule | null {
   for (const rule of normalization.dates) {
+    if (matchesPattern(rule.pattern, path)) return rule;
+  }
+  return null;
+}
+
+function urlRuleFor(
+  path: readonly string[],
+  normalization: Normalization,
+): UrlRule | null {
+  for (const rule of normalization.urls) {
     if (matchesPattern(rule.pattern, path)) return rule;
   }
   return null;
@@ -1158,6 +1183,158 @@ function compareUnorderedArray(
   }
 }
 
+function compareRandomScalar(
+  control: unknown,
+  other: unknown,
+  path: readonly string[],
+  state: CompareState,
+  differences: Difference[],
+): void {
+  if (
+    control === null ||
+    control === undefined ||
+    other === null ||
+    other === undefined
+  ) {
+    if (control !== other) {
+      pushDifference(
+        differences,
+        path,
+        "identity",
+        "identifier presence differs",
+      );
+    }
+    return;
+  }
+  if (typeof control !== "string" && typeof control !== "number") {
+    pushDifference(differences, path, "value", "value differs");
+    return;
+  }
+  if (typeof other !== typeof control) {
+    pushDifference(differences, path, "identity", "identifier type differs");
+    return;
+  }
+  if (control === "" || other === "") {
+    if (control !== other) {
+      pushDifference(differences, path, "identity", "identifier differs");
+    }
+    return;
+  }
+  const controlKey = randomKey(control);
+  const otherKey = randomKey(other as string | number);
+  const expected = state.maps.controlToOther.get(controlKey);
+  if (expected !== undefined) {
+    if (expected !== otherKey) {
+      pushDifference(
+        differences,
+        path,
+        "identity",
+        "identifier relationship differs",
+      );
+    }
+    return;
+  }
+  const previousControl = state.maps.otherToControl.get(otherKey);
+  if (previousControl !== undefined && previousControl !== controlKey) {
+    pushDifference(
+      differences,
+      path,
+      "identity",
+      "identifier reused for a different value",
+    );
+    return;
+  }
+  state.maps.controlToOther.set(controlKey, otherKey);
+  state.maps.otherToControl.set(otherKey, controlKey);
+}
+
+function compareUrlValue(
+  control: unknown,
+  other: unknown,
+  path: readonly string[],
+  rule: UrlRule,
+  state: CompareState,
+  differences: Difference[],
+): void {
+  if (typeof control !== "string" || typeof other !== "string") {
+    if (typeof control !== typeof other) {
+      pushDifference(
+        differences,
+        path,
+        "type",
+        `type changed from ${describeType(control)} to ${describeType(other)}`,
+      );
+    } else {
+      pushDifference(differences, path, "url", "url value differs");
+    }
+    return;
+  }
+  let controlUrl: URL;
+  let otherUrl: URL;
+  try {
+    controlUrl = new URL(control);
+    otherUrl = new URL(other);
+  } catch {
+    pushDifference(differences, path, "url", "url value is invalid");
+    return;
+  }
+  if (
+    controlUrl.protocol !== otherUrl.protocol ||
+    controlUrl.host !== otherUrl.host ||
+    controlUrl.pathname !== otherUrl.pathname ||
+    controlUrl.hash !== otherUrl.hash
+  ) {
+    pushDifference(differences, path, "url", "url destination differs");
+    return;
+  }
+  const controlParams = [...controlUrl.searchParams.entries()];
+  const otherParams = [...otherUrl.searchParams.entries()];
+  const names = [
+    ...new Set([
+      ...controlParams.map(([name]) => name),
+      ...otherParams.map(([name]) => name),
+    ]),
+  ].sort();
+  for (const name of names) {
+    const controlValues = controlParams
+      .filter(([candidate]) => candidate === name)
+      .map(([, value]) => value);
+    const otherValues = otherParams
+      .filter(([candidate]) => candidate === name)
+      .map(([, value]) => value);
+    if (controlValues.length !== otherValues.length) {
+      pushDifference(
+        differences,
+        [...path, `query:${name}`],
+        "query",
+        "query parameter presence differs",
+      );
+      continue;
+    }
+    const random = rule.randomQueryParams.includes(name);
+    for (let index = 0; index < controlValues.length; index++) {
+      const queryPath = [...path, `query:${name}`];
+      if (random) {
+        compareRandomScalar(
+          controlValues[index],
+          otherValues[index],
+          queryPath,
+          state,
+          differences,
+        );
+      } else {
+        compareValue(
+          controlValues[index],
+          otherValues[index],
+          queryPath,
+          state,
+          differences,
+        );
+      }
+    }
+  }
+}
+
 function trialCompare(
   control: unknown,
   other: unknown,
@@ -1272,57 +1449,14 @@ function compareValue(
     return;
   }
 
+  const urlRule = urlRuleFor(path, state.normalization);
+  if (urlRule) {
+    compareUrlValue(control, other, path, urlRule, state, differences);
+    return;
+  }
+
   if (isRandomPath(path, state.normalization)) {
-    if (control === null || control === undefined || other === null || other === undefined) {
-      pushDifference(
-        differences,
-        path,
-        "identity",
-        "identifier presence differs",
-      );
-      return;
-    }
-    if (typeof control !== "string" && typeof control !== "number") {
-      // Non-scalar values at declared identifier paths fall back to exact comparison.
-      pushDifference(differences, path, "value", "value differs");
-      return;
-    }
-    if (typeof other !== typeof control) {
-      pushDifference(differences, path, "identity", "identifier type differs");
-      return;
-    }
-    if (control === "" || other === "") {
-      if (control !== other) {
-        pushDifference(differences, path, "identity", "identifier differs");
-      }
-      return;
-    }
-    const controlKey = randomKey(control);
-    const otherKey = randomKey(other as string | number);
-    const expected = state.maps.controlToOther.get(controlKey);
-    if (expected !== undefined) {
-      if (expected !== otherKey) {
-        pushDifference(
-          differences,
-          path,
-          "identity",
-          "identifier relationship differs",
-        );
-      }
-      return;
-    }
-    const previousControl = state.maps.otherToControl.get(otherKey);
-    if (previousControl !== undefined && previousControl !== controlKey) {
-      pushDifference(
-        differences,
-        path,
-        "identity",
-        "identifier reused for a different value",
-      );
-      return;
-    }
-    state.maps.controlToOther.set(controlKey, otherKey);
-    state.maps.otherToControl.set(otherKey, controlKey);
+    compareRandomScalar(control, other, path, state, differences);
     return;
   }
 
@@ -1384,7 +1518,8 @@ export function compare(control: Trace, other: Trace): Difference[] {
   if (
     !isRecord(normalization) ||
     !Array.isArray(normalization.random) ||
-    !Array.isArray(normalization.dates)
+    !Array.isArray(normalization.dates) ||
+    !Array.isArray(normalization.urls)
   ) {
     throw new TypeError("control trace has invalid normalization");
   }
