@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, expect, it } from "vitest";
+import { runSdk } from "../harness/browser.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import type { Inventory } from "../harness/inventory.js";
 import { runPair, type Pair } from "../harness/pair.js";
@@ -21,69 +21,10 @@ afterAll(async () => {
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(compatRoot, "..");
 
-type SdkResult = {
-  error: string | null;
-  email: string | null;
-  hasSession: boolean;
-  success: boolean | null;
-};
-
-async function runSdk(
-  page: import("playwright").Page,
-  operation: "signUp" | "getSession" | "signOut",
-  input: {
-    origin: string;
-    user?: { name: string; email: string; password: string };
-  },
-): Promise<SdkResult> {
-  return await page.evaluate(
-    async ({ operation: op, origin, user }) => {
-      const sdk = (
-        globalThis as unknown as {
-          BetterAuthCompat: {
-            createAuthClient(options: { baseURL: string }): {
-              signUp: {
-                email(input: object): Promise<{ data?: any; error?: any }>;
-              };
-              signOut(): Promise<{ data?: any; error?: any }>;
-              getSession(): Promise<{ data?: any; error?: any }>;
-            };
-          };
-        }
-      ).BetterAuthCompat;
-      const client = sdk.createAuthClient({ baseURL: origin });
-      if (op === "signUp") {
-        const result = await client.signUp.email(user ?? {});
-        return {
-          error: result.error
-            ? String(result.error.message ?? "error")
-            : null,
-          email: result.data?.user?.email ?? null,
-          hasSession: Boolean(result.data?.session),
-          success: null,
-        };
-      }
-      if (op === "signOut") {
-        const result = await client.signOut();
-        return {
-          error: result.error
-            ? String(result.error.message ?? "error")
-            : null,
-          email: null,
-          hasSession: false,
-          success: result.data?.success ?? null,
-        };
-      }
-      const result = await client.getSession();
-      return {
-        error: result.error ? String(result.error.message ?? "error") : null,
-        email: result.data?.user?.email ?? null,
-        hasSession: Boolean(result.data?.session),
-        success: null,
-      };
-    },
-    { operation, origin: input.origin, user: input.user },
-  );
+function assertSecretAbsent(text: string, secret: string, label: string): void {
+  if (text.includes(secret)) {
+    throw new Error(`Synthetic secret leaked into ${label}`);
+  }
 }
 
 function walkStrings(
@@ -307,30 +248,10 @@ function bloodVersion(): { version: string; commit: string } {
   return { version: match[1]!, commit: match[2]! };
 }
 
-async function freeLoopbackOrigin(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    server.listen(0, "127.0.0.1", () => resolveListen());
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("Could not allocate a loopback test origin");
-  }
-  const port = address.port;
-  await new Promise<void>((resolveClose) => {
-    server.close(() => resolveClose());
-  });
-  return `http://127.0.0.1:${port}`;
-}
-
 it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
-  const origin = await freeLoopbackOrigin();
   const profile: Profile = {
     ...defaultProfile,
     id: "trace",
-    origin,
     options: {
       ...defaultProfile.options,
       emailVerification: { sendOnSignUp: true },
@@ -375,12 +296,14 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     await s.route(s.b);
     const browserSignUp = await runSdk(s.page, "signUp", {
       origin: s.profile.origin,
+      basePath: s.profile.basePath,
       user: browserFixture.user,
     });
     expect(browserSignUp.error).toBeNull();
     expect(browserSignUp.email).toBe(browserFixture.user.email);
     const browserSession = await runSdk(s.page, "getSession", {
       origin: s.profile.origin,
+      basePath: s.profile.basePath,
     });
     expect(browserSession.error).toBeNull();
     expect(browserSession.email).toBe(browserFixture.user.email);
@@ -706,6 +629,9 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       base.final.database.tables.find((table) => table.table === "account")
         ?.rows[0]?.password;
     expect(typeof actualPasswordHash).toBe("string");
+    if (typeof actualPasswordHash !== "string") {
+      throw new Error("Synthetic password hash missing");
+    }
     const actualCookie = base.final.cookies["better-auth.session_token"]?.value;
     expect(typeof actualCookie).toBe("string");
     const actualDatabaseUrl = base.environment.databaseUrl;
@@ -780,7 +706,9 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       actualPasswordHash!,
       actualDeliveryToken!,
     ]) {
-      expect(rawSerialized).toContain(secret);
+      if (!rawSerialized.includes(secret)) {
+        throw new Error("Synthetic secret missing from raw fixture");
+      }
     }
 
     const publicReport = report(run);
@@ -798,9 +726,9 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       actualPasswordHash!,
       actualDeliveryToken!,
     ]) {
-      expect(serialized).not.toContain(secret);
+      assertSecretAbsent(serialized, secret, "public report");
     }
-    expect(serialized).not.toContain("synthetic delivery error");
+    expect(serialized.includes("synthetic delivery error")).toBe(false);
 
     expect(Object.keys(publicReport).sort()).toEqual([
       "cases",
@@ -903,6 +831,53 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       "path",
     ]);
 
+    const keySecret = `synthetic_key_${randomBytes(8).toString("hex")}`;
+    const nestedKeySecret = `synthetic_nested_${randomBytes(8).toString("hex")}`;
+    const cookieNameSecret = `better-auth.synthetic_cookie_${randomBytes(8).toString("hex")}`;
+    const keyControl = structuredClone(base);
+    const keyOther = structuredClone(base);
+    const controlBodyValue = keyControl.actions[0]!.body!.value as Record<
+      string,
+      unknown
+    >;
+    const otherBodyValue = keyOther.actions[0]!.body!.value as Record<
+      string,
+      unknown
+    >;
+    controlBodyValue[keySecret] = "synthetic-present";
+    controlBodyValue.nested = { [nestedKeySecret]: "alpha" };
+    otherBodyValue.nested = { [nestedKeySecret]: "beta" };
+    keyControl.actions[0]!.body!.fields = [
+      ...keyControl.actions[0]!.body!.fields,
+      keySecret,
+    ].sort();
+    keyControl.final.cookies[cookieNameSecret] = {
+      name: cookieNameSecret,
+      value: "synthetic-cookie-value",
+      path: "/",
+    };
+    const keyDifferences = compare(keyControl, keyOther);
+    for (const [label, secret] of [
+      ["object key", keySecret],
+      ["nested key", nestedKeySecret],
+      ["cookie name", cookieNameSecret],
+    ] as const) {
+      if (!keyDifferences.some((difference) => difference.path.includes(secret))) {
+        throw new Error(`Expected raw difference path to include ${label}`);
+      }
+    }
+    const keyRun: Run = {
+      ...run,
+      cases: [{ key: signUpKey, control: keyControl, other: keyOther }],
+    };
+    const keyReport = report(keyRun);
+    const keySerialized = JSON.stringify(keyReport);
+    for (const secret of [keySecret, nestedKeySecret, cookieNameSecret]) {
+      assertSecretAbsent(keySerialized, secret, "keyed report");
+    }
+    expect(keyReport.cases[0]!.outcome).toBe("difference");
+    expect(keyReport.cases[0]!.differences.length).toBeGreaterThan(0);
+
     const directory = await mkdtemp(join("/tmp/opencode", "trace-report-"));
     try {
       const reportPath = join(directory, "report.json");
@@ -921,9 +896,18 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
         actualPasswordHash!,
         actualDeliveryToken!,
       ]) {
-        expect(onDisk).not.toContain(secret);
+        assertSecretAbsent(onDisk, secret, "report on disk");
       }
-      expect(onDisk).not.toContain("synthetic delivery error");
+      expect(onDisk.includes("synthetic delivery error")).toBe(false);
+      const keyReportPath = join(directory, "key-report.json");
+      await writeFile(
+        keyReportPath,
+        `${JSON.stringify(keyReport, null, 2)}\n`,
+      );
+      const keyOnDisk = await readFile(keyReportPath, "utf8");
+      for (const secret of [keySecret, nestedKeySecret, cookieNameSecret]) {
+        assertSecretAbsent(keyOnDisk, secret, "keyed report on disk");
+      }
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

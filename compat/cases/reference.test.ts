@@ -3,7 +3,11 @@ import { realpath } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { pin, validatePin } from "../harness/reference.js";
+import {
+  pin,
+  resolveCompatSdkEntry,
+  validatePin,
+} from "../harness/reference.js";
 
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cloneRoot = resolve(compatRoot, "../../better-auth");
@@ -40,6 +44,18 @@ describe("pinned Better Auth reference", () => {
   ])("rejects drift in the pinned %s", async (_field, drift) => {
     const p = await pin("../../better-auth");
     expect(() => validatePin({ ...p, ...drift })).toThrow();
+  });
+
+  it("resolves the independent SDK inside compat/node_modules/better-auth", async () => {
+    const entry = await resolveCompatSdkEntry("better-auth");
+    const realEntry = await realpath(entry);
+    const realPackage = await realpath(
+      resolve(compatRoot, "node_modules/better-auth"),
+    );
+    expect(realEntry.startsWith(`${realPackage}${sep}`)).toBe(true);
+    expect(realPackage.startsWith(`${await realpath(compatRoot)}${sep}`)).toBe(
+      true,
+    );
   });
 
   it("imports the server from the clone and the SDK from compat", async () => {

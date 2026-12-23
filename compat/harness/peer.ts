@@ -8,11 +8,13 @@ import {
   CORE_TABLES,
   referenceAuthOptions,
   referenceProfile,
+  validateReferenceProfile,
   type Profile,
   type ProfileDeliveryFixture,
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
+import { currentResourceOwner } from "./ownership.js";
 import { pin, validatePin } from "./reference.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -138,7 +140,7 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
 function redactError(error: unknown, secrets: readonly string[]): Error {
   if (error instanceof Error) {
     const sanitized = Object.create(Object.getPrototypeOf(error)) as Error;
-    sanitized.name = error.name;
+    sanitized.name = redactSecrets(error.name, secrets);
     sanitized.message = redactSecrets(error.message, secrets);
     if (typeof error.stack === "string") {
       sanitized.stack = redactSecrets(error.stack, secrets);
@@ -501,6 +503,7 @@ export async function startReference(
     };
     peerRef = peer;
     livePeers.add(peer);
+    currentResourceOwner()?.peers.add(peer);
     return peer;
   } catch (error) {
     clearTimeout(initTimer);
@@ -560,8 +563,9 @@ async function runReferenceWorker(): Promise<void> {
           ) {
             throw new Error("Invalid reference worker initialization message");
           }
-          const workerConfig = {
-            profile: config as unknown as WorkerConfig["profile"],
+          validateReferenceProfile(config);
+          const workerConfig: WorkerConfig = {
+            profile: config,
             databaseUrl: message.databaseUrl,
             cloneRoot: message.cloneRoot,
           };

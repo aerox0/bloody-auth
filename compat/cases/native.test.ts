@@ -1,6 +1,15 @@
 import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, chown, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  chown,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -8,12 +17,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
 import { expect, it } from "vitest";
+import { POSTGRES_IMAGE } from "../harness/database.js";
+import { ensureProbe } from "../harness/probes.js";
 
 const execFileAsync = promisify(execFile);
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(compatRoot, "..");
-const probePath = resolve(repoRoot, ".blood/transport");
-const POSTGRES_IMAGE = "postgres:16";
 const POSTGRES_UID = 999;
 const POSTGRES_GID = 999;
 const READY_TIMEOUT_MS = 30_000;
@@ -68,9 +77,12 @@ async function generateCertificates(dir: string): Promise<{
   wrongCaPath: string;
   serverChainPath: string;
   serverKeyPath: string;
+  mountDir: string;
 }> {
   const tlsDir = join(dir, "tls");
-  await mkdir(tlsDir, { mode: 0o755 });
+  await mkdir(tlsDir, { mode: 0o700 });
+  const mountDir = join(dir, "postgres-tls");
+  await mkdir(mountDir, { mode: 0o755 });
   const caKey = join(tlsDir, "ca.key");
   const caPath = join(tlsDir, "ca.crt");
   const serverKeyPath = join(tlsDir, "server.key");
@@ -162,21 +174,28 @@ async function generateCertificates(dir: string): Promise<{
   const chain = `${await readFile(serverCert, "utf8")}${await readFile(caPath, "utf8")}`;
   await writeFile(serverChainPath, chain);
 
-  await chmod(tlsDir, 0o755);
-  await chown(tlsDir, POSTGRES_UID, POSTGRES_GID);
+  const mountedCert = join(mountDir, "server.crt");
+  const mountedKey = join(mountDir, "server.key");
+  await writeFile(mountedCert, await readFile(serverCert));
+  await writeFile(mountedKey, await readFile(serverKeyPath), { mode: 0o600 });
+  await chmod(tlsDir, 0o700);
+  await chmod(mountDir, 0o755);
+  await chown(mountDir, POSTGRES_UID, POSTGRES_GID);
   for (const path of [caPath, serverCert, serverChainPath, wrongCaPath]) {
     await chmod(path, 0o644);
-    await chown(path, POSTGRES_UID, POSTGRES_GID);
   }
   for (const path of [serverKeyPath, caKey, wrongCaKey]) {
     await chmod(path, 0o600);
-    await chown(path, POSTGRES_UID, POSTGRES_GID);
   }
-  return { caPath, wrongCaPath, serverChainPath, serverKeyPath };
+  await chmod(mountedCert, 0o644);
+  await chmod(mountedKey, 0o600);
+  await chown(mountedCert, POSTGRES_UID, POSTGRES_GID);
+  await chown(mountedKey, POSTGRES_UID, POSTGRES_GID);
+  return { caPath, wrongCaPath, serverChainPath, serverKeyPath, mountDir };
 }
 
 async function startTlsPostgres(
-  tlsDir: string,
+  mountDir: string,
   password: string,
 ): Promise<{ containerId: string; port: number }> {
   const env = { ...process.env, POSTGRES_PASSWORD: password };
@@ -197,7 +216,7 @@ async function startTlsPostgres(
         "--env",
         "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
         "--volume",
-        `${tlsDir}:/tls:ro`,
+        `${mountDir}:/tls:ro`,
         POSTGRES_IMAGE,
         "-c",
         "ssl=on",
@@ -384,21 +403,39 @@ async function withTrustedPg<T>(
 }
 
 it("exercises native boundaries", { timeout: 120_000 }, async () => {
-  try {
-    await readFile(probePath);
-  } catch {
-    throw new Error(
-      `missing native probe at ${probePath}; build it with: blood build bloody_auth_probe.transport -o .blood/transport`,
-    );
-  }
+  const probePath = await ensureProbe("transport");
+  const formatsContract = JSON.parse(
+    await readFile(resolve(compatRoot, "contracts/formats.json"), "utf8"),
+  ) as {
+    provenance: {
+      postgresql: { version: string; image: string; digest: string };
+    };
+  };
+  expect(POSTGRES_IMAGE).toBe(formatsContract.provenance.postgresql.image);
+  const repoDigests = JSON.parse(
+    await docker([
+      "image",
+      "inspect",
+      POSTGRES_IMAGE,
+      "--format",
+      "{{json .RepoDigests}}",
+    ]),
+  ) as string[];
+  expect(repoDigests).toContain(
+    `postgres@${formatsContract.provenance.postgresql.digest}`,
+  );
 
   const directory = await mkdtemp("/tmp/opencode/native-probe-");
   let containerId: string | null = null;
   let nodePeer: { port: number; close(): Promise<void> } | null = null;
   try {
     const certs = await generateCertificates(directory);
+    expect((await readdir(certs.mountDir)).sort()).toEqual([
+      "server.crt",
+      "server.key",
+    ]);
     const password = randomBytes(24).toString("hex");
-    const postgres = await startTlsPostgres(join(directory, "tls"), password);
+    const postgres = await startTlsPostgres(certs.mountDir, password);
     containerId = postgres.containerId;
 
     const caPem = await readFile(certs.caPath, "utf8");
@@ -414,7 +451,9 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
     });
     expect(tlsInfo).toMatchObject({ ssl: true });
     expect(tlsInfo?.version).toMatch(/^TLSv1\.3/);
-    expect(tlsInfo?.server_version).toMatch(/^16\./);
+    expect(tlsInfo?.server_version?.startsWith(
+      `${formatsContract.provenance.postgresql.version} `,
+    )).toBe(true);
 
     const env = {
       ...process.env,

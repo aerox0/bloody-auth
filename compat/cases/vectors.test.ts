@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { ensureProbe } from "../harness/probes.js";
 import {
   pinnedReference,
   vectors,
@@ -13,8 +14,6 @@ import {
 } from "../harness/vectors.js";
 
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const repoRoot = resolve(compatRoot, "..");
-const probePath = resolve(repoRoot, ".blood/formats");
 const formatsPath = resolve(compatRoot, "contracts/formats.json");
 
 const FAMILIES: VectorFamily[] = [
@@ -45,7 +44,9 @@ type MissingCapability = {
 type FormatContractEntry = {
   family: VectorFamily;
   probeStatus: "compared" | "blocked";
-  interop: boolean;
+  scope: "fixture-only";
+  fixtureInterop: boolean;
+  productionInterop: boolean;
   cases: string[];
   source: string;
   productionTask: string;
@@ -58,7 +59,23 @@ type FormatsContract = {
   schema: number;
   betterAuth: { version: string; commit: string };
   referenceVersions: Record<string, string>;
+  provenance: {
+    blood: {
+      version: string;
+      compilerRevision: string;
+      storeVintage: string;
+      versionOutput: string;
+    };
+    postgresql: {
+      version: string;
+      distribution: string;
+      image: string;
+      digest: string;
+    };
+  };
+  claims: { productionInterop: boolean; fixtureOnly: boolean };
   vectorsSha256: string;
+  blood: { version: string; compilerRevision: string };
   formats: FormatContractEntry[];
 };
 
@@ -156,8 +173,11 @@ function mutateExpected(vector: Vector): Vector {
   return mutated;
 }
 
-function runProbe(input: unknown): Record<string, unknown> {
-  const run = spawnSync(probePath, [], {
+function runProbe(
+  probe: string,
+  input: unknown,
+): Record<string, unknown> {
+  const run = spawnSync(probe, [], {
     input: JSON.stringify(input),
     encoding: "utf8",
     timeout: 30_000,
@@ -165,7 +185,7 @@ function runProbe(input: unknown): Record<string, unknown> {
   });
   if (run.error) {
     throw new Error(
-      `missing native formats probe at ${probePath}; build it with: blood build bloody_auth_probe.formats -o .blood/formats (${run.error.message})`,
+      `native formats probe could not run at ${probe}; build it with: blood build bloody_auth_probe.formats -o .blood/formats (${run.error.message})`,
     );
   }
   if (run.status !== 0) {
@@ -336,6 +356,40 @@ it("runs the native probe and records every missing capability", async () => {
     commit: "4428f08025f4183537a6c29fc924d994a9f974a1",
   });
   expect(contract.referenceVersions).toEqual(EXPECTED_REFERENCE_VERSIONS);
+  expect(contract.claims).toEqual({
+    productionInterop: false,
+    fixtureOnly: true,
+  });
+  expect(contract.provenance.postgresql).toEqual({
+    version: "16.16",
+    distribution: "Debian 16.16-1.pgdg13+1",
+    image:
+      "postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+    digest:
+      "sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+  });
+  const bloodVersionRun = spawnSync("blood", ["--version"], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  if (bloodVersionRun.error || bloodVersionRun.status !== 0) {
+    throw new Error("blood --version failed while verifying tracked provenance");
+  }
+  const bloodVersionOutput = bloodVersionRun.stdout.trim();
+  expect(bloodVersionOutput).toBe(
+    contract.provenance.blood.versionOutput,
+  );
+  const bloodVersionMatch = /^blood\s+(\S+)\s+\(#([0-9a-f]+)/.exec(
+    bloodVersionOutput,
+  );
+  expect(bloodVersionMatch?.[1]).toBe(contract.provenance.blood.version);
+  expect(bloodVersionMatch?.[2]).toBe(
+    contract.provenance.blood.compilerRevision,
+  );
+  expect(contract.blood.version).toBe(contract.provenance.blood.version);
+  expect(contract.blood.compilerRevision).toBe(
+    contract.provenance.blood.compilerRevision,
+  );
 
   const all = await vectors();
   const digest = createHash("sha256").update(JSON.stringify(all)).digest("hex");
@@ -344,13 +398,7 @@ it("runs the native probe and records every missing capability", async () => {
     new Set(FAMILIES),
   );
 
-  try {
-    await readFile(probePath);
-  } catch {
-    throw new Error(
-      `missing native formats probe at ${probePath}; build it with: blood build bloody_auth_probe.formats -o .blood/formats`,
-    );
-  }
+  const probePath = await ensureProbe("formats");
 
   const contractByFamily = new Map(
     contract.formats.map((entry) => [entry.family, entry]),
@@ -359,6 +407,8 @@ it("runs the native probe and records every missing capability", async () => {
     expect(entry.cases).toEqual(
       all.filter((vector) => vector.family === entry.family).map((vector) => vector.name),
     );
+    expect(entry.scope).toBe("fixture-only");
+    expect(entry.productionInterop).toBe(false);
     expect(entry.source.length).toBeGreaterThan(0);
     expect(entry.productionTask).toMatch(/^(02|03|05)\/\d+\.\d+/);
     for (const missing of entry.missing) {
@@ -367,11 +417,11 @@ it("runs the native probe and records every missing capability", async () => {
       expect(missing.operation).toMatch(/^[a-z0-9_]+$/);
     }
     if (entry.probeStatus === "blocked") {
-      expect(entry.interop).toBe(false);
+      expect(entry.fixtureInterop).toBe(false);
       expect(entry.uncovered).toBe(true);
       expect(entry.missing.length).toBeGreaterThan(0);
     } else {
-      expect(entry.interop).toBe(true);
+      expect(entry.fixtureInterop).toBe(true);
       expect(entry.uncovered).toBe(false);
       expect(entry.missing).toEqual([]);
     }
@@ -382,13 +432,17 @@ it("runs the native probe and records every missing capability", async () => {
     if (!entry) {
       throw new Error(`contract lacks family ${vector.family}`);
     }
-    const result = runProbe(vector);
+    const result = runProbe(probePath, vector);
     expect(result.name).toBe(vector.name);
     expect(result.family).toBe(vector.family);
     expect(result.status).toBe(entry.probeStatus);
     expect(result.missing).toEqual(entry.missing.map((missing) => missing.operation));
-    expect(result.tasks).toEqual(
-      entry.missing.map((missing) => missing.task),
+    const expectedTasks = [
+      ...new Set(entry.missing.map((missing) => missing.task)),
+    ];
+    expect(result.tasks).toEqual(expectedTasks);
+    expect(new Set(result.tasks as string[]).size).toBe(
+      (result.tasks as string[]).length,
     );
     if (entry.probeStatus === "compared") {
       expect(result.matched).toBe(true);
@@ -401,7 +455,8 @@ it("runs the native probe and records every missing capability", async () => {
       }
     } else {
       expect(result.matched).toBe(false);
-      expect(entry.interop).toBe(false);
+      expect(entry.fixtureInterop).toBe(false);
+      expect(entry.productionInterop).toBe(false);
       if (vector.family === "jwe") {
         expect(result.keyMatched).toBe(true);
         expect(result.structureMatched).toBe(true);
@@ -433,14 +488,14 @@ it("runs the native probe and records every missing capability", async () => {
     "signed-cookie.plus-signature",
   ]) {
     const vector = byName(all, name);
-    const result = runProbe(mutateExpected(vector));
+    const result = runProbe(probePath, mutateExpected(vector));
     expect(result.status).toBe("compared");
     expect(result.matched).toBe(false);
   }
 
   const blocked = structuredClone(byName(all, "oauth-purpose.state-cookie"));
   blocked.expected.keyHex = flipLast(String(blocked.expected.keyHex));
-  const blockedResult = runProbe(blocked);
+  const blockedResult = runProbe(probePath, blocked);
   expect(blockedResult.status).toBe("blocked");
   expect(blockedResult.matched).toBe(false);
   expect(blockedResult.keyMatched).toBe(false);

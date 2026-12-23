@@ -2538,7 +2538,7 @@ type OptionTypeResolver = {
 
 type OptionEntry = {
   path: string;
-  type: string;
+  types: Set<string>;
   line: number;
   source: SourceInfo;
 };
@@ -2968,21 +2968,14 @@ async function walkOptionMembers(
     const line = lineOf(source, member);
     const existing = entries.get(propPath);
     if (existing) {
-      const types = new Set(
-        existing.type
-          .split(" | ")
-          .map((part) => part.trim())
-          .filter((part) => part.length > 0),
-      );
-      if (typeText) types.add(typeText);
+      if (typeText) existing.types.add(typeText);
+    } else {
       entries.set(propPath, {
         path: propPath,
-        type: [...types].sort(compareStrings).join(" | "),
-        line: existing.line,
-        source: existing.source,
+        types: new Set(typeText ? [typeText] : []),
+        line,
+        source,
       });
-    } else {
-      entries.set(propPath, { path: propPath, type: typeText, line, source });
     }
     const allowed = await extractStringLiterals(
       source,
@@ -3068,7 +3061,9 @@ export async function collectOptionRows(root: string): Promise<InventoryRow[]> {
       source: entry.source.rel,
       line: entry.line,
       activation: `options.${entry.path}`,
-      schema: sortedRecord({ type: entry.type }),
+      schema: sortedRecord({
+        type: [...entry.types].sort(compareStrings).join(" | "),
+      }),
       publicErrors: [],
       status: "uncovered",
     });

@@ -29,6 +29,20 @@ describe("versioned contract inventory", () => {
     expect(diffInventory(missing, x).join(" ")).toContain("setPassword");
   });
 
+  it("merges duplicate option declarations without splitting union type text", async () => {
+    const x = await inventory(cloneRoot);
+    const typeOf = (operation: string) =>
+      x.rows.find((row) => row.operation === operation)?.schema.type;
+
+    expect(typeOf("options.database.casing")).toBe('"snake" | "camel"');
+    expect(typeOf("options.database.debugLogs.count")).toBe(
+      "boolean | undefined",
+    );
+    expect(typeOf("options.database.debugLogs.logCondition")).toBe(
+      "(() => boolean) | undefined",
+    );
+  });
+
   it("regenerates the saved contract deterministically", async () => {
     const savedText = await readFile(contractPath, "utf8");
     const saved = JSON.parse(savedText) as Inventory;

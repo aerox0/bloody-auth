@@ -358,6 +358,7 @@ priv fn chunked_request_head(total: u64) -> str fails { ProbeFailure } {
 
 priv fn raw_chunked_exchange(port: u16, head: str) -> (u16, str) needs {
     std.sys.Net,
+    std.sys.Poll,
 } fails { ProbeFailure } {
     let fd: std.os.Fd = try {
         std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port), Option.None)?
@@ -371,8 +372,29 @@ priv fn raw_chunked_exchange(port: u16, head: str) -> (u16, str) needs {
     } catch {
         _ => fail ProbeFailure { msg: "failed to send chunked request" },
     }
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to open poller for raw exchange" },
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let token: std.sys.Token = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => fail ProbeFailure { msg: "failed to register raw exchange socket" },
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let reply: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
+        let ready_count: u64 = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(5_000_000_000u64))?
+        } catch {
+            _ => fail ProbeFailure { msg: "failed waiting for chunked reply" },
+        }
+        if ready_count == 0u64 {
+            fail ProbeFailure { msg: "timed out waiting for chunked reply" }
+        }
         let n: u64 = try {
             std.sys.Net.recv_upto(fd, mut reply, 4096u64)?
         } catch {

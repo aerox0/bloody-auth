@@ -26,6 +26,7 @@ export type TestProxy = {
   url: string;
   side(id: SideId): SideClient;
   route(id: SideId): void;
+  setUpstreams(upstreams: Record<SideId, string>): void;
   requests: readonly ProxyRequest[];
   close(): Promise<void>;
 };
@@ -33,7 +34,7 @@ export type TestProxy = {
 export type StartProxyOptions = {
   origin: string;
   basePath: string;
-  upstreams: Record<SideId, string>;
+  upstreams?: Record<SideId, string>;
 };
 
 const SELECTOR_KEY = "__bloody_test_peer";
@@ -305,13 +306,43 @@ function writeError(
   response.end(message);
 }
 
+function redactQueryValues(path: string): string {
+  const queryIndex = path.indexOf("?");
+  if (queryIndex < 0) return path;
+  const pathname = path.slice(0, queryIndex);
+  const query = path.slice(queryIndex + 1);
+  if (query.length === 0) return pathname;
+  const parts = query.split("&").map((part) => {
+    const equals = part.indexOf("=");
+    return equals < 0 ? part : `${part.slice(0, equals)}=[redacted]`;
+  });
+  return `${pathname}?${parts.join("&")}`;
+}
+
+function parseUpstreams(
+  upstreams: Record<SideId, string>,
+): Record<SideId, URL> {
+  if (
+    typeof upstreams !== "object" ||
+    upstreams === null ||
+    typeof upstreams.a !== "string" ||
+    typeof upstreams.b !== "string"
+  ) {
+    throw new TypeError("Proxy upstreams must name both a and b");
+  }
+  return {
+    a: parseLoopbackOrigin(upstreams.a, "Upstream a", false),
+    b: parseLoopbackOrigin(upstreams.b, "Upstream b", false),
+  };
+}
+
 export async function startProxy(options: StartProxyOptions): Promise<TestProxy> {
   const originUrl = parseLoopbackOrigin(options.origin, "Proxy origin", true);
   const basePath = normalizeBasePath(options.basePath);
-  const upstreams: Record<SideId, URL> = {
-    a: parseLoopbackOrigin(options.upstreams.a, "Upstream a", false),
-    b: parseLoopbackOrigin(options.upstreams.b, "Upstream b", false),
-  };
+  let upstreams: Partial<Record<SideId, URL>> = options.upstreams
+    ? parseUpstreams(options.upstreams)
+    : {};
+  let proxyHost = originUrl.host;
 
   const requests: ProxyRequest[] = [];
   const agent = new Agent({ keepAlive: true });
@@ -335,10 +366,14 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
     requests.push({
       side,
       method: request.method ?? "GET",
-      path: upstreamPath,
+      path: redactQueryValues(upstreamPath),
     });
 
     const upstream = upstreams[side];
+    if (!upstream) {
+      writeError(response, 502, "Bad Gateway");
+      return;
+    }
     const forwardedHeaders = filterHeaders(request.rawHeaders);
     let hasHost = false;
     for (let index = 0; index < forwardedHeaders.length; index += 2) {
@@ -348,7 +383,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       }
     }
     if (!hasHost) {
-      forwardedHeaders.push("Host", originUrl.host);
+      forwardedHeaders.push("Host", proxyHost);
     }
 
     let upstreamRequest: ClientRequest;
@@ -413,6 +448,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
     throw new Error("Proxy did not bind to a TCP port");
   }
   const actualUrl = `http://127.0.0.1:${address.port}`;
+  proxyHost = new URL(actualUrl).host;
   const jar = new OriginCookieJar(actualUrl);
 
   let closePromise: Promise<void> | null = null;
@@ -429,6 +465,9 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
         throw new TypeError("route must be a or b");
       }
       browserSide = id;
+    },
+    setUpstreams(next) {
+      upstreams = parseUpstreams(next);
     },
     requests,
     close() {

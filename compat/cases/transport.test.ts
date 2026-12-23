@@ -346,6 +346,20 @@ describe("shared-origin test proxy transport", () => {
     });
   });
 
+  it("redacts query values from the request log", async () => {
+    await withFixture(async (proxy) => {
+      const querySecret = "synthetic-query-value-9f3a";
+      const response = await proxy
+        .side("a")
+        .get(`/echo?token=${querySecret}&plain=value`);
+      expect(response.status).toBe(200);
+      await response.text();
+      const logged = proxy.requests[proxy.requests.length - 1]?.path ?? "";
+      expect(logged.includes(querySecret)).toBe(false);
+      expect(logged).toBe("/api/auth/echo?token=[redacted]&plain=[redacted]");
+    });
+  });
+
   it("forwards repeated request header fields without joining them", async () => {
     await withFixture(async (proxy) => {
       const target = new URL(`${proxy.url}/api/auth/echo`);

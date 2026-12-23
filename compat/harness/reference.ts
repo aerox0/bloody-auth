@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -78,6 +78,9 @@ async function packageVersionFor(
   }
 }
 
+// Relative roots are resolved against the compat/ project root, so
+// pin("../../better-auth") in compat/cases refers to the sibling checkout at
+// <repository-root>/../better-auth (the same root as `pnpm --dir compat`).
 export async function pin(root: string): Promise<Pin> {
   const cloneRoot = resolve(COMPAT_ROOT, root);
   const realCloneRoot = await realpath(cloneRoot);
@@ -135,11 +138,8 @@ export async function pin(root: string): Promise<Pin> {
     throw new Error("Better Auth package manifest is invalid");
   }
 
-  const sdkRequire = createRequire(resolve(COMPAT_ROOT, "package.json"));
-  const sdkVersion = await packageVersionFor(
-    sdkRequire.resolve("better-auth"),
-    "better-auth",
-  );
+  const sdkEntry = await resolveCompatSdkEntry("better-auth");
+  const sdkVersion = await packageVersionFor(sdkEntry, "better-auth");
 
   return {
     commit,
@@ -148,6 +148,24 @@ export async function pin(root: string): Promise<Pin> {
     nodeVersion: process.version,
     sdkVersion,
   };
+}
+
+export async function resolveCompatSdkEntry(specifier: string): Promise<string> {
+  if (typeof specifier !== "string" || specifier.length === 0) {
+    throw new TypeError("SDK specifier must be a non-empty string");
+  }
+  const sdkRequire = createRequire(resolve(COMPAT_ROOT, "package.json"));
+  const rawEntry = sdkRequire.resolve(specifier);
+  const realEntry = await realpath(rawEntry);
+  const sdkPackageRoot = await realpath(
+    resolve(COMPAT_ROOT, "node_modules/better-auth"),
+  );
+  if (!realEntry.startsWith(`${sdkPackageRoot}${sep}`)) {
+    throw new Error(
+      `SDK entry ${specifier} resolved outside the independent compat/node_modules/better-auth install: ${rawEntry}`,
+    );
+  }
+  return realEntry;
 }
 
 export function validatePin(p: Pin): void {

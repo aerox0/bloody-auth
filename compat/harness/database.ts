@@ -6,10 +6,12 @@ import {
   type QueryResult,
   type QueryResultRow,
 } from "pg";
+import { withResourceOwner, type ResourceOwner } from "./ownership.js";
 import { livePeers } from "./peer.js";
 
 const execFileAsync = promisify(execFile);
-const POSTGRES_IMAGE = "postgres:16";
+export const POSTGRES_IMAGE =
+  "postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084";
 const READY_TIMEOUT_MS = 30_000;
 
 type FixtureContainer = {
@@ -205,22 +207,20 @@ export async function withDatabase<T>(
   await active.adminPool.query(`CREATE DATABASE "${database}"`);
   ownedDatabases.add(database);
   const url = connectionUrl(active.password, active.port, database);
-  const peersBefore = new Set(livePeers);
+  const owner: ResourceOwner = { peers: new Set() };
 
   let result: T | undefined;
   let runError: unknown;
   let failed = false;
   try {
-    result = await run(url);
+    result = await withResourceOwner(owner, () => run(url));
   } catch (error) {
     failed = true;
     runError = error;
   }
 
   const cleanupErrors: unknown[] = [];
-  const newPeers = [...livePeers]
-    .filter((peer) => !peersBefore.has(peer))
-    .reverse();
+  const newPeers = [...owner.peers].reverse();
   for (const peer of newPeers) {
     try {
       await peer.close();
@@ -298,13 +298,17 @@ export async function closeDatabaseFixture(): Promise<void> {
     } catch (error) {
       errors.push(error);
     }
+    let removed = false;
     try {
       await docker(["rm", "-f", active.containerId]);
+      removed = true;
     } catch (error) {
       errors.push(error);
     }
-    ownedDatabases.clear();
-    if (fixture === active) fixture = null;
+    if (removed) {
+      ownedDatabases.clear();
+      if (fixture === active) fixture = null;
+    }
   }
   if (errors.length > 0) {
     const message = errors

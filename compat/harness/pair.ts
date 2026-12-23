@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
@@ -8,7 +7,7 @@ import { Pool } from "pg";
 import { it } from "vitest";
 import { withDatabase } from "./database.js";
 import { migrateReference, startReference } from "./peer.js";
-import type { Profile } from "./profile.js";
+import { withOrigin, type Profile } from "./profile.js";
 import {
   startProxy,
   type ProxyRequest,
@@ -16,11 +15,13 @@ import {
   type SideId,
   type TestProxy,
 } from "./proxy.js";
+import { resolveCompatSdkEntry } from "./reference.js";
 import { attachPairRecorder, createPairRecorder } from "./trace.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
 const SCENARIO_TIMEOUT_MS = 120_000;
+const BASELINE_CASE_STEMS = new Set(["control", "transport", "trace"]);
 
 export type Side = SideClient & {
   direct(operation: string, input: object): Promise<unknown>;
@@ -89,7 +90,7 @@ function profileExport(module: Record<string, unknown>, stem: string): Profile {
   throw new Error(`Profile module for ${stem} does not export a Profile`);
 }
 
-async function profileForCase(casePath: string): Promise<Profile> {
+export async function profileForCase(casePath: string): Promise<Profile> {
   const file = basename(casePath);
   const stem = file
     .replace(/\.(?:test|spec)\.[^.]+$/, "")
@@ -102,6 +103,11 @@ async function profileForCase(casePath: string): Promise<Profile> {
     >;
     return profileExport(module, stem);
   }
+  if (!BASELINE_CASE_STEMS.has(stem)) {
+    throw new Error(
+      `Missing scenario profile for case "${stem}": expected ${candidate}`,
+    );
+  }
   const module = (await import("../profiles/default.js")) as Record<
     string,
     unknown
@@ -112,8 +118,7 @@ async function profileForCase(casePath: string): Promise<Profile> {
 async function loadSdkBundle(): Promise<string> {
   if (!sdkBundlePromise) {
     sdkBundlePromise = (async () => {
-      const compatRequire = createRequire(resolve(COMPAT_ROOT, "package.json"));
-      const sdkEntry = compatRequire.resolve("better-auth/client");
+      const sdkEntry = await resolveCompatSdkEntry("better-auth/client");
       const result = await build({
         entryPoints: [sdkEntry],
         bundle: true,
@@ -155,21 +160,22 @@ async function runScenario(
 ): Promise<void> {
   assertControlMode();
   await withDatabase(async (url) => {
-    await migrateReference(profile, url);
-    const peerA = await startReference(profile, url);
-    const peerB = await startReference(profile, url);
     const proxy: TestProxy = await startProxy({
-      origin: profile.origin,
+      origin: "http://127.0.0.1:0",
       basePath: profile.basePath,
-      upstreams: { a: peerA.url, b: peerB.url },
     });
-
     let db: Pool | null = null;
     let browser: Browser | null = null;
     const effectUnsubscribes: Array<() => void> = [];
     let failed = false;
     let runError: unknown;
     try {
+      const runProfile = withOrigin(profile, proxy.url);
+      await migrateReference(runProfile, url);
+      const peerA = await startReference(runProfile, url);
+      const peerB = await startReference(runProfile, url);
+      proxy.setUpstreams({ a: peerA.url, b: peerB.url });
+
       db = new Pool({ connectionString: url, max: 4 });
       db.on("error", () => {});
       browser = await chromium.launch({
@@ -180,22 +186,22 @@ async function runScenario(
       const page = await context.newPage();
       const cdp = await context.newCDPSession(page);
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-      await page.route(`${profile.origin}/__bloody_harness__`, (route) =>
+      await page.route(`${runProfile.origin}/__bloody_harness__`, (route) =>
         route.fulfill({
           status: 200,
           contentType: "text/html",
           body: "<!doctype html><html><body></body></html>",
         }),
       );
-      await page.goto(`${profile.origin}/__bloody_harness__`);
+      await page.goto(`${runProfile.origin}/__bloody_harness__`);
       await page.addScriptTag({ content: await loadSdkBundle() });
 
       const recorder = createPairRecorder({
-        profile,
+        profile: runProfile,
         databaseUrl: url,
         db,
         page,
-        origin: profile.origin,
+        origin: runProfile.origin,
       });
       await recorder.installSdkCapture();
       effectUnsubscribes.push(
@@ -220,7 +226,7 @@ async function runScenario(
         [sideB, "b"],
       ]);
       const pair: Pair = {
-        profile,
+        profile: runProfile,
         a: sideA,
         b: sideB,
         db,
