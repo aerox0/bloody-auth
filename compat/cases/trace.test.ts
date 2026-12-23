@@ -1,0 +1,709 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, expect, it } from "vitest";
+import { closeDatabaseFixture } from "../harness/database.js";
+import type { Inventory } from "../harness/inventory.js";
+import { runPair, type Pair } from "../harness/pair.js";
+import type { Profile } from "../harness/profile.js";
+import { report, type CaseKey, type Run } from "../harness/report.js";
+import { pin, validatePin } from "../harness/reference.js";
+import { compare, record, type Trace } from "../harness/trace.js";
+import { defaultProfile } from "../profiles/default.js";
+
+afterAll(async () => {
+  await closeDatabaseFixture();
+});
+
+const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = resolve(compatRoot, "..");
+
+type SdkResult = {
+  error: string | null;
+  email: string | null;
+  hasSession: boolean;
+  success: boolean | null;
+};
+
+async function runSdk(
+  page: import("playwright").Page,
+  operation: "signUp" | "getSession" | "signOut",
+  input: {
+    origin: string;
+    user?: { name: string; email: string; password: string };
+  },
+): Promise<SdkResult> {
+  return await page.evaluate(
+    async ({ operation: op, origin, user }) => {
+      const sdk = (
+        globalThis as unknown as {
+          BetterAuthCompat: {
+            createAuthClient(options: { baseURL: string }): {
+              signUp: {
+                email(input: object): Promise<{ data?: any; error?: any }>;
+              };
+              signOut(): Promise<{ data?: any; error?: any }>;
+              getSession(): Promise<{ data?: any; error?: any }>;
+            };
+          };
+        }
+      ).BetterAuthCompat;
+      const client = sdk.createAuthClient({ baseURL: origin });
+      if (op === "signUp") {
+        const result = await client.signUp.email(user ?? {});
+        return {
+          error: result.error
+            ? String(result.error.message ?? "error")
+            : null,
+          email: result.data?.user?.email ?? null,
+          hasSession: Boolean(result.data?.session),
+          success: null,
+        };
+      }
+      if (op === "signOut") {
+        const result = await client.signOut();
+        return {
+          error: result.error
+            ? String(result.error.message ?? "error")
+            : null,
+          email: null,
+          hasSession: false,
+          success: result.data?.success ?? null,
+        };
+      }
+      const result = await client.getSession();
+      return {
+        error: result.error ? String(result.error.message ?? "error") : null,
+        email: result.data?.user?.email ?? null,
+        hasSession: Boolean(result.data?.session),
+        success: null,
+      };
+    },
+    { operation, origin: input.origin, user: input.user },
+  );
+}
+
+function walkStrings(
+  value: unknown,
+  visit: (text: string) => string,
+): unknown {
+  if (typeof value === "string") return visit(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) {
+    return value.map((entry) => walkStrings(entry, visit));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = walkStrings(entry, visit);
+    }
+    return out;
+  }
+  return value;
+}
+
+function collectSyntheticValues(base: Trace): string[] {
+  const values = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value === "string" && value.length > 0) values.add(value);
+  };
+  const addRow = (row: Record<string, unknown>) => {
+    for (const key of [
+      "id",
+      "userId",
+      "accountId",
+      "token",
+      "password",
+      "value",
+      "accessToken",
+      "refreshToken",
+      "idToken",
+    ]) {
+      add(row[key]);
+    }
+  };
+  const addObservation = (value: unknown) => {
+    if (value === null || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    add(record.token);
+    const user = record.user as Record<string, unknown> | undefined;
+    if (user && typeof user === "object") addRow(user);
+    const session = record.session as Record<string, unknown> | undefined;
+    if (session && typeof session === "object") addRow(session);
+    const data = record.data as Record<string, unknown> | undefined;
+    if (data && typeof data === "object") addObservation(data);
+  };
+
+  for (const action of base.actions) {
+    addObservation(action.body?.value);
+    addObservation(action.sdk?.value);
+    for (const cookie of Object.values(action.cookies ?? {})) {
+      add(cookie.value);
+    }
+    for (const change of action.database?.added ?? []) addRow(change.row);
+    for (const change of action.database?.removed ?? []) addRow(change.row);
+    for (const change of action.database?.changed ?? []) {
+      addRow(change.before);
+      addRow(change.after);
+    }
+  }
+  for (const cookie of Object.values(base.final.cookies)) add(cookie.value);
+  for (const table of base.final.database.tables) {
+    for (const row of table.rows) addRow(row);
+  }
+  for (const hook of base.effects.hooks) {
+    const data = hook.data as Record<string, unknown> | undefined;
+    if (data && typeof data === "object") {
+      for (const entry of Object.values(data)) add(entry);
+    }
+  }
+  return [...values].sort();
+}
+
+function remapSyntheticIds(base: Trace): Trace {
+  const values = collectSyntheticValues(base);
+  const replacements = new Map<string, string>();
+  values.forEach((value, index) => {
+    replacements.set(value, `synthetic-remap-${index}`);
+  });
+  const ordered = [...replacements.keys()].sort((a, b) => b.length - a.length);
+  return walkStrings(structuredClone(base), (text) => {
+    let next = text;
+    for (const old of ordered) {
+      if (next.includes(old)) {
+        next = next.split(old).join(replacements.get(old)!);
+      }
+    }
+    return next;
+  }) as Trace;
+}
+
+function shiftIsoDates(trace: Trace, offsetMs: number): Trace {
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+  const shift = (value: unknown): unknown => {
+    if (value instanceof Date) {
+      return new Date(value.getTime() + offsetMs);
+    }
+    if (typeof value === "string") {
+      if (!iso.test(value)) return value;
+      const parsed = Date.parse(value);
+      if (!Number.isFinite(parsed)) return value;
+      return new Date(parsed + offsetMs).toISOString();
+    }
+    if (Array.isArray(value)) return value.map(shift);
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        out[key] = shift(entry);
+      }
+      return out;
+    }
+    return value;
+  };
+  return shift(trace) as Trace;
+}
+
+function breakSessionOwner(
+  trace: Trace,
+  oldUserId: string,
+  newUserId: string,
+): void {
+  const visit = (node: unknown, sessionContext: boolean): void => {
+    if (Array.isArray(node)) {
+      for (const entry of node) visit(entry, sessionContext);
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const record = node as Record<string, unknown>;
+    const nextContext = sessionContext || record.table === "session";
+    for (const [key, value] of Object.entries(record)) {
+      const childContext = nextContext || key === "session";
+      if (
+        key === "userId" &&
+        value === oldUserId &&
+        childContext
+      ) {
+        record[key] = newUserId;
+      } else {
+        visit(value, childContext);
+      }
+    }
+  };
+  visit(trace, false);
+}
+
+function caseKey(
+  contract: Inventory,
+  feature: string,
+  operation: string,
+  method: string,
+  path: string,
+): CaseKey {
+  const row = contract.rows.find(
+    (candidate) =>
+      candidate.feature === feature &&
+      candidate.operation === operation &&
+      candidate.method === method &&
+      candidate.path === path,
+  );
+  if (!row) {
+    throw new Error(`Contract row missing: ${feature} ${operation} ${method} ${path}`);
+  }
+  return {
+    feature: row.feature,
+    operation: row.operation,
+    visibility: row.visibility,
+    method: row.method,
+    path: row.path,
+    mode: row.mode,
+  };
+}
+
+function bloodVersion(): { version: string; commit: string } {
+  let output: string;
+  try {
+    output = execFileSync("blood", ["--version"], { encoding: "utf8" }).trim();
+  } catch (error) {
+    throw new Error(
+      `Could not run blood --version: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const match = /^blood\s+(\S+)\s+\(#([0-9a-f]+)/.exec(output);
+  if (!match) {
+    throw new Error(`Unexpected blood --version output: ${output}`);
+  }
+  return { version: match[1]!, commit: match[2]! };
+}
+
+async function freeLoopbackOrigin(): Promise<string> {
+  const server = createServer();
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => resolveListen());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    server.close();
+    throw new Error("Could not allocate a loopback test origin");
+  }
+  const port = address.port;
+  await new Promise<void>((resolveClose) => {
+    server.close(() => resolveClose());
+  });
+  return `http://127.0.0.1:${port}`;
+}
+
+it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
+  const origin = await freeLoopbackOrigin();
+  const profile: Profile = {
+    ...defaultProfile,
+    id: "trace",
+    origin,
+  };
+  await runPair(profile, async (s: Pair) => {
+    const fixture = s.profile.fixture();
+    const signUp = await s.a.post("/sign-up/email", {
+      name: fixture.user.name,
+      email: fixture.user.email,
+      password: fixture.user.password,
+    });
+    expect(signUp.status).toBe(200);
+    const signUpBody = (await signUp.json()) as {
+      user?: { id?: string; email?: string };
+      token?: string;
+    };
+    expect(signUpBody.user?.email).toBe(fixture.user.email);
+    const userId = signUpBody.user?.id;
+    expect(typeof userId).toBe("string");
+
+    s.recordHook({ name: "user.afterCreate", data: { userId } });
+    s.recordDelivery({
+      channel: "email",
+      target: fixture.user.email,
+      url: "https://delivery.example.test/welcome?token=synthetic-welcome-token",
+    });
+
+    const sessionResponse = await s.b.get("/get-session");
+    expect(sessionResponse.status).toBe(200);
+    const sessionBody = (await sessionResponse.json()) as {
+      user?: { id?: string; email?: string };
+      session?: { id?: string; userId?: string; token?: string };
+    } | null;
+    expect(sessionBody?.user?.email).toBe(fixture.user.email);
+    expect(sessionBody?.session?.userId).toBe(userId);
+
+    const browserFixture = s.profile.fixture();
+    const browserSignUp = await runSdk(s.page, "signUp", {
+      origin: s.profile.origin,
+      user: browserFixture.user,
+    });
+    expect(browserSignUp.error).toBeNull();
+    expect(browserSignUp.email).toBe(browserFixture.user.email);
+    const browserSession = await runSdk(s.page, "getSession", {
+      origin: s.profile.origin,
+    });
+    expect(browserSession.error).toBeNull();
+    expect(browserSession.email).toBe(browserFixture.user.email);
+    expect(browserSession.hasSession).toBe(true);
+
+    const directTables = await s.a.direct("fixture.tables", {});
+    expect(directTables).toEqual([
+      "account",
+      "session",
+      "user",
+      "verification",
+    ]);
+
+    const base = await record(s);
+    expect(base.actions).toHaveLength(5);
+    const httpSignUp = base.actions[0]!;
+    expect(httpSignUp.actor).toBe("a");
+    expect(httpSignUp.kind).toBe("http");
+    expect(httpSignUp.operation).toBe("POST /sign-up/email");
+    expect(httpSignUp.status).toBe(200);
+    expect(httpSignUp.body?.type).toBe("object");
+    expect(httpSignUp.body?.fields).toContain("user.email");
+    expect(
+      httpSignUp.cookies?.["better-auth.session_token"]?.value.length,
+    ).toBeGreaterThan(0);
+    expect(
+      httpSignUp.database?.added.some((change) => change.table === "session"),
+    ).toBe(true);
+    expect(
+      httpSignUp.database?.added.some((change) => change.table === "user"),
+    ).toBe(true);
+
+    const httpSession = base.actions[1]!;
+    expect(httpSession.actor).toBe("b");
+    expect(httpSession.status).toBe(200);
+    expect(httpSession.body?.fields).toContain("session.userId");
+    expect(httpSession.body?.fields).toContain("user.id");
+
+    const sdkSignUp = base.actions.find(
+      (action) => action.kind === "sdk" && action.operation.includes("signUp"),
+    );
+    expect(sdkSignUp?.sdk?.fields).toContain("data.user.email");
+    expect(
+      sdkSignUp?.database?.added.some((change) => change.table === "session"),
+    ).toBe(true);
+    const sdkSession = base.actions.find(
+      (action) => action.kind === "sdk" && action.operation.includes("getSession"),
+    );
+    expect(sdkSession?.sdk?.fields).toContain("data.session.userId");
+    expect(sdkSession?.sdk?.fields).toContain("data.user.email");
+
+    const directAction = base.actions[4]!;
+    expect(directAction.actor).toBe("a");
+    expect(directAction.kind).toBe("direct");
+    expect(directAction.operation).toBe("fixture.tables");
+    expect(directAction.body?.type).toBe("array");
+    expect(directAction.body?.value).toEqual([
+      "account",
+      "session",
+      "user",
+      "verification",
+    ]);
+    expect(directAction.database).toEqual({
+      added: [],
+      removed: [],
+      changed: [],
+    });
+
+    expect(
+      base.final.cookies["better-auth.session_token"]?.value.length,
+    ).toBeGreaterThan(0);
+    expect(
+      base.final.database.tables.find((table) => table.table === "user")?.rows,
+    ).toHaveLength(2);
+    expect(
+      base.final.database.tables.find((table) => table.table === "session")?.rows,
+    ).toHaveLength(2);
+    expect(base.effects.hooks).toEqual([
+      expect.objectContaining({
+        name: "user.afterCreate",
+        data: { userId },
+      }),
+    ]);
+    expect(base.effects.deliveries).toEqual([
+      expect.objectContaining({
+        channel: "email",
+        target: fixture.user.email,
+        url: "https://delivery.example.test/welcome?token=synthetic-welcome-token",
+      }),
+    ]);
+
+    const same = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    expect(compare(base, same)).toEqual([]);
+
+    const broken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    const brokenSession = (broken.actions[1]!.body!.value as {
+      session?: { userId?: string };
+    }).session;
+    const owner = brokenSession?.userId;
+    expect(typeof owner).toBe("string");
+    const userRows =
+      broken.final.database.tables.find((table) => table.table === "user")
+        ?.rows ?? [];
+    const otherOwner = userRows
+      .map((row) => row.id)
+      .find((id): id is string => typeof id === "string" && id !== owner);
+    expect(typeof otherOwner).toBe("string");
+    breakSessionOwner(broken, owner!, otherOwner!);
+    const relationshipDifferences = compare(base, broken);
+    expect(relationshipDifferences.length).toBeGreaterThan(0);
+    expect(
+      relationshipDifferences.some(
+        (difference) =>
+          difference.path.includes("session") &&
+          difference.path.includes("userId"),
+      ),
+    ).toBe(true);
+
+    const missing = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    const missingAction = missing.actions[1]!;
+    const missingValue = missingAction.body!.value as {
+      user?: Record<string, unknown>;
+    };
+    delete missingValue.user?.email;
+    missingAction.body!.fields = missingAction.body!.fields.filter(
+      (field) => field !== "user.email",
+    );
+    const missingDifferences = compare(base, missing);
+    expect(missingDifferences.length).toBeGreaterThan(0);
+    expect(
+      missingDifferences.some(
+        (difference) =>
+          difference.path.includes("user") &&
+          difference.path.includes("email"),
+      ),
+    ).toBe(true);
+
+    const statusBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    statusBroken.actions[1]!.status = 500;
+    expect(
+      compare(base, statusBroken).some(
+        (difference) =>
+          difference.kind === "status" &&
+          difference.path === "actions/1/status",
+      ),
+    ).toBe(true);
+
+    const cookieMissing = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    delete cookieMissing.actions[0]!.cookies?.["better-auth.session_token"];
+    expect(
+      compare(base, cookieMissing).some(
+        (difference) =>
+          difference.path ===
+          "actions/0/cookies/better-auth.session_token",
+      ),
+    ).toBe(true);
+
+    const dateLate = shiftIsoDates(remapSyntheticIds(base), 600_000);
+    const dateDifferences = compare(base, dateLate);
+    expect(dateDifferences.length).toBeGreaterThan(0);
+    expect(
+      dateDifferences.some((difference) => difference.kind === "date"),
+    ).toBe(true);
+
+    const undeclaredA = structuredClone(base);
+    const undeclaredB = structuredClone(base);
+    const bodyA = undeclaredA.actions[0]!.body!;
+    const bodyB = undeclaredB.actions[0]!.body!;
+    (bodyA.value as Record<string, unknown>).observedAt =
+      "2030-01-01T00:00:00.000Z";
+    (bodyB.value as Record<string, unknown>).observedAt =
+      "2030-01-01T00:00:01.000Z";
+    bodyA.fields = [...bodyA.fields, "observedAt"].sort();
+    bodyB.fields = [...bodyB.fields, "observedAt"].sort();
+    const undeclaredDifferences = compare(undeclaredA, undeclaredB);
+    expect(undeclaredDifferences.length).toBeGreaterThan(0);
+    expect(
+      undeclaredDifferences.some((difference) =>
+        difference.path.includes("observedAt"),
+      ),
+    ).toBe(true);
+
+    const deliveryBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    deliveryBroken.effects.deliveries[0]!.url =
+      "https://delivery.example.test/welcome?token=different";
+    const deliveryDifferences = compare(base, deliveryBroken);
+    expect(
+      deliveryDifferences.some(
+        (difference) =>
+          difference.path === "effects/deliveries/0/url",
+      ),
+    ).toBe(true);
+
+    const hookBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+    hookBroken.effects.hooks[0]!.data = {
+      userId: "synthetic-unknown-owner",
+    };
+    const hookDifferences = compare(base, hookBroken);
+    expect(hookDifferences.length).toBeGreaterThan(0);
+
+    const contract = JSON.parse(
+      await readFile(resolve(compatRoot, "contracts/1.7.31.json"), "utf8"),
+    ) as Inventory;
+    const signUpKey = caseKey(
+      contract,
+      "core",
+      "signUpEmail",
+      "POST",
+      "/sign-up/email",
+    );
+    const getSessionKey = caseKey(
+      contract,
+      "core",
+      "getSession",
+      "GET",
+      "/get-session",
+    );
+    const signOutKey = caseKey(
+      contract,
+      "core",
+      "signOut",
+      "POST",
+      "/sign-out",
+    );
+
+    const pinned = await pin("../../better-auth");
+    validatePin(pinned);
+    const versionRows = await s.db.query<{ server_version: string }>(
+      "SHOW server_version",
+    );
+    const serverVersion = versionRows.rows[0]?.server_version;
+    expect(typeof serverVersion).toBe("string");
+    expect(serverVersion).toMatch(/^16\./);
+    const repositoryCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    }).trim();
+    const blood = bloodVersion();
+
+    const marker = `synthetic_secret_${randomBytes(8).toString("hex")}`;
+    const rawTrace = structuredClone(base);
+    rawTrace.final.cookies["synthetic_marker_cookie"] = {
+      name: "synthetic_marker_cookie",
+      value: marker,
+      path: "/",
+      httpOnly: true,
+    };
+    rawTrace.environment.databaseUrl =
+      `postgresql://postgres:${marker}@127.0.0.1:5432/synthetic?secret=${marker}`;
+    rawTrace.effects.deliveries.push({
+      channel: "email",
+      target: "synthetic-marker@example.test",
+      url: `https://delivery.example.test/reset?token=${marker}`,
+      afterAction: rawTrace.actions.length,
+    });
+
+    const run: Run = {
+      profileId: s.profile.id,
+      pin: pinned,
+      repositoryCommit,
+      blood,
+      serverVersion: serverVersion!,
+      secrets: [s.profile.keys.secret],
+      cases: [
+        { key: signUpKey, control: base, other: same },
+        { key: getSessionKey, control: base, other: broken },
+        {
+          key: signOutKey,
+          control: rawTrace,
+          other: rawTrace,
+          error: `synthetic delivery error ${marker}`,
+        },
+      ],
+    };
+    expect(JSON.stringify(run)).toContain(marker);
+
+    const publicReport = report(run);
+    const serialized = JSON.stringify(publicReport);
+    expect(serialized).not.toContain(marker);
+    expect(serialized).toContain("[redacted]");
+    expect(serialized).not.toContain(s.profile.keys.secret);
+    const actualCookie = base.final.cookies["better-auth.session_token"]?.value;
+    expect(typeof actualCookie).toBe("string");
+    expect(serialized).not.toContain(actualCookie!);
+    const actualDatabaseUrl = base.environment.databaseUrl;
+    expect(serialized).not.toContain(actualDatabaseUrl);
+    expect(serialized).not.toContain(new URL(actualDatabaseUrl).password);
+
+    expect(Object.keys(publicReport).sort()).toEqual([
+      "cases",
+      "commits",
+      "outcomes",
+      "pins",
+      "profileId",
+      "schemaVersion",
+      "versions",
+    ]);
+    expect(publicReport.schemaVersion).toBe(1);
+    expect(publicReport.profileId).toBe(profile.id);
+    expect(publicReport.commits).toEqual({
+      betterAuth: pinned.commit,
+      repository: repositoryCommit,
+      blood: blood.commit,
+    });
+    expect(publicReport.versions).toEqual({
+      node: pinned.nodeVersion,
+      sdk: pinned.sdkVersion,
+      betterAuth: pinned.version,
+      blood: blood.version,
+      postgres: serverVersion,
+    });
+    expect(publicReport.pins).toEqual({ betterAuth: pinned });
+    expect(publicReport.cases.map((entry) => entry.key)).toEqual([
+      signUpKey,
+      getSessionKey,
+      signOutKey,
+    ]);
+    expect(publicReport.cases[0]).toEqual({
+      key: signUpKey,
+      outcome: "match",
+      differences: [],
+      error: null,
+    });
+    expect(publicReport.cases[1]!.outcome).toBe("difference");
+    expect(publicReport.cases[1]!.differences.length).toBeGreaterThan(0);
+    expect(publicReport.cases[2]!.outcome).toBe("error");
+    expect(publicReport.cases[2]!.error).toBe(
+      "synthetic delivery error [redacted]",
+    );
+    expect(publicReport.outcomes).toEqual({
+      total: 3,
+      match: 1,
+      difference: 1,
+      error: 1,
+    });
+    expect(Object.keys(publicReport.cases[0]!).sort()).toEqual([
+      "differences",
+      "error",
+      "key",
+      "outcome",
+    ]);
+    expect(Object.keys(publicReport.cases[1]!.differences[0]!).sort()).toEqual([
+      "action",
+      "detail",
+      "kind",
+      "path",
+    ]);
+
+    const directory = await mkdtemp(join("/tmp/opencode", "trace-report-"));
+    try {
+      const reportPath = join(directory, "report.json");
+      await writeFile(reportPath, `${JSON.stringify(publicReport, null, 2)}\n`);
+      const onDisk = await readFile(reportPath, "utf8");
+      expect(onDisk).not.toContain(marker);
+      expect(onDisk).not.toContain(s.profile.keys.secret);
+      expect(onDisk).not.toContain(actualCookie!);
+      expect(onDisk).not.toContain(actualDatabaseUrl);
+      expect(onDisk).toContain("[redacted]");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});

@@ -16,6 +16,12 @@ import {
   type SideId,
   type TestProxy,
 } from "./proxy.js";
+import {
+  attachPairRecorder,
+  createPairRecorder,
+  type DeliveryEffectInput,
+  type HookEffectInput,
+} from "./trace.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
@@ -33,6 +39,8 @@ export type Pair = {
   page: import("playwright").Page;
   route(side: Side): Promise<void>;
   requests: readonly ProxyRequest[];
+  recordHook(effect: HookEffectInput): void;
+  recordDelivery(effect: DeliveryEffectInput): void;
 };
 
 let sdkBundlePromise: Promise<string> | null = null;
@@ -188,13 +196,26 @@ async function runScenario(
       await page.goto(`${profile.origin}/__bloody_harness__`);
       await page.addScriptTag({ content: await loadSdkBundle() });
 
+      const recorder = createPairRecorder({
+        profile,
+        databaseUrl: url,
+        db,
+        page,
+        origin: profile.origin,
+      });
+      await recorder.installSdkCapture();
+
       const sideA: Side = {
-        ...proxy.side("a"),
-        direct: (operation, input) => peerA.direct(operation, input),
+        ...recorder.wrapHttpClient("a", proxy.side("a")),
+        direct: recorder.wrapDirect("a", (operation, input) =>
+          peerA.direct(operation, input),
+        ),
       };
       const sideB: Side = {
-        ...proxy.side("b"),
-        direct: (operation, input) => peerB.direct(operation, input),
+        ...recorder.wrapHttpClient("b", proxy.side("b")),
+        direct: recorder.wrapDirect("b", (operation, input) =>
+          peerB.direct(operation, input),
+        ),
       };
       const sideIds = new Map<Side, SideId>([
         [sideA, "a"],
@@ -214,7 +235,10 @@ async function runScenario(
           proxy.route(id);
         },
         requests: proxy.requests,
+        recordHook: (effect) => recorder.recordHook(effect),
+        recordDelivery: (effect) => recorder.recordDelivery(effect),
       };
+      attachPairRecorder(pair, recorder);
       await run(pair);
     } catch (error) {
       failed = true;
@@ -252,6 +276,19 @@ async function runScenario(
     }
     if (failed) throw runError;
   });
+}
+
+export async function runPair(
+  profile: Profile,
+  run: (s: Pair) => Promise<void>,
+): Promise<void> {
+  if (!isProfile(profile)) {
+    throw new TypeError("runPair requires a complete Profile");
+  }
+  if (typeof run !== "function") {
+    throw new TypeError("runPair requires a run function");
+  }
+  await runScenario(profile, run);
 }
 
 export function scenario(
