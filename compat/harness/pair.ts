@@ -1,0 +1,272 @@
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { chromium, type Browser } from "playwright";
+import { Pool } from "pg";
+import { it } from "vitest";
+import { withDatabase } from "./database.js";
+import { migrateReference, startReference } from "./peer.js";
+import type { Profile } from "./profile.js";
+import {
+  startProxy,
+  type ProxyRequest,
+  type SideClient,
+  type SideId,
+  type TestProxy,
+} from "./proxy.js";
+
+const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
+const SCENARIO_TIMEOUT_MS = 120_000;
+
+export type Side = SideClient & {
+  direct(operation: string, input: object): Promise<unknown>;
+};
+
+export type Pair = {
+  profile: Profile;
+  a: Side;
+  b: Side;
+  db: Pool;
+  page: import("playwright").Page;
+  route(side: Side): Promise<void>;
+  requests: readonly ProxyRequest[];
+};
+
+let sdkBundlePromise: Promise<string> | null = null;
+
+function isProfile(value: unknown): value is Profile {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<Profile>;
+  return (
+    typeof candidate.id === "string" &&
+    typeof candidate.origin === "string" &&
+    typeof candidate.basePath === "string" &&
+    typeof candidate.schema === "string" &&
+    typeof candidate.keys?.secret === "string" &&
+    typeof candidate.options === "object" &&
+    candidate.options !== null &&
+    typeof candidate.fixture === "function"
+  );
+}
+
+function callingCasePath(): string {
+  const stack = new Error().stack ?? "";
+  const pairPath = fileURLToPath(import.meta.url);
+  const harnessRoot = `${resolve(COMPAT_ROOT, "harness")}/`;
+  for (const line of stack.split("\n").slice(1)) {
+    const match = line.match(
+      /(?:file:\/\/)?(\/[^()\s]+\.(?:ts|mts|cts|js|mjs|cjs))(?::\d+:\d+)?/,
+    );
+    const path = match?.[1];
+    if (!path) continue;
+    if (path === pairPath || path.startsWith(harnessRoot)) continue;
+    return path;
+  }
+  throw new Error("scenario could not determine the calling case file");
+}
+
+function profileExport(module: Record<string, unknown>, stem: string): Profile {
+  const camelStem = stem.replace(
+    /[^a-zA-Z0-9]+(.)?/g,
+    (_match, next: string | undefined) => (next ? next.toUpperCase() : ""),
+  );
+  const preferred = [
+    module[`${camelStem}Profile`],
+    module.defaultProfile,
+    module.profile,
+    module.default,
+  ];
+  for (const value of preferred) {
+    if (isProfile(value)) return value;
+  }
+  for (const [name, value] of Object.entries(module)) {
+    if (name.endsWith("Profile") && isProfile(value)) return value;
+  }
+  throw new Error(`Profile module for ${stem} does not export a Profile`);
+}
+
+async function profileForCase(casePath: string): Promise<Profile> {
+  const file = basename(casePath);
+  const stem = file
+    .replace(/\.(?:test|spec)\.[^.]+$/, "")
+    .replace(/\.[^.]+$/, "");
+  const candidate = resolve(PROFILES_ROOT, `${stem}.ts`);
+  if (existsSync(candidate)) {
+    const module = (await import(pathToFileURL(candidate).href)) as Record<
+      string,
+      unknown
+    >;
+    return profileExport(module, stem);
+  }
+  const module = (await import("../profiles/default.js")) as Record<
+    string,
+    unknown
+  >;
+  return profileExport(module, "default");
+}
+
+async function loadSdkBundle(): Promise<string> {
+  if (!sdkBundlePromise) {
+    sdkBundlePromise = (async () => {
+      const compatRequire = createRequire(resolve(COMPAT_ROOT, "package.json"));
+      const sdkEntry = compatRequire.resolve("better-auth/client");
+      const result = await build({
+        entryPoints: [sdkEntry],
+        bundle: true,
+        format: "iife",
+        globalName: "BetterAuthCompat",
+        platform: "browser",
+        write: false,
+        define: { "process.env.NODE_ENV": '"test"' },
+      });
+      if (result.errors.length > 0) {
+        throw new Error(
+          `SDK browser bundle failed: ${result.errors.map((error) => error.text).join("; ")}`,
+        );
+      }
+      const output = result.outputFiles?.[0];
+      if (!output) {
+        throw new Error("SDK browser bundle produced no output");
+      }
+      return output.text;
+    })();
+  }
+  return sdkBundlePromise;
+}
+
+function assertControlMode(): void {
+  const mode = process.env.BLOODY_PAIR_MODE;
+  if (mode === undefined || mode === "" || mode === "control") return;
+  if (mode === "all") {
+    throw new Error(
+      "BLOODY_PAIR_MODE=all requires Blood peers, which are unavailable in plan 01",
+    );
+  }
+  throw new Error(`Unsupported BLOODY_PAIR_MODE: ${mode}`);
+}
+
+async function runScenario(
+  profile: Profile,
+  run: (s: Pair) => Promise<void>,
+): Promise<void> {
+  assertControlMode();
+  await withDatabase(async (url) => {
+    await migrateReference(profile, url);
+    const peerA = await startReference(profile, url);
+    const peerB = await startReference(profile, url);
+    const proxy: TestProxy = await startProxy({
+      origin: profile.origin,
+      basePath: profile.basePath,
+      upstreams: { a: peerA.url, b: peerB.url },
+    });
+
+    let db: Pool | null = null;
+    let browser: Browser | null = null;
+    let failed = false;
+    let runError: unknown;
+    try {
+      db = new Pool({ connectionString: url, max: 4 });
+      db.on("error", () => {});
+      browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox"],
+      });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+      await page.route(`${profile.origin}/__bloody_harness__`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: "<!doctype html><html><body></body></html>",
+        }),
+      );
+      await page.goto(`${profile.origin}/__bloody_harness__`);
+      await page.addScriptTag({ content: await loadSdkBundle() });
+
+      const sideA: Side = {
+        ...proxy.side("a"),
+        direct: (operation, input) => peerA.direct(operation, input),
+      };
+      const sideB: Side = {
+        ...proxy.side("b"),
+        direct: (operation, input) => peerB.direct(operation, input),
+      };
+      const sideIds = new Map<Side, SideId>([
+        [sideA, "a"],
+        [sideB, "b"],
+      ]);
+      const pair: Pair = {
+        profile,
+        a: sideA,
+        b: sideB,
+        db,
+        page,
+        async route(side) {
+          const id = sideIds.get(side);
+          if (!id) {
+            throw new Error("route requires one of the pair's sides");
+          }
+          proxy.route(id);
+        },
+        requests: proxy.requests,
+      };
+      await run(pair);
+    } catch (error) {
+      failed = true;
+      runError = error;
+    }
+
+    const cleanupErrors: unknown[] = [];
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (db) {
+      try {
+        await db.end();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    try {
+      await proxy.close();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join("; ");
+      throw new Error(
+        `Scenario cleanup failed: ${message}`,
+        failed ? { cause: runError } : undefined,
+      );
+    }
+    if (failed) throw runError;
+  });
+}
+
+export function scenario(
+  name: string,
+  run: (s: Pair) => Promise<void>,
+): void {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("scenario name must be a non-empty string");
+  }
+  if (typeof run !== "function") {
+    throw new TypeError("scenario run must be a function");
+  }
+  const casePath = callingCasePath();
+  it(name, { timeout: SCENARIO_TIMEOUT_MS }, async () => {
+    const profile = await profileForCase(casePath);
+    await runScenario(profile, run);
+  });
+}
