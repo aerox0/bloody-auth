@@ -778,11 +778,11 @@ test "validation_errors_and_error_headers" {
     provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
         let invalid: http.Response = handle(
             auth,
-            test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{bad"),
+            test_request("POST /api/auth/test/empty HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"),
         )
         assert invalid.status == 400u16
-        assert test_response_text(invalid).contains("\"code\":\"BAD_REQUEST\"")
-        assert invalid.header("X-Error-Code") == .Some("BAD_REQUEST")
+        assert test_response_text(invalid).contains("\"code\":\"invalid_input\"")
+        assert invalid.header("X-Error-Code") == .Some("invalid_input")
         assert invalid.headers.contains("Set-Cookie: err_one=1; Path=/\r\n")
         assert invalid.headers.contains("Set-Cookie: err_two=2; Path=/\r\n")
         let log: Vec<str> = HookLog.all()
@@ -1000,15 +1000,9 @@ test "policy_middleware_order_and_error_hooks" {
         )
         assert untrusted.status == 403u16
         assert test_response_text(untrusted).contains("\"code\":\"INVALID_ORIGIN\"")
-        assert untrusted.header("X-Error-Code") == .Some("INVALID_ORIGIN")
-        assert untrusted.headers.contains("Set-Cookie: err_one=1; Path=/\r\n")
-        let log: Vec<str> = HookLog.all()
-        assert log.len() == 5u64
-        assert log[0u64] == "before_feature"
-        assert log[1u64] == "before_route"
-        assert log[2u64] == "error"
-        assert log[3u64] == "after_route"
-        assert log[4u64] == "after_feature"
+        assert untrusted.header("X-Error-Code").is_none()
+        assert untrusted.header("Set-Cookie").is_none()
+        assert HookLog.all().len() == 0u64
     }
 
     provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
@@ -1034,7 +1028,8 @@ test "policy_middleware_order_and_error_hooks" {
         )
         assert wrong_media.status == 415u16
         assert test_response_text(wrong_media).contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"")
-        assert wrong_media.header("X-Error-Code") == .Some("UNSUPPORTED_MEDIA_TYPE")
+        assert wrong_media.header("X-Error-Code").is_none()
+        assert HookLog.all().len() == 0u64
     }
 
     provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
@@ -1045,6 +1040,13 @@ test "policy_middleware_order_and_error_hooks" {
         assert invalid_input.status == 400u16
         assert test_response_text(invalid_input).contains("\"code\":\"invalid_input\"")
         assert invalid_input.header("X-Error-Code") == .Some("invalid_input")
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 5u64
+        assert log[0u64] == "before_feature"
+        assert log[1u64] == "before_route"
+        assert log[2u64] == "error"
+        assert log[3u64] == "after_route"
+        assert log[4u64] == "after_feature"
     }
 
     provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
@@ -1054,6 +1056,7 @@ test "policy_middleware_order_and_error_hooks" {
         )
         assert form_ok.status == 200u16
         assert test_response_text(form_ok) == "signup-ok"
+        assert HookLog.all().len() == 5u64
 
         let cross_site: http.Response = handle(
             auth,
@@ -1061,6 +1064,42 @@ test "policy_middleware_order_and_error_hooks" {
         )
         assert cross_site.status == 403u16
         assert test_response_text(cross_site).contains("\"code\":\"CROSS_SITE_NAVIGATION_LOGIN_BLOCKED\"")
+        assert cross_site.header("X-Error-Code").is_none()
+        assert HookLog.all().len() == 5u64
+    }
+}
+
+test "middleware_precedes_before_hooks_and_short_circuits" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, echo_feature())?
+
+    provide { HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
+        let untrusted: http.Response = handle(
+            auth,
+            test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: session=1\r\nOrigin: https://evil.example.test\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        assert untrusted.status == 403u16
+        assert test_response_text(untrusted).contains("\"code\":\"INVALID_ORIGIN\"")
+        assert HookLog.all().len() == 0u64
+
+        let trusted: http.Response = handle(
+            auth,
+            test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: session=1\r\nOrigin: http://127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        assert trusted.status == 200u16
+        assert test_response_text(trusted) == "feature-stop"
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 1u64
+        assert log[0u64] == "before_feature"
+    }
+
+    provide { HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default } {
+        let wrong_media: http.Response = handle(
+            auth,
+            test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        assert wrong_media.status == 415u16
+        assert HookLog.all().len() == 0u64
     }
 }
 

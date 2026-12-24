@@ -18,6 +18,11 @@ export const policyProfile: Profile = {
       max: 3,
     },
     advanced: {
+      // The reference worker runs under NODE_ENV=test, where upstream would
+      // otherwise skip origin checks unless this is explicit. Keep both peers
+      // matched and enforcing origin/CSRF policy.
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
       ipAddress: {
         trustedProxies: ["10.0.0.0/8"],
       },

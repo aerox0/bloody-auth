@@ -1,4 +1,5 @@
 import { afterAll, expect, it } from "vitest";
+import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario } from "../harness/pair.js";
 import { policyProfile } from "../profiles/policy.js";
@@ -54,14 +55,28 @@ scenario("one shared budget", async (s) => {
   expect(Number(rows.rows[0]?.lastRequest)).toBeGreaterThan(0);
 });
 
-scenario("trusted origins and unsafe methods", async (s) => {
+it("maps matched policy profile options into Blood host TOML", () => {
+  const toml = renderBloodHostConfig(policyProfile);
+  expect(toml).toContain("rate_limit_enabled = true");
+  expect(toml).toContain('rate_limit_storage = "database"');
+  expect(toml).toContain("rate_limit_window_seconds = 10");
+  expect(toml).toContain("rate_limit_max_requests = 3");
+  expect(toml).toContain("disable_origin_check = false");
+  expect(toml).toContain("disable_csrf_check = false");
+  expect(toml).toContain('trusted_origins = ["https://trusted.example.test"]');
+  expect(toml).toContain('trusted_proxies = ["10.0.0.0/8"]');
+});
+
+scenario("safe methods and unsafe route rejection", async (s) => {
   const trusted = await s.a.request("/ok", {
     headers: { origin: "https://trusted.example.test" },
   });
   expect(trusted.status).toBe(200);
   expect(await trusted.json()).toEqual({ ok: true });
 
-  // GET routes skip browser origin enforcement upstream.
+  // Safe methods skip browser origin/CSRF enforcement on both peers. HTTP
+  // trusted-vs-untrusted origin assertions need an unsafe route and are
+  // repeated against signup once Task 2.9 mounts it.
   const untrustedGet = await s.b.request("/ok", {
     headers: {
       origin: "https://untrusted.example.test",

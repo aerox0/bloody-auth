@@ -379,6 +379,12 @@ function hostConfigToml(profile: Profile): string {
   ].join("\n");
 }
 
+/// Render the matched host TOML without spawning processes. Contains only
+/// environment variable references and non-secret policy settings.
+export function renderBloodHostConfig(profile: Profile): string {
+  return hostConfigToml(profile);
+}
+
 function spawnProcess(
   binary: string,
   args: readonly string[],
