@@ -1,0 +1,251 @@
+namespace bloody_auth
+
+/// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03) with managed 24-byte
+/// nonce prefixes, built in pure Blood on top of std.crypto's RFC 8439
+/// ChaCha20-Poly1305 and SHA-256 primitives. This is functional format
+/// interoperability code; std crypto remains unaudited.
+pub const XCHACHA_KEY_BYTES: u64 = 32u64
+pub const XCHACHA_NONCE_BYTES: u64 = 24u64
+pub const XCHACHA_TAG_BYTES: u64 = 16u64
+pub const XCHACHA_MANAGED_OVERHEAD: u64 = XCHACHA_NONCE_BYTES + XCHACHA_TAG_BYTES
+pub const MAX_XCHACHA_PLAINTEXT_BYTES: u64 = 1_048_576u64
+pub const MAX_XCHACHA_AAD_BYTES: u64 = 1_048_576u64
+pub const MAX_XCHACHA_SEALED_BYTES: u64 =
+    MAX_XCHACHA_PLAINTEXT_BYTES + XCHACHA_TAG_BYTES
+pub const MAX_XCHACHA_MANAGED_BYTES: u64 =
+    MAX_XCHACHA_PLAINTEXT_BYTES + XCHACHA_MANAGED_OVERHEAD
+
+priv fn xchacha_invalid_input() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_xchacha_input",
+        "invalid XChaCha20-Poly1305 input",
+    )
+}
+
+priv fn xchacha_authentication_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "xchacha_authentication_failed",
+        "XChaCha20-Poly1305 authentication failed",
+    )
+}
+
+priv fn xchacha_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "xchacha_random_unavailable",
+        "secure randomness unavailable",
+    )
+}
+
+/// SHA-256 of the UTF-8 secret bytes, matching Better Auth's raw key
+/// derivation for symmetric encryption.
+pub fn key_from_secret(secret: str) -> [u8; 32] {
+    let bytes: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    std.crypto.sha256(bytes.view_of())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quarter_round(
+    mut state: [u32; 16],
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) {
+    state[a] = state[a] + state[b]
+    state[d] = (state[d] ^ state[a]).rotate_left(16u32)
+    state[c] = state[c] + state[d]
+    state[b] = (state[b] ^ state[c]).rotate_left(12u32)
+    state[a] = state[a] + state[b]
+    state[d] = (state[d] ^ state[a]).rotate_left(8u32)
+    state[c] = state[c] + state[d]
+    state[b] = (state[b] ^ state[c]).rotate_left(7u32)
+}
+
+/// HChaCha20 key derivation from draft-irtf-cfrg-xchacha-03 section 2.2.
+pub fn hchacha20(key: [u8], nonce16: [u8]) -> [u8; 32] fails { AuthError } {
+    if key.len != XCHACHA_KEY_BYTES || nonce16.len != 16u64 {
+        fail xchacha_invalid_input()
+    }
+    let state: [u32; 16] = [
+        0x6170_7865u32,
+        0x3320_646eu32,
+        0x7962_2d32u32,
+        0x6b20_6574u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        state[4u64 + i] = std.bytes.load_u32_le(key, i * 4u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        state[12u64 + i] = std.bytes.load_u32_le(nonce16, i * 4u64)
+        i += 1u64
+    }
+    let round: u64 = 0u64
+    while round < 10u64 {
+        quarter_round(mut state, 0u64, 4u64, 8u64, 12u64)
+        quarter_round(mut state, 1u64, 5u64, 9u64, 13u64)
+        quarter_round(mut state, 2u64, 6u64, 10u64, 14u64)
+        quarter_round(mut state, 3u64, 7u64, 11u64, 15u64)
+        quarter_round(mut state, 0u64, 5u64, 10u64, 15u64)
+        quarter_round(mut state, 1u64, 6u64, 11u64, 12u64)
+        quarter_round(mut state, 2u64, 7u64, 8u64, 13u64)
+        quarter_round(mut state, 3u64, 4u64, 9u64, 14u64)
+        round += 1u64
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let indexes: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 12u64, 13u64, 14u64, 15u64]
+    i = 0u64
+    while i < 8u64 {
+        let word: u32 = state[indexes[i]]
+        let offset: u64 = i * 4u64
+        out[offset] = (word & 0xFFu32).to_u8()
+        out[offset + 1u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[offset + 2u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[offset + 3u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    std.mem.volatile_zero_slice(mut state)
+    out
+}
+
+priv fn subkey_and_nonce(
+    key: [u8],
+    nonce: [u8],
+) -> ([u8; 32], [u8; 12]) fails { AuthError } {
+    if key.len != XCHACHA_KEY_BYTES || nonce.len != XCHACHA_NONCE_BYTES {
+        fail xchacha_invalid_input()
+    }
+    let subkey: [u8; 32] = hchacha20(key, nonce[0u64..16u64])?
+    let nonce12: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        nonce12[4u64 + i] = nonce[16u64 + i]
+        i += 1u64
+    }
+    (subkey, nonce12)
+}
+
+/// Raw XChaCha20-Poly1305 AEAD seal with an explicit 24-byte nonce and AAD.
+/// Returns ciphertext || 16-byte Poly1305 tag.
+pub fn xchacha20_poly1305_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if plain.len > MAX_XCHACHA_PLAINTEXT_BYTES || aad.len > MAX_XCHACHA_AAD_BYTES {
+        fail xchacha_invalid_input()
+    }
+    let (subkey, nonce12): ([u8; 32], [u8; 12]) = subkey_and_nonce(key, nonce)?
+    defer std.mem.volatile_zero_slice(mut subkey)
+    defer std.mem.volatile_zero_slice(mut nonce12)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len + XCHACHA_TAG_BYTES)
+    try {
+        std.crypto.chacha20_poly1305_seal(subkey, nonce12, aad, plain, mut out)?
+    } catch {
+        _ => fail xchacha_invalid_input(),
+    }
+    out.into_vec()
+}
+
+/// Raw XChaCha20-Poly1305 AEAD open with an explicit 24-byte nonce and AAD.
+/// `sealed` is ciphertext || 16-byte Poly1305 tag; authentication failures
+/// fail closed without returning plaintext.
+pub fn xchacha20_poly1305_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if sealed.len < XCHACHA_TAG_BYTES
+        || sealed.len > MAX_XCHACHA_SEALED_BYTES
+        || aad.len > MAX_XCHACHA_AAD_BYTES
+    {
+        fail xchacha_invalid_input()
+    }
+    let (subkey, nonce12): ([u8; 32], [u8; 12]) = subkey_and_nonce(key, nonce)?
+    defer std.mem.volatile_zero_slice(mut subkey)
+    defer std.mem.volatile_zero_slice(mut nonce12)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len - XCHACHA_TAG_BYTES)
+    try {
+        std.crypto.chacha20_poly1305_open(subkey, nonce12, aad, sealed, mut out)?
+    } catch {
+        _ => {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail xchacha_authentication_failed()
+        },
+    }
+    out.into_vec()
+}
+
+/// Managed-nonce seal: output is 24-byte random nonce || ciphertext || tag.
+pub fn managed_seal(
+    key: [u8; 32],
+    plain: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    if plain.len > MAX_XCHACHA_PLAINTEXT_BYTES {
+        fail xchacha_invalid_input()
+    }
+    let nonce: Vec<u8> = try {
+        std.sys.Random.bytes(XCHACHA_NONCE_BYTES)?
+    } catch {
+        _ => fail xchacha_random_unavailable(),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut nonce)
+    if nonce.len() != XCHACHA_NONCE_BYTES {
+        fail xchacha_random_unavailable()
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let sealed: Vec<u8> = xchacha20_poly1305_seal(
+        key,
+        nonce.view_of(),
+        empty.view_of(),
+        plain,
+    )?
+    defer std.crypto.Wipe.wipe_in_place(mut sealed)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        XCHACHA_MANAGED_OVERHEAD + plain.len,
+    )
+    combined.push_bytes(nonce.view_of())
+    combined.push_bytes(sealed.view_of())
+    combined.into_vec()
+}
+
+/// Managed-nonce open: input is 24-byte nonce || ciphertext || tag.
+pub fn managed_open(
+    key: [u8; 32],
+    sealed: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if sealed.len < XCHACHA_MANAGED_OVERHEAD || sealed.len > MAX_XCHACHA_MANAGED_BYTES {
+        fail xchacha_invalid_input()
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    xchacha20_poly1305_open(
+        key,
+        sealed[0u64..XCHACHA_NONCE_BYTES],
+        empty.view_of(),
+        sealed[XCHACHA_NONCE_BYTES..sealed.len],
+    )?
+}

@@ -16,6 +16,7 @@ import {
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
   parseDeliveryConfig,
+  parseSyntheticKeys,
   parseVerificationStoreIdentifier,
   validateGenerateIdOption,
   validateProfileDeliveryConsistency,
@@ -1270,10 +1271,25 @@ export async function startBlood(
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     BETTER_AUTH_URL: profile.origin,
-    BETTER_AUTH_SECRET: profile.keys.secret,
     DATABASE_URL: url,
   };
-  delete env.BETTER_AUTH_SECRETS;
+  const keys = parseSyntheticKeys(profile.keys, "Profile");
+  if (keys.version !== undefined) {
+    env.BETTER_AUTH_SECRETS = [
+      `${keys.version}:${keys.secret}`,
+      ...(keys.previous ?? []).map(
+        (entry) => `${entry.version}:${entry.secret}`,
+      ),
+    ].join(",");
+    if (keys.legacySecret !== undefined) {
+      env.BETTER_AUTH_SECRET = keys.legacySecret;
+    } else {
+      delete env.BETTER_AUTH_SECRET;
+    }
+  } else {
+    env.BETTER_AUTH_SECRET = keys.secret;
+    delete env.BETTER_AUTH_SECRETS;
+  }
 
   const processes: SpawnedProcess[] = [];
   const effectListeners = new Set<PeerEffectListener>();

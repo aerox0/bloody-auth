@@ -260,6 +260,10 @@ function sensitiveValues(
 ): string[] {
   const values = new Set<string>();
   if (profile.keys.secret) values.add(profile.keys.secret);
+  for (const entry of profile.keys.previous ?? []) {
+    if (entry.secret) values.add(entry.secret);
+  }
+  if (profile.keys.legacySecret) values.add(profile.keys.legacySecret);
   if (databaseUrl) values.add(databaseUrl);
   try {
     const password = new URL(databaseUrl).password;

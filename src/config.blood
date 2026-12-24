@@ -58,12 +58,19 @@ pub struct KeyEntry {
     pub secret: str,
 }
 
-/// Ordered key ring matching Better Auth's versioned secrets: the current
-/// entry first, followed by retained previous versions.
+/// Ordered key ring matching Better Auth's secrets: the current entry first,
+/// followed by retained previous versions. `legacy_secret` is the fallback
+/// for bare-hex payloads (from BETTER_AUTH_SECRET alongside versioned
+/// secrets). `versioned` distinguishes a configured `secrets` array (which
+/// writes `$ba$<version>$` envelopes) from a plain single string secret
+/// (which writes bare hex), matching Better Auth's `SecretConfig` vs string
+/// secret behavior.
 @derive(Eq)
 pub struct KeyRing {
     pub current: KeyEntry,
     pub previous: Vec<KeyEntry>,
+    pub legacy_secret: Option<str>,
+    pub versioned: bool,
 }
 
 pub fn KeyRing.single(secret: str) -> KeyRing {
@@ -73,6 +80,21 @@ pub fn KeyRing.single(secret: str) -> KeyRing {
             secret: secret.clone(),
         },
         previous: Vec.new<KeyEntry>(),
+        legacy_secret: Option.None,
+        versioned: false,
+    }
+}
+
+pub fn KeyRing.versioned(
+    current: KeyEntry,
+    previous: Vec<KeyEntry>,
+    legacy_secret: Option<str>,
+) -> KeyRing {
+    KeyRing {
+        current: current.clone(),
+        previous: previous.clone(),
+        legacy_secret: legacy_secret.clone(),
+        versioned: true,
     }
 }
 
@@ -800,6 +822,19 @@ priv fn validate_key_ring(keys: KeyRing) -> () fails { AuthError } {
         }
         seen.push(entry.version)
     }
+    let has_legacy: bool = false
+    match keys.legacy_secret.clone() {
+        .Some(secret) => {
+            if secret.is_empty() {
+                fail invalid_config()
+            }
+            has_legacy = true
+        },
+        .None => (),
+    }
+    if !keys.versioned && (keys.previous.len() > 0u64 || has_legacy) {
+        fail invalid_config()
+    }
 }
 
 priv fn validate_limits(limits: Limits) -> () fails { AuthError } {
@@ -1193,6 +1228,8 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
                     secret: "other-secret-0123456789abcdef".clone(),
                 },
             ],
+            legacy_secret: Option.None,
+            versioned: true,
         },
         ..base.clone()
     }
@@ -1216,6 +1253,8 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
                     secret: "".clone(),
                 },
             ],
+            legacy_secret: Option.None,
+            versioned: true,
         },
         ..base.clone()
     }
@@ -1226,6 +1265,101 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
         e => e.code == "invalid_config"
     }
     assert empty_previous_rejected
+
+    let rotated_valid: Config = Config {
+        keys: KeyRing.versioned(
+            KeyEntry {
+                version: 2u64,
+                secret: secret.clone(),
+            },
+            [
+                KeyEntry {
+                    version: 1u64,
+                    secret: "previous-secret-0123456789abcdef".clone(),
+                },
+            ],
+            .Some("legacy-secret-0123456789abcdef".clone()),
+        ),
+        ..base.clone()
+    }
+    validate_config(rotated_valid)?
+
+    let same_legacy_valid: Config = Config {
+        keys: KeyRing.versioned(
+            KeyEntry {
+                version: 2u64,
+                secret: secret.clone(),
+            },
+            Vec.new<KeyEntry>(),
+            .Some(secret.clone()),
+        ),
+        ..base.clone()
+    }
+    validate_config(same_legacy_valid)?
+
+    let empty_legacy: Config = Config {
+        keys: KeyRing.versioned(
+            KeyEntry {
+                version: 2u64,
+                secret: secret.clone(),
+            },
+            Vec.new<KeyEntry>(),
+            .Some("".clone()),
+        ),
+        ..base.clone()
+    }
+    let empty_legacy_rejected: bool = try {
+        validate_config(empty_legacy)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert empty_legacy_rejected
+
+    let plain_with_previous: Config = Config {
+        keys: KeyRing {
+            current: KeyEntry {
+                version: 0u64,
+                secret: secret.clone(),
+            },
+            previous: [
+                KeyEntry {
+                    version: 1u64,
+                    secret: "previous-secret-0123456789abcdef".clone(),
+                },
+            ],
+            legacy_secret: Option.None,
+            versioned: false,
+        },
+        ..base.clone()
+    }
+    let plain_with_previous_rejected: bool = try {
+        validate_config(plain_with_previous)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert plain_with_previous_rejected
+
+    let plain_with_legacy: Config = Config {
+        keys: KeyRing {
+            current: KeyEntry {
+                version: 0u64,
+                secret: secret.clone(),
+            },
+            previous: Vec.new<KeyEntry>(),
+            legacy_secret: .Some("legacy-secret-0123456789abcdef".clone()),
+            versioned: false,
+        },
+        ..base.clone()
+    }
+    let plain_with_legacy_rejected: bool = try {
+        validate_config(plain_with_legacy)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert plain_with_legacy_rejected
 
     let zero_body: Config = Config {
         limits: Limits {

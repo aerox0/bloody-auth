@@ -446,7 +446,17 @@ it("runs the native probe and records every missing capability", async () => {
     );
     if (entry.probeStatus === "compared") {
       expect(result.matched).toBe(true);
-      expect(result.computedSignature).toBe(expectedString(vector, "signature"));
+      if (
+        vector.family === "versioned-encryption" ||
+        vector.family === "oauth-purpose"
+      ) {
+        expect(result.keyMatched).toBe(true);
+        expect(result.structureMatched).toBe(true);
+        expect(result.computedKeyHex).toBe(expectedString(vector, "keyHex"));
+        expect(result.computedPayload).toBe(expectedString(vector, "plaintext"));
+      } else {
+        expect(result.computedSignature).toBe(expectedString(vector, "signature"));
+      }
       if (vector.family === "compact" || vector.family === "jwt") {
         expect(result.computedPayload).toBe(expectedString(vector, "payloadJson"));
       }
@@ -464,14 +474,6 @@ it("runs the native probe and records every missing capability", async () => {
           expectedString(vector, "encryptionSecretHex"),
         );
       }
-      if (
-        vector.family === "versioned-encryption" ||
-        vector.family === "oauth-purpose"
-      ) {
-        expect(result.keyMatched).toBe(true);
-        expect(result.structureMatched).toBe(true);
-        expect(result.computedKeyHex).toBe(expectedString(vector, "keyHex"));
-      }
       if (vector.family === "password") {
         expect(result.keyMatched).toBe(false);
         expect(result.missing).toEqual(
@@ -486,6 +488,10 @@ it("runs the native probe and records every missing capability", async () => {
     "session-cache.compact",
     "session-cache.jwt",
     "signed-cookie.plus-signature",
+    "versioned-encryption.current-v2",
+    "versioned-encryption.rotated-v1",
+    "oauth-purpose.state-cookie",
+    "oauth-purpose.link-session-token",
   ]) {
     const vector = byName(all, name);
     const result = runProbe(probePath, mutateExpected(vector));
@@ -493,10 +499,18 @@ it("runs the native probe and records every missing capability", async () => {
     expect(result.matched).toBe(false);
   }
 
-  const blocked = structuredClone(byName(all, "oauth-purpose.state-cookie"));
-  blocked.expected.keyHex = flipLast(String(blocked.expected.keyHex));
-  const blockedResult = runProbe(probePath, blocked);
-  expect(blockedResult.status).toBe("blocked");
-  expect(blockedResult.matched).toBe(false);
-  expect(blockedResult.keyMatched).toBe(false);
+  const mutatedPurpose = structuredClone(byName(all, "oauth-purpose.state-cookie"));
+  mutatedPurpose.expected.keyHex = flipLast(String(mutatedPurpose.expected.keyHex));
+  const mutatedPurposeResult = runProbe(probePath, mutatedPurpose);
+  expect(mutatedPurposeResult.status).toBe("compared");
+  expect(mutatedPurposeResult.matched).toBe(false);
+  expect(mutatedPurposeResult.keyMatched).toBe(false);
+
+  const tamperedEnvelope = structuredClone(
+    byName(all, "versioned-encryption.current-v2"),
+  );
+  tamperedEnvelope.bytes = tamperEnvelope(tamperedEnvelope.bytes);
+  const tamperedEnvelopeResult = runProbe(probePath, tamperedEnvelope);
+  expect(tamperedEnvelopeResult.status).toBe("compared");
+  expect(tamperedEnvelopeResult.matched).toBe(false);
 });

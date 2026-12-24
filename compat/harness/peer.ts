@@ -120,17 +120,21 @@ export async function startReference(
   const cloneRoot = await pinnedCloneRoot();
   const config = referenceProfile(profile);
 
+  const workerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    BLOODY_REFERENCE_WORKER: "1",
+    NODE_ENV: "test",
+  };
+  delete workerEnv.BETTER_AUTH_SECRET;
+  delete workerEnv.BETTER_AUTH_SECRETS;
+  delete workerEnv.AUTH_SECRET;
   const child = spawn(
     process.execPath,
     [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"],
     {
       cwd: COMPAT_ROOT,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
-      env: {
-        ...process.env,
-        BLOODY_REFERENCE_WORKER: "1",
-        NODE_ENV: "test",
-      },
+      env: workerEnv,
     },
   );
 
@@ -374,6 +378,225 @@ type WorkerConfig = {
   cloneRoot: string;
 };
 
+type ReferenceEnvelopeKey =
+  | string
+  | {
+      keys: Map<number, string>;
+      currentVersion: number;
+      legacySecret?: string;
+    };
+
+type ReferenceEnvelopeCrypto = {
+  symmetricEncrypt(options: { key: unknown; data: string }): Promise<string>;
+  symmetricDecrypt(options: { key: unknown; data: string }): Promise<string>;
+};
+
+type ReferencePurposeCrypto = {
+  derivePurposeKey(secret: unknown, purpose: string): unknown;
+};
+
+const ENVELOPE_PURPOSES = new Set([
+  "oauth-state-cookie",
+  "oauth-proxy-state",
+  "oauth-proxy-package",
+  "oauth-proxy-profile",
+  "oauth-link-session-token",
+]);
+
+const MAX_ENVELOPE_LENGTH = 2_097_264;
+const MAX_ENVELOPE_HEX_LENGTH = 2_097_232;
+const MIN_MANAGED_HEX_LENGTH = 80;
+const U64_MAX = 18_446_744_073_709_551_615n;
+const BETTER_AUTH_DEFAULT_SECRET =
+  "better-auth-secret-12345678901234567890";
+
+function referenceEnvelopeKey(
+  keys: ReferenceProfile["keys"],
+): ReferenceEnvelopeKey {
+  if (keys.version === undefined) {
+    return keys.secret;
+  }
+  const map = new Map<number, string>();
+  map.set(keys.version, keys.secret);
+  for (const entry of keys.previous ?? []) {
+    map.set(entry.version, entry.secret);
+  }
+  const config: {
+    keys: Map<number, string>;
+    currentVersion: number;
+    legacySecret?: string;
+  } = {
+    keys: map,
+    currentVersion: keys.version,
+  };
+  if (
+    keys.legacySecret !== undefined &&
+    keys.legacySecret !== BETTER_AUTH_DEFAULT_SECRET
+  ) {
+    config.legacySecret = keys.legacySecret;
+  }
+  return config;
+}
+
+function envelopeFixtureError(name: string): Error {
+  const messages: Record<string, string> = {
+    invalid_envelope_input: "invalid envelope input",
+    invalid_envelope: "invalid sealed value",
+    unknown_key_version: "sealed value uses an unknown key version",
+    missing_legacy_secret:
+      "legacy sealed value has no configured legacy secret",
+    envelope_authentication_failed: "sealed value authentication failed",
+    invalid_purpose: "unsupported encryption purpose",
+    envelope_operation_failed: "envelope operation failed",
+  };
+  const error = new Error(messages[name] ?? "envelope operation failed");
+  error.name = name;
+  return error;
+}
+
+function envelopeInputString(
+  input: Record<string, unknown>,
+  key: string,
+): string {
+  const value = input[key];
+  if (typeof value !== "string") {
+    const error = new Error(`envelope field ${key} must be a string`);
+    error.name = "Error";
+    throw error;
+  }
+  return value;
+}
+
+function validManagedHex(value: string): boolean {
+  return (
+    value.length >= MIN_MANAGED_HEX_LENGTH &&
+    value.length <= MAX_ENVELOPE_HEX_LENGTH &&
+    value.length % 2 === 0 &&
+    /^[0-9a-fA-F]+$/.test(value)
+  );
+}
+
+function strictEnvelopeVersion(
+  value: string,
+): { version: number; ciphertext: string } | "invalid" {
+  const rest = value.slice("$ba$".length);
+  const separator = rest.indexOf("$");
+  if (separator < 0) return "invalid";
+  const versionText = rest.slice(0, separator);
+  if (
+    versionText.length === 0 ||
+    versionText.length > 20 ||
+    !/^[0-9]+$/.test(versionText)
+  ) {
+    return "invalid";
+  }
+  let versionValue: bigint;
+  try {
+    versionValue = BigInt(versionText);
+  } catch {
+    return "invalid";
+  }
+  if (versionValue > U64_MAX) return "invalid";
+  return {
+    version: Number(versionValue),
+    ciphertext: rest.slice(separator + 1),
+  };
+}
+
+async function openReferenceEnvelope(
+  keyConfig: ReferenceEnvelopeKey,
+  value: string,
+  crypto: ReferenceEnvelopeCrypto,
+): Promise<string> {
+  if (value.length === 0 || value.length > MAX_ENVELOPE_LENGTH) {
+    throw envelopeFixtureError("invalid_envelope");
+  }
+  if (value.startsWith("$ba$")) {
+    if (typeof keyConfig === "string") {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    const envelope = strictEnvelopeVersion(value);
+    if (envelope === "invalid") {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    if (!validManagedHex(envelope.ciphertext)) {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    if (!keyConfig.keys.has(envelope.version)) {
+      throw envelopeFixtureError("unknown_key_version");
+    }
+    try {
+      return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+    } catch {
+      throw envelopeFixtureError("envelope_authentication_failed");
+    }
+  }
+  if (typeof keyConfig === "string") {
+    if (!validManagedHex(value)) {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    try {
+      return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+    } catch {
+      throw envelopeFixtureError("envelope_authentication_failed");
+    }
+  }
+  if (!keyConfig.legacySecret) {
+    throw envelopeFixtureError("missing_legacy_secret");
+  }
+  if (!validManagedHex(value)) {
+    throw envelopeFixtureError("invalid_envelope");
+  }
+  try {
+    return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+  } catch {
+    throw envelopeFixtureError("envelope_authentication_failed");
+  }
+}
+
+async function runEnvelopeDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  crypto: ReferenceEnvelopeCrypto,
+  purposeCrypto: ReferencePurposeCrypto,
+): Promise<unknown> {
+  const keyConfig = referenceEnvelopeKey(profile.keys);
+  if (operation === "seal") {
+    const plain = envelopeInputString(input, "plain");
+    try {
+      return await crypto.symmetricEncrypt({ key: keyConfig, data: plain });
+    } catch {
+      throw envelopeFixtureError("envelope_operation_failed");
+    }
+  }
+  if (operation === "openSealed") {
+    const value = envelopeInputString(input, "value");
+    return await openReferenceEnvelope(keyConfig, value, crypto);
+  }
+  if (operation === "sealPurpose" || operation === "openPurpose") {
+    const purpose = envelopeInputString(input, "purpose");
+    if (!ENVELOPE_PURPOSES.has(purpose)) {
+      throw envelopeFixtureError("invalid_purpose");
+    }
+    const derived = purposeCrypto.derivePurposeKey(
+      keyConfig,
+      purpose,
+    ) as ReferenceEnvelopeKey;
+    if (operation === "sealPurpose") {
+      const plain = envelopeInputString(input, "plain");
+      try {
+        return await crypto.symmetricEncrypt({ key: derived, data: plain });
+      } catch {
+        throw envelopeFixtureError("envelope_operation_failed");
+      }
+    }
+    const value = envelopeInputString(input, "value");
+    return await openReferenceEnvelope(derived, value, crypto);
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
 type ReferenceVerificationRow = Record<string, unknown>;
 
 type ReferenceInternalAdapter = {
@@ -470,6 +693,8 @@ async function runReferenceWorker(): Promise<void> {
   let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
   let activeProfile: ReferenceProfile | null = null;
+  let envelopeCrypto: ReferenceEnvelopeCrypto | null = null;
+  let purposeCrypto: ReferencePurposeCrypto | null = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -531,6 +756,16 @@ async function runReferenceWorker(): Promise<void> {
               }>;
             };
           };
+          const cryptoEntry = cloneRequire.resolve("better-auth/crypto");
+          const cryptoModule = (await import(
+            pathToFileURL(cryptoEntry).href
+          )) as ReferenceEnvelopeCrypto;
+          const purposePath = resolve(dirname(cryptoEntry), "purpose.mjs");
+          const purposeModule = (await import(
+            pathToFileURL(purposePath).href
+          )) as ReferencePurposeCrypto;
+          envelopeCrypto = cryptoModule;
+          purposeCrypto = purposeModule;
           const { toNodeHandler } = (await import(
             pathToFileURL(cloneRequire.resolve("better-auth/node")).href
           )) as {
@@ -878,6 +1113,26 @@ async function runReferenceWorker(): Promise<void> {
               failure.name = "delivery_failed";
               throw failure;
             }
+          } else if (
+            message.operation === "seal" ||
+            message.operation === "openSealed" ||
+            message.operation === "sealPurpose" ||
+            message.operation === "openPurpose"
+          ) {
+            if (
+              !activeProfile ||
+              !envelopeCrypto ||
+              !purposeCrypto
+            ) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runEnvelopeDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              envelopeCrypto,
+              purposeCrypto,
+            );
           } else if (
             message.operation === "saveVerification" ||
             message.operation === "findVerification" ||

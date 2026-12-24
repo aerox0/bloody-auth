@@ -1,8 +1,19 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { BetterAuthOptions } from "better-auth";
 
+const BETTER_AUTH_DEFAULT_SECRET =
+  "better-auth-secret-12345678901234567890";
+
+export type SyntheticKeyEntry = {
+  version: number;
+  secret: string;
+};
+
 export type SyntheticKeys = {
   secret: string;
+  version?: number;
+  previous?: SyntheticKeyEntry[];
+  legacySecret?: string;
 };
 
 export type ProfileFixture = {
@@ -633,22 +644,108 @@ function cloneEffects(effects: unknown): ProfileEffects {
   return cloned;
 }
 
+export function parseSyntheticKeys(
+  value: unknown,
+  label: string,
+): SyntheticKeys {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} keys must be a plain object`);
+  }
+  assertKnownKeys(
+    value,
+    new Set(["secret", "version", "previous", "legacySecret"]),
+    `${label}.keys`,
+  );
+  if (typeof value.secret !== "string" || value.secret.length === 0) {
+    throw new TypeError(`${label} keys.secret must be a non-empty string`);
+  }
+  const versioned = Object.prototype.hasOwnProperty.call(value, "version");
+  const hasPrevious = Object.prototype.hasOwnProperty.call(value, "previous");
+  const hasLegacy = Object.prototype.hasOwnProperty.call(value, "legacySecret");
+  if ((hasPrevious || hasLegacy) && !versioned) {
+    throw new TypeError(
+      `${label} keys.version is required for versioned or legacy key rings`,
+    );
+  }
+  let version: number | undefined;
+  if (versioned) {
+    if (
+      typeof value.version !== "number" ||
+      !Number.isSafeInteger(value.version) ||
+      value.version < 0
+    ) {
+      throw new TypeError(
+        `${label} keys.version must be a non-negative integer`,
+      );
+    }
+    version = value.version;
+  }
+  const previous: SyntheticKeyEntry[] = [];
+  const seen = new Set<number>();
+  if (version !== undefined) seen.add(version);
+  if (hasPrevious) {
+    if (!Array.isArray(value.previous)) {
+      throw new TypeError(`${label} keys.previous must be an array`);
+    }
+    value.previous.forEach((entry, index) => {
+      const entryLabel = `${label}.keys.previous[${index}]`;
+      if (!isPlainRecord(entry)) {
+        throw new TypeError(`${entryLabel} must be a plain object`);
+      }
+      assertKnownKeys(entry, new Set(["version", "secret"]), entryLabel);
+      if (
+        typeof entry.version !== "number" ||
+        !Number.isSafeInteger(entry.version) ||
+        entry.version < 0
+      ) {
+        throw new TypeError(
+          `${entryLabel}.version must be a non-negative integer`,
+        );
+      }
+      if (seen.has(entry.version)) {
+        throw new TypeError(
+          `${label} keys versions must be unique`,
+        );
+      }
+      seen.add(entry.version);
+      if (typeof entry.secret !== "string" || entry.secret.length === 0) {
+        throw new TypeError(
+          `${entryLabel}.secret must be a non-empty string`,
+        );
+      }
+      previous.push({ version: entry.version, secret: entry.secret });
+    });
+  }
+  let legacySecret: string | undefined;
+  if (hasLegacy) {
+    if (
+      typeof value.legacySecret !== "string" ||
+      value.legacySecret.length === 0
+    ) {
+      throw new TypeError(
+        `${label} keys.legacySecret must be a non-empty string`,
+      );
+    }
+    legacySecret = value.legacySecret;
+  }
+  if (version === undefined) {
+    return { secret: value.secret };
+  }
+  return {
+    secret: value.secret,
+    version,
+    ...(previous.length > 0 ? { previous } : {}),
+    ...(legacySecret !== undefined ? { legacySecret } : {}),
+  };
+}
+
 function validateCoreFields(value: Record<string, unknown>, label: string): void {
   for (const field of ["id", "origin", "basePath", "schema"] as const) {
     if (typeof value[field] !== "string" || value[field].length === 0) {
       throw new TypeError(`${label} ${field} must be a non-empty string`);
     }
   }
-  if (!isPlainRecord(value.keys)) {
-    throw new TypeError(`${label} keys must be a plain object`);
-  }
-  assertKnownKeys(value.keys, new Set(["secret"]), `${label}.keys`);
-  if (
-    typeof value.keys.secret !== "string" ||
-    value.keys.secret.length === 0
-  ) {
-    throw new TypeError(`${label} keys.secret must be a non-empty string`);
-  }
+  parseSyntheticKeys(value.keys, label);
 }
 
 const DELIVERY_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -897,7 +994,7 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
     origin: profile.origin,
     basePath: profile.basePath,
     schema: profile.schema,
-    keys: { secret: profile.keys.secret },
+    keys: parseSyntheticKeys(profile.keys, "Profile"),
     options: cloneOptions(profile.options),
   };
   if (profile.delivery !== undefined) {
@@ -981,11 +1078,28 @@ export function referenceAuthOptions(
     }
     resolvedOptions = { ...resolvedOptions, verification };
   }
+  const keys = parseSyntheticKeys(profile.keys, "Reference profile");
+  const keyOptions: Record<string, unknown> =
+    keys.version !== undefined
+      ? {
+          secrets: [
+            { version: keys.version, value: keys.secret },
+            ...(keys.previous ?? []).map((entry) => ({
+              version: entry.version,
+              value: entry.secret,
+            })),
+          ],
+          secret:
+            keys.legacySecret === BETTER_AUTH_DEFAULT_SECRET
+              ? ""
+              : (keys.legacySecret ?? ""),
+        }
+      : { secret: keys.secret };
   return {
     ...resolvedOptions,
+    ...keyOptions,
     baseURL: profile.origin,
     basePath: profile.basePath,
-    secret: profile.keys.secret,
     trustedOrigins: [...new Set([profile.origin, ...additional])],
     database,
   };

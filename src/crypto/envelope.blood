@@ -1,0 +1,327 @@
+namespace bloody_auth
+
+/// Better Auth versioned symmetric envelope helpers matching
+/// `crypto/index.ts` and `crypto/purpose.ts` (SHA-256 key derivation,
+/// managed 24-byte XChaCha20-Poly1305 nonces, `$ba$<version>$<hex>`
+/// envelopes, legacy bare-hex fallback and the five OAuth purpose HKDF
+/// derivations).
+pub const ENVELOPE_PREFIX: str = "$$ba$$"
+pub const PURPOSE_SALT: str = "better-auth:oauth-encryption:v1"
+pub const PURPOSE_STATE_COOKIE: str = "oauth-state-cookie"
+pub const PURPOSE_PROXY_STATE: str = "oauth-proxy-state"
+pub const PURPOSE_PROXY_PACKAGE: str = "oauth-proxy-package"
+pub const PURPOSE_PROXY_PROFILE: str = "oauth-proxy-profile"
+pub const PURPOSE_LINK_SESSION_TOKEN: str = "oauth-link-session-token"
+pub const MAX_ENVELOPE_HEX_LEN: u64 =
+    MAX_XCHACHA_MANAGED_BYTES * 2u64
+pub const MAX_ENVELOPE_LEN: u64 = MAX_ENVELOPE_HEX_LEN + 32u64
+
+priv fn invalid_key_ring() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_key_ring",
+        "invalid key ring",
+    )
+}
+
+priv fn invalid_envelope() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_envelope",
+        "invalid sealed value",
+    )
+}
+
+priv fn unknown_key_version() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "unknown_key_version",
+        "sealed value uses an unknown key version",
+    )
+}
+
+priv fn missing_legacy_secret() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "missing_legacy_secret",
+        "legacy sealed value has no configured legacy secret",
+    )
+}
+
+priv fn envelope_authentication_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "envelope_authentication_failed",
+        "sealed value authentication failed",
+    )
+}
+
+priv fn invalid_purpose() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_purpose",
+        "unsupported encryption purpose",
+    )
+}
+
+priv fn purpose_key_derivation_failed() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "purpose_key_derivation_failed",
+        "purpose key derivation failed",
+    )
+}
+
+priv fn envelope_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "envelope_random_unavailable",
+        "secure randomness unavailable",
+    )
+}
+
+priv fn validate_envelope_keys(keys: KeyRing) -> () fails { AuthError } {
+    if keys.current.secret.is_empty() {
+        fail invalid_key_ring()
+    }
+    let seen: Vec<u64> = Vec.new<u64>()
+    seen.push(keys.current.version)
+    for entry in keys.previous {
+        if entry.secret.is_empty() || seen.contains(entry.version) {
+            fail invalid_key_ring()
+        }
+        seen.push(entry.version)
+    }
+    let has_legacy: bool = false
+    match keys.legacy_secret.clone() {
+        .Some(secret) => {
+            if secret.is_empty() {
+                fail invalid_key_ring()
+            }
+            has_legacy = true
+        },
+        .None => (),
+    }
+    if !keys.versioned && (keys.previous.len() > 0u64 || has_legacy) {
+        fail invalid_key_ring()
+    }
+}
+
+priv fn key_for_version(keys: KeyRing, version: u64) -> Option<str> {
+    if keys.current.version == version {
+        return .Some(keys.current.secret.clone())
+    }
+    for entry in keys.previous {
+        if entry.version == version {
+            return .Some(entry.secret.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_envelope_version(text: str) -> u64 fails { AuthError } {
+    if text.is_empty() || text.len > 20u64 {
+        fail invalid_envelope()
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail invalid_envelope()
+        }
+        i += 1u64
+    }
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail invalid_envelope(),
+    }
+}
+
+priv fn decrypt_hex_with_secret(secret: str, hex_text: str) -> str fails { AuthError } {
+    if hex_text.is_empty()
+        || hex_text.len > MAX_ENVELOPE_HEX_LEN
+        || (hex_text.len & 1u64) != 0u64
+        || hex_text.len < XCHACHA_MANAGED_OVERHEAD * 2u64
+    {
+        fail invalid_envelope()
+    }
+    let sealed: Vec<u8> = try {
+        std.enc.hex_decode_vec(hex_text)?
+    } catch {
+        _ => fail invalid_envelope(),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut sealed)
+    if sealed.len() < XCHACHA_MANAGED_OVERHEAD || sealed.len() > MAX_XCHACHA_MANAGED_BYTES {
+        fail invalid_envelope()
+    }
+    let key: [u8; 32] = key_from_secret(secret)
+    defer std.mem.volatile_zero_slice(mut key)
+    let plain: Vec<u8> = try {
+        managed_open(key, sealed.view_of())?
+    } catch {
+        e => {
+            if e.code == "invalid_xchacha_input" {
+                fail invalid_envelope()
+            }
+            fail envelope_authentication_failed()
+        },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    try {
+        std.bytes.to_str(plain.view_of())?
+    } catch {
+        _ => fail invalid_envelope(),
+    }
+}
+
+/// Encrypt a UTF-8 string. Versioned key rings emit
+/// `$ba$<current version>$<hex>`; plain single-secret key rings emit bare
+/// lowercase hex, matching Better Auth's `symmetricEncrypt`.
+pub fn seal(
+    plain: str,
+    keys: KeyRing,
+) -> str needs { std.sys.Random } fails { AuthError } {
+    validate_envelope_keys(keys)?
+    let plain_bytes: Vec<u8> = std.bytes.of_str(plain)
+    defer std.crypto.Wipe.wipe_in_place(mut plain_bytes)
+    if plain_bytes.len() > MAX_XCHACHA_PLAINTEXT_BYTES {
+        fail invalid_envelope()
+    }
+    let key: [u8; 32] = key_from_secret(keys.current.secret)
+    defer std.mem.volatile_zero_slice(mut key)
+    let sealed: Vec<u8> = try {
+        managed_seal(key, plain_bytes.view_of())?
+    } catch {
+        e => {
+            if e.code == "xchacha_random_unavailable" {
+                fail envelope_random_unavailable()
+            }
+            fail invalid_envelope()
+        },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut sealed)
+    let hex_text: str = std.enc.hex_str(sealed.view_of())
+    if keys.versioned {
+        "$$ba$$${keys.current.version}$$${hex_text}"
+    } else {
+        hex_text
+    }
+}
+
+/// Decrypt a versioned envelope using its retained key version, or a legacy
+/// bare-hex payload using the configured legacy secret (or the single plain
+/// secret when no versioned key ring is configured).
+pub fn open_sealed(value: str, keys: KeyRing) -> str fails { AuthError } {
+    validate_envelope_keys(keys)?
+    if value.is_empty() || value.len > MAX_ENVELOPE_LEN {
+        fail invalid_envelope()
+    }
+    if value.starts_with(ENVELOPE_PREFIX) {
+        if !keys.versioned {
+            fail invalid_envelope()
+        }
+        let rest: str = value[ENVELOPE_PREFIX.len..value.len].clone()
+        let separator: u64 = try {
+            rest.find("$")?
+        } catch {
+            _ => fail invalid_envelope(),
+        }
+        let version_text: str = rest[0u64..separator].clone()
+        let version: u64 = parse_envelope_version(version_text)?
+        let ciphertext_hex: str = rest[separator + 1u64..rest.len].clone()
+        match key_for_version(keys, version) {
+            .Some(secret) => decrypt_hex_with_secret(secret, ciphertext_hex)?,
+            .None => fail unknown_key_version(),
+        }
+    } else if !keys.versioned {
+        decrypt_hex_with_secret(keys.current.secret, value)?
+    } else {
+        match keys.legacy_secret.clone() {
+            .Some(secret) => decrypt_hex_with_secret(secret, value)?,
+            .None => fail missing_legacy_secret(),
+        }
+    }
+}
+
+priv fn supported_purpose(purpose: str) -> bool {
+    purpose == PURPOSE_STATE_COOKIE
+        || purpose == PURPOSE_PROXY_STATE
+        || purpose == PURPOSE_PROXY_PACKAGE
+        || purpose == PURPOSE_PROXY_PROFILE
+        || purpose == PURPOSE_LINK_SESSION_TOKEN
+}
+
+priv fn derive_purpose_secret(secret: str, purpose: str) -> str fails { AuthError } {
+    if secret.is_empty() {
+        fail invalid_key_ring()
+    }
+    let salt_bytes: Vec<u8> = std.bytes.of_str(PURPOSE_SALT)
+    defer std.crypto.Wipe.wipe_in_place(mut salt_bytes)
+    let ikm: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut ikm)
+    let info: str = "better-auth:${purpose}:v1"
+    let info_bytes: Vec<u8> = std.bytes.of_str(info)
+    defer std.crypto.Wipe.wipe_in_place(mut info_bytes)
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(
+        salt_bytes.view_of(),
+        ikm.view_of(),
+    )
+    defer std.mem.volatile_zero_slice(mut prk)
+    let okm: Vec<u8> = try {
+        std.crypto.hkdf_sha256_expand(prk, info_bytes.view_of(), 32u64)?
+    } catch {
+        _ => fail purpose_key_derivation_failed(),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut okm)
+    if okm.len() != 32u64 {
+        fail purpose_key_derivation_failed()
+    }
+    std.enc.hex_str(okm.view_of())
+}
+
+/// Derive an isolated HKDF-SHA256 key ring for one of the five Better Auth
+/// OAuth encryption purposes, preserving versions and legacy fallback.
+pub fn purpose_keys(
+    keys: KeyRing,
+    purpose: str,
+) -> KeyRing fails { AuthError } {
+    validate_envelope_keys(keys)?
+    if !supported_purpose(purpose) {
+        fail invalid_purpose()
+    }
+    let current_secret: str = derive_purpose_secret(keys.current.secret, purpose)?
+    let previous: Vec<KeyEntry> = Vec.with_capacity(keys.previous.len())
+    for entry in keys.previous {
+        let derived: str = derive_purpose_secret(entry.secret, purpose)?
+        previous.push(KeyEntry {
+            version: entry.version,
+            secret: derived,
+        })
+    }
+    let legacy_secret: Option<str> = match keys.legacy_secret.clone() {
+        .Some(secret) => .Some(derive_purpose_secret(secret, purpose)?),
+        .None => .None,
+    }
+    if keys.versioned {
+        KeyRing {
+            current: KeyEntry {
+                version: keys.current.version,
+                secret: current_secret,
+            },
+            previous: previous,
+            legacy_secret: legacy_secret,
+            versioned: true,
+        }
+    } else {
+        KeyRing.single(current_secret)
+    }
+}

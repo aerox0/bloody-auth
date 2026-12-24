@@ -57,6 +57,10 @@ export function redactionSecrets(
   const secrets = new Set<string>();
   if (url) secrets.add(url);
   if (profile.keys.secret) secrets.add(profile.keys.secret);
+  for (const entry of profile.keys.previous ?? []) {
+    if (entry.secret) secrets.add(entry.secret);
+  }
+  if (profile.keys.legacySecret) secrets.add(profile.keys.legacySecret);
   try {
     const password = new URL(url).password;
     if (password) {
