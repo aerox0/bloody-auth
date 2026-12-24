@@ -1,9 +1,101 @@
 namespace bloody_auth
 
-pub fn greet() -> str {
-    "hello from bloody_auth\n"
+/// Validate a matched configuration and build the runtime with production
+/// features registered. Invalid or unsupported configuration is rejected
+/// before any request is served.
+pub fn configure(config: Config) -> Auth fails { AuthError } {
+    validate_config(config)?
+    let registry: Registry = Registry.new(
+        config.base_path.clone(),
+        move available_capabilities(),
+    )
+    let auth: Auth = Auth { config: config.clone(), registry: registry }
+    add_feature(mut auth.registry, core_feature())?
+    auth
 }
 
-test "greets" {
-    assert greet() == "hello from bloody_auth\n"
+/// Add one validated feature to a registry. Rejects duplicates, dependency and
+/// capability gaps, route conflicts, schema/type/error conflicts, invalid hook
+/// order and invalid limit metadata before mutating the registry.
+pub fn register(
+    mut registry: Registry,
+    move feature: Feature,
+) -> () fails { AuthError } {
+    add_feature(mut registry, move feature)?
+}
+
+/// Public HTTP handler. Infallible: all validation and dispatch failures become
+/// responses. Only public operations are mounted; private/trusted operations
+/// are never reachable here.
+pub fn handle(
+    auth: Auth,
+    req: http.Request,
+) -> http.Response needs { DispatchHooks, CustomOperations } {
+    dispatch_handle(auth, req)
+}
+
+/// Trusted library invocation façade. Never mounted as a route; requires an
+/// explicit trusted context and enforces each operation's policy.
+pub fn invoke(
+    auth: Auth,
+    ctx: TrustedContext,
+    op: str,
+    input: str,
+) -> Reply needs { CustomOperations } fails { AuthError } {
+    dispatch_invoke(auth, ctx, op, input)?
+}
+
+priv fn lib_entry_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65536u64) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let head: http.RequestHead = http.RequestHead {
+                method: http.Method.Get,
+                target: std.bytes.Span { off: 0u32, len: 0u32 },
+                path_len: 0u32,
+                minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 },
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: true,
+            }
+            http.Request.from_wire(
+                http.WireRequest {
+                    head: head,
+                    body: std.bytes.Span { off: 0u32, len: 0u32 },
+                },
+                move empty,
+            )
+        },
+    }
+}
+
+test "public_entry_serves_ok" {
+    let secret: str = "synthetic-lib-entry-secret-0123456789abcdef"
+    let config: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let auth: Auth = configure(config)?
+    provide { DispatchHooks.None, CustomOperations.None } {
+        let res: http.Response = handle(
+            auth,
+            lib_entry_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        assert res.status == 200u16
+        let body: str = std.bytes.to_str(res.body.as_bytes()) ?? ""
+        assert body == "{\"ok\":true}"
+        let out: OkOutput = api_ok(auth, TrustedContext.library(), OkInput {})?
+        assert out.ok
+    }
 }

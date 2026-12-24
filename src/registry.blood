@@ -1,0 +1,962 @@
+namespace bloody_auth
+
+/// Capabilities a feature can require from its host. `configure` derives the
+/// available set from the validated configuration; delivery and outbound HTTP
+/// remain unavailable in the first fixture until a host supplies them.
+@derive(Copy, Eq)
+pub enum Capability {
+    Database,
+    Clock,
+    Random,
+    HttpClient,
+    MailDelivery,
+    SmsDelivery,
+    BackgroundWork,
+}
+
+/// Whether an operation is mounted on the public HTTP handler. Private
+/// operations are reachable only through the library invocation façade.
+@derive(Copy, Eq)
+pub enum Visibility {
+    Public,
+    Private,
+}
+
+/// How an operation's implementation is selected without storing closures in
+/// the registry: built-in tagged operation IDs dispatch in `dispatch.blood`;
+/// custom operations dispatch through the `CustomOperations` Blood service.
+@derive(Copy, Eq)
+pub enum OperationHandler {
+    Builtin,
+    Custom,
+}
+
+/// Ordered lifecycle hook phases. The canonical order is before-feature,
+/// before-route, error, after-route, after-feature.
+@derive(Copy, Eq)
+pub enum HookPhase {
+    BeforeFeature,
+    BeforeRoute,
+    Error,
+    AfterRoute,
+    AfterFeature,
+}
+
+pub fn canonical_hook_order() -> Vec<HookPhase> {
+    let order: Vec<HookPhase> = Vec.new<HookPhase>()
+    order.push(.BeforeFeature)
+    order.push(.BeforeRoute)
+    order.push(.Error)
+    order.push(.AfterRoute)
+    order.push(.AfterFeature)
+    order
+}
+
+@derive(Eq)
+pub struct SchemaField {
+    pub name: str,
+    pub data_type: str,
+    pub nullable: bool,
+}
+
+@derive(Eq)
+pub struct SchemaExtension {
+    pub table: str,
+    pub fields: Vec<SchemaField>,
+}
+
+@derive(Eq)
+pub struct PublicField {
+    pub name: str,
+    pub type_name: str,
+    pub optional: bool,
+}
+
+@derive(Eq)
+pub struct PublicType {
+    pub name: str,
+    pub fields: Vec<PublicField>,
+}
+
+@derive(Eq)
+pub struct ValidatorSpec {
+    pub name: str,
+    pub target: str,
+    pub kind: str,
+}
+
+@derive(Eq)
+pub struct ErrorSpec {
+    pub code: str,
+    pub status: u16,
+    pub message: str,
+}
+
+@derive(Eq)
+pub struct DisabledPath {
+    pub method: http.Method,
+    pub path: str,
+}
+
+@derive(Eq)
+pub struct LimitMetadata {
+    pub method: http.Method,
+    pub path: str,
+    pub max_body_bytes: Option<u64>,
+    pub max_header_bytes: Option<u64>,
+    pub rate_limit_max_requests: Option<u64>,
+    pub rate_limit_window_seconds: Option<u64>,
+}
+
+pub fn LimitMetadata.new(method: http.Method, path: str) -> LimitMetadata {
+    LimitMetadata {
+        method: method,
+        path: path.clone(),
+        max_body_bytes: .None,
+        max_header_bytes: .None,
+        rate_limit_max_requests: .None,
+        rate_limit_window_seconds: .None,
+    }
+}
+
+@derive(Eq)
+pub struct Operation {
+    pub id: str,
+    pub method: http.Method,
+    pub path: str,
+    pub visibility: Visibility,
+    pub policy: Policy,
+    pub input_type: str,
+    pub output_type: str,
+    pub validator: Option<str>,
+    pub errors: Vec<ErrorSpec>,
+    pub limit: Option<LimitMetadata>,
+    pub handler: OperationHandler,
+}
+
+pub fn Operation.default(id: str, method: http.Method, path: str) -> Operation {
+    Operation {
+        id: id.clone(),
+        method: method,
+        path: path.clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "".clone(),
+        output_type: "".clone(),
+        validator: .None,
+        errors: Vec.new<ErrorSpec>(),
+        limit: .None,
+        handler: .Builtin,
+    }
+}
+
+/// Immutable validated feature contribution. The registry owns the feature and
+/// its compiled metadata after `register` accepts it.
+@derive(Eq)
+pub struct Feature {
+    pub name: str,
+    pub dependencies: Vec<str> = Vec.new<str>(),
+    pub capabilities: Vec<Capability> = Vec.new<Capability>(),
+    pub schema_extensions: Vec<SchemaExtension> = Vec.new<SchemaExtension>(),
+    pub public_types: Vec<PublicType> = Vec.new<PublicType>(),
+    pub validators: Vec<ValidatorSpec> = Vec.new<ValidatorSpec>(),
+    pub errors: Vec<ErrorSpec> = Vec.new<ErrorSpec>(),
+    pub operations: Vec<Operation> = Vec.new<Operation>(),
+    pub hooks: Vec<HookPhase> = Vec.new<HookPhase>(),
+    pub disabled_paths: Vec<DisabledPath> = Vec.new<DisabledPath>(),
+    pub limits: Vec<LimitMetadata> = Vec.new<LimitMetadata>(),
+}
+
+pub fn Feature.new(name: str) -> Feature {
+    Feature { name: name.clone() }
+}
+
+/// Compiled immutable registry. All metadata is copied into the registry on
+/// successful registration; later handle/invoke calls only read it.
+@derive(Eq)
+pub struct Registry {
+    pub base_path: str,
+    pub capabilities: Vec<Capability>,
+    pub features: Vec<Feature>,
+    pub operations: Vec<Operation>,
+    pub hook_order: Vec<HookPhase>,
+    pub schema_extensions: Vec<SchemaExtension>,
+    pub public_types: Vec<PublicType>,
+    pub validators: Vec<ValidatorSpec>,
+    pub errors: Vec<ErrorSpec>,
+    pub disabled_paths: Vec<DisabledPath>,
+    pub limits: Vec<LimitMetadata>,
+}
+
+pub fn Registry.new(base_path: str, move capabilities: Vec<Capability>) -> Registry {
+    Registry {
+        base_path: base_path.clone(),
+        capabilities: move capabilities,
+        features: Vec.new<Feature>(),
+        operations: Vec.new<Operation>(),
+        hook_order: canonical_hook_order(),
+        schema_extensions: Vec.new<SchemaExtension>(),
+        public_types: Vec.new<PublicType>(),
+        validators: Vec.new<ValidatorSpec>(),
+        errors: Vec.new<ErrorSpec>(),
+        disabled_paths: Vec.new<DisabledPath>(),
+        limits: Vec.new<LimitMetadata>(),
+    }
+}
+
+/// Validated runtime owned by a host. `registry` may be extended with
+/// `register` before the handler is exposed.
+@derive(Eq)
+pub struct Auth {
+    pub config: Config,
+    pub registry: Registry,
+}
+
+pub fn available_capabilities() -> Vec<Capability> {
+    let caps: Vec<Capability> = Vec.new<Capability>()
+    caps.push(.Database)
+    caps.push(.Clock)
+    caps.push(.Random)
+    caps
+}
+
+/// Production feature registered by `configure`. The test-only features live
+/// only in test files and are never part of this registration.
+pub fn core_feature() -> Feature {
+    let ok_op: Operation = Operation {
+        id: "ok".clone(),
+        method: .Get,
+        path: "/ok".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OkInput".clone(),
+        output_type: "OkOutput".clone(),
+        handler: .Builtin,
+        ..Operation.default("ok", .Get, "/ok")
+    }
+    Feature {
+        name: "core".clone(),
+        capabilities: [.Database],
+        operations: [ok_op],
+        ..Feature.new("core")
+    }
+}
+
+/// Join the configured base path and a route path without duplicate slashes.
+pub fn join_path(base_path: str, route_path: str) -> str {
+    let end: u64 = base_path.len
+    while end > 1u64 && base_path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let base: str = base_path[0u64..end].clone()
+    if route_path.is_empty() || route_path == "/" {
+        if base.is_empty() {
+            return "/".clone()
+        }
+        return base
+    }
+    if base.is_empty() || base == "/" {
+        return route_path.clone()
+    }
+    let out: str = base
+    if !route_path.starts_with("/") {
+        out.push("/")
+    }
+    out.push(route_path)
+    out
+}
+
+/// Normalize a request path for matching: non-empty and no trailing slash
+/// except for the root path.
+pub fn normalize_path(path: str) -> str {
+    if path.is_empty() {
+        return "/".clone()
+    }
+    let end: u64 = path.len
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    path[0u64..end].clone()
+}
+
+priv fn registry_error(
+    cause: ErrorCause,
+    status: u16,
+    code: str,
+    message: str,
+) -> AuthError {
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn invalid_feature() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "invalid_feature", "invalid feature")
+}
+
+priv fn duplicate_feature() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "duplicate_feature", "feature is already registered")
+}
+
+priv fn missing_dependency() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "missing_dependency", "feature dependency is not registered")
+}
+
+priv fn missing_capability() -> AuthError {
+    registry_error(.Unavailable, 503u16, "missing_capability", "required capability is unavailable")
+}
+
+priv fn invalid_schema_extension() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "invalid_schema", "invalid schema extension")
+}
+
+priv fn schema_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "schema_conflict", "conflicting schema extension")
+}
+
+priv fn type_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "type_conflict", "conflicting public type")
+}
+
+priv fn validator_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "validator_conflict", "conflicting validator")
+}
+
+priv fn missing_validator() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "missing_validator", "validator is not registered")
+}
+
+priv fn error_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "error_conflict", "conflicting error metadata")
+}
+
+priv fn duplicate_operation() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "duplicate_operation", "operation id is already registered")
+}
+
+priv fn route_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "route_conflict", "public route conflicts with another route")
+}
+
+priv fn invalid_operation() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "invalid_operation", "invalid operation metadata")
+}
+
+priv fn server_only_route() -> AuthError {
+    registry_error(.Unsupported, 400u16, "server_only_route", "trusted operations cannot be mounted publicly")
+}
+
+priv fn invalid_hook_order() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "invalid_hook_order", "invalid hook order")
+}
+
+priv fn duplicate_disabled_path() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "duplicate_disabled_path", "disabled path is already registered")
+}
+
+priv fn invalid_limit() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "invalid_limit", "invalid limit metadata")
+}
+
+priv fn limit_conflict() -> AuthError {
+    registry_error(.InvalidInput, 409u16, "limit_conflict", "conflicting limit metadata")
+}
+
+priv fn valid_ident(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !alpha && b != 95u8 {
+                return false
+            }
+        } else if !alpha && !digit && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_name(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 47u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_route_path(path: str) -> bool {
+    if !path.starts_with("/") || path.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_message(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vec_contains_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn operation_by_id(ops: Vec<Operation>, id: str) -> Option<Operation> {
+    for op in ops {
+        if op.id == id {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+priv fn validator_by_name(specs: Vec<ValidatorSpec>, name: str) -> Option<ValidatorSpec> {
+    for spec in specs {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+priv fn error_by_code(specs: Vec<ErrorSpec>, code: str) -> Option<ErrorSpec> {
+    for spec in specs {
+        if spec.code == code {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+priv fn public_type_by_name(types: Vec<PublicType>, name: str) -> Option<PublicType> {
+    for t in types {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn schema_field_in(
+    extensions: Vec<SchemaExtension>,
+    table: str,
+    field: str,
+) -> Option<SchemaField> {
+    for ext in extensions {
+        if ext.table == table {
+            for f in ext.fields {
+                if f.name == field {
+                    return .Some(f.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn hook_phase_index(phase: HookPhase) -> u64 {
+    match phase {
+        .BeforeFeature => 0u64,
+        .BeforeRoute => 1u64,
+        .Error => 2u64,
+        .AfterRoute => 3u64,
+        .AfterFeature => 4u64,
+    }
+}
+
+priv fn validate_hooks(feature: Feature) -> () fails { AuthError } {
+    let last_index: u64 = 0u64
+    let first: bool = true
+    for phase in feature.hooks {
+        let idx: u64 = hook_phase_index(phase)
+        if !first && idx <= last_index {
+            fail invalid_hook_order()
+        }
+        // Duplicate phases are out of order as well.
+        first = false
+        last_index = idx
+    }
+}
+
+priv fn validate_schema_extension(
+    existing: Vec<SchemaExtension>,
+    feature: Feature,
+) -> () fails { AuthError } {
+    let seen_ext: Vec<SchemaExtension> = Vec.new<SchemaExtension>()
+    for ext in feature.schema_extensions {
+        if !valid_ident(ext.table) || ext.fields.len() == 0u64 {
+            fail invalid_schema_extension()
+        }
+        let fi: u64 = 0u64
+        while fi < ext.fields.len() {
+            let fj: u64 = fi + 1u64
+            while fj < ext.fields.len() {
+                if ext.fields[fi].name == ext.fields[fj].name {
+                    fail schema_conflict()
+                }
+                fj += 1u64
+            }
+            fi += 1u64
+        }
+        for field in ext.fields {
+            if !valid_ident(field.name) || field.data_type.is_empty() {
+                fail invalid_schema_extension()
+            }
+            let i: u64 = 0u64
+            while i < field.data_type.len {
+                let b: u8 = field.data_type.byte(i)
+                if b < 33u8 || b >= 127u8 {
+                    fail invalid_schema_extension()
+                }
+                i += 1u64
+            }
+            match schema_field_in(existing, ext.table.clone(), field.name.clone()) {
+                .Some(prev) => {
+                    if prev.data_type != field.data_type || prev.nullable != field.nullable {
+                        fail schema_conflict()
+                    }
+                },
+                .None => {},
+            }
+            match schema_field_in(seen_ext, ext.table.clone(), field.name.clone()) {
+                .Some(prev) => {
+                    if prev.data_type != field.data_type || prev.nullable != field.nullable {
+                        fail schema_conflict()
+                    }
+                },
+                .None => {},
+            }
+        }
+        // Add this extension's fields to the local seen copy for cross-extension checks.
+        let merged: SchemaExtension = match schema_ext_in(seen_ext, ext.table.clone()) {
+            .Some(found) => found,
+            .None => {
+                let fresh: SchemaExtension = SchemaExtension {
+                    table: ext.table.clone(),
+                    fields: Vec.new<SchemaField>(),
+                }
+                seen_ext.push(fresh.clone())
+                fresh
+            },
+        }
+        // Re-fetch mutable entry and append fields.
+        let idx: u64 = 0u64
+        while idx < seen_ext.len() {
+            if seen_ext[idx].table == merged.table {
+                for field in ext.fields {
+                    let already: bool = schema_field_in(seen_ext, ext.table.clone(), field.name.clone()) is .Some(_)
+                    if !already {
+                        seen_ext[idx].fields.push(field.clone())
+                    }
+                }
+                break
+            }
+            idx += 1u64
+        }
+    }
+}
+
+priv fn schema_ext_in(extensions: Vec<SchemaExtension>, table: str) -> Option<SchemaExtension> {
+    for ext in extensions {
+        if ext.table == table {
+            return .Some(ext.clone())
+        }
+    }
+    .None
+}
+
+priv fn public_fields_equal(a: Vec<PublicField>, b: Vec<PublicField>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i].name != b[i].name
+            || a[i].type_name != b[i].type_name
+            || a[i].optional != b[i].optional
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_public_types(existing: Vec<PublicType>, feature: Feature) -> () fails { AuthError } {
+    let seen: Vec<PublicType> = Vec.new<PublicType>()
+    for t in feature.public_types {
+        if !valid_ident(t.name) || t.fields.len() == 0u64 {
+            fail type_conflict()
+        }
+        let i: u64 = 0u64
+        while i < t.fields.len() {
+            if !valid_ident(t.fields[i].name) || t.fields[i].type_name.is_empty() {
+                fail type_conflict()
+            }
+            let j: u64 = i + 1u64
+            while j < t.fields.len() {
+                if t.fields[i].name == t.fields[j].name {
+                    fail type_conflict()
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        match public_type_by_name(existing, t.name.clone()) {
+            .Some(prev) => {
+                if !public_fields_equal(prev.fields, t.fields.clone()) {
+                    fail type_conflict()
+                }
+            },
+            .None => {},
+        }
+        match public_type_by_name(seen, t.name.clone()) {
+            .Some(prev) => {
+                if !public_fields_equal(prev.fields, t.fields.clone()) {
+                    fail type_conflict()
+                }
+            },
+            .None => seen.push(t.clone()),
+        }
+    }
+}
+
+priv fn validate_error_spec(spec: ErrorSpec) -> () fails { AuthError } {
+    if !valid_name(spec.code) || spec.status < 400u16 || spec.status > 599u16
+        || !valid_message(spec.message)
+    {
+        fail invalid_feature()
+    }
+}
+
+priv fn validate_error_against(
+    existing: Vec<ErrorSpec>,
+    seen: Vec<ErrorSpec>,
+    spec: ErrorSpec,
+) -> () fails { AuthError } {
+    validate_error_spec(spec.clone())?
+    match error_by_code(existing, spec.code.clone()) {
+        .Some(prev) => {
+            if prev.status != spec.status || prev.message != spec.message {
+                fail error_conflict()
+            }
+        },
+        .None => {},
+    }
+    match error_by_code(seen, spec.code.clone()) {
+        .Some(prev) => {
+            if prev.status != spec.status || prev.message != spec.message {
+                fail error_conflict()
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn validate_validators(existing: Vec<ValidatorSpec>, feature: Feature) -> () fails { AuthError } {
+    let seen: Vec<ValidatorSpec> = Vec.new<ValidatorSpec>()
+    for spec in feature.validators {
+        if !valid_name(spec.name) || !valid_name(spec.target)
+            || !(spec.kind == "json" || spec.kind == "empty" || spec.kind == "text")
+        {
+            fail invalid_feature()
+        }
+        match validator_by_name(existing, spec.name.clone()) {
+            .Some(prev) => {
+                if prev.target != spec.target || prev.kind != spec.kind {
+                    fail validator_conflict()
+                }
+            },
+            .None => {},
+        }
+        match validator_by_name(seen, spec.name.clone()) {
+            .Some(prev) => {
+                if prev.target != spec.target || prev.kind != spec.kind {
+                    fail validator_conflict()
+                }
+            },
+            .None => seen.push(spec.clone()),
+        }
+    }
+}
+
+priv fn validate_limit_values(limit: LimitMetadata) -> () fails { AuthError } {
+    if !valid_route_path(limit.path) {
+        fail invalid_limit()
+    }
+    match limit.max_body_bytes {
+        .Some(v) => if v == 0u64 { fail invalid_limit() },
+        .None => {},
+    }
+    match limit.max_header_bytes {
+        .Some(v) => if v == 0u64 { fail invalid_limit() },
+        .None => {},
+    }
+    match limit.rate_limit_max_requests {
+        .Some(v) => if v == 0u64 { fail invalid_limit() },
+        .None => {},
+    }
+    match limit.rate_limit_window_seconds {
+        .Some(v) => if v == 0u64 { fail invalid_limit() },
+        .None => {},
+    }
+}
+
+priv fn limit_exists(limits: Vec<LimitMetadata>, method: http.Method, path: str) -> bool {
+    for limit in limits {
+        if limit.method == method && limit.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn disabled_exists(paths: Vec<DisabledPath>, method: http.Method, path: str) -> bool {
+    for d in paths {
+        if d.method == method && d.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn feature_name_exists(features: Vec<Feature>, name: str) -> bool {
+    for f in features {
+        if f.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate and atomically commit one feature into `registry`. All metadata is
+/// validated before any registry field changes, so a rejected feature leaves
+/// the registry untouched.
+pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { AuthError } {
+    if !valid_name(feature.name) {
+        fail invalid_feature()
+    }
+    for existing in registry.features {
+        if existing.name == feature.name {
+            fail duplicate_feature()
+        }
+    }
+    for dep in feature.dependencies {
+        if !feature_name_exists(registry.features.clone(), dep) {
+            fail missing_dependency()
+        }
+    }
+    for cap in feature.capabilities {
+        let found: bool = registry.capabilities.contains(cap)
+        if !found {
+            fail missing_capability()
+        }
+    }
+    validate_hooks(feature)?
+    validate_schema_extension(registry.schema_extensions.clone(), feature)?
+    validate_public_types(registry.public_types.clone(), feature)?
+    validate_validators(registry.validators.clone(), feature)?
+
+    let errors: Vec<ErrorSpec> = registry.errors.clone()
+    for spec in feature.errors {
+        validate_error_against(registry.errors.clone(), errors.clone(), spec.clone())?
+        match error_by_code(errors.clone(), spec.code.clone()) {
+            .Some(_) => {},
+            .None => errors.push(spec.clone()),
+        }
+    }
+    for spec in feature.validators {
+        // Target must name an operation in this feature or already registered.
+        let in_feature: bool = operation_by_id(feature.operations.clone(), spec.target.clone()) is .Some(_)
+        let in_registry: bool = operation_by_id(registry.operations.clone(), spec.target.clone()) is .Some(_)
+        if !in_feature && !in_registry {
+            fail missing_validator()
+        }
+    }
+
+    let operations: Vec<Operation> = registry.operations.clone()
+    let limits: Vec<LimitMetadata> = registry.limits.clone()
+    let validators: Vec<ValidatorSpec> = registry.validators.clone()
+    for spec in feature.validators {
+        match validator_by_name(validators.clone(), spec.name.clone()) {
+            .Some(_) => {},
+            .None => validators.push(spec.clone()),
+        }
+    }
+    for limit in feature.limits {
+        validate_limit_values(limit.clone())?
+        if limit_exists(limits.clone(), limit.method, limit.path.clone()) {
+            fail limit_conflict()
+        }
+        limits.push(limit.clone())
+    }
+
+    for op in feature.operations {
+        if !valid_name(op.id) {
+            fail invalid_operation()
+        }
+        if operation_by_id(operations.clone(), op.id.clone()) is .Some(_) {
+            fail duplicate_operation()
+        }
+        if op.input_type.is_empty() || op.output_type.is_empty() {
+            fail invalid_operation()
+        }
+        if op.visibility is Visibility.Public && op.policy is Policy.Trusted {
+            fail server_only_route()
+        }
+        if op.visibility is Visibility.Public && !valid_route_path(op.path.clone()) {
+            fail invalid_operation()
+        }
+        if op.visibility is Visibility.Private && !op.path.is_empty()
+            && !valid_route_path(op.path.clone())
+        {
+            fail invalid_operation()
+        }
+        match op.validator {
+            .Some(name) => {
+                let found: bool = validator_by_name(validators.clone(), name.clone()) is .Some(_)
+                    || validator_by_name(feature.validators.clone(), name.clone()) is .Some(_)
+                if !found {
+                    fail missing_validator()
+                }
+            },
+            .None => {},
+        }
+        for spec in op.errors {
+            validate_error_against(registry.errors.clone(), errors.clone(), spec.clone())?
+            match error_by_code(errors.clone(), spec.code.clone()) {
+                .Some(_) => {},
+                .None => errors.push(spec.clone()),
+            }
+        }
+        match op.limit {
+            .Some(limit) => {
+                validate_limit_values(limit.clone())?
+                if limit.method != op.method || limit.path != op.path {
+                    fail invalid_limit()
+                }
+                if limit_exists(limits.clone(), limit.method, limit.path.clone()) {
+                    fail limit_conflict()
+                }
+                limits.push(limit.clone())
+            },
+            .None => {},
+        }
+        if op.visibility is Visibility.Public {
+            for existing in operations {
+                if existing.visibility is Visibility.Public
+                    && existing.method == op.method
+                    && existing.path == op.path
+                {
+                    fail route_conflict()
+                }
+            }
+        }
+        operations.push(op.clone())
+    }
+
+    let disabled_paths: Vec<DisabledPath> = registry.disabled_paths.clone()
+    for d in feature.disabled_paths {
+        if !valid_route_path(d.path.clone()) {
+            fail invalid_feature()
+        }
+        if disabled_exists(disabled_paths.clone(), d.method, d.path.clone()) {
+            fail duplicate_disabled_path()
+        }
+        disabled_paths.push(d.clone())
+    }
+
+    let public_types: Vec<PublicType> = registry.public_types.clone()
+    for t in feature.public_types {
+        match public_type_by_name(public_types.clone(), t.name.clone()) {
+            .Some(_) => {},
+            .None => public_types.push(t.clone()),
+        }
+    }
+
+    let schema_extensions: Vec<SchemaExtension> = registry.schema_extensions.clone()
+    for ext in feature.schema_extensions {
+        match schema_ext_in(schema_extensions.clone(), ext.table.clone()) {
+            .Some(_) => {
+                let idx: u64 = 0u64
+                while idx < schema_extensions.len() {
+                    if schema_extensions[idx].table == ext.table {
+                        for field in ext.fields {
+                            match schema_field_in(schema_extensions.clone(), ext.table.clone(), field.name.clone()) {
+                                .Some(_) => {},
+                                .None => schema_extensions[idx].fields.push(field.clone()),
+                            }
+                        }
+                        break
+                    }
+                    idx += 1u64
+                }
+            },
+            .None => schema_extensions.push(ext.clone()),
+        }
+    }
+
+    let features: Vec<Feature> = registry.features.clone()
+    features.push(feature.clone())
+    registry.features = features
+    registry.operations = operations
+    registry.validators = validators
+    registry.errors = errors
+    registry.disabled_paths = disabled_paths
+    registry.limits = limits
+    registry.public_types = public_types
+    registry.schema_extensions = schema_extensions
+}
+
+pub fn Auth.limit_for(auth: Auth, method: http.Method, route_path: str) -> Option<LimitMetadata> {
+    for limit in auth.registry.limits {
+        if limit.method == method && limit.path == route_path {
+            return .Some(limit.clone())
+        }
+    }
+    .None
+}

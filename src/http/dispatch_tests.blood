@@ -1,0 +1,715 @@
+namespace bloody_auth
+
+priv fn test_config() -> Config {
+    let secret: str = "synthetic-dispatch-secret-0123456789abcdef"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn test_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65536u64) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let head: http.RequestHead = http.RequestHead {
+                method: http.Method.Get,
+                target: std.bytes.Span { off: 0u32, len: 0u32 },
+                path_len: 0u32,
+                minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 },
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: true,
+            }
+            http.Request.from_wire(
+                http.WireRequest {
+                    head: head,
+                    body: std.bytes.Span { off: 0u32, len: 0u32 },
+                },
+                move empty,
+            )
+        },
+    }
+}
+
+priv fn test_response_text(res: http.Response) -> str {
+    std.bytes.to_str(res.body.as_bytes()) ?? ""
+}
+
+priv fn test_reply_text(reply: Reply) -> str {
+    std.bytes.to_str(reply.body.view_of()) ?? ""
+}
+
+@derive(std.Json, Eq)
+priv struct TestTrustedOutput {
+    pub ok: bool,
+}
+
+@derive(std.Json, Eq)
+priv struct TestEchoOutput {
+    pub value: str,
+}
+
+priv service HookLog {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer HookLogMem: HookLog {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+            xs.push(name.clone())
+        })
+    }
+
+    fn all() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+}
+
+/// Test hook layer: mode 0 runs the full order, mode 1 short-circuits at the
+/// feature hook and mode 2 short-circuits at the route hook.
+priv layer TestHooks(mode: u64): DispatchHooks needs { HookLog } {
+    fn before_feature(mut call: Call) -> HookAction {
+        HookLog.record("before_feature".clone())
+        if mode == 1u64 {
+            return .ShortCircuit { reply: Reply.text(200u16, "feature-stop") }
+        }
+        .Continue
+    }
+
+    fn before_route(mut call: Call) -> HookAction {
+        HookLog.record("before_route".clone())
+        if mode == 2u64 {
+            return .ShortCircuit { reply: Reply.text(201u16, "route-stop") }
+        }
+        .Continue
+    }
+
+    fn on_error(mut call: Call, move err: AuthError, move reply: Reply) -> Reply {
+        HookLog.record("error".clone())
+        reply
+            .with_added_header("X-Error-Code", err.code.clone())
+            .with_added_header("Set-Cookie", "err_one=1; Path=/")
+            .with_added_header("Set-Cookie", "err_two=2; Path=/")
+    }
+
+    fn after_route(mut call: Call, move reply: Reply) -> Reply {
+        HookLog.record("after_route".clone())
+        reply.with_added_header("X-After-Route", "1")
+    }
+
+    fn after_feature(mut call: Call, move reply: Reply) -> Reply {
+        HookLog.record("after_feature".clone())
+        reply.with_added_header("X-After-Feature", "1")
+    }
+}
+
+priv layer TestOperations: CustomOperations needs { HookLog } {
+    fn execute(op: str, call: Call) -> Reply fails { AuthError } {
+        HookLog.record("operation".clone())
+        if op == "test.echo" {
+            Reply.json(200u16, TestEchoOutput { value: call.input.clone() })
+        } else if op == "test.validate" {
+            Reply.text(200u16, "validated")
+        } else if op == "test.redirect" {
+            Reply.empty(303u16)
+                .with_header("Location", "/after-login")
+                .with_added_header("Set-Cookie", "redir_one=a; Path=/; HttpOnly")
+                .with_added_header("Set-Cookie", "redir_two=b; Path=/; Secure")
+        } else if op == "test.fail" {
+            fail AuthError.new(.InvalidInput, 422u16, "test_failure", "test failure")
+        } else if op == "test.session" {
+            Reply.text(200u16, "session-ok")
+        } else if op == "test.disabled" {
+            Reply.text(200u16, "should-not-run")
+        } else {
+            fail AuthError.new(.Unsupported, 404u16, "unknown_operation", "unknown operation")
+        }
+    }
+}
+
+priv layer IsolationCustomOps: CustomOperations {
+    fn execute(op: str, _call: Call) -> Reply fails { AuthError } {
+        if op == "test.trusted" {
+            Reply.json(200u16, TestTrustedOutput { ok: true })
+                .with_added_header("Set-Cookie", "isolated=one; Path=/; HttpOnly")
+        } else {
+            fail AuthError.new(.Unsupported, 404u16, "unknown_operation", "unknown operation")
+        }
+    }
+}
+
+priv fn isolation_feature() -> Feature {
+    let op: Operation = Operation {
+        id: "test.trusted".clone(),
+        method: .Post,
+        path: "/test/hidden".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "TestTrustedInput".clone(),
+        output_type: "TestTrustedOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.trusted", .Post, "/test/hidden")
+    }
+    Feature {
+        name: "test.isolation".clone(),
+        operations: [op],
+        ..Feature.new("test.isolation")
+    }
+}
+
+priv fn echo_feature() -> Feature {
+    let echo: Operation = Operation {
+        id: "test.echo".clone(),
+        method: .Get,
+        path: "/test/echo".clone(),
+        input_type: "TestEchoInput".clone(),
+        output_type: "TestEchoOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.echo", .Get, "/test/echo")
+    }
+    let validate: Operation = Operation {
+        id: "test.validate".clone(),
+        method: .Post,
+        path: "/test/validate".clone(),
+        input_type: "TestValidateInput".clone(),
+        output_type: "TestValidateOutput".clone(),
+        validator: .Some("json_body".clone()),
+        handler: .Custom,
+        limit: .Some(LimitMetadata {
+            max_body_bytes: .Some(64u64),
+            ..LimitMetadata.new(.Post, "/test/validate")
+        }),
+        ..Operation.default("test.validate", .Post, "/test/validate")
+    }
+    let redirect: Operation = Operation {
+        id: "test.redirect".clone(),
+        method: .Get,
+        path: "/test/redirect".clone(),
+        input_type: "TestRedirectInput".clone(),
+        output_type: "TestRedirectOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.redirect", .Get, "/test/redirect")
+    }
+    let fail_op: Operation = Operation {
+        id: "test.fail".clone(),
+        method: .Get,
+        path: "/test/fail".clone(),
+        input_type: "TestFailInput".clone(),
+        output_type: "TestFailOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.fail", .Get, "/test/fail")
+    }
+    let disabled_op: Operation = Operation {
+        id: "test.disabled".clone(),
+        method: .Get,
+        path: "/test/disabled".clone(),
+        input_type: "TestDisabledInput".clone(),
+        output_type: "TestDisabledOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.disabled", .Get, "/test/disabled")
+    }
+    let validator: ValidatorSpec = ValidatorSpec {
+        name: "json_body".clone(),
+        target: "test.validate".clone(),
+        kind: "json".clone(),
+    }
+    let limit: LimitMetadata = LimitMetadata {
+        max_body_bytes: .Some(128u64),
+        max_header_bytes: .Some(2048u64),
+        rate_limit_max_requests: .Some(5u64),
+        rate_limit_window_seconds: .Some(10u64),
+        ..LimitMetadata.new(.Get, "/test/echo")
+    }
+    Feature {
+        name: "test.echo".clone(),
+        validators: [validator],
+        operations: [echo, validate, redirect, fail_op, disabled_op],
+        disabled_paths: [
+            DisabledPath { method: .Get, path: "/test/disabled".clone() },
+        ],
+        limits: [limit],
+        ..Feature.new("test.echo")
+    }
+}
+
+priv fn policy_feature() -> Feature {
+    let session_direct: Operation = Operation {
+        id: "test.session".clone(),
+        method: .Post,
+        path: "/test/session-direct".clone(),
+        visibility: .Private,
+        policy: .Session,
+        input_type: "TestSessionInput".clone(),
+        output_type: "TestSessionOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.session", .Post, "/test/session-direct")
+    }
+    let session_public: Operation = Operation {
+        id: "test.session.public".clone(),
+        method: .Get,
+        path: "/test/session".clone(),
+        policy: .Session,
+        input_type: "TestSessionInput".clone(),
+        output_type: "TestSessionOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.session.public", .Get, "/test/session")
+    }
+    Feature {
+        name: "test.policy".clone(),
+        operations: [session_direct, session_public],
+        ..Feature.new("test.policy")
+    }
+}
+
+priv fn schema_feature_a() -> Feature {
+    Feature {
+        name: "test.schema-a".clone(),
+        schema_extensions: [
+            SchemaExtension {
+                table: "user".clone(),
+                fields: [
+                    SchemaField {
+                        name: "nickname".clone(),
+                        data_type: "text".clone(),
+                        nullable: true,
+                    },
+                ],
+            },
+        ],
+        public_types: [
+            PublicType {
+                name: "TestExtra".clone(),
+                fields: [
+                    PublicField {
+                        name: "nickname".clone(),
+                        type_name: "str".clone(),
+                        optional: true,
+                    },
+                ],
+            },
+        ],
+        ..Feature.new("test.schema-a")
+    }
+}
+
+priv fn schema_feature_b() -> Feature {
+    Feature {
+        name: "test.schema-b".clone(),
+        schema_extensions: [
+            SchemaExtension {
+                table: "user".clone(),
+                fields: [
+                    SchemaField {
+                        name: "nickname".clone(),
+                        data_type: "integer".clone(),
+                        nullable: true,
+                    },
+                ],
+            },
+        ],
+        public_types: [
+            PublicType {
+                name: "TestExtra".clone(),
+                fields: [
+                    PublicField {
+                        name: "nickname".clone(),
+                        type_name: "u64".clone(),
+                        optional: true,
+                    },
+                ],
+            },
+        ],
+        ..Feature.new("test.schema-b")
+    }
+}
+
+priv fn route_conflict_feature() -> Feature {
+    let op: Operation = Operation {
+        id: "test.conflict".clone(),
+        method: .Get,
+        path: "/test/echo".clone(),
+        input_type: "TestConflictInput".clone(),
+        output_type: "TestConflictOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.conflict", .Get, "/test/echo")
+    }
+    Feature {
+        name: "test.conflict".clone(),
+        operations: [op],
+        ..Feature.new("test.conflict")
+    }
+}
+
+priv fn mail_feature() -> Feature {
+    Feature {
+        name: "test.mail".clone(),
+        capabilities: [.MailDelivery],
+        ..Feature.new("test.mail")
+    }
+}
+
+priv fn public_trusted_feature() -> Feature {
+    let op: Operation = Operation {
+        id: "test.public.trusted".clone(),
+        method: .Post,
+        path: "/test/trusted".clone(),
+        visibility: .Public,
+        policy: .Trusted,
+        input_type: "TestTrustedInput".clone(),
+        output_type: "TestTrustedOutput".clone(),
+        handler: .Custom,
+        ..Operation.default("test.public.trusted", .Post, "/test/trusted")
+    }
+    Feature {
+        name: "test.public.trusted".clone(),
+        operations: [op],
+        ..Feature.new("test.public.trusted")
+    }
+}
+
+priv fn bad_hook_order_feature() -> Feature {
+    Feature {
+        name: "test.bad-hooks".clone(),
+        hooks: [.AfterRoute, .BeforeRoute],
+        ..Feature.new("test.bad-hooks")
+    }
+}
+
+priv fn type_conflict_feature() -> Feature {
+    Feature {
+        name: "test.type-conflict".clone(),
+        public_types: [
+            PublicType {
+                name: "TestExtra".clone(),
+                fields: [
+                    PublicField {
+                        name: "nickname".clone(),
+                        type_name: "u64".clone(),
+                        optional: true,
+                    },
+                ],
+            },
+        ],
+        ..Feature.new("test.type-conflict")
+    }
+}
+
+priv fn missing_dependency_feature() -> Feature {
+    Feature {
+        name: "test.dependency".clone(),
+        dependencies: ["missing.feature".clone()],
+        ..Feature.new("test.dependency")
+    }
+}
+
+test "dispatch_isolation" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, isolation_feature())?
+
+    provide { DispatchHooks.None, IsolationCustomOps } {
+        let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert ok.status == 200u16
+        assert test_response_text(ok) == "{\"ok\":true}"
+
+        let hidden: http.Response = handle(auth, test_request("POST /api/auth/test/hidden HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert hidden.status == 404u16
+
+        let generic_invoke: http.Response = handle(auth, test_request("POST /api/auth/invoke HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert generic_invoke.status == 404u16
+
+        let direct: Reply = invoke(auth, TrustedContext.library(), "test.trusted", "")?
+        assert direct.status == 200u16
+        assert direct.header("Set-Cookie") == .Some("isolated=one; Path=/; HttpOnly")
+
+        let later: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert later.status == 200u16
+        assert later.header("Set-Cookie").is_none()
+        assert test_response_text(later) == "{\"ok\":true}"
+    }
+}
+
+test "trusted_direct_invocation_and_policy" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, isolation_feature())?
+    register(mut auth.registry, policy_feature())?
+
+    provide { DispatchHooks.None, HookLogMem, TestOperations } {
+        let out: OkOutput = api_ok(auth, TrustedContext.library(), OkInput {})?
+        assert out.ok
+
+        let untrusted_rejected: bool = try {
+            let _ = invoke(auth, TrustedContext.untrusted(), "ok", "")?
+            false
+        } catch {
+            e => e.code == "untrusted_context"
+        }
+        assert untrusted_rejected
+
+        let unknown_rejected: bool = try {
+            let _ = invoke(auth, TrustedContext.library(), "missing", "")?
+            false
+        } catch {
+            e => e.code == "unknown_operation"
+        }
+        assert unknown_rejected
+
+        let anonymous_session_rejected: bool = try {
+            let _ = invoke(auth, TrustedContext.library(), "test.session", "")?
+            false
+        } catch {
+            e => e.code == "unauthenticated"
+        }
+        assert anonymous_session_rejected
+
+        let principal: Principal = Principal.new("user-1", "session-1")
+        let direct_session: Reply = invoke(
+            auth,
+            TrustedContext.library_as(principal),
+            "test.session",
+            "",
+        )?
+        assert direct_session.status == 200u16
+        assert test_reply_text(direct_session) == "session-ok"
+
+        let hidden_http: http.Response = handle(auth, test_request("POST /api/auth/test/session-direct HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert hidden_http.status == 404u16
+
+        let anonymous_public: http.Response = handle(auth, test_request("GET /api/auth/test/session HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert anonymous_public.status == 401u16
+    }
+}
+
+test "hook_short_circuit_order" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, echo_feature())?
+
+    provide { HookLogMem, TestHooks(0u64), TestOperations } {
+        let ok: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert ok.status == 200u16
+        assert ok.header("X-After-Route") == .Some("1")
+        assert ok.header("X-After-Feature") == .Some("1")
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 5u64
+        assert log[0u64] == "before_feature"
+        assert log[1u64] == "before_route"
+        assert log[2u64] == "operation"
+        assert log[3u64] == "after_route"
+        assert log[4u64] == "after_feature"
+    }
+
+    provide { HookLogMem, TestHooks(1u64), TestOperations } {
+        let stopped: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert stopped.status == 200u16
+        assert test_response_text(stopped) == "feature-stop"
+        assert stopped.header("X-After-Route").is_none()
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 1u64
+        assert log[0u64] == "before_feature"
+    }
+
+    provide { HookLogMem, TestHooks(2u64), TestOperations } {
+        let stopped: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert stopped.status == 201u16
+        assert test_response_text(stopped) == "route-stop"
+        assert stopped.header("X-After-Route").is_none()
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 2u64
+        assert log[0u64] == "before_feature"
+        assert log[1u64] == "before_route"
+    }
+}
+
+test "validation_errors_and_error_headers" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, echo_feature())?
+
+    provide { HookLogMem, TestHooks(0u64), TestOperations } {
+        let invalid: http.Response = handle(
+            auth,
+            test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{bad"),
+        )
+        assert invalid.status == 400u16
+        assert test_response_text(invalid).contains("\"code\":\"invalid_input\"")
+        assert invalid.header("X-Error-Code") == .Some("invalid_input")
+        assert invalid.headers.contains("Set-Cookie: err_one=1; Path=/\r\n")
+        assert invalid.headers.contains("Set-Cookie: err_two=2; Path=/\r\n")
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 5u64
+        assert log[0u64] == "before_feature"
+        assert log[1u64] == "before_route"
+        assert log[2u64] == "error"
+        assert log[3u64] == "after_route"
+        assert log[4u64] == "after_feature"
+    }
+
+    provide { HookLogMem, TestHooks(0u64), TestOperations } {
+        let failed: http.Response = handle(auth, test_request("GET /api/auth/test/fail HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert failed.status == 422u16
+        assert test_response_text(failed).contains("\"code\":\"test_failure\"")
+        assert failed.header("X-Error-Code") == .Some("test_failure")
+        assert failed.headers.contains("Set-Cookie: err_one=1; Path=/\r\n")
+        assert failed.headers.contains("Set-Cookie: err_two=2; Path=/\r\n")
+        let log: Vec<str> = HookLog.all()
+        assert log.len() == 6u64
+        assert log[0u64] == "before_feature"
+        assert log[1u64] == "before_route"
+        assert log[2u64] == "operation"
+        assert log[3u64] == "error"
+        assert log[4u64] == "after_route"
+        assert log[5u64] == "after_feature"
+    }
+}
+
+test "redirects_preserve_multiple_cookies" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, echo_feature())?
+
+    provide { HookLogMem, TestHooks(0u64), TestOperations } {
+        let redirect: http.Response = handle(auth, test_request("GET /api/auth/test/redirect HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert redirect.status == 303u16
+        assert redirect.header("Location") == .Some("/after-login")
+        assert redirect.headers.contains("Set-Cookie: redir_one=a; Path=/; HttpOnly\r\n")
+        assert redirect.headers.contains("Set-Cookie: redir_two=b; Path=/; Secure\r\n")
+        let first_at: u64 = std.text.find(redirect.headers, "redir_one") ?? 999u64
+        let second_at: u64 = std.text.find(redirect.headers, "redir_two") ?? 999u64
+        assert first_at < second_at
+        assert redirect.header("X-After-Route") == .Some("1")
+        assert redirect.header("X-After-Feature") == .Some("1")
+    }
+}
+
+test "registration_rejects_conflicts_and_missing_capabilities" {
+    let auth: Auth = configure(test_config())?
+    let before_features: u64 = auth.registry.features.len()
+
+    let bad_config_rejected: bool = try {
+        let bad: Config = Config {
+            authority: Authority.secondary("redis"),
+            ..test_config()
+        }
+        let _ = configure(bad)?
+        false
+    } catch {
+        e => e.code == "unsupported_authority"
+    }
+    assert bad_config_rejected
+
+    let missing_capability_rejected: bool = try {
+        register(mut auth.registry, mail_feature())?
+        false
+    } catch {
+        e => e.code == "missing_capability"
+    }
+    assert missing_capability_rejected
+
+    let bad_hooks_rejected: bool = try {
+        register(mut auth.registry, bad_hook_order_feature())?
+        false
+    } catch {
+        e => e.code == "invalid_hook_order"
+    }
+    assert bad_hooks_rejected
+
+    let public_trusted_rejected: bool = try {
+        register(mut auth.registry, public_trusted_feature())?
+        false
+    } catch {
+        e => e.code == "server_only_route"
+    }
+    assert public_trusted_rejected
+
+    register(mut auth.registry, echo_feature())?
+    register(mut auth.registry, schema_feature_a())?
+
+    let route_conflict_rejected: bool = try {
+        register(mut auth.registry, route_conflict_feature())?
+        false
+    } catch {
+        e => e.code == "route_conflict"
+    }
+    assert route_conflict_rejected
+
+    let schema_conflict_rejected: bool = try {
+        register(mut auth.registry, schema_feature_b())?
+        false
+    } catch {
+        e => e.code == "schema_conflict"
+    }
+    assert schema_conflict_rejected
+
+    let type_conflict_rejected: bool = try {
+        register(mut auth.registry, type_conflict_feature())?
+        false
+    } catch {
+        e => e.code == "type_conflict"
+    }
+    assert type_conflict_rejected
+
+    let missing_dependency_rejected: bool = try {
+        register(mut auth.registry, missing_dependency_feature())?
+        false
+    } catch {
+        e => e.code == "missing_dependency"
+    }
+    assert missing_dependency_rejected
+
+    let duplicate_rejected: bool = try {
+        register(mut auth.registry, echo_feature())?
+        false
+    } catch {
+        e => e.code == "duplicate_feature"
+    }
+    assert duplicate_rejected
+
+    assert auth.registry.features.len() == before_features + 2u64
+}
+
+test "disabled_paths_and_limit_metadata" {
+    let auth: Auth = configure(test_config())?
+    register(mut auth.registry, echo_feature())?
+
+    assert auth.registry.disabled_paths.len() == 1u64
+    assert auth.registry.limits.len() == 2u64
+    assert auth.registry.hook_order.len() == 5u64
+    assert auth.registry.hook_order[0u64] is HookPhase.BeforeFeature
+    assert auth.registry.hook_order[4u64] is HookPhase.AfterFeature
+
+    let echo_limit: Option<LimitMetadata> = Auth.limit_for(auth, .Get, "/test/echo")
+    assert echo_limit is .Some(limit) && limit.max_body_bytes == .Some(128u64)
+    assert echo_limit is .Some(limit2) && limit2.max_header_bytes == .Some(2048u64)
+    assert echo_limit is .Some(limit3) && limit3.rate_limit_max_requests == .Some(5u64)
+    let validate_limit: Option<LimitMetadata> = Auth.limit_for(auth, .Post, "/test/validate")
+    assert validate_limit is .Some(limit4) && limit4.max_body_bytes == .Some(64u64)
+
+    provide { HookLogMem, TestHooks(0u64), TestOperations } {
+        let disabled: http.Response = handle(auth, test_request("GET /api/auth/test/disabled HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert disabled.status == 404u16
+        assert HookLog.all().len() == 0u64
+
+        let wrong_method: http.Response = handle(auth, test_request("POST /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert wrong_method.status == 405u16
+        assert wrong_method.header("Allow") == .Some("GET")
+
+        let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        assert ok.status == 200u16
+        assert test_response_text(ok) == "{\"ok\":true}"
+    }
+}
