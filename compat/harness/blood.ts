@@ -298,10 +298,85 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
   return result;
 }
 
+type HostEmailPasswordOptions = {
+  enabled: boolean;
+  autoSignIn: boolean;
+  minPasswordLength: number;
+  maxPasswordLength: number;
+  disableSignUp: boolean;
+  requireEmailVerification: boolean;
+};
+
+function hostEmailPasswordOptions(profile: Profile): HostEmailPasswordOptions {
+  const result: HostEmailPasswordOptions = {
+    enabled: true,
+    autoSignIn: true,
+    minPasswordLength: 8,
+    maxPasswordLength: 128,
+    disableSignUp: false,
+    requireEmailVerification: false,
+  };
+  const raw = profile.options.emailAndPassword;
+  if (raw === undefined) return result;
+  const options = requireRecord(raw, "options.emailAndPassword");
+  rejectUnknownKeys(
+    options,
+    [
+      "enabled",
+      "autoSignIn",
+      "minPasswordLength",
+      "maxPasswordLength",
+      "disableSignUp",
+      "requireEmailVerification",
+    ],
+    "options.emailAndPassword",
+  );
+  if (options.enabled !== undefined) {
+    if (typeof options.enabled !== "boolean") {
+      throw new Error("options.emailAndPassword.enabled must be a boolean");
+    }
+    result.enabled = options.enabled;
+  }
+  if (options.autoSignIn !== undefined) {
+    if (typeof options.autoSignIn !== "boolean") {
+      throw new Error("options.emailAndPassword.autoSignIn must be a boolean");
+    }
+    result.autoSignIn = options.autoSignIn;
+  }
+  if (options.minPasswordLength !== undefined) {
+    result.minPasswordLength = positiveInteger(
+      options.minPasswordLength,
+      "options.emailAndPassword.minPasswordLength",
+    );
+  }
+  if (options.maxPasswordLength !== undefined) {
+    result.maxPasswordLength = positiveInteger(
+      options.maxPasswordLength,
+      "options.emailAndPassword.maxPasswordLength",
+    );
+  }
+  if (options.disableSignUp !== undefined) {
+    if (typeof options.disableSignUp !== "boolean") {
+      throw new Error(
+        "options.emailAndPassword.disableSignUp must be a boolean",
+      );
+    }
+    result.disableSignUp = options.disableSignUp;
+  }
+  if (options.requireEmailVerification !== undefined) {
+    if (typeof options.requireEmailVerification !== "boolean") {
+      throw new Error(
+        "options.emailAndPassword.requireEmailVerification must be a boolean",
+      );
+    }
+    result.requireEmailVerification = options.requireEmailVerification;
+  }
+  return result;
+}
+
 function hostConfigToml(profile: Profile): string {
-  const emailAndPassword =
-    (profile.options.emailAndPassword as { enabled?: boolean } | undefined)
-      ?.enabled !== false;
+  const emailPassword = hostEmailPasswordOptions(profile);
+  const emailAndPassword = emailPassword.enabled;
   const emailVerification =
     (profile.options.emailVerification as { enabled?: boolean } | undefined)
       ?.enabled === true;
@@ -375,6 +450,13 @@ function hostConfigToml(profile: Profile): string {
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,
     `email_verification = ${emailVerification ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
+    "",
+    "[auth.email_password]",
+    `auto_sign_in = ${emailPassword.autoSignIn ? "true" : "false"}`,
+    `min_password_length = ${emailPassword.minPasswordLength}`,
+    `max_password_length = ${emailPassword.maxPasswordLength}`,
+    `disable_sign_up = ${emailPassword.disableSignUp ? "true" : "false"}`,
+    `require_email_verification = ${emailPassword.requireEmailVerification ? "true" : "false"}`,
     "",
   ].join("\n");
 }

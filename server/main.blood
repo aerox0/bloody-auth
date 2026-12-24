@@ -72,9 +72,11 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.DispatchHooks,
     bloody_auth.CustomOperations,
     sql.Db,
+    bloody_auth.IdentityHooks,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -376,7 +378,14 @@ priv fn execute_direct(
     settings: Settings,
     operation: str,
     input: std.json.Value,
-) -> Result<std.json.Value, IpcError> needs { sql.Db, ProbeDirect } {
+) -> Result<std.json.Value, IpcError> needs {
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
     if operation.starts_with("identity.") {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
@@ -461,7 +470,15 @@ priv fn ipc_handle_line(
     auth: bloody_auth.Auth,
     settings: Settings,
     text: str,
-) -> IpcStep needs { std.sys.Stdio, sql.Db, ProbeDirect } {
+) -> IpcStep needs {
+    std.sys.Stdio,
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
         return IpcStep.Continue
@@ -524,7 +541,16 @@ priv fn ipc_loop(
     auth: bloody_auth.Auth,
     settings: Settings,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Stdio, std.sys.Poll, sql.Db, ProbeDirect } {
+) -> bool needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
@@ -660,7 +686,13 @@ priv fn run_ipc_context(
         },
     }
     let outcome: Result<bool, HostError> = try {
-        provide { sql.pg.Open(pool_cfg) } {
+        provide {
+            sql.pg.Open(pool_cfg),
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
             let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
         }
@@ -729,7 +761,13 @@ pub fn run_sidecar(path: str) -> u8 needs {
     }
     let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let outcome: Result<bool, HostError> = try {
-        provide { sql.pg.Open(pool_cfg) } {
+        provide {
+            sql.pg.Open(pool_cfg),
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
             print_ready(0u16, 0u16, false)?
             let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
@@ -896,6 +934,10 @@ priv fn serve_bound(
                 AuthExchange(auth),
                 bloody_auth.DispatchHooks.None,
                 bloody_auth.CustomOperations.None,
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
                 bloody_auth.RateLimitMemory.Default,
                 http.Ticker.None,
                 http.SseHub.None,

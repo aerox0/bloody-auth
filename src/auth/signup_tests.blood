@@ -1,0 +1,795 @@
+namespace bloody_auth
+
+priv service SignupTestTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv fn signup_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn signup_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+        xs.clone()
+    })
+}
+
+priv fn signup_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn signup_user_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("name".clone())
+    cols.push("email".clone())
+    cols.push("emailVerified".clone())
+    cols.push("image".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols
+}
+
+priv fn signup_account_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("accountId".clone())
+    cols.push("providerId".clone())
+    cols.push("userId".clone())
+    cols.push("accessToken".clone())
+    cols.push("refreshToken".clone())
+    cols.push("idToken".clone())
+    cols.push("accessTokenExpiresAt".clone())
+    cols.push("refreshTokenExpiresAt".clone())
+    cols.push("scope".clone())
+    cols.push("password".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols
+}
+
+/// Test double for sign-up storage. Modes: 0 succeeds, 1 fails user insert
+/// with a unique violation, 2 fails session insert with a unique violation,
+/// 3 vetoes before commit, 4 fails user insert with a transport/internal error.
+/// `existing` makes the email lookup return a stored user and credential
+/// account. No process-local lock or identity state is stored here.
+priv layer SignupTestStore(
+    mode: u64,
+    existing: bool,
+): sql.Db, IdentityHooks, SignupTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        signup_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        signup_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        signup_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        signup_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Query => {
+                if s.contains("\"user\"") {
+                    signup_trace_push(events, "sql:user_query".clone())
+                    let cols: Vec<str> = signup_user_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if existing {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("existing-user-id".clone()))
+                        vals.push(sql.text("Existing User".clone()))
+                        vals.push(sql.text("existing@example.test".clone()))
+                        vals.push(sql.bool(false))
+                        vals.push(sql.null())
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else if s.contains("\"account\"") {
+                    signup_trace_push(events, "sql:account_query".clone())
+                    let cols: Vec<str> = signup_account_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if existing {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("existing-account-id".clone()))
+                        vals.push(sql.text("existing-user-id".clone()))
+                        vals.push(sql.text("credential".clone()))
+                        vals.push(sql.text("existing-user-id".clone()))
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.text("existing-encoded-record".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Exec => {
+                if s.contains("\"user\"") {
+                    signup_trace_push(events, "sql:user".clone())
+                    if mode == 1u64 {
+                        fail sql.Error.UniqueViolation
+                    }
+                    if mode == 4u64 {
+                        fail sql.Error.Internal
+                    }
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.contains("\"account\"") {
+                    signup_trace_push(events, "sql:account".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.contains("\"session\"") {
+                    signup_trace_push(events, "sql:session".clone())
+                    if mode == 2u64 {
+                        fail sql.Error.UniqueViolation
+                    }
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        signup_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        signup_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        signup_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn before_commit(_user: User) -> IdentityHookDecision {
+        signup_trace_push(events, "before_commit".clone())
+        if mode == 3u64 { .Veto } else { .Continue }
+    }
+
+    fn after_create(effect: IdentityEffect) -> () {
+        signup_trace_push(events, "after_create".clone())
+        signup_trace_push(events, effect.hook.clone())
+    }
+}
+
+priv layer SignupTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn signup_test_config() -> Config {
+    let secret: str = "synthetic-signup-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn signup_test_call(
+    config: Config,
+    body: str,
+    content_type: Option<str>,
+    cookie: Option<str>,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/sign-up/email".clone()),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: body.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: "/api/auth/sign-up/email".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: body.len,
+        cookie: cookie.clone(),
+        user_agent: .Some("synthetic-signup-agent".clone()),
+        content_type: content_type.clone(),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn signup_test_text(reply: Reply) -> str {
+    std.bytes.to_str(reply.body.view_of()) ?? ""
+}
+
+priv fn signup_test_cookies(reply: Reply) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case("Set-Cookie") {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn signup_test_json_body(email: str, name: str, password: str) -> str {
+    "{\"name\":\"${name}\",\"email\":\"${email}\",\"password\":\"${password}\"}"
+}
+
+test "signup_validation_and_feature_gates" {
+    let config: Config = signup_test_config()
+    let valid_email: str = "valid@example.test".clone()
+    let password: str = "synthetic-pass-1".clone()
+
+    provide {
+        SignupTestStore(0u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let invalid_json: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            "{".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert invalid_json.status == 400u16
+        assert signup_test_text(invalid_json).contains("\"code\":\"BAD_REQUEST\"")
+        assert signup_test_text(invalid_json).contains("Invalid JSON in request body")
+
+        let wrong_media: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), password.clone()),
+            .Some("text/plain".clone()),
+            .None,
+        ))
+        assert wrong_media.status == 415u16
+        assert signup_test_text(wrong_media).contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"")
+
+        let invalid_email: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body("not-an-email".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert invalid_email.status == 400u16
+        assert signup_test_text(invalid_email).contains("\"code\":\"VALIDATION_ERROR\"")
+        assert signup_test_text(invalid_email).contains("[body.email] Invalid email address")
+
+        let missing_name: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            "{\"email\":\"${valid_email}\",\"password\":\"${password}\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert missing_name.status == 400u16
+        assert signup_test_text(missing_name).contains(
+            "[body.name] Invalid input: expected string, received undefined",
+        )
+
+        let empty_password: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), "".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert empty_password.status == 400u16
+        assert signup_test_text(empty_password).contains(
+            "[body.password] Too small: expected string to have >=1 characters",
+        )
+
+        let short_password: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), "1234567".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert short_password.status == 400u16
+        assert signup_test_text(short_password).contains("\"code\":\"PASSWORD_TOO_SHORT\"")
+
+        let long_password: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), "a".repeat(129u64)),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert long_password.status == 400u16
+        assert signup_test_text(long_password).contains("\"code\":\"PASSWORD_TOO_LONG\"")
+
+        // Three emoji plus one ASCII character is seven UTF-16 units.
+        let emoji_short: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), "😀😀😀a".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert emoji_short.status == 400u16
+        assert signup_test_text(emoji_short).contains("\"code\":\"PASSWORD_TOO_SHORT\"")
+
+        let disabled_config: Config = Config {
+            features: Features {
+                email_and_password: false,
+                ..config.features.clone()
+            },
+            ..config.clone()
+        }
+        let disabled: Reply = sign_up_email(signup_test_call(
+            disabled_config,
+            signup_test_json_body(valid_email.clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert disabled.status == 400u16
+        assert signup_test_text(disabled).contains("\"code\":\"EMAIL_PASSWORD_SIGN_UP_DISABLED\"")
+
+        let no_signup_config: Config = Config {
+            email_password: EmailPassword {
+                disable_sign_up: true,
+                ..config.email_password.clone()
+            },
+            ..config.clone()
+        }
+        let no_signup: Reply = sign_up_email(signup_test_call(
+            no_signup_config,
+            signup_test_json_body(valid_email, "Ada".clone(), password),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert no_signup.status == 400u16
+        assert signup_test_text(no_signup).contains("\"code\":\"EMAIL_PASSWORD_SIGN_UP_DISABLED\"")
+
+        assert SignupTestTrace.sqls().len() == 0u64
+    }
+}
+
+test "signup_no_auto_sign_in_and_generic_duplicate" {
+    let base: Config = signup_test_config()
+    let config: Config = Config {
+        email_password: EmailPassword {
+            auto_sign_in: false,
+            ..base.email_password.clone()
+        },
+        ..base.clone()
+    }
+    let body: str = signup_test_json_body(
+        "No.Auto@Example.Test".clone(),
+        "No Auto".clone(),
+        "synthetic-pass-1".clone(),
+    )
+
+    provide {
+        SignupTestStore(0u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(signup_test_text(reply))?
+        assert out.token is .None
+        assert out.user.email == "no.auto@example.test"
+        assert out.user.name == "No Auto"
+        assert out.user.email_verified == false
+        assert out.user.image is .None
+        assert out.user.created_at == "1970-01-01T00:00:00.000Z"
+        assert out.user.updated_at == "1970-01-01T00:00:00.000Z"
+        assert out.user.id.len == 32u64
+        let events: Vec<str> = SignupTestTrace.all()
+        assert signup_events_eq(
+            events,
+            [
+                "sql:user_query",
+                "begin",
+                "sql:user",
+                "sql:account",
+                "before_commit",
+                "commit",
+                "after_create",
+                "user.create.after",
+            ],
+        )
+    }
+
+    provide {
+        SignupTestStore(0u64, true),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let duplicate_body: str = signup_test_json_body(
+            "NO.AUTO@example.test".clone(),
+            "Synthetic".clone(),
+            "synthetic-pass-1".clone(),
+        )
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            duplicate_body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(signup_test_text(reply))?
+        assert out.token is .None
+        assert out.user.email == "no.auto@example.test"
+        assert out.user.name == "Synthetic"
+        assert out.user.id != "existing-user-id"
+        assert out.user.id.len == 32u64
+        assert signup_events_eq(SignupTestTrace.all(), ["sql:user_query", "sql:account_query"])
+    }
+
+    let require_config: Config = Config {
+        email_password: EmailPassword {
+            auto_sign_in: true,
+            require_email_verification: true,
+            ..base.email_password.clone()
+        },
+        ..base.clone()
+    }
+    provide {
+        SignupTestStore(0u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            require_config,
+            body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(signup_test_text(reply))?
+        assert out.token is .None
+        assert signup_events_eq(
+            SignupTestTrace.all(),
+            [
+                "sql:user_query",
+                "begin",
+                "sql:user",
+                "sql:account",
+                "before_commit",
+                "commit",
+                "after_create",
+                "user.create.after",
+            ],
+        )
+    }
+}
+
+test "signup_auto_sign_in_cookies_and_failures" {
+    let config: Config = signup_test_config()
+    let body: str = signup_test_json_body(
+        "Cookie@Example.Test".clone(),
+        "Cookie".clone(),
+        "synthetic-pass-1".clone(),
+    )
+
+    provide {
+        SignupTestStore(0u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(signup_test_text(reply.clone()))?
+        assert out.token is .Some(_)
+        assert out.user.email == "cookie@example.test"
+        let cookies: Vec<Header> = signup_test_cookies(reply)
+        assert cookies.len() == 1u64
+        assert cookies[0u64].value.starts_with("better-auth.session_token=")
+        assert cookies[0u64].value.contains("; Max-Age=604800")
+        assert cookies[0u64].value.contains("; Path=/")
+        assert cookies[0u64].value.contains("; HttpOnly")
+        assert cookies[0u64].value.contains("; SameSite=Lax")
+        assert !cookies[0u64].value.contains("dont_remember")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events.contains("sql:session")
+        assert events[events.len() - 3u64] == "commit"
+    }
+
+    provide {
+        SignupTestStore(0u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let session_only: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            "{\"name\":\"Cookie\",\"email\":\"session-only@example.test\",\"password\":\"synthetic-pass-1\",\"rememberMe\":false}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert session_only.status == 200u16
+        let cookies: Vec<Header> = signup_test_cookies(session_only)
+        assert cookies.len() == 2u64
+        assert cookies[0u64].value.starts_with("better-auth.session_token=")
+        assert !cookies[0u64].value.contains("Max-Age=")
+        assert cookies[1u64].value.starts_with("better-auth.dont_remember=")
+        assert !cookies[1u64].value.contains("Max-Age=")
+        let marker_pair: str = cookies[1u64].value.split(";")[0u64].clone()
+
+        let cleared: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            "{\"name\":\"Cookie\",\"email\":\"session-clear@example.test\",\"password\":\"synthetic-pass-1\",\"rememberMe\":true}".clone(),
+            .Some("application/json".clone()),
+            .Some(marker_pair),
+        ))
+        assert cleared.status == 200u16
+        let cleared_cookies: Vec<Header> = signup_test_cookies(cleared)
+        assert cleared_cookies.len() == 2u64
+        assert cleared_cookies[0u64].value.contains("; Max-Age=604800")
+        assert cleared_cookies[1u64].value.starts_with("better-auth.dont_remember=;")
+        assert cleared_cookies[1u64].value.contains("; Max-Age=0")
+    }
+
+    provide {
+        SignupTestStore(1u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 422u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let text: str = signup_test_text(reply)
+        assert text.contains("\"code\":\"FAILED_TO_CREATE_USER\"")
+        assert text.contains("\"message\":\"Failed to create user\"")
+        assert !text.contains("identity_conflict")
+        assert !text.contains("storage_")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+        assert !events.contains("commit")
+    }
+
+    provide {
+        SignupTestStore(2u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 422u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        assert signup_test_text(reply).contains("\"code\":\"FAILED_TO_CREATE_USER\"")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+    }
+
+    provide {
+        SignupTestStore(3u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 422u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        assert signup_test_text(reply).contains("\"code\":\"FAILED_TO_CREATE_USER\"")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+        assert !events.contains("after_create")
+    }
+
+    provide {
+        SignupTestStore(4u64, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config,
+            body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 422u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let text: str = signup_test_text(reply)
+        assert text.contains("\"code\":\"FAILED_TO_CREATE_USER\"")
+        assert !text.contains("storage_unavailable")
+    }
+}
+
+priv fn signup_test_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65536u64) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let head: http.RequestHead = http.RequestHead {
+                method: http.Method.Get,
+                target: std.bytes.Span { off: 0u32, len: 0u32 },
+                path_len: 0u32,
+                minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 },
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: true,
+            }
+            http.Request.from_wire(
+                http.WireRequest {
+                    head: head,
+                    body: std.bytes.Span { off: 0u32, len: 0u32 },
+                },
+                move empty,
+            )
+        },
+    }
+}
+
+test "signup_mounted_route_policy_and_empty_name" {
+    let base: Config = signup_test_config()
+    let config: Config = Config {
+        limits: Limits {
+            max_body_bytes: 128u64,
+            ..base.limits.clone()
+        },
+        ..base.clone()
+    }
+    let auth: Auth = configure(config)?
+
+    provide {
+        DispatchHooks.None,
+        CustomOperations.None,
+        SignupTestStore(0u64, false),
+        std.sys.Clock.Fixed,
+        SignupTestRandom,
+        RateLimitMemory.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let body: str = "{\"name\":\"\",\"email\":\"empty-name@example.test\",\"password\":\"synthetic-pass-1\"}".clone()
+        let request: str = "POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n\r\n${body}"
+        let created: http.Response = handle(auth, signup_test_request(request))
+        assert created.status == 200u16
+        let created_text: str = std.bytes.to_str(created.body.as_bytes()) ?? ""
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(created_text)?
+        assert out.user.name == ""
+        assert out.user.email == "empty-name@example.test"
+        assert out.token is .Some(_)
+        assert created.header("Set-Cookie") is .Some(_)
+
+        let wrong_media: http.Response = handle(
+            auth,
+            signup_test_request("POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        assert wrong_media.status == 415u16
+        let wrong_text: str = std.bytes.to_str(wrong_media.body.as_bytes()) ?? ""
+        assert wrong_text.contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"")
+
+        let malformed: http.Response = handle(
+            auth,
+            signup_test_request("POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{"),
+        )
+        assert malformed.status == 400u16
+        let malformed_text: str = std.bytes.to_str(malformed.body.as_bytes()) ?? ""
+        assert malformed_text.contains("\"code\":\"BAD_REQUEST\"")
+
+        let untrusted: http.Response = handle(
+            auth,
+            signup_test_request("POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        assert untrusted.status == 403u16
+        let untrusted_text: str = std.bytes.to_str(untrusted.body.as_bytes()) ?? ""
+        assert untrusted_text.contains("\"code\":\"INVALID_ORIGIN\"")
+
+        let cross_site: http.Response = handle(
+            auth,
+            signup_test_request("POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nContent-Length: 8\r\n\r\nname=Ada"),
+        )
+        assert cross_site.status == 403u16
+        let cross_text: str = std.bytes.to_str(cross_site.body.as_bytes()) ?? ""
+        assert cross_text.contains("\"code\":\"CROSS_SITE_NAVIGATION_LOGIN_BLOCKED\"")
+
+        let oversized_body: str = "{\"name\":\"Ada\",\"email\":\"big@example.test\",\"password\":\"synthetic-pass-1\",\"padding\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}".clone()
+        let oversized_request: str = "POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${oversized_body.len}\r\n\r\n${oversized_body}"
+        let oversized: http.Response = handle(auth, signup_test_request(oversized_request))
+        assert oversized.status == 413u16
+        let oversized_text: str = std.bytes.to_str(oversized.body.as_bytes()) ?? ""
+        assert oversized_text.contains("\"code\":\"PAYLOAD_TOO_LARGE\"")
+        assert oversized.header("Set-Cookie").is_none()
+    }
+}
