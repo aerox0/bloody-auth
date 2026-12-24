@@ -22,7 +22,8 @@ const STALE_LOCK_MS = 600_000;
 
 export type ProbeName = "transport" | "formats" | "schema";
 export type BloodHostName = "bloody-auth" | "probe";
-type BuildTargetName = ProbeName | BloodHostName;
+export type SchemaToolName = "schema-tool";
+type BuildTargetName = ProbeName | BloodHostName | SchemaToolName;
 
 type ProbeDefinition = {
   entry: string;
@@ -40,6 +41,13 @@ const PROBES: Record<ProbeName, ProbeDefinition> = {
   },
   schema: {
     entry: "bloody_auth_probe.schema",
+    output: ".blood/schema-probe",
+  },
+};
+
+const SCHEMA_TOOLS: Record<SchemaToolName, ProbeDefinition> = {
+  "schema-tool": {
+    entry: "bloody_auth_schema.main",
     output: ".blood/schema",
   },
 };
@@ -84,8 +92,12 @@ function isBloodHostName(value: string): value is BloodHostName {
   return value === "bloody-auth" || value === "probe";
 }
 
+function isSchemaToolName(value: string): value is SchemaToolName {
+  return value === "schema-tool";
+}
+
 function isBuildTargetName(value: string): value is BuildTargetName {
-  return isProbeName(value) || isBloodHostName(value);
+  return isProbeName(value) || isBloodHostName(value) || isSchemaToolName(value);
 }
 
 async function collectSourceFiles(root: string, path: string): Promise<string[]> {
@@ -137,6 +149,8 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     "package.lock",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
     ...(await collectSourceFiles(REPO_ROOT, "server")),
+    ...(await collectSourceFiles(REPO_ROOT, "settings")),
+    ...(await collectSourceFiles(REPO_ROOT, "tools")),
     ...(await collectSourceFiles(REPO_ROOT, "compat/probes")),
   ]
     .map((path) => path.split(sep).join("/"))
@@ -355,6 +369,16 @@ export async function ensureBloodHosts(
   const server = await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
   const probe = await ensureTarget("probe", BLOOD_HOSTS.probe, options);
   return { server, probe };
+}
+
+export async function ensureSchemaTool(
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  return await ensureTarget(
+    "schema-tool",
+    SCHEMA_TOOLS["schema-tool"],
+    options,
+  );
 }
 
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {

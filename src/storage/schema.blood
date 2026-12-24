@@ -26,6 +26,9 @@ pub struct ColumnSpec {
     pub has_default: bool,
     pub default_expr: str,
     pub identity: IdentityKind,
+    /// SQL literal used only when adding a missing column with a static
+    /// configured default; empty when no additive default exists.
+    pub add_default_sql: str,
 }
 
 @derive(Eq)
@@ -109,39 +112,50 @@ priv struct IndexRow {
     position: u64,
 }
 
-priv struct ActualColumn {
-    table: str,
-    name: str,
-    data_type: str,
-    not_null: bool,
-    identity: IdentityKind,
-    has_default: bool,
-    default_expr: str,
+pub struct ActualColumn {
+    pub table: str,
+    pub name: str,
+    pub data_type: str,
+    pub not_null: bool,
+    pub identity: IdentityKind,
+    pub has_default: bool,
+    pub default_expr: str,
 }
 
-priv struct ActualForeignKey {
-    table: str,
-    columns: Vec<str>,
-    ref_table: str,
-    ref_columns: Vec<str>,
-    on_delete: str,
-    on_update: str,
+pub struct ActualForeignKey {
+    pub table: str,
+    pub name: str,
+    pub columns: Vec<str>,
+    pub ref_table: str,
+    pub ref_columns: Vec<str>,
+    pub on_delete: str,
+    pub on_update: str,
 }
 
-priv struct ActualPrimaryKey {
-    table: str,
-    columns: Vec<str>,
+pub struct ActualPrimaryKey {
+    pub table: str,
+    pub name: str,
+    pub columns: Vec<str>,
 }
 
-priv struct ActualIndex {
-    table: str,
-    name: str,
-    columns: Vec<str>,
-    unique: bool,
-    primary: bool,
-    valid: bool,
-    partial: bool,
-    method: str,
+pub struct ActualIndex {
+    pub table: str,
+    pub name: str,
+    pub columns: Vec<str>,
+    pub unique: bool,
+    pub primary: bool,
+    pub valid: bool,
+    pub partial: bool,
+    pub method: str,
+}
+
+pub struct ActualSchema {
+    pub schema_name: str,
+    pub tables: Vec<str>,
+    pub columns: Vec<ActualColumn>,
+    pub primary_keys: Vec<ActualPrimaryKey>,
+    pub foreign_keys: Vec<ActualForeignKey>,
+    pub indexes: Vec<ActualIndex>,
 }
 
 priv fn schema_unavailable() -> AuthError {
@@ -177,6 +191,7 @@ priv fn column(
         has_default: has_default,
         default_expr: default_expr.clone(),
         identity: identity,
+        add_default_sql: "".clone(),
     }
 }
 
@@ -255,6 +270,55 @@ priv fn fk(table: str, column_name: str, ref_table: str) -> ForeignKeySpec {
     }
 }
 
+priv fn sql_string_literal(text: str) -> str {
+    let out: str = "'"
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 39u8 {
+            out.push("''")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out.push("'")
+    out
+}
+
+priv fn additional_default_sql(field: ResolvedField) -> str {
+    if field.core || !field.has_default || field.default_now || field.default_json.is_empty() {
+        return "".clone()
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(field.default_json.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let value: std.json.Value = match parsed {
+        .Some(item) => item,
+        .None => return "".clone(),
+    }
+    match field.field_type {
+        .String => match value {
+            .Str { value: text } => sql_string_literal(text),
+            _ => "".clone(),
+        },
+        .Integer | .BigInt => match value.as_i64() {
+            .Some(number) => std.text.show(number),
+            .None => match value.as_u64() {
+                .Some(number) => std.text.show(number),
+                .None => "".clone(),
+            },
+        },
+        .Boolean => match value {
+            .Bool { value: flag } => if flag { "TRUE".clone() } else { "FALSE".clone() },
+            _ => "".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
 priv fn table_spec_for(
     config: Config,
     model: str,
@@ -284,14 +348,16 @@ priv fn table_spec_for(
         } else {
             .None
         }
-        columns.push(column(
-            field.column.clone(),
-            field_sql_type(field.field_type),
-            field.nullable,
-            has_default,
-            default_expr,
-            identity,
-        ))
+        let add_default_sql: str = additional_default_sql(field.clone())
+        columns.push(ColumnSpec {
+            name: field.column.clone(),
+            data_type: field_sql_type(field.field_type),
+            nullable: field.nullable,
+            has_default: has_default,
+            default_expr: default_expr,
+            identity: identity,
+            add_default_sql: add_default_sql,
+        })
         if field.unique {
             let cols: Vec<str> = Vec.new<str>()
             cols.push(field.column.clone())
@@ -802,9 +868,10 @@ priv fn compare_schema(
     drift
 }
 
-/// Read the physical PostgreSQL schema and compare it with `expected`
-/// without running any DDL or mutating catalog state.
-pub fn inspect_schema(expected: Schema) -> SchemaReport needs { sql.Db } fails { AuthError } {
+/// Read the physical PostgreSQL schema objects in `expected.schema_name`
+/// without running DDL. Callers that need one snapshot should wrap this in a
+/// read-only transaction (as `inspect_schema` and `preview` do).
+pub fn actual_schema(expected: Schema) -> ActualSchema needs { sql.Db } fails { AuthError } {
     if !(sql.Db.dialect() is sql.Dialect.Postgres) {
         fail AuthError.new(
             .Unsupported,
@@ -813,139 +880,154 @@ pub fn inspect_schema(expected: Schema) -> SchemaReport needs { sql.Db } fails {
             "only explicit PostgreSQL authority is supported",
         )
     }
+    let table_rows: Vec<TableRow> = try {
+        sql.query_as<TableRow>(
+            "SELECT c.relname AS table_name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ? AND c.relkind IN ('r', 'p') ORDER BY c.relname",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let column_rows: Vec<ColumnRow> = try {
+        sql.query_as<ColumnRow>(
+            "SELECT c.relname AS table_name, a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnotnull AS not_null, CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by_default' ELSE 'none' END AS identity_kind, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expr FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE n.nspname = ? AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let constraint_rows: Vec<ConstraintRow> = try {
+        sql.query_as<ConstraintRow>(
+            "SELECT c.relname AS table_name, con.conname AS constraint_name, con.contype::text AS constraint_type, a.attname AS column_name, ord.pos AS position, rf.relname AS ref_table, ra.attname AS ref_column, CASE con.confdeltype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set_null' WHEN 'r' THEN 'restrict' WHEN 'd' THEN 'set_default' ELSE 'no_action' END AS on_delete, CASE con.confupdtype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set_null' WHEN 'r' THEN 'restrict' WHEN 'd' THEN 'set_default' ELSE 'no_action' END AS on_update FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS ord(attnum, pos) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ord.attnum LEFT JOIN pg_catalog.pg_class rf ON rf.oid = con.confrelid LEFT JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[ord.pos] WHERE n.nspname = ? AND con.contype IN ('p', 'f') ORDER BY c.relname, con.conname, ord.pos",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let index_rows: Vec<IndexRow> = try {
+        sql.query_as<IndexRow>(
+            "SELECT t.relname AS table_name, i.relname AS index_name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary, ix.indisvalid AS is_valid, (ix.indpred IS NOT NULL) AS is_partial, am.amname AS method, COALESCE(a.attname, '<expression>') AS column_name, k.pos AS position FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_am am ON am.oid = i.relam JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, pos) ON k.pos <= ix.indnkeyatts LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE n.nspname = ? AND t.relkind IN ('r', 'p') ORDER BY t.relname, i.relname, k.pos",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+
+    let table_names: Vec<str> = Vec.with_capacity<str>(table_rows.len())
+    for row in table_rows {
+        table_names.push(row.table_name.clone())
+    }
+    let columns: Vec<ActualColumn> = Vec.with_capacity<ActualColumn>(column_rows.len())
+    for row in column_rows {
+        columns.push(ActualColumn {
+            table: row.table_name.clone(),
+            name: row.column_name.clone(),
+            data_type: row.data_type.clone(),
+            not_null: row.not_null,
+            identity: identity_kind_from_text(row.identity_kind.clone()),
+            has_default: row.default_expr is Option.Some { .. },
+            default_expr: normalize_default(row.default_expr.clone()),
+        })
+    }
+
+    let primary_keys: Vec<ActualPrimaryKey> = Vec.new<ActualPrimaryKey>()
+    let foreign_keys: Vec<ActualForeignKey> = Vec.new<ActualForeignKey>()
+    let i: u64 = 0u64
+    while i < constraint_rows.len() {
+        let first: ConstraintRow = constraint_rows[i].clone()
+        let table_name: str = first.table_name.clone()
+        let constraint_name: str = first.constraint_name.clone()
+        let constraint_type: str = first.constraint_type.clone()
+        let ref_table: str = first.ref_table ?? ""
+        let on_delete: str = first.on_delete.clone()
+        let on_update: str = first.on_update.clone()
+        let cols: Vec<str> = Vec.new<str>()
+        let ref_cols: Vec<str> = Vec.new<str>()
+        while i < constraint_rows.len()
+            && constraint_rows[i].table_name == table_name
+            && constraint_rows[i].constraint_name == constraint_name
+            && constraint_rows[i].constraint_type == constraint_type
+        {
+            cols.push(constraint_rows[i].column_name.clone())
+            match constraint_rows[i].ref_column {
+                .Some(value) => ref_cols.push(value.clone()),
+                .None => {},
+            }
+            i += 1u64
+        }
+        if constraint_type == "p" {
+            primary_keys.push(ActualPrimaryKey {
+                table: table_name.clone(),
+                name: constraint_name.clone(),
+                columns: cols,
+            })
+        } else if constraint_type == "f" {
+            foreign_keys.push(ActualForeignKey {
+                table: table_name.clone(),
+                name: constraint_name.clone(),
+                columns: cols,
+                ref_table: ref_table.clone(),
+                ref_columns: ref_cols,
+                on_delete: on_delete.clone(),
+                on_update: on_update.clone(),
+            })
+        }
+    }
+
+    let indexes: Vec<ActualIndex> = Vec.new<ActualIndex>()
+    let j: u64 = 0u64
+    while j < index_rows.len() {
+        let first: IndexRow = index_rows[j].clone()
+        let table_name: str = first.table_name.clone()
+        let index_name: str = first.index_name.clone()
+        let is_unique: bool = first.is_unique
+        let is_primary: bool = first.is_primary
+        let is_valid: bool = first.is_valid
+        let is_partial: bool = first.is_partial
+        let method: str = first.method.clone()
+        let cols: Vec<str> = Vec.new<str>()
+        while j < index_rows.len()
+            && index_rows[j].table_name == table_name
+            && index_rows[j].index_name == index_name
+        {
+            cols.push(index_rows[j].column_name.clone())
+            j += 1u64
+        }
+        indexes.push(ActualIndex {
+            table: table_name.clone(),
+            name: index_name.clone(),
+            columns: cols,
+            unique: is_unique,
+            primary: is_primary,
+            valid: is_valid,
+            partial: is_partial,
+            method: method.clone(),
+        })
+    }
+    ActualSchema {
+        schema_name: expected.schema_name.clone(),
+        tables: table_names,
+        columns: columns,
+        primary_keys: primary_keys,
+        foreign_keys: foreign_keys,
+        indexes: indexes,
+    }
+}
+
+/// Read the physical PostgreSQL schema and compare it with `expected`
+/// without running any DDL or mutating catalog state.
+pub fn inspect_schema(expected: Schema) -> SchemaReport needs { sql.Db } fails { AuthError } {
     let attempt: Result<SchemaReport, AuthError> = try {
         Result.Ok(sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> SchemaReport {
             provide { sql.InTx(tx.id()) } {
-                let table_rows: Vec<TableRow> = try {
-                    sql.query_as<TableRow>(
-                        "SELECT c.relname AS table_name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ? AND c.relkind IN ('r', 'p') ORDER BY c.relname",
-                        [sql.text(expected.schema_name.clone())],
-                    )?
-                } catch {
-                    _ => fail schema_unavailable(),
-                }
-                let column_rows: Vec<ColumnRow> = try {
-                    sql.query_as<ColumnRow>(
-                        "SELECT c.relname AS table_name, a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnotnull AS not_null, CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by_default' ELSE 'none' END AS identity_kind, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expr FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE n.nspname = ? AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum",
-                        [sql.text(expected.schema_name.clone())],
-                    )?
-                } catch {
-                    _ => fail schema_unavailable(),
-                }
-                let constraint_rows: Vec<ConstraintRow> = try {
-                    sql.query_as<ConstraintRow>(
-                        "SELECT c.relname AS table_name, con.conname AS constraint_name, con.contype::text AS constraint_type, a.attname AS column_name, ord.pos AS position, rf.relname AS ref_table, ra.attname AS ref_column, CASE con.confdeltype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set_null' WHEN 'r' THEN 'restrict' WHEN 'd' THEN 'set_default' ELSE 'no_action' END AS on_delete, CASE con.confupdtype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set_null' WHEN 'r' THEN 'restrict' WHEN 'd' THEN 'set_default' ELSE 'no_action' END AS on_update FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS ord(attnum, pos) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ord.attnum LEFT JOIN pg_catalog.pg_class rf ON rf.oid = con.confrelid LEFT JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[ord.pos] WHERE n.nspname = ? AND con.contype IN ('p', 'f') ORDER BY c.relname, con.conname, ord.pos",
-                        [sql.text(expected.schema_name.clone())],
-                    )?
-                } catch {
-                    _ => fail schema_unavailable(),
-                }
-                let index_rows: Vec<IndexRow> = try {
-                    sql.query_as<IndexRow>(
-                        "SELECT t.relname AS table_name, i.relname AS index_name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary, ix.indisvalid AS is_valid, (ix.indpred IS NOT NULL) AS is_partial, am.amname AS method, COALESCE(a.attname, '<expression>') AS column_name, k.pos AS position FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_am am ON am.oid = i.relam JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, pos) ON k.pos <= ix.indnkeyatts LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE n.nspname = ? AND t.relkind IN ('r', 'p') ORDER BY t.relname, i.relname, k.pos",
-                        [sql.text(expected.schema_name.clone())],
-                    )?
-                } catch {
-                    _ => fail schema_unavailable(),
-                }
-
-                let table_names: Vec<str> = Vec.with_capacity<str>(table_rows.len())
-                for row in table_rows {
-                    table_names.push(row.table_name.clone())
-                }
-                let columns: Vec<ActualColumn> = Vec.with_capacity<ActualColumn>(column_rows.len())
-                for row in column_rows {
-                    columns.push(ActualColumn {
-                        table: row.table_name.clone(),
-                        name: row.column_name.clone(),
-                        data_type: row.data_type.clone(),
-                        not_null: row.not_null,
-                        identity: identity_kind_from_text(row.identity_kind.clone()),
-                        has_default: row.default_expr is Option.Some { .. },
-                        default_expr: normalize_default(row.default_expr.clone()),
-                    })
-                }
-
-                let primary_keys: Vec<ActualPrimaryKey> = Vec.new<ActualPrimaryKey>()
-                let foreign_keys: Vec<ActualForeignKey> = Vec.new<ActualForeignKey>()
-                let i: u64 = 0u64
-                while i < constraint_rows.len() {
-                    let first: ConstraintRow = constraint_rows[i].clone()
-                    let table_name: str = first.table_name.clone()
-                    let constraint_name: str = first.constraint_name.clone()
-                    let constraint_type: str = first.constraint_type.clone()
-                    let ref_table: str = first.ref_table ?? ""
-                    let on_delete: str = first.on_delete.clone()
-                    let on_update: str = first.on_update.clone()
-                    let cols: Vec<str> = Vec.new<str>()
-                    let ref_cols: Vec<str> = Vec.new<str>()
-                    while i < constraint_rows.len()
-                        && constraint_rows[i].table_name == table_name
-                        && constraint_rows[i].constraint_name == constraint_name
-                        && constraint_rows[i].constraint_type == constraint_type
-                    {
-                        cols.push(constraint_rows[i].column_name.clone())
-                        match constraint_rows[i].ref_column {
-                            .Some(value) => ref_cols.push(value.clone()),
-                            .None => {},
-                        }
-                        i += 1u64
-                    }
-                    if constraint_type == "p" {
-                        primary_keys.push(ActualPrimaryKey {
-                            table: table_name.clone(),
-                            columns: cols,
-                        })
-                    } else if constraint_type == "f" {
-                        foreign_keys.push(ActualForeignKey {
-                            table: table_name.clone(),
-                            columns: cols,
-                            ref_table: ref_table.clone(),
-                            ref_columns: ref_cols,
-                            on_delete: on_delete.clone(),
-                            on_update: on_update.clone(),
-                        })
-                    }
-                }
-
-                let indexes: Vec<ActualIndex> = Vec.new<ActualIndex>()
-                let j: u64 = 0u64
-                while j < index_rows.len() {
-                    let first: IndexRow = index_rows[j].clone()
-                    let table_name: str = first.table_name.clone()
-                    let index_name: str = first.index_name.clone()
-                    let is_unique: bool = first.is_unique
-                    let is_primary: bool = first.is_primary
-                    let is_valid: bool = first.is_valid
-                    let is_partial: bool = first.is_partial
-                    let method: str = first.method.clone()
-                    let cols: Vec<str> = Vec.new<str>()
-                    while j < index_rows.len()
-                        && index_rows[j].table_name == table_name
-                        && index_rows[j].index_name == index_name
-                    {
-                        cols.push(index_rows[j].column_name.clone())
-                        j += 1u64
-                    }
-                    indexes.push(ActualIndex {
-                        table: table_name.clone(),
-                        name: index_name.clone(),
-                        columns: cols,
-                        unique: is_unique,
-                        primary: is_primary,
-                        valid: is_valid,
-                        partial: is_partial,
-                        method: method.clone(),
-                    })
-                }
-
+                let actual: ActualSchema = actual_schema(expected.clone())?
                 let details: Vec<str> = compare_schema(
                     expected,
-                    table_names.view_of(),
-                    columns.view_of(),
-                    primary_keys.view_of(),
-                    foreign_keys.view_of(),
-                    indexes.view_of(),
+                    actual.tables.view_of(),
+                    actual.columns.view_of(),
+                    actual.primary_keys.view_of(),
+                    actual.foreign_keys.view_of(),
+                    actual.indexes.view_of(),
                 )
                 let drift: Vec<str> = Vec.new<str>()
                 for detail in details {
