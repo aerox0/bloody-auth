@@ -1,5 +1,10 @@
 namespace bloody_auth
 
+/// Better Auth `internalAdapter.createSession(userId, dontRememberMe)` uses a
+/// fixed one-day row lifetime for non-remembered sessions, independent of the
+/// configured remembered-session expiration.
+pub const DONT_REMEMBER_SESSION_EXPIRES_IN_SECONDS: u64 = 86400u64
+
 priv fn invalid_session() -> AuthError {
     AuthError.new(.InvalidInput, 400u16, "invalid_session", "invalid session input")
 }
@@ -9,14 +14,16 @@ priv fn session_conflict() -> AuthError {
 }
 
 /// Build and insert one session row using the current transaction scope.
-/// Timestamps are UTC RFC 3339 instants from `std.sys.Clock`, the lifetime
-/// comes from the matched `RequestPolicy` (which copies
-/// `Config.durations.session_expires_in_seconds`), and the token/id are
-/// generated from secure randomness according to the configured ID strategy.
-/// No cookie headers are issued here; cookie wiring happens after commit.
+/// Timestamps are UTC RFC 3339 instants from `std.sys.Clock`. Remembered
+/// sessions use the matched `RequestPolicy` lifetime (which copies
+/// `Config.durations.session_expires_in_seconds`); non-remembered sessions use
+/// upstream's fixed 86400-second lifetime. The token/id are generated from
+/// secure randomness according to the configured ID strategy. No cookie
+/// headers are issued here; cookie wiring happens after commit.
 priv fn insert_session_in_tx(
     user_id: str,
     call: Call,
+    remember: bool,
 ) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_session()
@@ -25,7 +32,9 @@ priv fn insert_session_in_tx(
     let token: str = new_session_token()?
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let configured_lifetime: u64 = call.request_policy.session_expires_in_seconds
-    let lifetime: u64 = if configured_lifetime == 0u64 {
+    let lifetime: u64 = if !remember {
+        DONT_REMEMBER_SESSION_EXPIRES_IN_SECONDS
+    } else if configured_lifetime == 0u64 {
         DEFAULT_SESSION_EXPIRES_IN_SECONDS
     } else {
         configured_lifetime
@@ -79,12 +88,26 @@ priv fn insert_session_in_tx(
     session
 }
 
-/// Issue and persist one session row for `user_id` in its own transaction. A
-/// foreign-key failure for an unknown user rolls back cleanly and returns a
-/// safe `AuthError`; no partial row or cookie is emitted.
+/// Issue and persist one remembered session row for `user_id` in its own
+/// transaction. Defaults to the configured remembered-session lifetime for
+/// callers that do not track a remember choice. A foreign-key failure for an
+/// unknown user rolls back cleanly and returns a safe `AuthError`; no partial
+/// row or cookie is emitted.
 pub fn issue_session(
     user_id: str,
     call: Call,
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    issue_session_with_remember(user_id, call, true)?
+}
+
+/// Issue and persist one session row for `user_id` in its own transaction.
+/// `remember: false` persists upstream's one-day row lifetime; `remember: true`
+/// uses the configured/default remembered lifetime. No cookie headers are
+/// issued here; cookie wiring happens after commit.
+pub fn issue_session_with_remember(
+    user_id: str,
+    call: Call,
+    remember: bool,
 ) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_session()
@@ -92,7 +115,7 @@ pub fn issue_session(
     let attempt: Result<Session, AuthError> = try {
         let created: Session = sql.tx(|mut tx: sql.Tx| -> Session {
             provide { sql.InTx(tx.id()) } {
-                insert_session_in_tx(user_id.clone(), call.clone())?
+                insert_session_in_tx(user_id.clone(), call.clone(), remember)?
             }
         })?
         Result.Ok(created)

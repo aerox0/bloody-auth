@@ -4,6 +4,7 @@ priv service SigninTestTrace {
     fn record(name: str);
     fn all() -> Vec<str>;
     fn sqls() -> Vec<str>;
+    fn session_expiry() -> str;
 }
 
 priv service SigninTestBudgetTrace {
@@ -89,6 +90,8 @@ priv layer SigninTestStore(
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
     let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let session_expiries: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
 
     fn record(name: str) {
         signin_trace_push(events, name)
@@ -102,13 +105,26 @@ priv layer SigninTestStore(
         signin_trace_all(statements)
     }
 
+    fn session_expiry() -> str {
+        std.sync.Shared.with_mutex<Vec<str>, str>(
+            session_expiries,
+            |mut xs: Vec<str>| -> str {
+                if xs.len() == 0u64 {
+                    "".clone()
+                } else {
+                    xs[xs.len() - 1u64].clone()
+                }
+            },
+        )
+    }
+
     fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
 
     fn run(
         _tx: sql.TxScope,
         kind: sql.BatchKind,
         s: str,
-        _params: [sql.Val],
+        params: [sql.Val],
         _stmt_id: u64,
     ) -> sql.BatchOut fails { sql.Error } {
         signin_trace_push(statements, s.clone())
@@ -172,6 +188,16 @@ priv layer SigninTestStore(
             sql.BatchKind.Exec => {
                 if s.contains("\"session\"") {
                     signin_trace_push(events, "sql:session".clone())
+                    if params.len() > 1u64 {
+                        let expiry: str = match params[1].clone() {
+                            .Text(value) => value,
+                            _ => "".clone(),
+                        }
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(
+                            session_expiries,
+                            |mut xs: Vec<str>| { xs.push(expiry.clone()) },
+                        )
+                    }
                     if session_fail {
                         fail sql.Error.ForeignKeyViolation
                     }
@@ -610,6 +636,7 @@ test "signin_nfkc_success_cookies_and_callback" {
         assert cookies[0u64].value.starts_with("better-auth.session_token=")
         assert cookies[0u64].value.contains("; Max-Age=604800")
         assert !cookies[0u64].value.contains("dont_remember")
+        assert SigninTestTrace.session_expiry() == "1970-01-08T00:00:00Z"
         assert signin_events_eq(
             SigninTestTrace.all(),
             [
@@ -641,6 +668,7 @@ test "signin_nfkc_success_cookies_and_callback" {
         assert !cookies[0u64].value.contains("Max-Age=")
         assert cookies[1u64].value.starts_with("better-auth.dont_remember=")
         assert !cookies[1u64].value.contains("Max-Age=")
+        assert SigninTestTrace.session_expiry() == "1970-01-02T00:00:00Z"
         let marker_pair: str = cookies[1u64].value.split(";")[0u64].clone()
 
         let cleared: Reply = sign_in_email(signin_test_call(
@@ -655,6 +683,7 @@ test "signin_nfkc_success_cookies_and_callback" {
         assert cleared_cookies[0u64].value.contains("; Max-Age=604800")
         assert cleared_cookies[1u64].value.starts_with("better-auth.dont_remember=;")
         assert cleared_cookies[1u64].value.contains("; Max-Age=0")
+        assert SigninTestTrace.session_expiry() == "1970-01-08T00:00:00Z"
     }
 
     provide {

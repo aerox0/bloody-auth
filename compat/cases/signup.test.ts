@@ -125,6 +125,20 @@ function rawPost(
   });
 }
 
+async function latestSessionRemainingSeconds(db: Pool): Promise<number> {
+  const result = await db.query<{ seconds: number | string }>(
+    `SELECT EXTRACT(EPOCH FROM ("expiresAt" - now()))::float8 AS seconds
+       FROM "session"
+       ORDER BY "createdAt" DESC, "id" DESC
+       LIMIT 1`,
+  );
+  return Number(result.rows[0]?.seconds);
+}
+
+function expectRemainingNear(seconds: number, expected: number): void {
+  expect(Math.abs(seconds - expected)).toBeLessThanOrEqual(120);
+}
+
 async function rowCounts(db: Pool): Promise<{
   users: number;
   accounts: number;
@@ -751,6 +765,7 @@ scenario("manages signup cookies and header lifecycle", async (s) => {
   expect(hasAttribute(remembered.cookies[0]!, "Path=/")).toBe(true);
   expect(hasAttribute(remembered.cookies[0]!, "HttpOnly")).toBe(true);
   expect(hasAttribute(remembered.cookies[0]!, "SameSite=Lax")).toBe(true);
+  expectRemainingNear(await latestSessionRemainingSeconds(s.db), 604800);
 
   const sessionOnly = await jsonSignup(s.a, s.profile, {
     name: "Remember",
@@ -772,6 +787,7 @@ scenario("manages signup cookies and header lifecycle", async (s) => {
   expect(cookieParts(sessionOnly.cookies[1]!).hasValue).toBe(true);
   expect(hasAttribute(sessionOnly.cookies[1]!, "Max-Age")).toBe(false);
   expect(hasAttribute(sessionOnly.cookies[1]!, "Path=/")).toBe(true);
+  expectRemainingNear(await latestSessionRemainingSeconds(s.db), 86400);
 
   const markerPair = cookieParts(sessionOnly.cookies[1]!).firstPair;
   const cleared = await jsonSignup(
@@ -796,6 +812,7 @@ scenario("manages signup cookies and header lifecycle", async (s) => {
   );
   expect(cookieParts(cleared.cookies[1]!).hasValue).toBe(false);
   expect(hasAttribute(cleared.cookies[1]!, "Max-Age=0")).toBe(true);
+  expectRemainingNear(await latestSessionRemainingSeconds(s.db), 604800);
 
   const counts = await rowCounts(s.db);
   expect([counts.users, counts.accounts, counts.sessions]).toEqual([3, 3, 3]);
