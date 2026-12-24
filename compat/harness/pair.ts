@@ -5,8 +5,9 @@ import { build } from "esbuild";
 import { chromium, type Browser } from "playwright";
 import { Pool } from "pg";
 import { it } from "vitest";
+import { startBlood, type BloodHostMode } from "./blood.js";
 import { withDatabase } from "./database.js";
-import { migrateReference, startReference } from "./peer.js";
+import { migrateReference, startReference, type Peer } from "./peer.js";
 import { withOrigin, type Profile } from "./profile.js";
 import {
   startProxy,
@@ -21,14 +22,22 @@ import { attachPairRecorder, createPairRecorder } from "./trace.js";
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
 const SCENARIO_TIMEOUT_MS = 120_000;
+const ALL_MODE_SCENARIO_TIMEOUT_MS = 240_000;
 const BASELINE_CASE_STEMS = new Set(["control", "transport", "trace"]);
 
 export type Side = SideClient & {
   direct(operation: string, input: object): Promise<unknown>;
 };
 
+export type Pairing = {
+  a: "upstream" | "blood";
+  b: "upstream" | "blood";
+  bloodMode?: BloodHostMode;
+};
+
 export type Pair = {
   profile: Profile;
+  pairing: Pairing;
   a: Side;
   b: Side;
   db: Pool;
@@ -143,22 +152,58 @@ async function loadSdkBundle(): Promise<string> {
   return sdkBundlePromise;
 }
 
-function assertControlMode(): void {
+type PairMode = "control" | "all";
+
+function pairMode(): PairMode {
   const mode = process.env.BLOODY_PAIR_MODE;
-  if (mode === undefined || mode === "" || mode === "control") return;
-  if (mode === "all") {
-    throw new Error(
-      "BLOODY_PAIR_MODE=all requires Blood peers, which are unavailable in plan 01",
-    );
-  }
+  if (mode === undefined || mode === "" || mode === "control") return "control";
+  if (mode === "all") return "all";
   throw new Error(`Unsupported BLOODY_PAIR_MODE: ${mode}`);
+}
+
+function pairingsForMode(mode: PairMode): Pairing[] {
+  if (mode === "control") {
+    return [{ a: "upstream", b: "upstream" }];
+  }
+  return [
+    { a: "upstream", b: "upstream" },
+    { a: "blood", b: "blood", bloodMode: "embedded" },
+    { a: "upstream", b: "blood", bloodMode: "standalone" },
+    { a: "blood", b: "upstream", bloodMode: "standalone" },
+  ];
+}
+
+async function startSide(
+  side: "upstream" | "blood",
+  hostMode: BloodHostMode | undefined,
+  profile: Profile,
+  url: string,
+): Promise<Peer> {
+  if (side === "upstream") {
+    return await startReference(profile, url);
+  }
+  if (hostMode === undefined) {
+    throw new Error("Blood pairing requires an explicit host mode");
+  }
+  return await startBlood(hostMode, profile, url);
 }
 
 async function runScenario(
   profile: Profile,
   run: (s: Pair) => Promise<void>,
 ): Promise<void> {
-  assertControlMode();
+  const mode = pairMode();
+  const pairings = pairingsForMode(mode);
+  for (const pairing of pairings) {
+    await runPairing(profile, pairing, run);
+  }
+}
+
+async function runPairing(
+  profile: Profile,
+  pairing: Pairing,
+  run: (s: Pair) => Promise<void>,
+): Promise<void> {
   await withDatabase(async (url) => {
     const proxy: TestProxy = await startProxy({
       origin: "http://127.0.0.1:0",
@@ -172,8 +217,18 @@ async function runScenario(
     try {
       const runProfile = withOrigin(profile, proxy.url);
       await migrateReference(runProfile, url);
-      const peerA = await startReference(runProfile, url);
-      const peerB = await startReference(runProfile, url);
+      const peerA = await startSide(
+        pairing.a,
+        pairing.bloodMode,
+        runProfile,
+        url,
+      );
+      const peerB = await startSide(
+        pairing.b,
+        pairing.bloodMode,
+        runProfile,
+        url,
+      );
       proxy.setUpstreams({ a: peerA.url, b: peerB.url });
 
       db = new Pool({ connectionString: url, max: 4 });
@@ -227,6 +282,7 @@ async function runScenario(
       ]);
       const pair: Pair = {
         profile: runProfile,
+        pairing: { ...pairing },
         a: sideA,
         b: sideB,
         db,
@@ -311,7 +367,9 @@ export function scenario(
     throw new TypeError("scenario run must be a function");
   }
   const casePath = callingCasePath();
-  it(name, { timeout: SCENARIO_TIMEOUT_MS }, async () => {
+  const timeout =
+    pairMode() === "all" ? ALL_MODE_SCENARIO_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
+  it(name, { timeout }, async () => {
     const profile = await profileForCase(casePath);
     await runScenario(profile, run);
   });

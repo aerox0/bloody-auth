@@ -21,6 +21,8 @@ const LOCK_TIMEOUT_MS = 180_000;
 const STALE_LOCK_MS = 600_000;
 
 export type ProbeName = "transport" | "formats" | "schema";
+export type BloodHostName = "bloody-auth" | "probe";
+type BuildTargetName = ProbeName | BloodHostName;
 
 type ProbeDefinition = {
   entry: string;
@@ -42,6 +44,17 @@ const PROBES: Record<ProbeName, ProbeDefinition> = {
   },
 };
 
+const BLOOD_HOSTS: Record<BloodHostName, ProbeDefinition> = {
+  "bloody-auth": {
+    entry: "bloody_auth_server.main",
+    output: ".blood/bloody-auth",
+  },
+  probe: {
+    entry: "bloody_auth_probe.main",
+    output: ".blood/probe",
+  },
+};
+
 export type EnsureProbeOptions = {
   outputPath?: string;
   stampPath?: string;
@@ -49,7 +62,7 @@ export type EnsureProbeOptions = {
 
 type ProbeStamp = {
   version: 1;
-  probe: ProbeName;
+  probe: string;
   entry: string;
   output: string;
   fingerprint: string;
@@ -65,6 +78,14 @@ function delay(ms: number): Promise<void> {
 
 function isProbeName(value: string): value is ProbeName {
   return value === "transport" || value === "formats" || value === "schema";
+}
+
+function isBloodHostName(value: string): value is BloodHostName {
+  return value === "bloody-auth" || value === "probe";
+}
+
+function isBuildTargetName(value: string): value is BuildTargetName {
+  return isProbeName(value) || isBloodHostName(value);
 }
 
 async function collectSourceFiles(root: string, path: string): Promise<string[]> {
@@ -107,14 +128,15 @@ function bloodVersion(): string {
   return version;
 }
 
-export async function probeFingerprint(name: ProbeName): Promise<string> {
-  if (!isProbeName(name)) {
+export async function probeFingerprint(name: BuildTargetName): Promise<string> {
+  if (!isBuildTargetName(name)) {
     throw new TypeError(`Unknown probe ${String(name)}`);
   }
   const files = [
     "workspace.blood",
     "package.lock",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
+    ...(await collectSourceFiles(REPO_ROOT, "server")),
     ...(await collectSourceFiles(REPO_ROOT, "compat/probes")),
   ]
     .map((path) => path.split(sep).join("/"))
@@ -132,13 +154,16 @@ export async function probeFingerprint(name: ProbeName): Promise<string> {
   return hash.digest("hex");
 }
 
-function defaultPaths(name: ProbeName, options?: EnsureProbeOptions): {
+function defaultPaths(
+  definition: ProbeDefinition,
+  options?: EnsureProbeOptions,
+): {
   output: string;
   stamp: string;
 } {
   const output = options?.outputPath
     ? resolve(options.outputPath)
-    : resolve(REPO_ROOT, PROBES[name].output);
+    : resolve(REPO_ROOT, definition.output);
   const stamp = options?.stampPath
     ? resolve(options.stampPath)
     : `${output}.stamp.json`;
@@ -149,7 +174,7 @@ async function isFresh(
   output: string,
   stampPath: string,
   expected: {
-    probe: ProbeName;
+    probe: string;
     entry: string;
     output: string;
     fingerprint: string;
@@ -218,7 +243,7 @@ async function acquireLock(lockPath: string): Promise<() => Promise<void>> {
 }
 
 async function buildProbe(
-  name: ProbeName,
+  name: BuildTargetName,
   definition: ProbeDefinition,
   output: string,
   stampPath: string,
@@ -283,15 +308,12 @@ async function buildProbe(
   await rename(stampTemporary, stampPath);
 }
 
-export async function ensureProbe(
-  name: ProbeName,
+async function ensureTarget(
+  name: BuildTargetName,
+  definition: ProbeDefinition,
   options?: EnsureProbeOptions,
 ): Promise<string> {
-  if (!isProbeName(name)) {
-    throw new TypeError(`Unknown probe ${String(name)}`);
-  }
-  const definition = PROBES[name];
-  const { output, stamp } = defaultPaths(name, options);
+  const { output, stamp } = defaultPaths(definition, options);
   const toolchain = bloodVersion();
   let fingerprint = await probeFingerprint(name);
   const expected = {
@@ -315,6 +337,24 @@ export async function ensureProbe(
   } finally {
     await release();
   }
+}
+
+export async function ensureProbe(
+  name: ProbeName,
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  if (!isProbeName(name)) {
+    throw new TypeError(`Unknown probe ${String(name)}`);
+  }
+  return await ensureTarget(name, PROBES[name], options);
+}
+
+export async function ensureBloodHosts(
+  options?: EnsureProbeOptions,
+): Promise<{ server: string; probe: string }> {
+  const server = await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
+  const probe = await ensureTarget("probe", BLOOD_HOSTS.probe, options);
+  return { server, probe };
 }
 
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {

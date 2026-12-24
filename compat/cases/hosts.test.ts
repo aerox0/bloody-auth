@@ -1,0 +1,245 @@
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ensureBloodHosts } from "../harness/blood.js";
+import { closeDatabaseFixture } from "../harness/database.js";
+import { scenario } from "../harness/pair.js";
+
+afterAll(async () => {
+  await closeDatabaseFixture();
+});
+
+const startedHostModes: string[] = [];
+
+scenario("same public host", async (s) => {
+  startedHostModes.push(
+    `${s.pairing.a}:${s.pairing.a === "blood" ? s.pairing.bloodMode : "upstream"}`,
+    `${s.pairing.b}:${s.pairing.b === "blood" ? s.pairing.bloodMode : "upstream"}`,
+  );
+  const first = await s.b.get("/ok");
+  expect(first.status).toBe(200);
+  expect(await first.json()).toEqual({ ok: true });
+  expect(first.headers.getSetCookie()).toEqual([]);
+
+  const second = await s.a.get("/ok");
+  expect(second.status).toBe(200);
+  expect(await second.json()).toEqual({ ok: true });
+  expect(second.headers.getSetCookie()).toEqual([]);
+
+  const root = await s.b.get("~/ok");
+  expect(root.status).toBe(404);
+
+  const publicReady = await s.b.get("/ready");
+  expect(publicReady.status).toBe(404);
+
+  expect(await s.a.direct("fixture.tables", {})).toEqual([
+    "account",
+    "session",
+    "user",
+    "verification",
+  ]);
+  expect(await s.b.direct("fixture.tables", {})).toEqual([
+    "account",
+    "session",
+    "user",
+    "verification",
+  ]);
+});
+
+it("exercises embedded and standalone Blood hosts in all mode", () => {
+  if (process.env.BLOODY_PAIR_MODE === "all") {
+    expect(startedHostModes).toContain("blood:embedded");
+    expect(startedHostModes).toContain("blood:standalone");
+  } else {
+    expect(startedHostModes).toEqual(["upstream:upstream", "upstream:upstream"]);
+  }
+});
+
+const SYNTHETIC_SECRET = "synthetic-startup-secret-0123456789abcdef";
+const SYNTHETIC_DB_URL =
+  "postgresql://postgres:synthetic-startup-db-password@127.0.0.1:1/unused";
+const SYNTHETIC_PASSWORD = "synthetic-startup-db-password";
+
+function startupToml(overrides: {
+  secretEnv?: string;
+  secretsEnv?: string;
+  schema?: string;
+  plugins?: string[];
+}): string {
+  const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
+  const secretsEnv = overrides.secretsEnv ?? "BETTER_AUTH_SECRETS";
+  const schema = overrides.schema ?? "public";
+  const pluginLines =
+    overrides.plugins && overrides.plugins.length > 0
+      ? [
+          "plugins = [",
+          ...overrides.plugins.map((plugin) => `  ${JSON.stringify(plugin)},`),
+          "]",
+        ]
+      : ["plugins = []"];
+  return [
+    "[server]",
+    'host = "127.0.0.1"',
+    "port = 0",
+    'ready_host = "127.0.0.1"',
+    "ready_port = 0",
+    "",
+    "[server.pool]",
+    "max_size = 2",
+    "min_idle = 0",
+    "acquire_timeout_ms = 1000",
+    "connect_timeout_ms = 1000",
+    "",
+    "[auth]",
+    'origin_env = "BETTER_AUTH_URL"',
+    `secret_env = ${JSON.stringify(secretEnv)}`,
+    `secrets_env = ${JSON.stringify(secretsEnv)}`,
+    'database_url_env = "DATABASE_URL"',
+    'base_path = "/api/auth"',
+    `schema = ${JSON.stringify(schema)}`,
+    'authority = "postgres"',
+    'id_generation = "text"',
+    "session_expires_in = 604800",
+    "max_body_bytes = 1048576",
+    "max_header_bytes = 8192",
+    ...pluginLines,
+    "",
+    "[auth.features]",
+    "email_and_password = true",
+    "email_verification = false",
+    "session_cache = false",
+    "",
+  ].join("\n");
+}
+
+type StartupResult = {
+  exitCode: number | null;
+  stderr: string;
+  ready: boolean;
+};
+
+async function runStartup(configToml: string, env: NodeJS.ProcessEnv): Promise<StartupResult> {
+  const hosts = await ensureBloodHosts();
+  await mkdir("/tmp/opencode", { recursive: true });
+  const directory = await mkdtemp("/tmp/opencode/bloody-auth-startup-");
+  const configPath = join(directory, "config.toml");
+  try {
+    await writeFile(configPath, configToml, { encoding: "utf8", mode: 0o600 });
+    return await new Promise<StartupResult>((resolve, reject) => {
+      const child = spawn(hosts.server, ["serve", configPath], {
+        cwd: process.cwd(),
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      let stdout = "";
+      let ready = false;
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8192);
+      });
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+        for (const line of stdout.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = JSON.parse(trimmed) as { kind?: string };
+            if (parsed.kind === "ready") ready = true;
+          } catch {
+            // Ignore non-JSON output while waiting for an exit.
+          }
+        }
+      });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("Timed out waiting for invalid startup to exit"));
+      }, 10_000);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve({ exitCode: code, stderr, ready });
+      });
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function startupEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    BETTER_AUTH_URL: "http://127.0.0.1:4317",
+    BETTER_AUTH_SECRET: SYNTHETIC_SECRET,
+    DATABASE_URL: SYNTHETIC_DB_URL,
+    ...extra,
+  };
+  delete env.BETTER_AUTH_SECRETS;
+  return env;
+}
+
+describe("host startup validation", () => {
+  beforeAll(
+    async () => {
+      await ensureBloodHosts();
+    },
+    120_000,
+  );
+
+  it(
+    "rejects a missing key before serving without leaking configured secrets",
+    { timeout: 120_000 },
+    async () => {
+      const result = await runStartup(
+        startupToml({
+          secretEnv: "BLOODY_TEST_MISSING_SECRET",
+          secretsEnv: "BLOODY_TEST_MISSING_SECRETS",
+        }),
+        startupEnv(),
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.exitCode).not.toBeNull();
+      expect(result.ready).toBe(false);
+      expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+      expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+  );
+
+  it(
+    "rejects a bad schema before serving without leaking secrets",
+    { timeout: 120_000 },
+    async () => {
+      const result = await runStartup(
+        startupToml({ schema: "bad-schema!" }),
+        startupEnv(),
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.exitCode).not.toBeNull();
+      expect(result.ready).toBe(false);
+      expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+      expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+  );
+
+  it(
+    "rejects an unknown plugin before serving without leaking secrets",
+    { timeout: 120_000 },
+    async () => {
+      const result = await runStartup(
+        startupToml({ plugins: ["synthetic-unknown-plugin"] }),
+        startupEnv(),
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.exitCode).not.toBeNull();
+      expect(result.ready).toBe(false);
+      expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+      expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+  );
+});

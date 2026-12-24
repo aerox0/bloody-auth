@@ -1,0 +1,547 @@
+namespace bloody_auth_server
+
+/// A sanitized host failure. Codes and messages never carry database URLs,
+/// passwords, cookies, tokens or raw secret values.
+@derive(std.Show)
+pub struct HostError {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn HostError.new(code: str, message: str) -> HostError {
+    HostError {
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn invalid_config(message: str) -> HostError {
+    HostError.new("invalid_config", message)
+}
+
+/// Bounded PostgreSQL pool acquisition settings owned by the host.
+@derive(Copy, Eq)
+pub struct PoolSettings {
+    pub max_size: u64,
+    pub min_idle: u64,
+    pub acquire_timeout_ms: u64,
+    pub idle_ttl_ms: u64,
+    pub max_lifetime_ms: u64,
+    pub test_on_checkout: bool,
+    pub connect_timeout_ms: u64,
+}
+
+pub fn PoolSettings.default() -> PoolSettings {
+    PoolSettings {
+        max_size: 4u64,
+        min_idle: 0u64,
+        acquire_timeout_ms: 5_000u64,
+        idle_ttl_ms: 0u64,
+        max_lifetime_ms: 0u64,
+        test_on_checkout: false,
+        connect_timeout_ms: 10_000u64,
+    }
+}
+
+/// Library configuration plus host-only public listen, internal readiness
+/// listen and pool settings. Never derive Show: it holds resolved secrets.
+@derive(Eq)
+pub struct Settings {
+    pub config: bloody_auth.Config,
+    pub listen_addr: u32,
+    pub listen_port: u16,
+    pub ready_addr: u32,
+    pub ready_port: u16,
+    pub pool: PoolSettings,
+    pub database_url: str,
+}
+
+pub const HOST_MAX_HEADER_BYTES: u64 = 8192u64
+pub const HOST_MAX_BODY_BYTES: u64 = 16_777_216u64
+
+priv fn check_keys(
+    table: toml.Value,
+    allowed: Vec<str>,
+    label: str,
+) -> () fails { HostError } {
+    match table {
+        .Table { entries } => {
+            for entry in entries {
+                if !allowed.contains(entry.key.clone()) {
+                    fail HostError.new(
+                        "unknown_config_key",
+                        "unknown key in ${label}",
+                    )
+                }
+            }
+        },
+        _ => fail invalid_config("${label} must be a TOML table"),
+    }
+}
+
+priv fn opt_str(
+    table: toml.Value,
+    key: str,
+    fallback: str,
+) -> str fails { HostError } {
+    match table.get(key) {
+        .None => fallback.clone(),
+        .Some(value) => match value {
+            .Str { v } => v,
+            _ => fail invalid_config("${key} must be a string"),
+        },
+    }
+}
+
+priv fn required_str(table: toml.Value, key: str) -> str fails { HostError } {
+    match table.get(key) {
+        .None => fail invalid_config("missing required key ${key}"),
+        .Some(value) => match value {
+            .Str { v } => v,
+            _ => fail invalid_config("${key} must be a string"),
+        },
+    }
+}
+
+priv fn opt_u64(
+    table: toml.Value,
+    key: str,
+    fallback: u64,
+) -> u64 fails { HostError } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(value) => match value {
+            .Int { v } => {
+                if v < 0i64 {
+                    fail invalid_config("${key} must be non-negative")
+                }
+                v.to_u64()
+            },
+            _ => fail invalid_config("${key} must be an integer"),
+        },
+    }
+}
+
+priv fn opt_bool(
+    table: toml.Value,
+    key: str,
+    fallback: bool,
+) -> bool fails { HostError } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(value) => match value {
+            .Bool { v } => v,
+            _ => fail invalid_config("${key} must be a boolean"),
+        },
+    }
+}
+
+priv fn table_field(
+    table: toml.Value,
+    key: str,
+) -> Option<toml.Value> fails { HostError } {
+    match table.get(key) {
+        .None => .None,
+        .Some(value) => match value {
+            .Table { .. } => .Some(value),
+            _ => fail invalid_config("${key} must be a table"),
+        },
+    }
+}
+
+priv fn parse_host(text: str, label: str) -> u32 fails { HostError } {
+    let addr: std.sys.Ipv4Addr = try {
+        std.sys.Ipv4Addr.parse(text)?
+    } catch {
+        std.Malformed { .. } => fail invalid_config("${label} must be an IPv4 address"),
+    }
+    addr.bits()
+}
+
+priv fn parse_port(value: u64, label: str) -> u16 fails { HostError } {
+    if value > 65535u64 {
+        fail invalid_config("${label} is out of range")
+    }
+    value.to_u16()
+}
+
+priv fn parse_authority(text: str) -> bloody_auth.Authority fails { HostError } {
+    if text == "postgres" {
+        bloody_auth.Authority.postgres()
+    } else {
+        fail HostError.new(
+            "unsupported_authority",
+            "only explicit PostgreSQL authority is supported",
+        )
+    }
+}
+
+priv fn parse_id_generation(text: str) -> bloody_auth.IdGeneration fails { HostError } {
+    if text == "text" {
+        .Text
+    } else if text == "uuid" {
+        .Uuid
+    } else if text == "serial" {
+        .Serial
+    } else {
+        fail invalid_config("unknown id_generation")
+    }
+}
+
+priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fails { HostError } {
+    if text == "memory" {
+        .Memory
+    } else if text == "database" {
+        .Database
+    } else {
+        fail invalid_config("unknown rate_limit_storage")
+    }
+}
+
+priv fn parse_secret_version(text: str) -> u64 fails { HostError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail invalid_config("invalid BETTER_AUTH_SECRETS entry"),
+    }
+}
+
+priv fn parse_secrets(value: str) -> bloody_auth.KeyRing fails { HostError } {
+    let entries: Vec<str> = value.split(",")
+    if entries.len() == 0u64 {
+        fail HostError.new("missing_key", "missing required authentication secret")
+    }
+    let first: str = entries[0u64].clone().trim().clone()
+    let colon: u64 = try {
+        first.find(":")?
+    } catch {
+        _ => fail invalid_config("invalid BETTER_AUTH_SECRETS entry"),
+    }
+    let current_version: u64 = parse_secret_version(first[0u64..colon].clone().trim().clone())?
+    let current_secret: str = first[colon + 1u64..first.len].clone().trim().clone()
+    if current_secret.is_empty() {
+        fail invalid_config("empty secret in BETTER_AUTH_SECRETS")
+    }
+    let previous: Vec<bloody_auth.KeyEntry> = Vec.new<bloody_auth.KeyEntry>()
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let entry: str = entries[i].clone().trim().clone()
+        if entry.is_empty() {
+            i += 1u64
+            continue
+        }
+        let sep: u64 = try {
+            entry.find(":")?
+        } catch {
+            _ => fail invalid_config("invalid BETTER_AUTH_SECRETS entry"),
+        }
+        let version: u64 = parse_secret_version(entry[0u64..sep].clone().trim().clone())?
+        let secret: str = entry[sep + 1u64..entry.len].clone().trim().clone()
+        if secret.is_empty() {
+            fail invalid_config("empty secret in BETTER_AUTH_SECRETS")
+        }
+        previous.push(bloody_auth.KeyEntry {
+            version: version,
+            secret: secret,
+        })
+        i += 1u64
+    }
+    bloody_auth.KeyRing {
+        current: bloody_auth.KeyEntry {
+            version: current_version,
+            secret: current_secret,
+        },
+        previous: previous,
+    }
+}
+
+priv fn resolve_key_ring(
+    secret_env: str,
+    secrets_env: str,
+) -> bloody_auth.KeyRing needs { std.sys.Env } fails { HostError } {
+    let multi: Option<str> = std.sys.Env.var(secrets_env)
+    match multi {
+        .Some(value) => {
+            if !value.trim().is_empty() {
+                return parse_secrets(value)?
+            }
+        },
+        .None => {},
+    }
+    let single: Option<str> = std.sys.Env.var(secret_env)
+    match single {
+        .Some(value) => {
+            if value.is_empty() {
+                fail HostError.new("missing_key", "missing required authentication secret")
+            }
+            bloody_auth.KeyRing.single(value)
+        },
+        .None => fail HostError.new("missing_key", "missing required authentication secret"),
+    }
+}
+
+priv fn resolve_env_required(name: str, code: str) -> str needs { std.sys.Env } fails { HostError } {
+    match std.sys.Env.var(name) {
+        .Some(value) => {
+            if value.is_empty() {
+                fail HostError.new(code, "missing required environment value")
+            }
+            value
+        },
+        .None => fail HostError.new(code, "missing required environment value"),
+    }
+}
+
+priv fn parse_pool(table: toml.Value) -> PoolSettings fails { HostError } {
+    check_keys(table, [
+        "max_size".clone(),
+        "min_idle".clone(),
+        "acquire_timeout_ms".clone(),
+        "idle_ttl_ms".clone(),
+        "max_lifetime_ms".clone(),
+        "test_on_checkout".clone(),
+        "connect_timeout_ms".clone(),
+    ], "server.pool")?
+    let defaults: PoolSettings = PoolSettings.default()
+    let pool: PoolSettings = PoolSettings {
+        max_size: opt_u64(table, "max_size", defaults.max_size)?,
+        min_idle: opt_u64(table, "min_idle", defaults.min_idle)?,
+        acquire_timeout_ms: opt_u64(table, "acquire_timeout_ms", defaults.acquire_timeout_ms)?,
+        idle_ttl_ms: opt_u64(table, "idle_ttl_ms", defaults.idle_ttl_ms)?,
+        max_lifetime_ms: opt_u64(table, "max_lifetime_ms", defaults.max_lifetime_ms)?,
+        test_on_checkout: opt_bool(table, "test_on_checkout", defaults.test_on_checkout)?,
+        connect_timeout_ms: opt_u64(table, "connect_timeout_ms", defaults.connect_timeout_ms)?,
+    }
+    if pool.max_size == 0u64 || pool.max_size > 32u64 {
+        fail invalid_config("pool.max_size must be between 1 and 32")
+    }
+    if pool.min_idle > pool.max_size {
+        fail invalid_config("pool.min_idle must not exceed pool.max_size")
+    }
+    if pool.acquire_timeout_ms > 60_000u64 {
+        fail invalid_config("pool.acquire_timeout_ms must be at most 60000")
+    }
+    if pool.idle_ttl_ms > 86_400_000u64 || pool.max_lifetime_ms > 86_400_000u64 {
+        fail invalid_config("pool lifetimes must be at most one day")
+    }
+    if pool.connect_timeout_ms == 0u64 || pool.connect_timeout_ms > 60_000u64 {
+        fail invalid_config("pool.connect_timeout_ms must be between 1 and 60000")
+    }
+    pool
+}
+
+priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
+    let defaults: bloody_auth.Features = bloody_auth.Features.default()
+    match table_field(auth, "features")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table, [
+                "email_and_password".clone(),
+                "email_verification".clone(),
+                "session_cache".clone(),
+            ], "auth.features")?
+            bloody_auth.Features {
+                email_and_password: opt_bool(table, "email_and_password", defaults.email_and_password)?,
+                email_verification: opt_bool(table, "email_verification", defaults.email_verification)?,
+                session_cache: opt_bool(table, "session_cache", defaults.session_cache)?,
+            }
+        },
+    }
+}
+
+priv fn reject_plugins(auth: toml.Value) -> () fails { HostError } {
+    match auth.get("plugins") {
+        .None => (),
+        .Some(value) => match value {
+            .Array { items } => {
+                if items.len() > 0u64 {
+                    for item in items {
+                        match item {
+                            .Str { .. } => (),
+                            _ => fail invalid_config("plugins entries must be strings"),
+                        }
+                    }
+                    fail HostError.new("unsupported_plugin", "unsupported plugin configured")
+                }
+            },
+            _ => fail invalid_config("plugins must be an array of strings"),
+        },
+    }
+}
+
+/// Load a host configuration file. Secrets and the database URL are resolved
+/// from environment variable references, never from embedded TOML values.
+pub fn load_settings(
+    path: str,
+) -> Settings needs { std.sys.Env, std.sys.Fs } fails { HostError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail HostError.new("config_read_failed", "failed to read configuration file"),
+    }
+    let root: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail HostError.new(
+            "invalid_toml",
+            "invalid TOML configuration",
+        ),
+    }
+    check_keys(root, ["server".clone(), "auth".clone()], "root")?
+
+    let server: toml.Value = match root.get("server") {
+        .Some(value) => value,
+        .None => fail invalid_config("missing [server] table"),
+    }
+    check_keys(server, [
+        "host".clone(),
+        "port".clone(),
+        "ready_host".clone(),
+        "ready_port".clone(),
+        "pool".clone(),
+    ], "server")?
+    let listen_host: str = opt_str(server, "host", "127.0.0.1".clone())?
+    let listen_addr: u32 = parse_host(listen_host, "server.host")?
+    let listen_port: u16 = parse_port(opt_u64(server, "port", 0u64)?, "server.port")?
+    let ready_host: str = opt_str(server, "ready_host", "127.0.0.1".clone())?
+    let ready_addr: u32 = parse_host(ready_host, "server.ready_host")?
+    if ready_addr != 0x7f00_0001u32 {
+        fail invalid_config("server.ready_host must be loopback 127.0.0.1")
+    }
+    let ready_port: u16 = parse_port(opt_u64(server, "ready_port", 0u64)?, "server.ready_port")?
+    let pool: PoolSettings = match table_field(server, "pool")? {
+        .Some(table) => parse_pool(table)?,
+        .None => PoolSettings.default(),
+    }
+
+    let auth: toml.Value = match root.get("auth") {
+        .Some(value) => value,
+        .None => fail invalid_config("missing [auth] table"),
+    }
+    check_keys(auth, [
+        "origin_env".clone(),
+        "secret_env".clone(),
+        "secrets_env".clone(),
+        "database_url_env".clone(),
+        "base_path".clone(),
+        "schema".clone(),
+        "authority".clone(),
+        "id_generation".clone(),
+        "session_expires_in".clone(),
+        "session_update_age".clone(),
+        "session_fresh_age".clone(),
+        "max_body_bytes".clone(),
+        "max_header_bytes".clone(),
+        "rate_limit_enabled".clone(),
+        "rate_limit_storage".clone(),
+        "rate_limit_window_seconds".clone(),
+        "rate_limit_max_requests".clone(),
+        "plugins".clone(),
+        "features".clone(),
+    ], "auth")?
+
+    let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
+    reject_plugins(auth)?
+    let features: bloody_auth.Features = parse_features(auth)?
+
+    let origin_env: str = opt_str(auth, "origin_env", "BETTER_AUTH_URL".clone())?
+    let secret_env: str = opt_str(auth, "secret_env", "BETTER_AUTH_SECRET".clone())?
+    let secrets_env: str = opt_str(auth, "secrets_env", "BETTER_AUTH_SECRETS".clone())?
+    let database_url_env: str = opt_str(auth, "database_url_env", "DATABASE_URL".clone())?
+    let origin: str = resolve_env_required(origin_env, "missing_origin")?
+    let database_url: str = resolve_env_required(database_url_env, "missing_database_url")?
+    let keys: bloody_auth.KeyRing = resolve_key_ring(secret_env, secrets_env)?
+
+    let base_path: str = opt_str(auth, "base_path", "/api/auth".clone())?
+    let schema_name: str = opt_str(auth, "schema", "public".clone())?
+    let id_generation: bloody_auth.IdGeneration =
+        parse_id_generation(opt_str(auth, "id_generation", "text".clone())?)?
+
+    let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
+    let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
+    let max_header_bytes: u64 = opt_u64(auth, "max_header_bytes", defaults_limits.max_header_bytes)?
+    if max_header_bytes == 0u64 || max_header_bytes > HOST_MAX_HEADER_BYTES {
+        fail HostError.new(
+            "header_limit_unsupported",
+            "max_header_bytes must be between 1 and 8192 bytes",
+        )
+    }
+    if max_body_bytes == 0u64 || max_body_bytes > HOST_MAX_BODY_BYTES {
+        fail HostError.new(
+            "body_limit_unsupported",
+            "max_body_bytes exceeds the host cap",
+        )
+    }
+    let limits: bloody_auth.Limits = bloody_auth.Limits {
+        max_body_bytes: max_body_bytes,
+        max_header_bytes: max_header_bytes,
+        rate_limit_enabled: opt_bool(auth, "rate_limit_enabled", defaults_limits.rate_limit_enabled)?,
+        rate_limit_storage: parse_rate_limit_storage(
+            opt_str(auth, "rate_limit_storage", "memory".clone())?,
+        )?,
+        rate_limit_window_seconds: opt_u64(
+            auth,
+            "rate_limit_window_seconds",
+            defaults_limits.rate_limit_window_seconds,
+        )?,
+        rate_limit_max_requests: opt_u64(
+            auth,
+            "rate_limit_max_requests",
+            defaults_limits.rate_limit_max_requests,
+        )?,
+    }
+
+    let defaults_durations: bloody_auth.Durations = bloody_auth.Durations.default()
+    let session_expires_in: u64 = opt_u64(
+        auth,
+        "session_expires_in",
+        defaults_durations.session_expires_in_seconds,
+    )?
+    let durations: bloody_auth.Durations = bloody_auth.Durations {
+        session_expires_in_seconds: session_expires_in,
+        session_update_age_seconds: opt_u64(
+            auth,
+            "session_update_age",
+            defaults_durations.session_update_age_seconds,
+        )?,
+        session_fresh_age_seconds: opt_u64(
+            auth,
+            "session_fresh_age",
+            defaults_durations.session_fresh_age_seconds,
+        )?,
+    }
+
+    let cookies: bloody_auth.CookieSettings = bloody_auth.CookieSettings {
+        secret: keys.current.secret.clone(),
+        ..bloody_auth.CookieSettings.default()
+    }
+    let base_config: bloody_auth.Config = bloody_auth.Config {
+        origin: origin,
+        base_path: base_path,
+        keys: keys,
+        cookies: cookies,
+        authority: authority,
+        schema_name: schema_name,
+        id_generation: id_generation,
+        limits: limits,
+        durations: durations,
+        features: features,
+    }
+    let config: bloody_auth.Config =
+        bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)
+    try {
+        bloody_auth.validate_config(config.clone())?
+    } catch {
+        e => fail HostError.new(e.code.clone(), e.message.clone()),
+    }
+
+    Settings {
+        config: config,
+        listen_addr: listen_addr,
+        listen_port: listen_port,
+        ready_addr: ready_addr,
+        ready_port: ready_port,
+        pool: pool,
+        database_url: database_url,
+    }
+}
