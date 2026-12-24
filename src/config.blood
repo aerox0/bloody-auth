@@ -205,6 +205,67 @@ pub fn VerificationSettings.default() -> VerificationSettings {
     }
 }
 
+/// Environment references and bounds for one delivery channel. Raw URLs and
+/// bearer tokens are never stored in TOML or configuration.
+@derive(Eq)
+pub struct DeliveryProviderSettings {
+    pub url_env: str,
+    pub token_env: str,
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+}
+
+pub fn DeliveryProviderSettings.default() -> DeliveryProviderSettings {
+    DeliveryProviderSettings {
+        url_env: "".clone(),
+        token_env: "".clone(),
+        timeout_ms: DELIVERY_DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DELIVERY_DEFAULT_MAX_RESPONSE_BYTES,
+    }
+}
+
+/// Host-configured delivery template. `body` and `link` support escaped
+/// `{{name}}` (HTML-escaped text) and `{{url:name}}` (percent-encoded) values.
+@derive(Eq)
+pub struct DeliveryTemplate {
+    pub name: str,
+    pub channel: str,
+    pub body: str,
+    pub link: str,
+}
+
+/// Probe-only delivery effect fixture mapped from profile effects. The
+/// production host never emits these; the probe layer emits real IPC lines.
+@derive(Eq)
+pub struct DeliveryEffectFixture {
+    pub name: str,
+    pub channel: str,
+    pub template: str,
+}
+
+/// Delivery host configuration. Empty by default; configured channels must be
+/// complete and matched by template/effect configuration at startup.
+@derive(Eq)
+pub struct DeliverySettings {
+    pub email: Option<DeliveryProviderSettings>,
+    pub sms: Option<DeliveryProviderSettings>,
+    pub templates: Vec<DeliveryTemplate>,
+    pub effects: Vec<DeliveryEffectFixture>,
+    pub allow_private_ips: bool,
+    pub trust_roots_env: str,
+}
+
+pub fn DeliverySettings.default() -> DeliverySettings {
+    DeliverySettings {
+        email: Option.None,
+        sms: Option.None,
+        templates: Vec.new<DeliveryTemplate>(),
+        effects: Vec.new<DeliveryEffectFixture>(),
+        allow_private_ips: false,
+        trust_roots_env: "".clone(),
+    }
+}
+
 
 /// Serializable configured identifier generator. `Deterministic` is the
 /// conformance fixture (per-model sequence); `Prefixed` combines a configured
@@ -382,6 +443,7 @@ pub struct Config {
     pub features: Features,
     pub email_password: EmailPassword,
     pub verification: VerificationSettings,
+    pub delivery: DeliverySettings,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
     pub ip_address_headers: Vec<str>,
@@ -438,6 +500,7 @@ pub fn Config.default() -> Config {
         features: Features.default(),
         email_password: EmailPassword.default(),
         verification: VerificationSettings.default(),
+        delivery: DeliverySettings.default(),
         trusted_origins: Vec.new<str>(),
         trusted_proxies: Vec.new<str>(),
         ip_address_headers: default_ip_address_headers(),
@@ -498,6 +561,15 @@ priv fn unsupported_feature() -> AuthError {
         503u16,
         "unsupported_feature",
         "requested feature is not supported",
+    )
+}
+
+priv fn missing_delivery_service() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "missing_delivery_service",
+        "delivery service is not configured",
     )
 }
 
@@ -872,7 +944,14 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_limits(config.limits)?
     validate_request_policy(config.clone())?
     validate_verification(config.clone())?
+    validate_delivery_settings(config.delivery.clone())?
     validate_durations(config)?
+    if config.features.email_verification {
+        match config.delivery.email.clone() {
+            .Some(_) => (),
+            .None => fail missing_delivery_service(),
+        }
+    }
     if config.features.email_verification || config.features.session_cache {
         fail unsupported_feature()
     }
@@ -949,7 +1028,7 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
         validate_config(verification)?
         false
     } catch {
-        e => e.code == "unsupported_feature"
+        e => e.code == "missing_delivery_service"
     }
     assert verification_rejected
 

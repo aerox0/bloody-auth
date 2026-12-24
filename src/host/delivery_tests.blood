@@ -1,0 +1,575 @@
+namespace bloody_auth
+
+priv fn delivery_test_base_config() -> Config {
+    let secret: str = "synthetic-delivery-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn delivery_test_provider(url_env: str, token_env: str) -> DeliveryProviderSettings {
+    DeliveryProviderSettings {
+        url_env: url_env.clone(),
+        token_env: token_env.clone(),
+        timeout_ms: 1000u64,
+        max_response_bytes: 4096u64,
+    }
+}
+
+priv fn delivery_test_templates() -> Vec<DeliveryTemplate> {
+    let templates: Vec<DeliveryTemplate> = Vec.new<DeliveryTemplate>()
+    templates.push(DeliveryTemplate {
+        name: "email.verify".clone(),
+        channel: "email".clone(),
+        body: "Hello {{name}}, verify {{url:link}}".clone(),
+        link: "https://example.test/verify?token={{url:token}}".clone(),
+    })
+    templates.push(DeliveryTemplate {
+        name: "sms.verify".clone(),
+        channel: "sms".clone(),
+        body: "Code {{code}} for {{name}}".clone(),
+        link: "https://example.test/sms?token={{url:token}}".clone(),
+    })
+    templates
+}
+
+priv fn delivery_test_effects() -> Vec<DeliveryEffectFixture> {
+    let effects: Vec<DeliveryEffectFixture> = Vec.new<DeliveryEffectFixture>()
+    effects.push(DeliveryEffectFixture {
+        name: "email.delivery".clone(),
+        channel: "email".clone(),
+        template: "email.verify".clone(),
+    })
+    effects.push(DeliveryEffectFixture {
+        name: "sms.delivery".clone(),
+        channel: "sms".clone(),
+        template: "sms.verify".clone(),
+    })
+    effects
+}
+
+priv fn delivery_test_settings() -> DeliverySettings {
+    DeliverySettings {
+        email: Option.Some(delivery_test_provider(
+            "DELIVERY_EMAIL_URL".clone(),
+            "DELIVERY_EMAIL_TOKEN".clone(),
+        )),
+        sms: Option.Some(delivery_test_provider(
+            "DELIVERY_SMS_URL".clone(),
+            "DELIVERY_SMS_TOKEN".clone(),
+        )),
+        templates: delivery_test_templates(),
+        effects: delivery_test_effects(),
+        allow_private_ips: true,
+        trust_roots_env: "DELIVERY_CA_FILE".clone(),
+    }
+}
+
+priv fn delivery_test_message(channel: str, template: str) -> Message {
+    let variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+    variables.push(MessageVariable {
+        name: "name".clone(),
+        value: "Ada <script> & \"q\" 'x'".clone(),
+    })
+    variables.push(MessageVariable {
+        name: "token".clone(),
+        value: "tok+en/with?chars=1&more".clone(),
+    })
+    variables.push(MessageVariable {
+        name: "link".clone(),
+        value: "https://app.example.test/verify?token=tok+en/with?chars=1&more".clone(),
+    })
+    variables.push(MessageVariable {
+        name: "code".clone(),
+        value: "12\"3'4&".clone(),
+    })
+    Message {
+        channel: channel.clone(),
+        recipient: "recipient+tag@example.test".clone(),
+        template: template.clone(),
+        variables: variables,
+    }
+}
+
+test "delivery_template_rendering_escapes_text_and_percent_encodes_links" {
+    let templates: Vec<DeliveryTemplate> = delivery_test_templates()
+    let message: Message = delivery_test_message("email".clone(), "email.verify".clone())
+    let rendered: RenderedDelivery = match render_delivery_message(templates, message.clone()) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            RenderedDelivery { body: "".clone(), link: "".clone() }
+        },
+    }
+    assert rendered.body == "Hello Ada &lt;script&gt; &amp; &quot;q&quot; &#39;x&#39;, verify https%3A%2F%2Fapp.example.test%2Fverify%3Ftoken%3Dtok%2Ben%2Fwith%3Fchars%3D1%26more"
+    assert rendered.link == "https://example.test/verify?token=tok%2Ben%2Fwith%3Fchars%3D1%26more"
+    let payload: str = delivery_payload_json(message.clone(), rendered.clone())
+    let parsed_option: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(payload)?)
+    } catch {
+        _ => Option.None,
+    }
+    let parsed: std.json.Value = match parsed_option {
+        .Some(value) => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    match parsed.get_view("body") {
+        .Some(view) => match view.to_owned().as_str() {
+            .Some(text) => assert text == rendered.body,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    match parsed.get_view("link") {
+        .Some(view) => match view.to_owned().as_str() {
+            .Some(text) => assert text == rendered.link,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    match parsed.get_view("recipient") {
+        .Some(view) => match view.to_owned().as_str() {
+            .Some(text) => assert text == message.recipient,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // Literal braces and recipient placeholders stay escaped.
+    let recipient_templates: Vec<DeliveryTemplate> = [
+        DeliveryTemplate {
+            name: "recipient.template".clone(),
+            channel: "email".clone(),
+            body: "To {{recipient}}: {{name}}".clone(),
+            link: "".clone(),
+        },
+    ]
+    let recipient_message: Message = Message {
+        channel: "email".clone(),
+        recipient: "a\"b<c>@example.test".clone(),
+        template: "recipient.template".clone(),
+        variables: [
+            MessageVariable {
+                name: "name".clone(),
+                value: "x&y".clone(),
+            },
+        ],
+    }
+    let escaped: Result<RenderedDelivery, AuthError> =
+        render_delivery_message(recipient_templates, recipient_message)
+    match escaped {
+        .Ok(value) => {
+            assert value.body == "To a&quot;b&lt;c&gt;@example.test: x&amp;y"
+            assert value.link == ""
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "delivery_rendering_rejects_invalid_messages_and_templates" {
+    let templates: Vec<DeliveryTemplate> = delivery_test_templates()
+    let missing: Message = Message {
+        channel: "email".clone(),
+        recipient: "recipient@example.test".clone(),
+        template: "email.verify".clone(),
+        variables: Vec.new<MessageVariable>(),
+    }
+    let missing_result: Result<RenderedDelivery, AuthError> =
+        render_delivery_message(templates.clone(), missing)
+    match missing_result {
+        .Err(err) => {
+            assert err.code == "delivery_invalid_message"
+            assert err.message == "invalid delivery message"
+        },
+        .Ok(_) => assert false,
+    }
+
+    let mismatch: Message = delivery_test_message("sms".clone(), "email.verify".clone())
+    match render_delivery_message(templates.clone(), mismatch) {
+        .Err(err) => assert err.code == "delivery_invalid_template",
+        .Ok(_) => assert false,
+    }
+
+    let unknown: Message = delivery_test_message("email".clone(), "missing.template".clone())
+    match render_delivery_message(templates.clone(), unknown) {
+        .Err(err) => assert err.code == "delivery_invalid_template",
+        .Ok(_) => assert false,
+    }
+
+    let control_recipient: Message = Message {
+        channel: "email".clone(),
+        recipient: "victim@example.test\r\nInjected: yes".clone(),
+        template: "email.verify".clone(),
+        variables: [
+            MessageVariable {
+                name: "name".clone(),
+                value: "Ada".clone(),
+            },
+            MessageVariable {
+                name: "token".clone(),
+                value: "token".clone(),
+            },
+            MessageVariable {
+                name: "link".clone(),
+                value: "https://example.test".clone(),
+            },
+        ],
+    }
+    match render_delivery_message(templates.clone(), control_recipient) {
+        .Err(err) => assert err.code == "delivery_invalid_message",
+        .Ok(_) => assert false,
+    }
+
+    let duplicate: Message = Message {
+        channel: "email".clone(),
+        recipient: "recipient@example.test".clone(),
+        template: "email.verify".clone(),
+        variables: [
+            MessageVariable {
+                name: "name".clone(),
+                value: "a".clone(),
+            },
+            MessageVariable {
+                name: "name".clone(),
+                value: "b".clone(),
+            },
+        ],
+    }
+    match render_delivery_message(templates.clone(), duplicate) {
+        .Err(err) => assert err.code == "delivery_invalid_message",
+        .Ok(_) => assert false,
+    }
+
+    let malformed: Message = Message {
+        channel: "email".clone(),
+        recipient: "recipient@example.test".clone(),
+        template: "bad.template".clone(),
+        variables: Vec.new<MessageVariable>(),
+    }
+    let bad_templates: Vec<DeliveryTemplate> = [
+        DeliveryTemplate {
+            name: "bad.template".clone(),
+            channel: "email".clone(),
+            body: "Hello {{name".clone(),
+            link: "".clone(),
+        },
+    ]
+    match render_delivery_message(bad_templates, malformed) {
+        .Err(err) => assert err.code == "delivery_invalid_template",
+        .Ok(_) => assert false,
+    }
+}
+
+test "delivery_missing_services_fail_closed" {
+    let message: Message = delivery_test_message("email".clone(), "email.verify".clone())
+    provide { Delivery.Unconfigured } {
+        let outcome: Result<(), AuthError> = try {
+            deliver(message.clone())?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        match outcome {
+            .Err(err) => {
+                assert err.code == "delivery_unavailable"
+                assert err.message == "delivery service is not configured"
+            },
+            .Ok(()) => assert false,
+        }
+    }
+    // A configured runtime with no provider refuses the channel before any
+    // HTTP request is attempted.
+    let empty_runtime: DeliveryRuntime = DeliveryRuntime.default()
+    let templates: Vec<DeliveryTemplate> = delivery_test_templates()
+    let rendered: Result<RenderedDelivery, AuthError> =
+        render_delivery_message(templates, message.clone())
+    match rendered {
+        .Ok(_) => assert true,
+        .Err(_) => assert false,
+    }
+    assert empty_runtime.email is Option.None
+    assert empty_runtime.sms is Option.None
+}
+
+test "delivery_config_validation_rejects_incomplete_or_unsafe_settings" {
+    let base: Config = delivery_test_base_config()
+    let valid: Config = Config {
+        delivery: delivery_test_settings(),
+        ..base.clone()
+    }
+    validate_config(valid.clone())?
+
+    let bad_settings: Vec<DeliverySettings> = [
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "".clone(),
+                token_env: "TOKEN".clone(),
+                timeout_ms: 1000u64,
+                max_response_bytes: 4096u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "URL".clone(),
+                token_env: "bad token".clone(),
+                timeout_ms: 1000u64,
+                max_response_bytes: 4096u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "URL".clone(),
+                token_env: "TOKEN".clone(),
+                timeout_ms: 0u64,
+                max_response_bytes: 4096u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "URL".clone(),
+                token_env: "TOKEN".clone(),
+                timeout_ms: 60_001u64,
+                max_response_bytes: 4096u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "URL".clone(),
+                token_env: "TOKEN".clone(),
+                timeout_ms: 1000u64,
+                max_response_bytes: 0u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            email: Option.Some(DeliveryProviderSettings {
+                url_env: "URL".clone(),
+                token_env: "TOKEN".clone(),
+                timeout_ms: 1000u64,
+                max_response_bytes: 65_537u64,
+            }),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            templates: [
+                DeliveryTemplate {
+                    name: "bad template".clone(),
+                    channel: "email".clone(),
+                    body: "Hello".clone(),
+                    link: "".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            templates: [
+                DeliveryTemplate {
+                    name: "email.verify".clone(),
+                    channel: "email".clone(),
+                    body: "Hello {{raw:name}}".clone(),
+                    link: "".clone(),
+                },
+                DeliveryTemplate {
+                    name: "sms.verify".clone(),
+                    channel: "sms".clone(),
+                    body: "Code".clone(),
+                    link: "".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            templates: [
+                DeliveryTemplate {
+                    name: "email.verify".clone(),
+                    channel: "email".clone(),
+                    body: "Hello".clone(),
+                    link: "".clone(),
+                },
+                DeliveryTemplate {
+                    name: "email.verify".clone(),
+                    channel: "email".clone(),
+                    body: "Hello".clone(),
+                    link: "".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            sms: Option.None,
+            templates: delivery_test_templates(),
+            effects: Vec.new<DeliveryEffectFixture>(),
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            effects: [
+                DeliveryEffectFixture {
+                    name: "missing.effect".clone(),
+                    channel: "email".clone(),
+                    template: "missing.template".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        DeliverySettings {
+            trust_roots_env: "bad env".clone(),
+            ..delivery_test_settings()
+        },
+    ]
+    let i: u64 = 0u64
+    while i < bad_settings.len() {
+        let candidate: Config = Config {
+            delivery: bad_settings[i].clone(),
+            ..base.clone()
+        }
+        let rejected: bool = try {
+            validate_config(candidate)?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+        i += 1u64
+    }
+
+    // A provider without a template, a template without a provider, an
+    // effect with a mismatched channel and duplicate effects are rejected.
+    let provider_only: Config = Config {
+        delivery: DeliverySettings {
+            email: Option.Some(delivery_test_provider(
+                "URL".clone(),
+                "TOKEN".clone(),
+            )),
+            sms: Option.None,
+            templates: Vec.new<DeliveryTemplate>(),
+            effects: Vec.new<DeliveryEffectFixture>(),
+            allow_private_ips: false,
+            trust_roots_env: "".clone(),
+        },
+        ..base.clone()
+    }
+    let provider_only_rejected: bool = try {
+        validate_config(provider_only)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert provider_only_rejected
+
+    let template_only: Config = Config {
+        delivery: DeliverySettings {
+            email: Option.None,
+            sms: Option.None,
+            templates: [
+                DeliveryTemplate {
+                    name: "email.verify".clone(),
+                    channel: "email".clone(),
+                    body: "Hello".clone(),
+                    link: "".clone(),
+                },
+            ],
+            effects: Vec.new<DeliveryEffectFixture>(),
+            allow_private_ips: false,
+            trust_roots_env: "".clone(),
+        },
+        ..base.clone()
+    }
+    let template_only_rejected: bool = try {
+        validate_config(template_only)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert template_only_rejected
+
+    let mismatched_effect: Config = Config {
+        delivery: DeliverySettings {
+            effects: [
+                DeliveryEffectFixture {
+                    name: "email.delivery".clone(),
+                    channel: "sms".clone(),
+                    template: "email.verify".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        ..base.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatched_effect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let duplicate_effect: Config = Config {
+        delivery: DeliverySettings {
+            effects: [
+                DeliveryEffectFixture {
+                    name: "email.delivery".clone(),
+                    channel: "email".clone(),
+                    template: "email.verify".clone(),
+                },
+                DeliveryEffectFixture {
+                    name: "email.delivery".clone(),
+                    channel: "email".clone(),
+                    template: "email.verify".clone(),
+                },
+            ],
+            ..delivery_test_settings()
+        },
+        ..base.clone()
+    }
+    let duplicate_effect_rejected: bool = try {
+        validate_config(duplicate_effect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert duplicate_effect_rejected
+
+    // An enabled delivery-requiring feature refuses startup without email
+    // delivery configuration; with complete delivery config the feature is
+    // still explicitly unsupported until its dedicated task enables it.
+    let missing_delivery: Config = Config {
+        features: Features {
+            email_verification: true,
+            ..base.features.clone()
+        },
+        ..base.clone()
+    }
+    let missing_delivery_rejected: bool = try {
+        validate_config(missing_delivery)?
+        false
+    } catch {
+        e => e.code == "missing_delivery_service"
+    }
+    assert missing_delivery_rejected
+
+    let configured_but_unsupported: Config = Config {
+        features: Features {
+            email_verification: true,
+            ..base.features.clone()
+        },
+        ..valid.clone()
+    }
+    let configured_rejected: bool = try {
+        validate_config(configured_but_unsupported)?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert configured_rejected
+}

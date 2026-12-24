@@ -43,10 +43,39 @@ export type NormalizedVerificationStoreIdentifier = {
   }>;
 };
 
-export type ProfileDeliveryFixture = {
-  delivery: "emailVerification";
+export type ProfileDeliveryFixture =
+  | {
+      delivery: "emailVerification";
+      name: string;
+      channel: "email";
+    }
+  | {
+      delivery: "delivery";
+      name: string;
+      channel: "email" | "sms";
+      template: string;
+    };
+
+export type ProfileDeliveryProvider = {
+  urlEnv: string;
+  tokenEnv: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+};
+
+export type ProfileDeliveryTemplate = {
   name: string;
-  channel: "email";
+  channel: "email" | "sms";
+  body: string;
+  link: string;
+};
+
+export type ProfileDeliveryConfig = {
+  email?: ProfileDeliveryProvider;
+  sms?: ProfileDeliveryProvider;
+  templates: ProfileDeliveryTemplate[];
+  allowPrivateIps?: boolean;
+  trustRootsEnv?: string;
 };
 
 export type ProfileEffects = {
@@ -61,6 +90,7 @@ export type Profile = {
   schema: string;
   keys: SyntheticKeys;
   options: ProfileOptions;
+  delivery?: ProfileDeliveryConfig;
   effects?: ProfileEffects;
   fixture: () => ProfileFixture;
 };
@@ -90,6 +120,7 @@ const PROFILE_KEYS = new Set([
   "schema",
   "keys",
   "options",
+  "delivery",
   "effects",
   "fixture",
 ]);
@@ -101,6 +132,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "schema",
   "keys",
   "options",
+  "delivery",
   "effects",
 ]);
 
@@ -540,31 +572,62 @@ function cloneEffects(effects: unknown): ProfileEffects {
           `Profile effects.deliveries[${index}] must be a plain object`,
         );
       }
-      assertKnownKeys(
-        delivery,
-        new Set(["delivery", "name", "channel"]),
-        `effects.deliveries[${index}]`,
+      if (delivery.delivery === "emailVerification") {
+        assertKnownKeys(
+          delivery,
+          new Set(["delivery", "name", "channel"]),
+          `effects.deliveries[${index}]`,
+        );
+        if (typeof delivery.name !== "string" || delivery.name.length === 0) {
+          throw new TypeError(
+            `Profile effects.deliveries[${index}].name must be a non-empty string`,
+          );
+        }
+        if (delivery.channel !== "email") {
+          throw new TypeError(
+            `Profile effects.deliveries[${index}].channel must be email`,
+          );
+        }
+        return {
+          delivery: "emailVerification",
+          name: delivery.name,
+          channel: "email",
+        };
+      }
+      if (delivery.delivery === "delivery") {
+        assertKnownKeys(
+          delivery,
+          new Set(["delivery", "name", "channel", "template"]),
+          `effects.deliveries[${index}]`,
+        );
+        if (typeof delivery.name !== "string" || delivery.name.length === 0) {
+          throw new TypeError(
+            `Profile effects.deliveries[${index}].name must be a non-empty string`,
+          );
+        }
+        if (delivery.channel !== "email" && delivery.channel !== "sms") {
+          throw new TypeError(
+            `Profile effects.deliveries[${index}].channel must be email or sms`,
+          );
+        }
+        if (
+          typeof delivery.template !== "string" ||
+          delivery.template.length === 0
+        ) {
+          throw new TypeError(
+            `Profile effects.deliveries[${index}].template must be a non-empty string`,
+          );
+        }
+        return {
+          delivery: "delivery",
+          name: delivery.name,
+          channel: delivery.channel,
+          template: delivery.template,
+        };
+      }
+      throw new TypeError(
+        `Unsupported delivery fixture at Profile effects.deliveries[${index}]`,
       );
-      if (delivery.delivery !== "emailVerification") {
-        throw new TypeError(
-          `Unsupported delivery fixture at Profile effects.deliveries[${index}]`,
-        );
-      }
-      if (typeof delivery.name !== "string" || delivery.name.length === 0) {
-        throw new TypeError(
-          `Profile effects.deliveries[${index}].name must be a non-empty string`,
-        );
-      }
-      if (delivery.channel !== "email") {
-        throw new TypeError(
-          `Profile effects.deliveries[${index}].channel must be email`,
-        );
-      }
-      return {
-        delivery: "emailVerification",
-        name: delivery.name,
-        channel: "email",
-      };
     });
   }
   return cloned;
@@ -588,6 +651,238 @@ function validateCoreFields(value: Record<string, unknown>, label: string): void
   }
 }
 
+const DELIVERY_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const DELIVERY_NAME = /^[A-Za-z0-9_.-]+$/;
+const DELIVERY_PLACEHOLDER = /^(?:url:)?[A-Za-z0-9_.-]+$/;
+
+function hasControlCharacter(value: string, allowNewline = false): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code === 0x7f) return true;
+    if (code < 0x20 && !(allowNewline && code === 0x0a)) return true;
+  }
+  return false;
+}
+
+export function validateDeliveryTemplateText(
+  value: unknown,
+  label: string,
+): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty string`);
+  }
+  if (value.length > 16384) {
+    throw new TypeError(`${label} is too large`);
+  }
+  if (hasControlCharacter(value, true)) {
+    throw new TypeError(`${label} must not contain control characters`);
+  }
+  let index = 0;
+  while (index < value.length) {
+    const open = value.indexOf("{{", index);
+    const close = value.indexOf("}}", index);
+    if (close >= 0 && (open < 0 || close < open)) {
+      throw new TypeError(`${label} has an unmatched closing placeholder`);
+    }
+    if (open < 0) break;
+    const end = value.indexOf("}}", open + 2);
+    if (end < 0) {
+      throw new TypeError(`${label} has an unclosed placeholder`);
+    }
+    const name = value.slice(open + 2, end);
+    if (!DELIVERY_PLACEHOLDER.test(name)) {
+      throw new TypeError(`${label} has an invalid placeholder`);
+    }
+    index = end + 2;
+  }
+  return value;
+}
+
+function parseDeliveryProvider(
+  value: unknown,
+  label: string,
+): ProfileDeliveryProvider {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(
+    value,
+    new Set(["urlEnv", "tokenEnv", "timeoutMs", "maxResponseBytes"]),
+    label,
+  );
+  if (typeof value.urlEnv !== "string" || !DELIVERY_ENV_NAME.test(value.urlEnv)) {
+    throw new TypeError(`${label}.urlEnv must be an environment variable name`);
+  }
+  if (
+    typeof value.tokenEnv !== "string" ||
+    !DELIVERY_ENV_NAME.test(value.tokenEnv)
+  ) {
+    throw new TypeError(`${label}.tokenEnv must be an environment variable name`);
+  }
+  const provider: ProfileDeliveryProvider = {
+    urlEnv: value.urlEnv,
+    tokenEnv: value.tokenEnv,
+  };
+  if (value.timeoutMs !== undefined) {
+    if (
+      typeof value.timeoutMs !== "number" ||
+      !Number.isInteger(value.timeoutMs) ||
+      value.timeoutMs <= 0 ||
+      value.timeoutMs > 60000
+    ) {
+      throw new TypeError(`${label}.timeoutMs must be between 1 and 60000`);
+    }
+    provider.timeoutMs = value.timeoutMs;
+  }
+  if (value.maxResponseBytes !== undefined) {
+    if (
+      typeof value.maxResponseBytes !== "number" ||
+      !Number.isInteger(value.maxResponseBytes) ||
+      value.maxResponseBytes <= 0 ||
+      value.maxResponseBytes > 65536
+    ) {
+      throw new TypeError(
+        `${label}.maxResponseBytes must be between 1 and 65536`,
+      );
+    }
+    provider.maxResponseBytes = value.maxResponseBytes;
+  }
+  return provider;
+}
+
+export function parseDeliveryConfig(value: unknown): ProfileDeliveryConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile delivery must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "email",
+      "sms",
+      "templates",
+      "allowPrivateIps",
+      "trustRootsEnv",
+    ]),
+    "delivery",
+  );
+  const config: ProfileDeliveryConfig = { templates: [] };
+  if (value.email !== undefined) {
+    config.email = parseDeliveryProvider(value.email, "delivery.email");
+  }
+  if (value.sms !== undefined) {
+    config.sms = parseDeliveryProvider(value.sms, "delivery.sms");
+  }
+  if (!Array.isArray(value.templates)) {
+    throw new TypeError("Profile delivery.templates must be an array");
+  }
+  const seen = new Set<string>();
+  config.templates = value.templates.map((template, index) => {
+    const label = `delivery.templates[${index}]`;
+    if (!isPlainRecord(template)) {
+      throw new TypeError(`${label} must be a plain object`);
+    }
+    assertKnownKeys(
+      template,
+      new Set(["name", "channel", "body", "link"]),
+      label,
+    );
+    if (
+      typeof template.name !== "string" ||
+      !DELIVERY_NAME.test(template.name) ||
+      template.name.length > 128
+    ) {
+      throw new TypeError(`${label}.name is invalid`);
+    }
+    if (seen.has(template.name)) {
+      throw new TypeError(`Duplicate delivery template ${template.name}`);
+    }
+    seen.add(template.name);
+    if (template.channel !== "email" && template.channel !== "sms") {
+      throw new TypeError(`${label}.channel must be email or sms`);
+    }
+    const body = validateDeliveryTemplateText(template.body, `${label}.body`);
+    if (typeof template.link !== "string") {
+      throw new TypeError(`${label}.link must be a string`);
+    }
+    const link =
+      template.link.length === 0
+        ? ""
+        : validateDeliveryTemplateText(template.link, `${label}.link`);
+    return {
+      name: template.name,
+      channel: template.channel,
+      body,
+      link,
+    };
+  });
+  if (value.allowPrivateIps !== undefined) {
+    if (typeof value.allowPrivateIps !== "boolean") {
+      throw new TypeError("delivery.allowPrivateIps must be a boolean");
+    }
+    config.allowPrivateIps = value.allowPrivateIps;
+  }
+  if (value.trustRootsEnv !== undefined) {
+    if (
+      typeof value.trustRootsEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.trustRootsEnv)
+    ) {
+      throw new TypeError(
+        "delivery.trustRootsEnv must be an environment variable name",
+      );
+    }
+    config.trustRootsEnv = value.trustRootsEnv;
+  }
+  const hasEmailTemplate = config.templates.some(
+    (template) => template.channel === "email",
+  );
+  const hasSmsTemplate = config.templates.some(
+    (template) => template.channel === "sms",
+  );
+  if (config.email !== undefined && !hasEmailTemplate) {
+    throw new TypeError("delivery.email requires an email template");
+  }
+  if (config.sms !== undefined && !hasSmsTemplate) {
+    throw new TypeError("delivery.sms requires an sms template");
+  }
+  if (config.email === undefined && hasEmailTemplate) {
+    throw new TypeError("delivery email template requires delivery.email");
+  }
+  if (config.sms === undefined && hasSmsTemplate) {
+    throw new TypeError("delivery sms template requires delivery.sms");
+  }
+  return config;
+}
+
+export function validateProfileDeliveryConsistency(profile: {
+  delivery?: ProfileDeliveryConfig | undefined;
+  effects?: ProfileEffects | undefined;
+}): void {
+  const deliveryFixtures = (profile.effects?.deliveries ?? []).filter(
+    (fixture) => fixture.delivery === "delivery",
+  );
+  if (deliveryFixtures.length === 0) return;
+  if (profile.delivery === undefined) {
+    throw new TypeError(
+      "Profile delivery fixtures require a delivery configuration",
+    );
+  }
+  for (const fixture of deliveryFixtures) {
+    const template = profile.delivery.templates.find(
+      (entry) => entry.name === fixture.template,
+    );
+    if (!template) {
+      throw new TypeError(
+        `Profile delivery fixture template ${fixture.template} is not configured`,
+      );
+    }
+    if (template.channel !== fixture.channel) {
+      throw new TypeError(
+        `Profile delivery fixture channel does not match template ${fixture.template}`,
+      );
+    }
+  }
+}
+
 export function referenceProfile(profile: Profile): ReferenceProfile {
   if (!isPlainRecord(profile)) {
     throw new TypeError("Profile must be a plain object");
@@ -605,9 +900,13 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
     keys: { secret: profile.keys.secret },
     options: cloneOptions(profile.options),
   };
+  if (profile.delivery !== undefined) {
+    reference.delivery = parseDeliveryConfig(profile.delivery);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
+  validateProfileDeliveryConsistency(reference);
   return reference;
 }
 
@@ -620,9 +919,11 @@ export function validateReferenceProfile(
   assertKnownKeys(value, REFERENCE_PROFILE_KEYS, "reference profile");
   validateCoreFields(value, "Reference profile");
   cloneOptions(value.options);
-  if (value.effects !== undefined) {
-    cloneEffects(value.effects);
-  }
+  const delivery =
+    value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
+  const effects =
+    value.effects !== undefined ? cloneEffects(value.effects) : undefined;
+  validateProfileDeliveryConsistency({ delivery, effects });
 }
 
 export function withOrigin(profile: Profile, origin: string): Profile {

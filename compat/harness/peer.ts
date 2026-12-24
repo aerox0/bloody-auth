@@ -14,6 +14,11 @@ import {
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
+import {
+  DeliveryFixtureError,
+  runReferenceDelivery,
+  runReferenceDeliveryTransaction,
+} from "./delivery.js";
 import { currentResourceOwner } from "./ownership.js";
 import {
   assertLoopbackPostgresUrl,
@@ -464,6 +469,7 @@ async function runReferenceWorker(): Promise<void> {
   let authApi: Record<string, unknown> | null = null;
   let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
+  let activeProfile: ReferenceProfile | null = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -507,6 +513,7 @@ async function runReferenceWorker(): Promise<void> {
             cloneRoot: message.cloneRoot,
           };
           schema = workerConfig.profile.schema;
+          activeProfile = workerConfig.profile;
           const cloneRequire = createRequire(
             resolve(
               workerConfig.cloneRoot,
@@ -697,18 +704,35 @@ async function runReferenceWorker(): Promise<void> {
             }
             options.databaseHooks = databaseHooks;
           }
-          if (deliveryFixtures.length > 0) {
-            for (const fixture of deliveryFixtures) {
-              if (
-                !isRecord(fixture) ||
-                fixture.delivery !== "emailVerification" ||
-                typeof fixture.name !== "string" ||
-                fixture.name.length === 0 ||
-                fixture.channel !== "email"
-              ) {
-                throw new Error("Unsupported delivery fixture");
-              }
+          const emailVerificationFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "emailVerification",
+          );
+          for (const fixture of deliveryFixtures) {
+            if (
+              !isRecord(fixture) ||
+              (fixture.delivery !== "emailVerification" &&
+                fixture.delivery !== "delivery") ||
+              typeof fixture.name !== "string" ||
+              fixture.name.length === 0 ||
+              (fixture.channel !== "email" && fixture.channel !== "sms")
+            ) {
+              throw new Error("Unsupported delivery fixture");
             }
+            if (
+              fixture.delivery === "emailVerification" &&
+              fixture.channel !== "email"
+            ) {
+              throw new Error("Unsupported delivery fixture");
+            }
+            if (
+              fixture.delivery === "delivery" &&
+              (typeof fixture.template !== "string" ||
+                fixture.template.length === 0)
+            ) {
+              throw new Error("Unsupported delivery fixture");
+            }
+          }
+          if (emailVerificationFixtures.length > 0) {
             const emailVerification = isRecord(options.emailVerification)
               ? { ...options.emailVerification }
               : {};
@@ -725,7 +749,8 @@ async function runReferenceWorker(): Promise<void> {
               }
               const target =
                 typeof data.user.email === "string" ? data.user.email : "";
-              for (const fixture of deliveryFixtures) {
+              for (const fixture of emailVerificationFixtures) {
+                if (fixture.delivery !== "emailVerification") continue;
                 send({
                   type: "effect",
                   effect: {
@@ -813,6 +838,46 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("fixture.fail requires a string message");
             }
             throw new Error(message.input.message);
+          } else if (
+            message.operation === "delivery.deliver" ||
+            message.operation === "delivery.transaction"
+          ) {
+            if (!activeProfile) {
+              throw new Error("Reference peer is not initialized");
+            }
+            const emitEffect = (effect: unknown): void => {
+              send({ type: "effect", effect });
+            };
+            try {
+              if (message.operation === "delivery.deliver") {
+                value = await runReferenceDelivery(
+                  activeProfile,
+                  message.input,
+                  process.env,
+                  emitEffect,
+                );
+              } else {
+                if (!pool) {
+                  throw new Error("Reference peer is not initialized");
+                }
+                value = await runReferenceDeliveryTransaction(
+                  activeProfile,
+                  message.input,
+                  pool,
+                  process.env,
+                  emitEffect,
+                );
+              }
+            } catch (error) {
+              if (error instanceof DeliveryFixtureError) {
+                const failure = new Error(error.message);
+                failure.name = error.code;
+                throw failure;
+              }
+              const failure = new Error("delivery request failed");
+              failure.name = "delivery_failed";
+              throw failure;
+            }
           } else if (
             message.operation === "saveVerification" ||
             message.operation === "findVerification" ||

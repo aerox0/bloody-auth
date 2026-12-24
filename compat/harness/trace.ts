@@ -255,7 +255,7 @@ function errorMessage(error: unknown): string {
 }
 
 function sensitiveValues(
-  profile: Pick<Profile, "keys">,
+  profile: Pick<Profile, "keys" | "delivery">,
   databaseUrl: string,
 ): string[] {
   const values = new Set<string>();
@@ -270,6 +270,18 @@ function sensitiveValues(
     }
   } catch {
     // Database URL validation happens before recorder creation.
+  }
+  const delivery = profile.delivery;
+  if (delivery) {
+    for (const provider of [delivery.email, delivery.sms]) {
+      if (!provider) continue;
+      for (const envName of [provider.urlEnv, provider.tokenEnv]) {
+        const value = process.env[envName];
+        if (typeof value === "string" && value.length > 0) {
+          values.add(value);
+        }
+      }
+    }
   }
   return [...values]
     .filter((value) => value.length > 0)

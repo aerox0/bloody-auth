@@ -15,8 +15,10 @@ import {
 } from "./peer-common.js";
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
+  parseDeliveryConfig,
   parseVerificationStoreIdentifier,
   validateGenerateIdOption,
+  validateProfileDeliveryConsistency,
   type GenerateIdFixture,
   type NormalizedVerificationStoreIdentifier,
   type Profile,
@@ -797,9 +799,23 @@ function hostVerificationOptions(profile: Profile): HostVerificationOptions {
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
+  const rawEmailVerification = profile.options.emailVerification;
+  if (rawEmailVerification !== undefined) {
+    const record = requireRecord(
+      rawEmailVerification,
+      "options.emailVerification",
+    );
+    rejectUnknownKeys(record, ["enabled"], "options.emailVerification");
+    if (
+      record.enabled !== undefined &&
+      typeof record.enabled !== "boolean"
+    ) {
+      throw new Error("options.emailVerification.enabled must be a boolean");
+    }
+  }
   const emailVerification =
-    (profile.options.emailVerification as { enabled?: boolean } | undefined)
-      ?.enabled === true;
+    (rawEmailVerification as { enabled?: boolean } | undefined)?.enabled ===
+    true;
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
@@ -812,8 +828,32 @@ function hostConfigToml(profile: Profile): string {
   const unsupportedHooks = (effects?.hooks ?? []).some(
     (hook) => !hook.hook.startsWith("verification."),
   );
-  if (unsupportedHooks || (effects?.deliveries?.length ?? 0) > 0) {
+  if (unsupportedHooks) {
     throw new Error("Blood host does not support profile effects");
+  }
+  const delivery = profile.delivery !== undefined
+    ? parseDeliveryConfig(profile.delivery)
+    : undefined;
+  validateProfileDeliveryConsistency({
+    delivery,
+    effects: profile.effects,
+  });
+  const deliveryFixtures: Array<{
+    name: string;
+    channel: string;
+    template: string;
+  }> = [];
+  for (const fixture of effects?.deliveries ?? []) {
+    if (fixture.delivery === "emailVerification") {
+      throw new Error(
+        "Blood host does not support email verification delivery fixtures",
+      );
+    }
+    deliveryFixtures.push({
+      name: fixture.name,
+      channel: fixture.channel,
+      template: fixture.template,
+    });
   }
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
@@ -933,6 +973,59 @@ function hostConfigToml(profile: Profile): string {
       `mode = ${tomlString(entry.identifier.mode)}`,
       `salt = ${tomlString(entry.identifier.salt)}`,
     ]),
+    ...(delivery !== undefined
+      ? [
+          "",
+          "[auth.delivery]",
+          `allow_private_ips = ${delivery.allowPrivateIps === true ? "true" : "false"}`,
+          ...(delivery.trustRootsEnv !== undefined
+            ? [`trust_roots_env = ${tomlString(delivery.trustRootsEnv)}`]
+            : []),
+          ...(delivery.email !== undefined
+            ? [
+                "",
+                "[auth.delivery.email]",
+                `url_env = ${tomlString(delivery.email.urlEnv)}`,
+                `token_env = ${tomlString(delivery.email.tokenEnv)}`,
+                ...(delivery.email.timeoutMs !== undefined
+                  ? [`timeout_ms = ${delivery.email.timeoutMs}`]
+                  : []),
+                ...(delivery.email.maxResponseBytes !== undefined
+                  ? [`max_response_bytes = ${delivery.email.maxResponseBytes}`]
+                  : []),
+              ]
+            : []),
+          ...(delivery.sms !== undefined
+            ? [
+                "",
+                "[auth.delivery.sms]",
+                `url_env = ${tomlString(delivery.sms.urlEnv)}`,
+                `token_env = ${tomlString(delivery.sms.tokenEnv)}`,
+                ...(delivery.sms.timeoutMs !== undefined
+                  ? [`timeout_ms = ${delivery.sms.timeoutMs}`]
+                  : []),
+                ...(delivery.sms.maxResponseBytes !== undefined
+                  ? [`max_response_bytes = ${delivery.sms.maxResponseBytes}`]
+                  : []),
+              ]
+            : []),
+          ...delivery.templates.flatMap((template) => [
+            "",
+            "[[auth.delivery.templates]]",
+            `name = ${tomlString(template.name)}`,
+            `channel = ${tomlString(template.channel)}`,
+            `body = ${tomlString(template.body)}`,
+            `link = ${tomlString(template.link)}`,
+          ]),
+          ...deliveryFixtures.flatMap((fixture) => [
+            "",
+            "[[auth.delivery.effects]]",
+            `name = ${tomlString(fixture.name)}`,
+            `channel = ${tomlString(fixture.channel)}`,
+            `template = ${tomlString(fixture.template)}`,
+          ]),
+        ]
+      : []),
     "",
   ].join("\n");
 }

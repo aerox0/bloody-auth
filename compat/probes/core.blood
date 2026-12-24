@@ -160,6 +160,331 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "saveVerification"
         || operation == "findVerification"
         || operation == "consumeVerification"
+        || operation == "delivery.deliver"
+        || operation == "delivery.transaction"
+}
+
+@derive(std.Json)
+priv struct DeliveryResultView {
+    pub delivered: bool,
+    pub channel: str,
+    pub template: str,
+}
+
+@derive(std.Json)
+priv struct DeliveryEffectData {
+    pub template: str,
+}
+
+@derive(std.Json)
+priv struct DeliveryEffectPayload {
+    pub kind: str,
+    pub name: str,
+    pub channel: str,
+    pub target: str,
+    pub url: str,
+    pub data: DeliveryEffectData,
+}
+
+@derive(std.Json)
+priv struct DeliveryEffectLine {
+    pub kind: str,
+    pub effect: DeliveryEffectPayload,
+}
+
+priv fn delivery_probe_error(message: str) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: "Error".clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn delivery_required_str(
+    input: std.json.Value,
+    key: str,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match identity_field_value(input, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => Result.Ok(text),
+            .None => Result.Err(delivery_probe_error(
+                "delivery field ${key} must be a string",
+            )),
+        },
+        .None => Result.Err(delivery_probe_error(
+            "delivery requires field ${key}",
+        )),
+    }
+}
+
+priv fn delivery_parse_variables(
+    input: std.json.Value,
+) -> Result<Vec<bloody_auth.MessageVariable>, bloody_auth_server.IpcError> {
+    let variables: Vec<bloody_auth.MessageVariable> =
+        Vec.new<bloody_auth.MessageVariable>()
+    match identity_field_value(input, "variables") {
+        .None => Result.Ok(variables),
+        .Some(value) => match value {
+            .Null => Result.Ok(variables),
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    match values[i].as_str() {
+                        .Some(text) => variables.push(bloody_auth.MessageVariable {
+                            name: keys[i].clone(),
+                            value: text,
+                        }),
+                        .None => return Result.Err(delivery_probe_error(
+                            "delivery variable values must be strings",
+                        )),
+                    }
+                    i += 1u64
+                }
+                Result.Ok(variables)
+            },
+            _ => Result.Err(delivery_probe_error(
+                "delivery variables must be an object",
+            )),
+        },
+    }
+}
+
+priv fn delivery_parse_message(
+    input: std.json.Value,
+) -> Result<bloody_auth.Message, bloody_auth_server.IpcError> {
+    let channel: str = delivery_required_str(input.clone(), "channel")?
+    let recipient: str = delivery_required_str(input.clone(), "recipient")?
+    let template: str = delivery_required_str(input.clone(), "template")?
+    let variables: Vec<bloody_auth.MessageVariable> =
+        delivery_parse_variables(input)?
+    Result.Ok(bloody_auth.Message {
+        channel: channel,
+        recipient: recipient,
+        template: template,
+        variables: variables,
+    })
+}
+
+priv fn delivery_emit_effect(
+    name: str,
+    message: bloody_auth.Message,
+    link: str,
+) needs { std.sys.Stdio } {
+    let line: DeliveryEffectLine = DeliveryEffectLine {
+        kind: "effect".clone(),
+        effect: DeliveryEffectPayload {
+            kind: "delivery".clone(),
+            name: name.clone(),
+            channel: message.channel.clone(),
+            target: message.recipient.clone(),
+            url: link.clone(),
+            data: DeliveryEffectData {
+                template: message.template.clone(),
+            },
+        },
+    }
+    let encoded: str = std.json.encode(line)
+    let output: str = "${encoded}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln(
+            "bloody_auth_probe: delivery effect write failed",
+        )
+    }
+}
+
+priv fn delivery_emit_effects(
+    auth: bloody_auth.Auth,
+    message: bloody_auth.Message,
+    link: str,
+) needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < auth.config.delivery.effects.len() {
+        let effect: bloody_auth.DeliveryEffectFixture =
+            auth.config.delivery.effects[i].clone()
+        if effect.channel == message.channel && effect.template == message.template {
+            delivery_emit_effect(effect.name.clone(), message.clone(), link.clone())
+        }
+        i += 1u64
+    }
+}
+
+priv fn delivery_encode_result(
+    message: bloody_auth.Message,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    identity_encode_json(DeliveryResultView {
+        delivered: true,
+        channel: message.channel.clone(),
+        template: message.template.clone(),
+    })
+}
+
+priv fn delivery_render_for_effect(
+    auth: bloody_auth.Auth,
+    message: bloody_auth.Message,
+) -> Result<bloody_auth.RenderedDelivery, bloody_auth_server.IpcError> {
+    let outcome: Result<bloody_auth.RenderedDelivery, bloody_auth.AuthError> =
+        bloody_auth.render_delivery_message(
+            auth.config.delivery.templates.clone(),
+            message,
+        )
+    match outcome {
+        .Ok(rendered) => Result.Ok(rendered),
+        .Err(err) => Result.Err(identity_auth_error(err)),
+    }
+}
+
+priv fn delivery_probe_deliver(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    bloody_auth.Delivery,
+    std.sys.Stdio,
+} {
+    let message: bloody_auth.Message = delivery_parse_message(input)?
+    let rendered: bloody_auth.RenderedDelivery =
+        delivery_render_for_effect(auth.clone(), message.clone())?
+    let outcome: Result<(), bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.deliver(message.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(()) => {
+            delivery_emit_effects(auth, message.clone(), rendered.link.clone())
+            delivery_encode_result(message)
+        },
+        .Err(err) => Result.Err(identity_auth_error(err)),
+    }
+}
+
+priv fn delivery_probe_transaction(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let message: bloody_auth.Message = delivery_parse_message(input.clone())?
+    let mode: str = match identity_optional_str(input.clone(), "mode")? {
+        .Some(value) => value,
+        .None => "commit".clone(),
+    }
+    if mode != "commit" && mode != "retry" && mode != "rollback" && mode != "veto" {
+        return Result.Err(delivery_probe_error("delivery transaction mode is invalid"))
+    }
+    let marker: str = delivery_required_str(input.clone(), "marker")?
+    if marker.is_empty()
+        || marker.len > 256u64
+        || bloody_auth.delivery_has_control(marker.clone(), false)
+    {
+        return Result.Err(delivery_probe_error("delivery transaction marker is invalid"))
+    }
+    let attempts: u64 = match identity_field_value(input.clone(), "attempts") {
+        .None => 3u64,
+        .Some(value) => match value.as_u64() {
+            .Some(count) => {
+                if count < 1u64 || count > 10u64 {
+                    return Result.Err(delivery_probe_error(
+                        "delivery transaction attempts are invalid",
+                    ))
+                }
+                count
+            },
+            .None => return Result.Err(delivery_probe_error(
+                "delivery transaction attempts are invalid",
+            )),
+        },
+    }
+    let veto: bool = identity_bool_or(input, "veto", false)?
+    let rendered: bloody_auth.RenderedDelivery =
+        delivery_render_for_effect(auth.clone(), message.clone())?
+    let pending: Vec<bloody_auth.Message> = Vec.new<bloody_auth.Message>()
+    let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+    let tx_result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.tx_retry(
+            attempts,
+            |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+                pending.clear()
+                try {
+                    let inserted: i64 = provide { sql.InTx(tx.id()) } {
+                        sql.exec(
+                            "INSERT INTO \"verification\" (\"id\", \"identifier\", \"value\", \"expiresAt\", \"createdAt\", \"updatedAt\") VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                sql.text(marker.clone()),
+                                sql.text(marker.clone()),
+                                sql.text(marker.clone()),
+                                sql.text("2099-01-01T00:00:00.000Z".clone()),
+                                sql.text(now.clone()),
+                                sql.text(now.clone()),
+                            ],
+                        )?
+                    }
+                    if mode == "rollback" {
+                        pending.clear()
+                        fail sql.Error.Constraint
+                    }
+                    if mode == "veto" && veto {
+                        let user: bloody_auth.User = bloody_auth.User {
+                            id: marker.clone(),
+                            name: "Delivery Veto".clone(),
+                            email: message.recipient.clone(),
+                            email_verified: false,
+                            image: Option.None,
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                        }
+                        match bloody_auth.IdentityHooks.before_commit(user) {
+                            .Veto => {
+                                pending.clear()
+                                fail sql.Error.Constraint
+                            },
+                            .Continue => (),
+                        }
+                    }
+                    pending.push(message.clone())
+                    inserted
+                }
+            },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match tx_result {
+        .Err(_) => {
+            pending.clear()
+            Result.Err(bloody_auth_server.IpcError {
+                name: "delivery_transaction_failed".clone(),
+                message: "delivery transaction failed".clone(),
+            })
+        },
+        .Ok(_) => {
+            let delivered: Result<(), bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.deliver_after_commit(pending.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match delivered {
+                .Ok(()) => {
+                    delivery_emit_effects(
+                        auth,
+                        message.clone(),
+                        rendered.link.clone(),
+                    )
+                    delivery_encode_result(message)
+                },
+                .Err(err) => Result.Err(identity_auth_error(err)),
+            }
+        },
+    }
 }
 
 pub fn core_probe_execute(
@@ -168,11 +493,20 @@ pub fn core_probe_execute(
     input: std.json.Value,
 ) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
     sql.Db,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
     bloody_auth.VerificationHooks,
     bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Stdio,
 } {
+    if operation == "delivery.deliver" {
+        return delivery_probe_deliver(auth, input)
+    }
+    if operation == "delivery.transaction" {
+        return delivery_probe_transaction(auth, input)
+    }
     if operation == "saveVerification" {
         let row: bloody_auth.Verification = verification_parse_row(input)?
         let outcome: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {

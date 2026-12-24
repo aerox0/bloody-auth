@@ -54,6 +54,7 @@ pub struct Settings {
     pub ready_port: u16,
     pub pool: PoolSettings,
     pub database_url: str,
+    pub delivery: bloody_auth.DeliveryRuntime,
 }
 
 pub const HOST_MAX_HEADER_BYTES: u64 = 8192u64
@@ -647,6 +648,260 @@ priv fn parse_verification(
     }
 }
 
+priv fn parse_delivery_provider(
+    table: toml.Value,
+    label: str,
+) -> bloody_auth.DeliveryProviderSettings fails { HostError } {
+    check_keys(table.clone(), [
+        "url_env".clone(),
+        "token_env".clone(),
+        "timeout_ms".clone(),
+        "max_response_bytes".clone(),
+    ], label)?
+    let defaults: bloody_auth.DeliveryProviderSettings =
+        bloody_auth.DeliveryProviderSettings.default()
+    let url_env: str = required_str(table.clone(), "url_env")?
+    let token_env: str = required_str(table.clone(), "token_env")?
+    let timeout_ms: u64 = opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?
+    let max_response_bytes: u64 = opt_u64(
+        table,
+        "max_response_bytes",
+        defaults.max_response_bytes,
+    )?
+    bloody_auth.DeliveryProviderSettings {
+        url_env: url_env,
+        token_env: token_env,
+        timeout_ms: timeout_ms,
+        max_response_bytes: max_response_bytes,
+    }
+}
+
+priv fn parse_delivery(
+    auth: toml.Value,
+) -> bloody_auth.DeliverySettings fails { HostError } {
+    let defaults: bloody_auth.DeliverySettings =
+        bloody_auth.DeliverySettings.default()
+    match table_field(auth, "delivery")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "email".clone(),
+                "sms".clone(),
+                "templates".clone(),
+                "effects".clone(),
+                "allow_private_ips".clone(),
+                "trust_roots_env".clone(),
+            ], "auth.delivery")?
+            let email: Option<bloody_auth.DeliveryProviderSettings> =
+                match table_field(table.clone(), "email")? {
+                    .None => Option.None,
+                    .Some(provider) => Option.Some(parse_delivery_provider(
+                        provider,
+                        "auth.delivery.email",
+                    )?),
+                }
+            let sms: Option<bloody_auth.DeliveryProviderSettings> =
+                match table_field(table.clone(), "sms")? {
+                    .None => Option.None,
+                    .Some(provider) => Option.Some(parse_delivery_provider(
+                        provider,
+                        "auth.delivery.sms",
+                    )?),
+                }
+            let templates: Vec<bloody_auth.DeliveryTemplate> =
+                Vec.new<bloody_auth.DeliveryTemplate>()
+            match table.get("templates") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "name".clone(),
+                                        "channel".clone(),
+                                        "body".clone(),
+                                        "link".clone(),
+                                    ], "auth.delivery.templates")?
+                                    templates.push(bloody_auth.DeliveryTemplate {
+                                        name: required_str(item.clone(), "name")?,
+                                        channel: required_str(item.clone(), "channel")?,
+                                        body: required_str(item.clone(), "body")?,
+                                        link: opt_str(item, "link", "".clone())?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.delivery.templates entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "auth.delivery.templates must be an array of tables",
+                    ),
+                },
+            }
+            let effects: Vec<bloody_auth.DeliveryEffectFixture> =
+                Vec.new<bloody_auth.DeliveryEffectFixture>()
+            match table.get("effects") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "name".clone(),
+                                        "channel".clone(),
+                                        "template".clone(),
+                                    ], "auth.delivery.effects")?
+                                    effects.push(bloody_auth.DeliveryEffectFixture {
+                                        name: required_str(item.clone(), "name")?,
+                                        channel: required_str(item.clone(), "channel")?,
+                                        template: required_str(item, "template")?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.delivery.effects entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "auth.delivery.effects must be an array of tables",
+                    ),
+                },
+            }
+            bloody_auth.DeliverySettings {
+                email: email,
+                sms: sms,
+                templates: templates,
+                effects: effects,
+                allow_private_ips: opt_bool(
+                    table.clone(),
+                    "allow_private_ips",
+                    defaults.allow_private_ips,
+                )?,
+                trust_roots_env: opt_str(
+                    table,
+                    "trust_roots_env",
+                    defaults.trust_roots_env,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn valid_delivery_url(text: str) -> bool {
+    if !text.starts_with("https://") || text.len <= 8u64 || text.len > 2048u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_delivery_token(text: str) -> bool {
+    if text.is_empty() || text.len > 4096u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_delivery_provider(
+    provider: bloody_auth.DeliveryProviderSettings,
+) -> bloody_auth.DeliveryChannelRuntime needs { std.sys.Env } fails { HostError } {
+    let url: str = resolve_env_required(
+        provider.url_env.clone(),
+        "missing_delivery_config",
+    )?
+    if !valid_delivery_url(url.clone()) {
+        fail HostError.new(
+            "invalid_delivery_config",
+            "invalid delivery provider configuration",
+        )
+    }
+    let token: str = resolve_env_required(
+        provider.token_env.clone(),
+        "missing_delivery_config",
+    )?
+    if !valid_delivery_token(token.clone()) {
+        fail HostError.new(
+            "invalid_delivery_config",
+            "invalid delivery provider configuration",
+        )
+    }
+    bloody_auth.DeliveryChannelRuntime {
+        url: url,
+        token: token,
+        timeout_ms: provider.timeout_ms,
+        max_response_bytes: provider.max_response_bytes,
+    }
+}
+
+priv fn resolve_delivery_runtime(
+    settings: bloody_auth.DeliverySettings,
+) -> bloody_auth.DeliveryRuntime needs { std.sys.Env, std.sys.Fs } fails { HostError } {
+    let email: Option<bloody_auth.DeliveryChannelRuntime> =
+        match settings.email.clone() {
+            .Some(provider) => Option.Some(resolve_delivery_provider(provider)?),
+            .None => Option.None,
+        }
+    let sms: Option<bloody_auth.DeliveryChannelRuntime> =
+        match settings.sms.clone() {
+            .Some(provider) => Option.Some(resolve_delivery_provider(provider)?),
+            .None => Option.None,
+        }
+    let trust_roots_pem: Vec<u8> = Vec.new<u8>()
+    if !settings.trust_roots_env.is_empty() {
+        let path: str = resolve_env_required(
+            settings.trust_roots_env.clone(),
+            "missing_delivery_config",
+        )?
+        let loaded: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.read_regular_bounded(path, 1_048_576u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let bytes: Vec<u8> = match loaded {
+            .Ok(value) => value.into_vec(),
+            .Err(_) => fail HostError.new(
+                "delivery_trust_roots_unreadable",
+                "delivery trust roots unavailable",
+            ),
+        }
+        if bytes.len() == 0u64 || bytes.len() > 1_048_576u64 {
+            fail HostError.new(
+                "invalid_delivery_config",
+                "invalid delivery provider configuration",
+            )
+        }
+        trust_roots_pem = bytes
+    }
+    bloody_auth.DeliveryRuntime {
+        email: email,
+        sms: sms,
+        templates: settings.templates.clone(),
+        effects: settings.effects.clone(),
+        allow_private_ips: settings.allow_private_ips,
+        trust_roots_pem: trust_roots_pem,
+    }
+}
+
 priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
     let defaults: bloody_auth.Features = bloody_auth.Features.default()
     match table_field(auth, "features")? {
@@ -860,6 +1115,7 @@ pub fn load_settings(
         "features".clone(),
         "email_password".clone(),
         "verification".clone(),
+        "delivery".clone(),
     ], "auth")?
 
     let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
@@ -868,6 +1124,8 @@ pub fn load_settings(
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth)?
     let verification: bloody_auth.VerificationSettings =
         parse_verification(auth.clone())?
+    let delivery_settings: bloody_auth.DeliverySettings =
+        parse_delivery(auth.clone())?
 
     let origin_env: str = opt_str(auth, "origin_env", "BETTER_AUTH_URL".clone())?
     let secret_env: str = opt_str(auth, "secret_env", "BETTER_AUTH_SECRET".clone())?
@@ -1001,6 +1259,7 @@ pub fn load_settings(
         features: features,
         email_password: email_password,
         verification: verification,
+        delivery: delivery_settings.clone(),
         trusted_origins: trusted_origins,
         trusted_proxies: trusted_proxies,
         ip_address_headers: ip_address_headers,
@@ -1020,6 +1279,8 @@ pub fn load_settings(
     } catch {
         e => fail HostError.new(e.code.clone(), e.message.clone()),
     }
+    let delivery_runtime: bloody_auth.DeliveryRuntime =
+        resolve_delivery_runtime(delivery_settings)?
 
     Settings {
         config: config,
@@ -1029,5 +1290,6 @@ pub fn load_settings(
         ready_port: ready_port,
         pool: pool,
         database_url: database_url,
+        delivery: delivery_runtime,
     }
 }

@@ -52,7 +52,7 @@ export function assertLoopbackPostgresUrl(
 
 export function redactionSecrets(
   url: string,
-  profile: Pick<Profile, "keys">,
+  profile: Pick<Profile, "keys" | "delivery">,
 ): string[] {
   const secrets = new Set<string>();
   if (url) secrets.add(url);
@@ -66,6 +66,18 @@ export function redactionSecrets(
     }
   } catch {
     // URL validation runs before secrets are built on the normal paths.
+  }
+  const delivery = profile.delivery;
+  if (delivery) {
+    for (const provider of [delivery.email, delivery.sms]) {
+      if (!provider) continue;
+      for (const envName of [provider.urlEnv, provider.tokenEnv]) {
+        const value = process.env[envName];
+        if (typeof value === "string" && value.length > 0) {
+          secrets.add(value);
+        }
+      }
+    }
   }
   return [...secrets]
     .filter((secret) => secret.length > 0)
