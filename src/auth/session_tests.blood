@@ -1,0 +1,986 @@
+namespace bloody_auth
+
+priv service AuthSessionTestTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv fn auth_session_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn auth_session_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+        xs.clone()
+    })
+}
+
+priv fn auth_session_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn auth_session_test_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("expiresAt".clone())
+    cols.push("token".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols.push("ipAddress".clone())
+    cols.push("userAgent".clone())
+    cols.push("userId".clone())
+    cols
+}
+
+priv fn auth_session_user_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("name".clone())
+    cols.push("email".clone())
+    cols.push("emailVerified".clone())
+    cols.push("image".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols
+}
+
+priv fn auth_session_val_text(value: sql.Val) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn auth_session_empty_rows(columns: Vec<str>) -> sql.BatchOut {
+    sql.BatchOut.Rows {
+        rows: sql.Rows {
+            columns: columns.clone(),
+            items: Vec.new<sql.Record>(),
+        },
+    }
+}
+
+/// Deterministic storage double for session read/refresh tests. `update_mode`
+/// 0 returns the updated row, 1 simulates a concurrent deletion (no row), and
+/// 2 fails with a storage error. `delete_mode` 1 fails deletion.
+priv layer AuthSessionTestDb(
+    session_present: bool,
+    user_present: bool,
+    expires_at: str,
+    created_at: str,
+    update_mode: u64,
+    delete_mode: u64,
+): sql.Db, AuthSessionTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        auth_session_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        auth_session_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        auth_session_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        auth_session_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Query => {
+                if s.contains("\"session\"") {
+                    auth_session_trace_push(events, "query:session".clone())
+                    let cols: Vec<str> = auth_session_test_columns()
+                    if !session_present {
+                        return auth_session_empty_rows(cols)
+                    }
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text("session-id-1".clone()))
+                    vals.push(sql.text(expires_at.clone()))
+                    vals.push(sql.text("synthetic-session-token".clone()))
+                    vals.push(sql.text(created_at.clone()))
+                    vals.push(sql.text(created_at.clone()))
+                    vals.push(sql.text("198.51.100.9".clone()))
+                    vals.push(sql.text("synthetic-session-agent".clone()))
+                    vals.push(sql.text("user-id-1".clone()))
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(sql.Record { vals: vals })
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else if s.contains("\"user\"") {
+                    auth_session_trace_push(events, "query:user".clone())
+                    let cols: Vec<str> = auth_session_user_columns()
+                    if !user_present {
+                        return auth_session_empty_rows(cols)
+                    }
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text("user-id-1".clone()))
+                    vals.push(sql.text("Session User".clone()))
+                    vals.push(sql.text("session@example.test".clone()))
+                    vals.push(sql.bool(false))
+                    vals.push(sql.null())
+                    vals.push(sql.text("2025-12-31 23:00:00.000+00".clone()))
+                    vals.push(sql.text("2025-12-31 23:00:00.000+00".clone()))
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(sql.Record { vals: vals })
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                auth_session_trace_push(events, "update:session".clone())
+                let cols: Vec<str> = auth_session_test_columns()
+                if update_mode == 1u64 {
+                    return auth_session_empty_rows(cols)
+                }
+                if update_mode == 2u64 {
+                    fail sql.Error.Internal
+                }
+                if params.len() < 3u64 {
+                    fail sql.Error.Internal
+                }
+                let new_expires: str = auth_session_val_text(params[0u64].clone())
+                let updated: str = auth_session_val_text(params[1u64].clone())
+                let token: str = auth_session_val_text(params[2u64].clone())
+                let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                vals.push(sql.text("session-id-1".clone()))
+                vals.push(sql.text(new_expires))
+                vals.push(sql.text(token))
+                vals.push(sql.text(created_at.clone()))
+                vals.push(sql.text(updated))
+                vals.push(sql.text("198.51.100.9".clone()))
+                vals.push(sql.text("synthetic-session-agent".clone()))
+                vals.push(sql.text("user-id-1".clone()))
+                let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                items.push(sql.Record { vals: vals })
+                sql.BatchOut.Rows {
+                    rows: sql.Rows { columns: cols, items: items },
+                }
+            },
+            sql.BatchKind.Exec => {
+                if s.contains("DELETE FROM \"session\"") {
+                    auth_session_trace_push(events, "delete:session".clone())
+                    if delete_mode == 1u64 {
+                        fail sql.Error.Internal
+                    }
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv layer AuthSessionTestClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { ns.to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn auth_session_test_config(
+    expires_in: u64,
+    update_age: u64,
+    fresh_age: u64,
+    defer_refresh: bool,
+    disable_refresh: bool,
+) -> Config {
+    let secret: str = "synthetic-session-unit-secret-0123456789"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        durations: Durations {
+            session_expires_in_seconds: expires_in,
+            session_update_age_seconds: update_age,
+            session_fresh_age_seconds: fresh_age,
+        },
+        defer_session_refresh: defer_refresh,
+        disable_session_refresh: disable_refresh,
+        ..Config.default()
+    }
+    Config.with_session_expires_in(base, expires_in)
+}
+
+priv fn auth_session_test_call(
+    config: Config,
+    method: http.Method,
+    cookie: Option<str>,
+    query: str,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/get-session".clone()),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .Some("http://127.0.0.1".clone()),
+        method: method,
+        path: "/api/auth/get-session".clone(),
+        base_path: config.base_path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: cookie.clone(),
+        user_agent: .Some("synthetic-session-ua".clone()),
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn auth_session_test_cookie(config: Config, token: str) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    let wire: str = sign_cookie(token.clone(), settings.secret.clone())
+    "${settings.secure_prefix}${settings.name}=${wire}"
+}
+
+priv fn auth_session_test_marker(config: Config) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    let wire: str = sign_cookie("true".clone(), settings.secret.clone())
+    "${settings.secure_prefix}${settings.dont_remember_name}=${wire}"
+}
+
+priv fn auth_session_test_text(reply: Reply) -> str {
+    std.bytes.to_str(reply.body.view_of()) ?? ""
+}
+
+priv fn auth_session_test_cookies(reply: Reply) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case("Set-Cookie") {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn auth_session_test_ts(text: str) -> std.time.Timestamp {
+    try {
+        std.time.parse_rfc3339(text.clone())?
+    } catch {
+        _ => std.time.Timestamp { ns: 0 }
+    }
+}
+
+priv fn auth_session_test_add(ts: std.time.Timestamp, seconds: i64) -> std.time.Timestamp {
+    try {
+        std.time.add(ts, std.time.seconds(seconds))?
+    } catch {
+        _ => std.time.Timestamp { ns: 0 }
+    }
+}
+
+priv fn auth_session_test_iso(ts: std.time.Timestamp) -> str {
+    format_iso_millis(ts)
+}
+
+priv fn auth_session_error_code_and_status(
+    _config: Config,
+    policy: Policy,
+    call: Call,
+) -> (str, u16) needs { sql.Db, std.sys.Clock } {
+    try {
+        let _ = require_session(call, policy)?
+        ("".clone(), 0u16)
+    } catch {
+        e => (e.code.clone(), e.status),
+    }
+}
+
+test "session_threshold_and_freshness_boundaries" {
+    let now_ms: i64 = 1_767_225_600_000i64
+    // expires - expiresIn + updateAge <= now, in common milliseconds.
+    assert session_needs_refresh(now_ms + 3_300_000i64, now_ms, 3600u64, 300u64)
+    assert !session_needs_refresh(
+        now_ms + 3_300_001i64,
+        now_ms,
+        3600u64,
+        300u64,
+    )
+    assert session_needs_refresh(
+        now_ms + 3_299_999i64,
+        now_ms,
+        3600u64,
+        300u64,
+    )
+    assert session_needs_refresh(now_ms, now_ms, 0u64, 0u64)
+
+    // Fresh while now - createdAt < freshAge * 1000; stale at >=.
+    assert session_is_fresh(now_ms - 59_999i64, now_ms, 60u64)
+    assert !session_is_fresh(now_ms - 60_000i64, now_ms, 60u64)
+    assert !session_is_fresh(now_ms - 60_001i64, now_ms, 60u64)
+    assert session_is_fresh(now_ms - 9_999_999_999i64, now_ms, 0u64)
+
+    // PostgreSQL timestamptz text and JS ISO millis parse to the same instant.
+    assert session_timestamp_ms("2026-01-01 00:00:00.000+00".clone()) == .Some(now_ms)
+    assert session_timestamp_ms("2026-01-01T00:00:00.000Z".clone()) == .Some(now_ms)
+}
+
+test "session_get_refreshes_due_session" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let expires_text: str = auth_session_test_iso(auth_session_test_add(base, 3300i64))
+    let created_text: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let config: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    let cookie: Option<str> = .Some(auth_session_test_cookie(
+        config.clone(),
+        "synthetic-session-token".clone(),
+    ))
+    let call: Call = auth_session_test_call(config.clone(), .Get, cookie, "".clone())
+    let secret: str = config.cookies.secret.clone()
+    let expected_wire: str = sign_cookie(
+        "synthetic-session-token".clone(),
+        secret.clone(),
+    )
+
+    provide {
+        AuthSessionTestDb(
+            true,
+            true,
+            expires_text,
+            created_text,
+            0u64,
+            0u64,
+        ),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(call)
+        assert reply.status == 200u16
+        assert reply.header("Content-Type") == .Some("application/json".clone())
+        assert reply.header("cache-control") == .Some("no-store".clone())
+        assert reply.header("pragma") == .Some("no-cache".clone())
+        let text: str = auth_session_test_text(reply.clone())
+        let expected_prefix: str =
+            "{\"session\":{\"expiresAt\":\"2026-01-01T01:00:00.000Z\",\"token\":\"synthetic-session-token\",\"createdAt\":\"2025-12-31T23:59:50.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"ipAddress\":\"198.51.100.9\",\"userAgent\":\"synthetic-session-agent\",\"userId\":\"user-id-1\",\"id\":\"session-id-1\"},\"user\":{\"name\":\"Session User\",\"email\":\"session@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2025-12-31T23:00:00.000Z\",\"updatedAt\":\"2025-12-31T23:00:00.000Z\",\"id\":\"user-id-1\"}}"
+        assert text == expected_prefix
+        assert !text.contains("password")
+
+        let cookies: Vec<Header> = auth_session_test_cookies(reply)
+        assert cookies.len() == 1u64
+        assert cookies[0u64].name == "Set-Cookie"
+        assert cookies[0u64].value ==
+            "better-auth.session_token=${expected_wire}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax"
+
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user", "update:session"],
+        )
+        let sqls: Vec<str> = AuthSessionTestTrace.sqls()
+        let update_sql: str = ""
+        for s in sqls {
+            if s.starts_with("UPDATE \"session\"") {
+                update_sql = s.clone()
+            }
+        }
+        assert update_sql.contains("RETURNING")
+        assert update_sql.contains("WHERE \"token\" = ?")
+        assert update_sql.contains("CAST(? AS timestamptz)")
+        assert !update_sql.contains("INSERT")
+        assert !update_sql.contains("ON CONFLICT")
+    }
+}
+
+test "session_get_post_gate_anonymous_and_missing_rows" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let valid_expires: str = auth_session_test_iso(auth_session_test_add(base, 3600i64))
+    let created: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let default_config: Config =
+        auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let post: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Post,
+            .None,
+            "".clone(),
+        ))
+        assert post.status == 405u16
+        assert auth_session_test_text(post.clone()) ==
+            "{\"message\":\"POST method requires deferSessionRefresh to be enabled in session config\",\"code\":\"METHOD_NOT_ALLOWED_DEFER_SESSION_REQUIRED\"}"
+        assert post.header("cache-control") == .Some("no-store".clone())
+        assert post.header("pragma") == .Some("no-cache".clone())
+        assert post.header("Content-Type") == .Some("application/json".clone())
+        assert auth_session_test_cookies(post).len() == 0u64
+        assert AuthSessionTestTrace.all().len() == 0u64
+
+        let anonymous: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            .None,
+            "".clone(),
+        ))
+        assert anonymous.status == 200u16
+        assert auth_session_test_text(anonymous.clone()) == "null"
+        assert anonymous.header("cache-control") == .Some("no-store".clone())
+        assert anonymous.header("pragma") == .Some("no-cache".clone())
+        assert auth_session_test_cookies(anonymous).len() == 0u64
+        assert AuthSessionTestTrace.all().len() == 0u64
+
+        let invalid: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            .Some("better-auth.session_token=invalid.signature".clone()),
+            "".clone(),
+        ))
+        assert invalid.status == 200u16
+        assert auth_session_test_text(invalid.clone()) == "null"
+        assert auth_session_test_cookies(invalid).len() == 0u64
+        assert AuthSessionTestTrace.all().len() == 0u64
+    }
+
+    let valid_cookie: Option<str> = .Some(auth_session_test_cookie(
+        default_config.clone(),
+        "synthetic-session-token".clone(),
+    ))
+    provide {
+        AuthSessionTestDb(false, true, valid_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let missing: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            valid_cookie.clone(),
+            "".clone(),
+        ))
+        assert missing.status == 200u16
+        assert auth_session_test_text(missing.clone()) == "null"
+        let cookies: Vec<Header> = auth_session_test_cookies(missing)
+        assert cookies.len() == 3u64
+        assert cookies[0u64].value.starts_with("better-auth.session_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+        assert cookies[1u64].value.starts_with("better-auth.session_data=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+        assert cookies[2u64].value.starts_with("better-auth.dont_remember=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+        assert auth_session_events_eq(AuthSessionTestTrace.all(), ["query:session"])
+    }
+
+    provide {
+        AuthSessionTestDb(true, false, valid_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let missing_user: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            valid_cookie.clone(),
+            "".clone(),
+        ))
+        assert missing_user.status == 200u16
+        assert auth_session_test_text(missing_user.clone()) == "null"
+        assert auth_session_test_cookies(missing_user).len() == 3u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+    }
+}
+
+test "session_get_expired_cleanup_and_deferred_delete" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let expired_text: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let created: str = auth_session_test_iso(auth_session_test_add(base, -60i64))
+    let config: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    let cookie: Option<str> = .Some(auth_session_test_cookie(
+        config.clone(),
+        "synthetic-session-token".clone(),
+    ))
+
+    provide {
+        AuthSessionTestDb(true, true, expired_text.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            config.clone(),
+            .Get,
+            cookie.clone(),
+            "".clone(),
+        ))
+        assert reply.status == 200u16
+        assert auth_session_test_text(reply.clone()) == "null"
+        let cookies: Vec<Header> = auth_session_test_cookies(reply)
+        assert cookies.len() == 3u64
+        assert cookies[0u64].value.contains("better-auth.session_token=; Max-Age=0")
+        assert cookies[1u64].value.contains("better-auth.session_data=; Max-Age=0")
+        assert cookies[2u64].value.contains("better-auth.dont_remember=; Max-Age=0")
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "delete:session"],
+        )
+    }
+
+    let deferred: Config = auth_session_test_config(3600u64, 300u64, 60u64, true, false)
+    provide {
+        AuthSessionTestDb(true, true, expired_text.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let get: Reply = get_session(auth_session_test_call(
+            deferred.clone(),
+            .Get,
+            cookie.clone(),
+            "".clone(),
+        ))
+        assert get.status == 200u16
+        assert auth_session_test_text(get.clone()) == "null"
+        assert auth_session_test_cookies(get).len() == 3u64
+        assert auth_session_events_eq(AuthSessionTestTrace.all(), ["query:session"])
+
+        let post: Reply = get_session(auth_session_test_call(
+            deferred.clone(),
+            .Post,
+            cookie.clone(),
+            "".clone(),
+        ))
+        assert post.status == 200u16
+        assert auth_session_test_text(post.clone()) == "null"
+        assert auth_session_test_cookies(post).len() == 3u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:session", "delete:session"],
+        )
+    }
+}
+
+test "session_get_deferred_and_disabled_refresh" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let due_expires: str = auth_session_test_iso(auth_session_test_add(base, 3300i64))
+    let created: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let due_cookie: Option<str> = .Some(auth_session_test_cookie(
+        auth_session_test_config(3600u64, 300u64, 60u64, false, false),
+        "synthetic-session-token".clone(),
+    ))
+    let deferred: Config = auth_session_test_config(3600u64, 300u64, 60u64, true, false)
+    let deferred_cookie: Option<str> = .Some(auth_session_test_cookie(
+        deferred.clone(),
+        "synthetic-session-token".clone(),
+    ))
+
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let get: Reply = get_session(auth_session_test_call(
+            deferred.clone(),
+            .Get,
+            deferred_cookie.clone(),
+            "".clone(),
+        ))
+        assert get.status == 200u16
+        let text: str = auth_session_test_text(get.clone())
+        assert text.contains("\"session\":{")
+        assert text.contains("\"user\":{")
+        assert text.ends_with(",\"needsRefresh\":true}")
+        assert auth_session_test_cookies(get).len() == 0u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+
+        let post: Reply = get_session(auth_session_test_call(
+            deferred.clone(),
+            .Post,
+            deferred_cookie.clone(),
+            "".clone(),
+        ))
+        assert post.status == 200u16
+        let post_text: str = auth_session_test_text(post.clone())
+        assert !post_text.contains("needsRefresh")
+        assert auth_session_test_cookies(post).len() == 1u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user", "query:session", "query:user", "update:session"],
+        )
+    }
+
+    let not_due_expires: str = auth_session_test_iso(auth_session_test_add(base, 3600i64))
+    provide {
+        AuthSessionTestDb(true, true, not_due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let post: Reply = get_session(auth_session_test_call(
+            deferred.clone(),
+            .Post,
+            deferred_cookie.clone(),
+            "".clone(),
+        ))
+        assert post.status == 200u16
+        assert !auth_session_test_text(post.clone()).contains("needsRefresh")
+        assert auth_session_test_cookies(post).len() == 0u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+    }
+
+    let disabled: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, true)
+    let disabled_cookie: Option<str> = .Some(auth_session_test_cookie(
+        disabled.clone(),
+        "synthetic-session-token".clone(),
+    ))
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            disabled.clone(),
+            .Get,
+            disabled_cookie.clone(),
+            "".clone(),
+        ))
+        assert reply.status == 200u16
+        assert auth_session_test_text(reply.clone()).contains("\"session\":{")
+        assert auth_session_test_cookies(reply).len() == 0u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+    }
+
+    let default_config: Config =
+        auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let query_disabled: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            due_cookie.clone(),
+            "disableRefresh=true".clone(),
+        ))
+        assert query_disabled.status == 200u16
+        assert auth_session_test_cookies(query_disabled).len() == 0u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+    }
+
+    let marker: str = auth_session_test_marker(default_config.clone())
+    let session_pair: str = auth_session_test_cookie(
+        default_config.clone(),
+        "synthetic-session-token".clone(),
+    )
+    let marker_cookie: Option<str> = .Some("${session_pair}; ${marker}")
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            marker_cookie.clone(),
+            "".clone(),
+        ))
+        assert reply.status == 200u16
+        assert auth_session_test_text(reply.clone()).contains("\"session\":{")
+        assert auth_session_test_cookies(reply).len() == 0u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user"],
+        )
+    }
+
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            default_config.clone(),
+            .Get,
+            due_cookie.clone(),
+            "disableCookieCache=true".clone(),
+        ))
+        assert reply.status == 200u16
+        assert auth_session_test_cookies(reply).len() == 1u64
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user", "update:session"],
+        )
+    }
+}
+
+test "session_get_guarded_update_deletion_race" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let due_expires: str = auth_session_test_iso(auth_session_test_add(base, 3300i64))
+    let created: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let config: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    let cookie: Option<str> = .Some(auth_session_test_cookie(
+        config.clone(),
+        "synthetic-session-token".clone(),
+    ))
+
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 1u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            config.clone(),
+            .Get,
+            cookie.clone(),
+            "".clone(),
+        ))
+        assert reply.status == 401u16
+        assert auth_session_test_text(reply.clone()) ==
+            "{\"message\":\"Failed to get session\",\"code\":\"FAILED_TO_GET_SESSION\"}"
+        assert reply.header("cache-control") == .Some("no-store".clone())
+        assert reply.header("pragma") == .Some("no-cache".clone())
+        let cookies: Vec<Header> = auth_session_test_cookies(reply)
+        assert cookies.len() == 3u64
+        assert cookies[0u64].value.contains("better-auth.session_token=; Max-Age=0")
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:user", "update:session"],
+        )
+        let sqls: Vec<str> = AuthSessionTestTrace.sqls()
+        for s in sqls {
+            assert !s.contains("INSERT")
+            assert !s.contains("ON CONFLICT")
+        }
+    }
+
+    provide {
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 2u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let reply: Reply = get_session(auth_session_test_call(
+            config.clone(),
+            .Get,
+            cookie.clone(),
+            "".clone(),
+        ))
+        assert reply.status == 500u16
+        assert auth_session_test_text(reply.clone()) ==
+            "{\"message\":\"Failed to get session\",\"code\":\"FAILED_TO_GET_SESSION\"}"
+        assert auth_session_test_cookies(reply).len() == 0u64
+    }
+}
+
+test "require_session_session_stored_fresh_and_trusted" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let valid_expires: str = auth_session_test_iso(auth_session_test_add(base, 3600i64))
+    let fresh_created: str = auth_session_test_iso(auth_session_test_add(base, -59i64))
+    let stale_created: str = auth_session_test_iso(auth_session_test_add(base, -60i64))
+    let config: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    let cookie: Option<str> = .Some(auth_session_test_cookie(
+        config.clone(),
+        "synthetic-session-token".clone(),
+    ))
+
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), fresh_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let call: Call = auth_session_test_call(config.clone(), .Get, cookie.clone(), "".clone())
+        let session: Session = require_session(call.clone(), .Session)?
+        assert session.id == "session-id-1"
+        assert session.user_id == "user-id-1"
+        let stored: Session = require_session(call.clone(), .Stored)?
+        assert stored.token == "synthetic-session-token"
+        let fresh: Session = require_session(call.clone(), .Fresh)?
+        assert fresh.id == "session-id-1"
+        assert auth_session_events_eq(
+            AuthSessionTestTrace.all(),
+            ["query:session", "query:session", "query:session"],
+        )
+    }
+
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), stale_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let call: Call = auth_session_test_call(config.clone(), .Get, cookie.clone(), "".clone())
+        let session: Session = require_session(call.clone(), .Session)?
+        assert session.id == "session-id-1"
+        let stale: (str, u16) = auth_session_error_code_and_status(
+            config.clone(),
+            .Fresh,
+            call.clone(),
+        )
+        assert stale == ("SESSION_NOT_FRESH".clone(), 403u16)
+    }
+
+    let no_fresh_config: Config =
+        auth_session_test_config(3600u64, 300u64, 0u64, false, false)
+    let ancient_created: str = auth_session_test_iso(auth_session_test_add(base, -999_999i64))
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), ancient_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let call: Call = auth_session_test_call(
+            no_fresh_config.clone(),
+            .Get,
+            .Some(auth_session_test_cookie(
+                no_fresh_config.clone(),
+                "synthetic-session-token".clone(),
+            )),
+            "".clone(),
+        )
+        let fresh: Session = require_session(call, .Fresh)?
+        assert fresh.id == "session-id-1"
+    }
+
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), fresh_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let no_cookie: Call =
+            auth_session_test_call(config.clone(), .Get, .None, "".clone())
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Session,
+            no_cookie,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+
+        let bad_cookie: Call = auth_session_test_call(
+            config.clone(),
+            .Get,
+            .Some("better-auth.session_token=invalid.signature".clone()),
+            "".clone(),
+        )
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Stored,
+            bad_cookie,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+    }
+
+    let expired_at: str = auth_session_test_iso(auth_session_test_add(base, -1i64))
+    provide {
+        AuthSessionTestDb(true, true, expired_at.clone(), fresh_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let call: Call = auth_session_test_call(config.clone(), .Get, cookie.clone(), "".clone())
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Session,
+            call,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+    }
+
+    provide {
+        AuthSessionTestDb(false, true, valid_expires.clone(), fresh_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let call: Call = auth_session_test_call(config.clone(), .Get, cookie.clone(), "".clone())
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Fresh,
+            call,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+    }
+
+    // Trusted direct context resolves its explicit principal from the store.
+    provide {
+        AuthSessionTestDb(true, true, valid_expires.clone(), fresh_created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+    } {
+        let principal: Principal = Principal.new("user-id-1".clone(), "session-id-1".clone())
+        let trusted: Call = auth_session_test_call(config.clone(), .Post, .None, "".clone())
+        trusted.context = TrustedContext.library_as(principal.clone())
+        trusted.principal = .Some(principal.clone())
+        let session: Session = require_session(trusted.clone(), .Trusted)?
+        assert session.id == "session-id-1"
+        let trusted_session: Session = require_session(trusted.clone(), .Session)?
+        assert trusted_session.id == "session-id-1"
+        let sqls: Vec<str> = AuthSessionTestTrace.sqls()
+        assert sqls[0u64].contains("WHERE \"id\" = ?")
+
+        let untrusted: Call = auth_session_test_call(config.clone(), .Post, .None, "".clone())
+        untrusted.principal = .Some(principal.clone())
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Trusted,
+            untrusted,
+        ) == ("not_found".clone(), 404u16)
+
+        let no_principal: Call =
+            auth_session_test_call(config.clone(), .Post, .None, "".clone())
+        no_principal.context = TrustedContext.library()
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Trusted,
+            no_principal,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+
+        let wrong_principal: Principal =
+            Principal.new("other-user".clone(), "session-id-1".clone())
+        let wrong: Call = auth_session_test_call(config.clone(), .Post, .None, "".clone())
+        wrong.context = TrustedContext.library_as(wrong_principal.clone())
+        wrong.principal = .Some(wrong_principal)
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Trusted,
+            wrong,
+        ) == ("UNAUTHORIZED".clone(), 401u16)
+
+        let public_call: Call =
+            auth_session_test_call(config.clone(), .Get, cookie.clone(), "".clone())
+        assert auth_session_error_code_and_status(
+            config.clone(),
+            .Public,
+            public_call,
+        ) == ("invalid_policy".clone(), 400u16)
+    }
+}

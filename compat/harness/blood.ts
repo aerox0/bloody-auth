@@ -90,6 +90,18 @@ function positiveInteger(value: unknown, label: string): number {
   return value;
 }
 
+function nonNegativeInteger(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
 type HostPolicyOptions = {
   rateLimitEnabled: boolean;
   rateLimitStorage: "memory" | "database";
@@ -374,15 +386,97 @@ function hostEmailPasswordOptions(profile: Profile): HostEmailPasswordOptions {
   return result;
 }
 
+type HostSessionOptions = {
+  expiresIn: number;
+  updateAge: number;
+  freshAge: number;
+  deferSessionRefresh: boolean;
+  disableSessionRefresh: boolean;
+  cookieCacheEnabled: boolean;
+};
+
+function hostSessionOptions(profile: Profile): HostSessionOptions {
+  const result: HostSessionOptions = {
+    expiresIn: 604800,
+    updateAge: 86400,
+    freshAge: 86400,
+    deferSessionRefresh: false,
+    disableSessionRefresh: false,
+    cookieCacheEnabled: false,
+  };
+  const raw = profile.options.session;
+  if (raw === undefined) return result;
+  const options = requireRecord(raw, "options.session");
+  rejectUnknownKeys(
+    options,
+    [
+      "expiresIn",
+      "updateAge",
+      "freshAge",
+      "deferSessionRefresh",
+      "disableSessionRefresh",
+      "cookieCache",
+    ],
+    "options.session",
+  );
+  if (options.expiresIn !== undefined) {
+    result.expiresIn = positiveInteger(
+      options.expiresIn,
+      "options.session.expiresIn",
+    );
+  }
+  if (options.updateAge !== undefined) {
+    result.updateAge = nonNegativeInteger(
+      options.updateAge,
+      "options.session.updateAge",
+    );
+  }
+  if (options.freshAge !== undefined) {
+    result.freshAge = nonNegativeInteger(
+      options.freshAge,
+      "options.session.freshAge",
+    );
+  }
+  if (options.deferSessionRefresh !== undefined) {
+    if (typeof options.deferSessionRefresh !== "boolean") {
+      throw new Error("options.session.deferSessionRefresh must be a boolean");
+    }
+    result.deferSessionRefresh = options.deferSessionRefresh;
+  }
+  if (options.disableSessionRefresh !== undefined) {
+    if (typeof options.disableSessionRefresh !== "boolean") {
+      throw new Error("options.session.disableSessionRefresh must be a boolean");
+    }
+    result.disableSessionRefresh = options.disableSessionRefresh;
+  }
+  if (options.cookieCache !== undefined) {
+    const cookieCache = requireRecord(
+      options.cookieCache,
+      "options.session.cookieCache",
+    );
+    rejectUnknownKeys(
+      cookieCache,
+      ["enabled"],
+      "options.session.cookieCache",
+    );
+    if (cookieCache.enabled !== undefined) {
+      if (typeof cookieCache.enabled !== "boolean") {
+        throw new Error("options.session.cookieCache.enabled must be a boolean");
+      }
+      result.cookieCacheEnabled = cookieCache.enabled;
+    }
+  }
+  return result;
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
   const emailVerification =
     (profile.options.emailVerification as { enabled?: boolean } | undefined)
       ?.enabled === true;
-  const sessionCache =
-    (profile.options.session as { cookieCache?: { enabled?: boolean } } | undefined)
-      ?.cookieCache?.enabled === true;
+  const sessionOptions = hostSessionOptions(profile);
+  const sessionCache = sessionOptions.cookieCacheEnabled;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -428,9 +522,11 @@ function hostConfigToml(profile: Profile): string {
     `schema = ${JSON.stringify(profile.schema)}`,
     'authority = "postgres"',
     'id_generation = "text"',
-    "session_expires_in = 604800",
-    "session_update_age = 86400",
-    "session_fresh_age = 86400",
+    `session_expires_in = ${sessionOptions.expiresIn}`,
+    `session_update_age = ${sessionOptions.updateAge}`,
+    `session_fresh_age = ${sessionOptions.freshAge}`,
+    `session_defer_refresh = ${sessionOptions.deferSessionRefresh ? "true" : "false"}`,
+    `session_disable_refresh = ${sessionOptions.disableSessionRefresh ? "true" : "false"}`,
     "max_body_bytes = 1048576",
     "max_header_bytes = 8192",
     `rate_limit_enabled = ${policy.rateLimitEnabled ? "true" : "false"}`,

@@ -133,3 +133,105 @@ pub fn issue_session_with_remember(
         .Err(err) => fail err,
     }
 }
+
+priv fn read_session_result(
+    result: Result<Option<Session>, sql.Error>,
+) -> Option<Session> fails { AuthError } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail storage_error_for(err, .Session),
+    }
+}
+
+priv fn read_user_result(
+    result: Result<Option<User>, sql.Error>,
+) -> Option<User> fails { AuthError } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Exact lookup of one session row by its raw token. Returns `None` when no
+/// row matches; database failures map through the shared storage error ladder.
+pub fn find_session_by_token(token: str) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<Session>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Session>(
+            "SELECT \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\" FROM \"session\" WHERE \"token\" = ? LIMIT 1",
+            [sql.text(token.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    read_session_result(result)?
+}
+
+/// Exact lookup of one session row by its primary identifier. Used only by
+/// trusted direct context resolution.
+pub fn find_session_by_id(session_id: str) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<Session>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Session>(
+            "SELECT \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\" FROM \"session\" WHERE \"id\" = ? LIMIT 1",
+            [sql.text(session_id.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    read_session_result(result)?
+}
+
+/// Exact lookup of one user row by its primary identifier for session
+/// projection. Returns `None` when the referenced user is absent.
+pub fn find_user_by_id(user_id: str) -> Option<User> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.query_opt<User>(
+            "SELECT \"id\", \"name\", \"email\", \"emailVerified\", \"image\", \"createdAt\", \"updatedAt\" FROM \"user\" WHERE \"id\" = ? LIMIT 1",
+            [sql.text(user_id.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    read_user_result(result)?
+}
+
+/// Guarded session refresh: update only a still-live row matching the token
+/// and return the updated row. Never upserts, so a row deleted concurrently
+/// (for example by logout) stays deleted. Returns `None` when no row matched.
+pub fn refresh_session_by_token(
+    token: str,
+    new_expires_at: str,
+    updated_at: str,
+    now: str,
+) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<Session>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<Session>(
+            "UPDATE \"session\" SET \"expiresAt\" = ?, \"updatedAt\" = ? WHERE \"token\" = ? AND \"expiresAt\" > CAST(? AS timestamptz) RETURNING \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\"",
+            [
+                sql.text(new_expires_at.clone()),
+                sql.text(updated_at.clone()),
+                sql.text(token.clone()),
+                sql.text(now.clone()),
+            ],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    read_session_result(result)?
+}
+
+/// Delete one session row by its raw token. Repeated deletion is safe and
+/// affects zero rows; database failures map through the shared error ladder.
+pub fn delete_session_by_token(token: str) -> () needs { sql.Db } fails { AuthError } {
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(
+            "DELETE FROM \"session\" WHERE \"token\" = ?",
+            [sql.text(token.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(err) => fail storage_error_for(err, .Session),
+    }
+}
