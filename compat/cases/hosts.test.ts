@@ -22,12 +22,12 @@ scenario("same public host", async (s) => {
   const first = await s.b.get("/ok");
   expect(first.status).toBe(200);
   expect(await first.json()).toEqual({ ok: true });
-  expect(first.headers.getSetCookie()).toEqual([]);
+  expect(first.headers.getSetCookie().length).toBe(0);
 
   const second = await s.a.get("/ok");
   expect(second.status).toBe(200);
   expect(await second.json()).toEqual({ ok: true });
-  expect(second.headers.getSetCookie()).toEqual([]);
+  expect(second.headers.getSetCookie().length).toBe(0);
 
   const root = await s.b.get("~/ok");
   expect(root.status).toBe(404);

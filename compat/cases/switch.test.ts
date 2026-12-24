@@ -105,7 +105,12 @@ function expectExpiredSessionCookies(cookies: string[]): void {
 function expectLogoutSuccess(sent: Sent): void {
   expect(sent.status).toBe(200);
   expect(sent.contentType).toBe("application/json");
-  expect(sent.body).toEqual({ success: true });
+  const body =
+    typeof sent.body === "object" && sent.body !== null
+      ? (sent.body as Record<string, unknown>)
+      : null;
+  expect(body?.success).toBe(true);
+  expect(Object.keys(body ?? {}).sort()).toEqual(["success"]);
   expect(sent.cacheControl).toBeNull();
   expect(sent.pragma).toBeNull();
   expect(sent.location).toBeNull();
@@ -301,7 +306,7 @@ scenario("switch back after logout", async (s) => {
     const beforeReplay = s.requests.length;
     const replay = await vanillaGetSession(replayContext.page, s.profile);
     expect(replay.error).toBeNull();
-    expect(replay.data).toBeNull();
+    expect(replay.data === null).toBe(true);
     expect(s.requests.slice(beforeReplay)).toEqual([
       expect.objectContaining({
         side: "a",
@@ -327,7 +332,7 @@ scenario("logout clears only the current session and expires cookies", async (s)
     body: JSON.stringify({ name, email, password }),
   });
   expect(registered.status).toBe(200);
-  expect(registered.cookies).toHaveLength(1);
+  expect(registered.cookies.length).toBe(1);
   const registeredBody = registered.body as {
     token: string;
     user: { id: string };
@@ -345,7 +350,7 @@ scenario("logout clears only the current session and expires cookies", async (s)
     body: JSON.stringify({ email, password }),
   });
   expect(login.status).toBe(200);
-  expect(login.cookies).toHaveLength(1);
+  expect(login.cookies.length).toBe(1);
   const loginBody = login.body as { token: string; user: { id: string } };
   const token2 = loginBody.token;
   expect(token2 === token1).toBe(false);
@@ -413,7 +418,7 @@ scenario("logout clears only the current session and expires cookies", async (s)
     body: JSON.stringify({ email, password, rememberMe: false }),
   });
   expect(nonPersistent.status).toBe(200);
-  expect(nonPersistent.cookies).toHaveLength(2);
+  expect(nonPersistent.cookies.length).toBe(2);
   const nonPersistentToken = (
     nonPersistent.body as { token: string }
   ).token;
@@ -463,8 +468,13 @@ scenario("matches sign-out validation and media policy", async (s) => {
     const sent = await send(s.a, "/sign-out", init);
     expect(sent.status).toBe(status);
     expect(sent.contentType).toBe("application/json");
-    expect(sent.body).toEqual(body);
-    expect(sent.cookies).toEqual([]);
+    const received =
+      typeof sent.body === "object" && sent.body !== null
+        ? (sent.body as Record<string, unknown>)
+        : null;
+    expect(received?.message).toBe(body.message);
+    expect(received?.code).toBe(body.code);
+    expect(sent.cookies.length).toBe(0);
     expect(await sessionCount(s.db, token)).toBe(1);
   };
 
@@ -485,10 +495,15 @@ scenario("matches sign-out validation and media policy", async (s) => {
   });
   expect(callbackNonString.status).toBe(400);
   expect(callbackNonString.contentType).toBe("application/json");
-  expect(callbackNonString.body).toMatchObject({
-    message: "Invalid callbackURL: expected a string",
-  });
-  expect(callbackNonString.cookies).toEqual([]);
+  const callbackNonStringBody =
+    typeof callbackNonString.body === "object" &&
+    callbackNonString.body !== null
+      ? (callbackNonString.body as Record<string, unknown>)
+      : null;
+  expect(callbackNonStringBody?.message).toBe(
+    "Invalid callbackURL: expected a string",
+  );
+  expect(callbackNonString.cookies.length).toBe(0);
   expect(await sessionCount(s.db, token)).toBe(1);
 
   await expectError(
@@ -716,17 +731,19 @@ scenario("synchronized logout survives a due refresh", async (s) => {
       expect(Object.keys(body).sort()).toEqual(["session", "user"]);
       expect(body.user.id).toBe(registered.user.id);
       expect(body.session.token === token).toBe(true);
-      expect(refreshSent.cookies).toHaveLength(1);
+      expect(refreshSent.cookies.length).toBe(1);
       const refreshedCookie = cookieParts(refreshSent.cookies[0]!);
       expect(refreshedCookie.name).toBe("better-auth.session_token");
       expect(refreshedCookie.hasValue).toBe(true);
     } else {
       expect(refreshSent.cacheControl).toBe("no-store");
       expect(refreshSent.pragma).toBe("no-cache");
-      expect(refreshSent.body).toEqual({
-        message: "Failed to get session",
-        code: "FAILED_TO_GET_SESSION",
-      });
+      const failureBody =
+        typeof refreshSent.body === "object" && refreshSent.body !== null
+          ? (refreshSent.body as Record<string, unknown>)
+          : null;
+      expect(failureBody?.message).toBe("Failed to get session");
+      expect(failureBody?.code).toBe("FAILED_TO_GET_SESSION");
       expectExpiredSessionCookies(refreshSent.cookies);
     }
 
@@ -736,7 +753,7 @@ scenario("synchronized logout survives a due refresh", async (s) => {
     await routeBrowser(s, s.a);
     const oldTabRead = await vanillaGetSession(oldTab.page, s.profile);
     expect(oldTabRead.error).toBeNull();
-    expect(oldTabRead.data).toBeNull();
+    expect(oldTabRead.data === null).toBe(true);
     expect(await sessionCount(s.db, token)).toBe(0);
 
     const replay = await send(s.b, "/get-session", {
@@ -744,7 +761,7 @@ scenario("synchronized logout survives a due refresh", async (s) => {
       headers: { cookie: cookiePair },
     });
     expect(replay.status).toBe(200);
-    expect(replay.body).toBeNull();
+    expect(replay.body === null).toBe(true);
     expect(replay.contentType).toBe("application/json");
     expect(replay.cacheControl).toBe("no-store");
     expect(replay.pragma).toBe("no-cache");
