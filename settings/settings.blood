@@ -548,6 +548,105 @@ priv fn parse_pool(table: toml.Value) -> PoolSettings fails { HostError } {
     pool
 }
 
+priv fn parse_verification_mode(
+    text: str,
+) -> bloody_auth.VerificationIdentifierMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "hashed" {
+        .Hashed
+    } else if text == "custom_sha256_hex" {
+        .CustomSha256Hex
+    } else {
+        fail invalid_config("unknown verification identifier mode")
+    }
+}
+
+priv fn parse_verification(
+    auth: toml.Value,
+) -> bloody_auth.VerificationSettings fails { HostError } {
+    match table_field(auth.clone(), "verification")? {
+        .None => bloody_auth.VerificationSettings.default(),
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "store_in_database".clone(),
+                "disable_cleanup".clone(),
+                "identifier_mode".clone(),
+                "identifier_salt".clone(),
+                "identifier_overrides".clone(),
+            ], "auth.verification")?
+            let defaults: bloody_auth.VerificationSettings =
+                bloody_auth.VerificationSettings.default()
+            let mode: bloody_auth.VerificationIdentifierMode =
+                parse_verification_mode(opt_str(
+                    table.clone(),
+                    "identifier_mode",
+                    "plain".clone(),
+                )?)?
+            let overrides: Vec<bloody_auth.VerificationIdentifierOverride> =
+                Vec.new<bloody_auth.VerificationIdentifierOverride>()
+            match table.get("identifier_overrides") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "prefix".clone(),
+                                        "mode".clone(),
+                                        "salt".clone(),
+                                    ], "auth.verification.identifier_overrides")?
+                                    let prefix: str = required_str(item.clone(), "prefix")?
+                                    let item_mode: bloody_auth.VerificationIdentifierMode =
+                                        parse_verification_mode(opt_str(
+                                            item.clone(),
+                                            "mode",
+                                            "plain".clone(),
+                                        )?)?
+                                    let salt: str = opt_str(item.clone(), "salt", "".clone())?
+                                    overrides.push(
+                                        bloody_auth.VerificationIdentifierOverride {
+                                            prefix: prefix,
+                                            mode: item_mode,
+                                            salt: salt,
+                                        },
+                                    )
+                                },
+                                _ => fail invalid_config(
+                                    "auth.verification.identifier_overrides entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "auth.verification.identifier_overrides must be an array of tables",
+                    ),
+                },
+            }
+            bloody_auth.VerificationSettings {
+                store_in_database: opt_bool(
+                    table.clone(),
+                    "store_in_database",
+                    defaults.store_in_database,
+                )?,
+                disable_cleanup: opt_bool(
+                    table.clone(),
+                    "disable_cleanup",
+                    defaults.disable_cleanup,
+                )?,
+                identifier_mode: mode,
+                identifier_salt: opt_str(
+                    table,
+                    "identifier_salt",
+                    defaults.identifier_salt,
+                )?,
+                identifier_overrides: overrides,
+            }
+        },
+    }
+}
+
 priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
     let defaults: bloody_auth.Features = bloody_auth.Features.default()
     match table_field(auth, "features")? {
@@ -760,12 +859,15 @@ pub fn load_settings(
         "plugins".clone(),
         "features".clone(),
         "email_password".clone(),
+        "verification".clone(),
     ], "auth")?
 
     let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
     reject_plugins(auth)?
     let features: bloody_auth.Features = parse_features(auth)?
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth)?
+    let verification: bloody_auth.VerificationSettings =
+        parse_verification(auth.clone())?
 
     let origin_env: str = opt_str(auth, "origin_env", "BETTER_AUTH_URL".clone())?
     let secret_env: str = opt_str(auth, "secret_env", "BETTER_AUTH_SECRET".clone())?
@@ -898,6 +1000,7 @@ pub fn load_settings(
         durations: durations,
         features: features,
         email_password: email_password,
+        verification: verification,
         trusted_origins: trusted_origins,
         trusted_proxies: trusted_proxies,
         ip_address_headers: ip_address_headers,

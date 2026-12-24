@@ -164,6 +164,47 @@ pub fn EmailPassword.default() -> EmailPassword {
     }
 }
 
+/// How verification identifiers are stored at rest. `Plain` keeps the input
+/// identifier; `Hashed` stores SHA-256 unpadded base64url; `CustomSha256Hex`
+/// uses the host-configured serializable salted SHA-256 lowercase-hex fixture
+/// (the Blood equivalent of an upstream `{ hash }` callback).
+@derive(Copy, Eq)
+pub enum VerificationIdentifierMode {
+    Plain,
+    Hashed,
+    CustomSha256Hex,
+}
+
+/// First matching prefix override for verification identifier storage.
+@derive(Eq)
+pub struct VerificationIdentifierOverride {
+    pub prefix: str,
+    pub mode: VerificationIdentifierMode,
+    pub salt: str,
+}
+
+/// Verification token storage behavior matching Better Auth's
+/// `verification` options. Secondary-storage-only storage (`store_in_database`
+/// false) is rejected at startup; database authority is required.
+@derive(Eq)
+pub struct VerificationSettings {
+    pub store_in_database: bool,
+    pub disable_cleanup: bool,
+    pub identifier_mode: VerificationIdentifierMode,
+    pub identifier_salt: str,
+    pub identifier_overrides: Vec<VerificationIdentifierOverride>,
+}
+
+pub fn VerificationSettings.default() -> VerificationSettings {
+    VerificationSettings {
+        store_in_database: true,
+        disable_cleanup: false,
+        identifier_mode: .Plain,
+        identifier_salt: "".clone(),
+        identifier_overrides: Vec.new<VerificationIdentifierOverride>(),
+    }
+}
+
 
 /// Serializable configured identifier generator. `Deterministic` is the
 /// conformance fixture (per-model sequence); `Prefixed` combines a configured
@@ -340,6 +381,7 @@ pub struct Config {
     pub durations: Durations,
     pub features: Features,
     pub email_password: EmailPassword,
+    pub verification: VerificationSettings,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
     pub ip_address_headers: Vec<str>,
@@ -395,6 +437,7 @@ pub fn Config.default() -> Config {
         durations: Durations.default(),
         features: Features.default(),
         email_password: EmailPassword.default(),
+        verification: VerificationSettings.default(),
         trusted_origins: Vec.new<str>(),
         trusted_proxies: Vec.new<str>(),
         ip_address_headers: default_ip_address_headers(),
@@ -761,6 +804,33 @@ priv fn validate_request_policy(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_verification_mode(mode: VerificationIdentifierMode, salt: str) -> bool {
+    match mode {
+        .Plain | .Hashed => true,
+        .CustomSha256Hex => !salt.is_empty(),
+    }
+}
+
+priv fn validate_verification(config: Config) -> () fails { AuthError } {
+    let settings: VerificationSettings = config.verification
+    if !settings.store_in_database {
+        fail unsupported_feature()
+    }
+    if !valid_verification_mode(settings.identifier_mode, settings.identifier_salt.clone()) {
+        fail invalid_config()
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    for entry in settings.identifier_overrides {
+        if entry.prefix.is_empty()
+            || seen.contains(entry.prefix.clone())
+            || !valid_verification_mode(entry.mode, entry.salt.clone())
+        {
+            fail invalid_config()
+        }
+        seen.push(entry.prefix.clone())
+    }
+}
+
 priv fn validate_durations(config: Config) -> () fails { AuthError } {
     let durations: Durations = config.durations
     if durations.session_expires_in_seconds == 0u64 {
@@ -801,6 +871,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     }
     validate_limits(config.limits)?
     validate_request_policy(config.clone())?
+    validate_verification(config.clone())?
     validate_durations(config)?
     if config.features.email_verification || config.features.session_cache {
         fail unsupported_feature()

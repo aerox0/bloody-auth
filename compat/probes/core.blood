@@ -5,17 +5,222 @@ priv struct MappingUpdateResult {
     updated: i64,
 }
 
-/// Probe-only private operations for core field mapping tests. Called through
-/// the probe host's ProbeDirect implementation; never mounted publicly.
+@derive(std.Json)
+pub struct VerificationView {
+    pub id: str,
+    pub expiresAt: str,
+    pub createdAt: str,
+    pub updatedAt: str,
+}
+
+@derive(std.Json)
+priv struct VerificationEffectRow {
+    pub id: str,
+    pub expiresAt: str,
+    pub createdAt: str,
+    pub updatedAt: str,
+}
+
+@derive(std.Json)
+priv struct VerificationEffectData {
+    pub verification: VerificationEffectRow,
+}
+
+@derive(std.Json)
+priv struct VerificationEffectPayload {
+    pub kind: str,
+    pub name: str,
+    pub data: VerificationEffectData,
+}
+
+@derive(std.Json)
+priv struct VerificationEffectLine {
+    pub kind: str,
+    pub effect: VerificationEffectPayload,
+}
+
+/// Test-only verification hook fixture sentinels shared with the claims
+/// profile. Production hosts never install ProbeVerificationHooks.
+pub const VERIFICATION_VETO_CREATE_VALUE: str = "synthetic-verification-veto-create"
+pub const VERIFICATION_VETO_DELETE_VALUE: str = "synthetic-verification-veto-delete"
+
+priv fn verification_effect_row(row: bloody_auth.Verification) -> VerificationEffectRow {
+    VerificationEffectRow {
+        id: row.id.clone(),
+        expiresAt: bloody_auth.normalize_iso_millis(row.expires_at.clone()),
+        createdAt: bloody_auth.normalize_iso_millis(row.created_at.clone()),
+        updatedAt: bloody_auth.normalize_iso_millis(row.updated_at.clone()),
+    }
+}
+
+priv fn verification_emit_effect(
+    name: str,
+    row: bloody_auth.Verification,
+) needs { std.sys.Stdio } {
+    let line: VerificationEffectLine = VerificationEffectLine {
+        kind: "effect".clone(),
+        effect: VerificationEffectPayload {
+            kind: "hook".clone(),
+            name: name.clone(),
+            data: VerificationEffectData {
+                verification: verification_effect_row(row),
+            },
+        },
+    }
+    let encoded: str = std.json.encode(line)
+    let output: str = "${encoded}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln(
+            "bloody_auth_probe: verification effect write failed",
+        )
+    }
+}
+
+/// Probe-only verification hooks implementing the claims veto/after-effect
+/// fixtures on the Blood side. Never provided by the production server.
+pub layer ProbeVerificationHooks: bloody_auth.VerificationHooks needs {
+    std.sys.Stdio,
+} {
+    fn create_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
+        if row.value == VERIFICATION_VETO_CREATE_VALUE {
+            .Veto
+        } else {
+            .Continue
+        }
+    }
+
+    fn create_after(effect: bloody_auth.VerificationEffect) -> () {
+        verification_emit_effect("verification.create.after".clone(), effect.row)
+    }
+
+    fn delete_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
+        if row.value == VERIFICATION_VETO_DELETE_VALUE {
+            .Veto
+        } else {
+            .Continue
+        }
+    }
+
+    fn delete_after(effect: bloody_auth.VerificationEffect) -> () {
+        verification_emit_effect("verification.delete.after".clone(), effect.row)
+    }
+}
+
+priv fn verification_parse_row(
+    input: std.json.Value,
+) -> Result<bloody_auth.Verification, bloody_auth_server.IpcError> {
+    let identifier: str = identity_required_str(input.clone(), "identifier")?
+    let value: str = identity_required_str(input.clone(), "value")?
+    let expires_at: str = identity_required_str(input.clone(), "expiresAt")?
+    let id: str = match identity_optional_str(input.clone(), "id")? {
+        .Some(text) => text,
+        .None => "".clone(),
+    }
+    let created_at: str = match identity_optional_str(input.clone(), "createdAt")? {
+        .Some(text) => text,
+        .None => "".clone(),
+    }
+    let updated_at: str = match identity_optional_str(input.clone(), "updatedAt")? {
+        .Some(text) => text,
+        .None => "".clone(),
+    }
+    Result.Ok(bloody_auth.Verification {
+        id: id,
+        identifier: identifier,
+        value: value,
+        expires_at: expires_at,
+        created_at: created_at,
+        updated_at: updated_at,
+    })
+}
+
+priv fn verification_encode_view(
+    row: bloody_auth.Verification,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    identity_encode_json(VerificationView {
+        id: row.id.clone(),
+        expiresAt: bloody_auth.normalize_iso_millis(row.expires_at.clone()),
+        createdAt: bloody_auth.normalize_iso_millis(row.created_at.clone()),
+        updatedAt: bloody_auth.normalize_iso_millis(row.updated_at.clone()),
+    })
+}
+
+/// Probe-only private operations for core field mapping and claims tests.
+/// Called through the probe host's ProbeDirect implementation; never mounted
+/// publicly.
 pub fn core_probe_handles(operation: str) -> bool {
     operation == "mapping.update"
+        || operation == "saveVerification"
+        || operation == "findVerification"
+        || operation == "consumeVerification"
 }
 
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
     input: std.json.Value,
-) -> Result<std.json.Value, bloody_auth_server.IpcError> needs { sql.Db } {
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if operation == "saveVerification" {
+        let row: bloody_auth.Verification = verification_parse_row(input)?
+        let outcome: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.save_verification_with_config(
+                auth.config.clone(),
+                row,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(.Some(stored)) => verification_encode_view(stored),
+            .Ok(.None) => Result.Ok(std.json.Value.Null),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "findVerification" {
+        let identifier: str = identity_required_str(input, "identifier")?
+        let outcome: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.find_verification_with_config(
+                auth.config.clone(),
+                identifier,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(.Some(found)) => verification_encode_view(found),
+            .Ok(.None) => Result.Ok(std.json.Value.Null),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "consumeVerification" {
+        let identifier: str = identity_required_str(input, "identifier")?
+        let outcome: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.consume_verification_with_config(
+                auth.config.clone(),
+                identifier,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(.Some(consumed)) => verification_encode_view(consumed),
+            .Ok(.None) => Result.Ok(std.json.Value.Null),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
     if operation == "mapping.update" {
         let model: str = match identity_required_str(input.clone(), "model") {
             .Ok(value) => value,

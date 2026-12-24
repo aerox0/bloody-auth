@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BetterAuthOptions } from "better-auth";
 
 export type SyntheticKeys = {
@@ -23,9 +23,24 @@ export type ProfileOptions = Omit<
   | "secondaryStorage"
 >;
 
-export type ProfileHookFixture = {
-  hook: "user.create.after";
-  name: string;
+export type ProfileHookFixture =
+  | { hook: "user.create.after"; name: string }
+  | { hook: "verification.create.before"; name: string; vetoValue?: string }
+  | { hook: "verification.create.after"; name: string }
+  | { hook: "verification.delete.before"; name: string; vetoValue?: string }
+  | { hook: "verification.delete.after"; name: string };
+
+export type NormalizedVerificationIdentifier = {
+  mode: "plain" | "hashed" | "custom_sha256_hex";
+  salt: string;
+};
+
+export type NormalizedVerificationStoreIdentifier = {
+  default: NormalizedVerificationIdentifier;
+  overrides: Array<{
+    prefix: string;
+    identifier: NormalizedVerificationIdentifier;
+  }>;
 };
 
 export type ProfileDeliveryFixture = {
@@ -199,7 +214,135 @@ function cloneOptions(options: unknown): ProfileOptions {
     unknown
   >;
   validateGenerateIdOption(cloned);
+  validateVerificationOptions(cloned);
   return cloned as ProfileOptions;
+}
+
+export function normalizeVerificationIdentifier(
+  value: unknown,
+  label: string,
+): NormalizedVerificationIdentifier {
+  if (value === "plain") return { mode: "plain", salt: "" };
+  if (value === "hashed") return { mode: "hashed", salt: "" };
+  if (!isPlainRecord(value)) {
+    throw new TypeError(
+      `${label} must be "plain", "hashed", or a serializable hasher fixture`,
+    );
+  }
+  const allowed = new Set(["fixture", "salt"]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`Unsupported verification identifier field ${key} at ${label}`);
+    }
+  }
+  if (value.fixture !== "salted-sha256-hex") {
+    throw new TypeError(
+      `${label} must use the serializable salted-sha256-hex fixture`,
+    );
+  }
+  if (typeof value.salt !== "string" || value.salt.length === 0) {
+    throw new TypeError(`${label}.salt must be a non-empty string`);
+  }
+  return { mode: "custom_sha256_hex", salt: value.salt };
+}
+
+export function parseVerificationStoreIdentifier(
+  value: unknown,
+  label: string,
+): NormalizedVerificationStoreIdentifier {
+  if (isPlainRecord(value) && Object.prototype.hasOwnProperty.call(value, "default")) {
+    const allowed = new Set(["default", "overrides"]);
+    for (const key of Object.keys(value)) {
+      if (!allowed.has(key)) {
+        throw new TypeError(`Unsupported verification storeIdentifier field ${key} at ${label}`);
+      }
+    }
+    const defaultIdentifier = normalizeVerificationIdentifier(
+      value.default,
+      `${label}.default`,
+    );
+    const overrides: NormalizedVerificationStoreIdentifier["overrides"] = [];
+    if (value.overrides !== undefined) {
+      if (!isPlainRecord(value.overrides)) {
+        throw new TypeError(`${label}.overrides must be a plain object`);
+      }
+      for (const [prefix, option] of Object.entries(value.overrides)) {
+        if (prefix.length === 0) {
+          throw new TypeError(`${label}.overrides keys must be non-empty`);
+        }
+        overrides.push({
+          prefix,
+          identifier: normalizeVerificationIdentifier(
+            option,
+            `${label}.overrides[${prefix}]`,
+          ),
+        });
+      }
+    }
+    return { default: defaultIdentifier, overrides };
+  }
+  return {
+    default: normalizeVerificationIdentifier(value, label),
+    overrides: [],
+  };
+}
+
+function validateVerificationOptions(options: Record<string, unknown>): void {
+  if (options.verification === undefined) return;
+  if (!isPlainRecord(options.verification)) {
+    throw new TypeError("Profile options.verification must be a plain object");
+  }
+  const verification = options.verification;
+  if (verification.storeInDatabase !== undefined) {
+    if (typeof verification.storeInDatabase !== "boolean") {
+      throw new TypeError("Profile options.verification.storeInDatabase must be a boolean");
+    }
+  }
+  if (verification.disableCleanup !== undefined) {
+    if (typeof verification.disableCleanup !== "boolean") {
+      throw new TypeError("Profile options.verification.disableCleanup must be a boolean");
+    }
+  }
+  if (verification.storeIdentifier !== undefined) {
+    parseVerificationStoreIdentifier(
+      verification.storeIdentifier,
+      "options.verification.storeIdentifier",
+    );
+  }
+}
+
+function runtimeVerificationIdentifier(
+  identifier: NormalizedVerificationIdentifier,
+): unknown {
+  if (identifier.mode === "plain") return "plain";
+  if (identifier.mode === "hashed") return "hashed";
+  const salt = identifier.salt;
+  return {
+    hash: async (value: string): Promise<string> =>
+      createHash("sha256")
+        .update(`${salt}:${value}`, "utf8")
+        .digest("hex"),
+  };
+}
+
+function runtimeVerificationStoreIdentifier(
+  parsed: NormalizedVerificationStoreIdentifier,
+  original: unknown,
+): unknown {
+  const hasOverrides =
+    isPlainRecord(original) &&
+    Object.prototype.hasOwnProperty.call(original, "default");
+  if (!hasOverrides) {
+    return runtimeVerificationIdentifier(parsed.default);
+  }
+  const overrides: Record<string, unknown> = {};
+  for (const entry of parsed.overrides) {
+    overrides[entry.prefix] = runtimeVerificationIdentifier(entry.identifier);
+  }
+  return {
+    default: runtimeVerificationIdentifier(parsed.default),
+    ...(parsed.overrides.length > 0 ? { overrides } : {}),
+  };
 }
 
 export type GenerateIdFixture =
@@ -330,22 +473,60 @@ function cloneEffects(effects: unknown): ProfileEffects {
           `Profile effects.hooks[${index}] must be a plain object`,
         );
       }
-      assertKnownKeys(
-        hook,
-        new Set(["hook", "name"]),
-        `effects.hooks[${index}]`,
-      );
-      if (hook.hook !== "user.create.after") {
+      const allowedHooks = new Set([
+        "user.create.after",
+        "verification.create.before",
+        "verification.create.after",
+        "verification.delete.before",
+        "verification.delete.after",
+      ]);
+      if (typeof hook.hook !== "string" || !allowedHooks.has(hook.hook)) {
         throw new TypeError(
           `Unsupported hook fixture at Profile effects.hooks[${index}]`,
         );
       }
+      const supportsVeto =
+        hook.hook === "verification.create.before" ||
+        hook.hook === "verification.delete.before";
+      assertKnownKeys(
+        hook,
+        supportsVeto
+          ? new Set(["hook", "name", "vetoValue"])
+          : new Set(["hook", "name"]),
+        `effects.hooks[${index}]`,
+      );
       if (typeof hook.name !== "string" || hook.name.length === 0) {
         throw new TypeError(
           `Profile effects.hooks[${index}].name must be a non-empty string`,
         );
       }
-      return { hook: "user.create.after", name: hook.name };
+      if (supportsVeto && hook.vetoValue !== undefined) {
+        if (typeof hook.vetoValue !== "string" || hook.vetoValue.length === 0) {
+          throw new TypeError(
+            `Profile effects.hooks[${index}].vetoValue must be a non-empty string`,
+          );
+        }
+      }
+      if (hook.hook === "user.create.after") {
+        return { hook: "user.create.after", name: hook.name };
+      }
+      if (supportsVeto) {
+        return {
+          hook: hook.hook as
+            | "verification.create.before"
+            | "verification.delete.before",
+          name: hook.name,
+          ...(hook.vetoValue !== undefined
+            ? { vetoValue: hook.vetoValue as string }
+            : {}),
+        };
+      }
+      return {
+        hook: hook.hook as
+          | "verification.create.after"
+          | "verification.delete.after",
+        name: hook.name,
+      };
     });
   }
   if (Object.prototype.hasOwnProperty.call(effects, "deliveries")) {
@@ -483,6 +664,21 @@ export function referenceAuthOptions(
     }
     advanced.database = advancedDatabase;
     resolvedOptions = { ...resolvedOptions, advanced };
+  }
+  if (isPlainRecord(options.verification)) {
+    const originalVerification = options.verification;
+    const verification: Record<string, unknown> = { ...originalVerification };
+    if (originalVerification.storeIdentifier !== undefined) {
+      const parsed = parseVerificationStoreIdentifier(
+        originalVerification.storeIdentifier,
+        "options.verification.storeIdentifier",
+      );
+      verification.storeIdentifier = runtimeVerificationStoreIdentifier(
+        parsed,
+        originalVerification.storeIdentifier,
+      );
+    }
+    resolvedOptions = { ...resolvedOptions, verification };
   }
   return {
     ...resolvedOptions,

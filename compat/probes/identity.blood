@@ -374,16 +374,21 @@ priv fn identity_session_view(session: bloody_auth.Session) -> SessionView {
     }
 }
 
-priv fn identity_account_row_id(config: bloody_auth.Config, email: str) -> str needs { sql.Db } {
+priv fn identity_account_row_id(
+    config: bloody_auth.Config,
+    email: str,
+) -> Result<str, bloody_auth_server.IpcError> needs { sql.Db } {
     let found: Result<Option<bloody_auth.Identity>, bloody_auth.AuthError> = try {
         Result.Ok(bloody_auth.find_identity_with_config(config, email.clone())?)
     } catch {
         err => Result.Err(err),
     }
     match found {
-        .Ok(.Some(identity)) => identity.account.id.clone(),
-        .Ok(.None) => "".clone(),
-        .Err(_) => "".clone(),
+        .Ok(.Some(identity)) => Result.Ok(identity.account.id.clone()),
+        .Ok(.None) => Result.Err(identity_input_error(
+            "identity account lookup missing",
+        )),
+        .Err(err) => Result.Err(identity_auth_error(err)),
     }
 }
 
@@ -419,7 +424,8 @@ priv fn identity_run_operation(
             }
             match outcome {
                 .Ok(created) => {
-                    let account_row_id: str = identity_account_row_id(auth.config.clone(), created.0.email.clone())
+                    let account_row_id: str =
+                        identity_account_row_id(auth.config.clone(), created.0.email.clone())?
                     identity_encode_json(identity_write_view(
                         created.0,
                         account_row_id,
@@ -441,7 +447,8 @@ priv fn identity_run_operation(
             }
             match outcome {
                 .Ok(created) => {
-                    let account_row_id: str = identity_account_row_id(auth.config.clone(), created.email.clone())
+                    let account_row_id: str =
+                        identity_account_row_id(auth.config.clone(), created.email.clone())?
                     identity_encode_json(identity_write_view(
                         created,
                         account_row_id,
@@ -516,7 +523,17 @@ priv layer ProbeIdentityHooks(
                 let encoded: str = std.json.encode(line)
                 let output: str = "${encoded}\n"
                 let bytes: Vec<u8> = std.bytes.of_str(output)
-                let _ = try { std.sys.Stdio.write_out(bytes)? } catch { _ => () }
+                let written: Result<(), std.sys.IoError> = try {
+                    std.sys.Stdio.write_out(bytes)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if written.is_err() {
+                    std.sys.Stdio.eprintln(
+                        "bloody_auth_probe: identity effect write failed",
+                    )
+                }
             },
         }
     }
@@ -533,6 +550,7 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Stdio,
+    bloody_auth.VerificationCleanup,
 } {
     fn execute(
         auth: bloody_auth.Auth,
@@ -566,6 +584,7 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
         provide {
             sql.pg.Pooled(pool),
             ProbeIdentityHooks(veto, hook_name.clone()),
+            ProbeVerificationHooks,
         } {
             if core_probe_handles(operation.clone()) {
                 core_probe_execute(auth, operation, input)

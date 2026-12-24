@@ -369,6 +369,92 @@ type WorkerConfig = {
   cloneRoot: string;
 };
 
+type ReferenceVerificationRow = Record<string, unknown>;
+
+type ReferenceInternalAdapter = {
+  createVerificationValue(
+    data: Record<string, unknown>,
+  ): Promise<ReferenceVerificationRow | null>;
+  findVerificationValue(
+    identifier: string,
+  ): Promise<ReferenceVerificationRow | null>;
+  consumeVerificationValue(
+    identifier: string,
+  ): Promise<ReferenceVerificationRow | null>;
+};
+
+function isoTimestampValue(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string") {
+    const parsed = new Date(value);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : "";
+  }
+  return "";
+}
+
+function sanitizeVerificationRow(
+  row: ReferenceVerificationRow,
+): {
+  id: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+} {
+  return {
+    id: typeof row.id === "string" ? row.id : String(row.id ?? ""),
+    expiresAt: isoTimestampValue(row.expiresAt),
+    createdAt: isoTimestampValue(row.createdAt),
+    updatedAt: isoTimestampValue(row.updatedAt),
+  };
+}
+
+function verificationView(
+  row: ReferenceVerificationRow | null,
+): ReturnType<typeof sanitizeVerificationRow> | null {
+  return row ? sanitizeVerificationRow(row) : null;
+}
+
+function requiredVerificationString(
+  input: Record<string, unknown>,
+  key: string,
+): string {
+  const value = input[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`verification requires string field ${key}`);
+  }
+  return value;
+}
+
+function optionalVerificationDate(
+  input: Record<string, unknown>,
+  key: string,
+): Date | undefined {
+  if (
+    !Object.prototype.hasOwnProperty.call(input, key) ||
+    input[key] === undefined ||
+    input[key] === null
+  ) {
+    return undefined;
+  }
+  const value = input[key];
+  if (typeof value !== "string") {
+    throw new Error(`verification field ${key} must be a string`);
+  }
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) {
+    throw new Error(`verification field ${key} must be a valid date`);
+  }
+  return parsed;
+}
+
+function verificationHookData(row: unknown): {
+  verification: ReturnType<typeof sanitizeVerificationRow>;
+} {
+  return {
+    verification: sanitizeVerificationRow(isRecord(row) ? row : {}),
+  };
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -376,6 +462,7 @@ async function runReferenceWorker(): Promise<void> {
   let pool: Pool | null = null;
   let server: Server | null = null;
   let authApi: Record<string, unknown> | null = null;
+  let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
   let shuttingDown = false;
 
@@ -432,6 +519,9 @@ async function runReferenceWorker(): Promise<void> {
             betterAuth: (options: Record<string, unknown>) => {
               api: Record<string, unknown>;
               handler: unknown;
+              $context?: Promise<{
+                internalAdapter?: ReferenceInternalAdapter;
+              }>;
             };
           };
           const { toNodeHandler } = (await import(
@@ -467,39 +557,144 @@ async function runReferenceWorker(): Promise<void> {
             ? [...effects.deliveries]
             : [];
           if (hookFixtures.length > 0) {
+            const userHookFixtures: Array<{ name: string }> = [];
+            const verificationFixtures: ProfileHookFixture[] = [];
             for (const fixture of hookFixtures) {
               if (
                 !isRecord(fixture) ||
-                fixture.hook !== "user.create.after" ||
+                typeof fixture.hook !== "string" ||
                 typeof fixture.name !== "string" ||
                 fixture.name.length === 0
               ) {
+                throw new Error("Unsupported hook fixture");
+              }
+              if (fixture.hook === "user.create.after") {
+                userHookFixtures.push({ name: fixture.name });
+              } else if (fixture.hook.startsWith("verification.")) {
+                verificationFixtures.push(fixture);
+              } else {
                 throw new Error("Unsupported hook fixture");
               }
             }
             const databaseHooks = isRecord(options.databaseHooks)
               ? { ...options.databaseHooks }
               : {};
-            const userHooks = isRecord(databaseHooks.user)
-              ? { ...databaseHooks.user }
-              : {};
-            const createHooks = isRecord(userHooks.create)
-              ? { ...userHooks.create }
-              : {};
-            createHooks.after = async (user: unknown) => {
-              for (const fixture of hookFixtures) {
-                send({
-                  type: "effect",
-                  effect: {
-                    kind: "hook",
-                    name: fixture.name,
-                    data: { user },
-                  },
-                });
+            if (userHookFixtures.length > 0) {
+              const userHooks = isRecord(databaseHooks.user)
+                ? { ...databaseHooks.user }
+                : {};
+              const createHooks = isRecord(userHooks.create)
+                ? { ...userHooks.create }
+                : {};
+              createHooks.after = async (user: unknown) => {
+                for (const fixture of userHookFixtures) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+              userHooks.create = createHooks;
+              databaseHooks.user = userHooks;
+            }
+            if (verificationFixtures.length > 0) {
+              const verificationHooks = isRecord(databaseHooks.verification)
+                ? { ...databaseHooks.verification }
+                : {};
+              const createHooks = isRecord(verificationHooks.create)
+                ? { ...verificationHooks.create }
+                : {};
+              const createBefore = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.create.before",
+              );
+              if (createBefore.length > 0) {
+                createHooks.before = async (verification: unknown) => {
+                  if (isRecord(verification)) {
+                    for (const fixture of createBefore) {
+                      if (
+                        "vetoValue" in fixture &&
+                        fixture.vetoValue !== undefined &&
+                        verification.value === fixture.vetoValue
+                      ) {
+                        return false;
+                      }
+                    }
+                  }
+                  return { data: verification };
+                };
               }
-            };
-            userHooks.create = createHooks;
-            databaseHooks.user = userHooks;
+              const createAfter = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.create.after",
+              );
+              if (createAfter.length > 0) {
+                createHooks.after = async (verification: unknown) => {
+                  for (const fixture of createAfter) {
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(verification),
+                      },
+                    });
+                  }
+                };
+              }
+              if (Object.keys(createHooks).length > 0) {
+                verificationHooks.create = createHooks;
+              }
+              const deleteHooks = isRecord(verificationHooks.delete)
+                ? { ...verificationHooks.delete }
+                : {};
+              const deleteBefore = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.delete.before",
+              );
+              if (deleteBefore.length > 0) {
+                deleteHooks.before = async (verification: unknown) => {
+                  if (isRecord(verification)) {
+                    for (const fixture of deleteBefore) {
+                      if (
+                        "vetoValue" in fixture &&
+                        fixture.vetoValue !== undefined &&
+                        verification.value === fixture.vetoValue
+                      ) {
+                        return false;
+                      }
+                    }
+                  }
+                  return true;
+                };
+              }
+              const deleteAfter = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.delete.after",
+              );
+              if (deleteAfter.length > 0) {
+                deleteHooks.after = async (verification: unknown) => {
+                  for (const fixture of deleteAfter) {
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(verification),
+                      },
+                    });
+                  }
+                };
+              }
+              if (Object.keys(deleteHooks).length > 0) {
+                verificationHooks.delete = deleteHooks;
+              }
+              databaseHooks.verification = verificationHooks;
+            }
             options.databaseHooks = databaseHooks;
           }
           if (deliveryFixtures.length > 0) {
@@ -548,6 +743,11 @@ async function runReferenceWorker(): Promise<void> {
           }
           const auth = betterAuth(options);
           authApi = auth.api;
+          const authContext = await auth.$context;
+          if (!authContext?.internalAdapter) {
+            throw new Error("Reference internal adapter is unavailable");
+          }
+          internalAdapter = authContext.internalAdapter;
           const handler = toNodeHandler(auth);
           server = createServer((request, response) => {
             Promise.resolve(handler(request, response)).catch(() => {
@@ -613,6 +813,60 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("fixture.fail requires a string message");
             }
             throw new Error(message.input.message);
+          } else if (
+            message.operation === "saveVerification" ||
+            message.operation === "findVerification" ||
+            message.operation === "consumeVerification"
+          ) {
+            if (!internalAdapter) {
+              throw new Error("Reference peer is not initialized");
+            }
+            const input = message.input;
+            if (message.operation === "saveVerification") {
+              const identifier = requiredVerificationString(input, "identifier");
+              const valueText = requiredVerificationString(input, "value");
+              const expiresAt = optionalVerificationDate(input, "expiresAt");
+              if (!expiresAt) {
+                throw new Error("verification requires string field expiresAt");
+              }
+              const data: Record<string, unknown> = {
+                identifier,
+                value: valueText,
+                expiresAt,
+              };
+              if (input.id !== undefined) {
+                if (typeof input.id !== "string") {
+                  throw new Error("verification field id must be a string");
+                }
+                if (input.id.length > 0) data.id = input.id;
+              }
+              const createdAt = optionalVerificationDate(input, "createdAt");
+              if (createdAt) data.createdAt = createdAt;
+              const updatedAt = optionalVerificationDate(input, "updatedAt");
+              if (updatedAt) data.updatedAt = updatedAt;
+              let row: ReferenceVerificationRow | null;
+              try {
+                row =
+                  await internalAdapter.createVerificationValue(data);
+              } catch {
+                throw new Error("verification operation failed");
+              }
+              value = verificationView(row);
+            } else {
+              const identifier = requiredVerificationString(input, "identifier");
+              let row: ReferenceVerificationRow | null;
+              try {
+                row =
+                  message.operation === "findVerification"
+                    ? await internalAdapter.findVerificationValue(identifier)
+                    : await internalAdapter.consumeVerificationValue(
+                        identifier,
+                      );
+              } catch {
+                throw new Error("verification operation failed");
+              }
+              value = verificationView(row);
+            }
           } else {
             if (
               !Object.prototype.hasOwnProperty.call(

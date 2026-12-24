@@ -15,8 +15,10 @@ import {
 } from "./peer-common.js";
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
+  parseVerificationStoreIdentifier,
   validateGenerateIdOption,
   type GenerateIdFixture,
+  type NormalizedVerificationStoreIdentifier,
   type Profile,
 } from "./profile.js";
 import { ensureBloodHosts } from "./probes.js";
@@ -703,7 +705,20 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     const raw = options[model];
     if (raw === undefined) continue;
     const record = requireRecord(raw, `options.${model}`);
-    if (model !== "session") {
+    if (model === "verification") {
+      rejectUnknownKeys(
+        record,
+        [
+          "modelName",
+          "fields",
+          "additionalFields",
+          "storeIdentifier",
+          "disableCleanup",
+          "storeInDatabase",
+        ],
+        `options.${model}`,
+      );
+    } else if (model !== "session") {
       rejectUnknownKeys(
         record,
         ["modelName", "fields", "additionalFields"],
@@ -739,6 +754,46 @@ function tomlString(value: string): string {
   return JSON.stringify(value);
 }
 
+type HostVerificationOptions = {
+  storeInDatabase: boolean;
+  disableCleanup: boolean;
+  storeIdentifier: NormalizedVerificationStoreIdentifier;
+};
+
+function hostVerificationOptions(profile: Profile): HostVerificationOptions {
+  const options = profile.options as Record<string, unknown>;
+  const result: HostVerificationOptions = {
+    storeInDatabase: true,
+    disableCleanup: false,
+    storeIdentifier: {
+      default: { mode: "plain", salt: "" },
+      overrides: [],
+    },
+  };
+  const raw = options.verification;
+  if (raw === undefined) return result;
+  const record = requireRecord(raw, "options.verification");
+  if (record.storeInDatabase !== undefined) {
+    if (typeof record.storeInDatabase !== "boolean") {
+      throw new Error("options.verification.storeInDatabase must be a boolean");
+    }
+    result.storeInDatabase = record.storeInDatabase;
+  }
+  if (record.disableCleanup !== undefined) {
+    if (typeof record.disableCleanup !== "boolean") {
+      throw new Error("options.verification.disableCleanup must be a boolean");
+    }
+    result.disableCleanup = record.disableCleanup;
+  }
+  if (record.storeIdentifier !== undefined) {
+    result.storeIdentifier = parseVerificationStoreIdentifier(
+      record.storeIdentifier,
+      "options.verification.storeIdentifier",
+    );
+  }
+  return result;
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
@@ -752,14 +807,17 @@ function hostConfigToml(profile: Profile): string {
     throw new Error("Blood host does not support profile plugins");
   }
   const effects = profile.effects;
-  if (
-    (effects?.hooks?.length ?? 0) > 0 ||
-    (effects?.deliveries?.length ?? 0) > 0
-  ) {
+  // Verification hook fixtures are supplied by the probe-only direct layer
+  // (never by the production server); other profile effects remain rejected.
+  const unsupportedHooks = (effects?.hooks ?? []).some(
+    (hook) => !hook.hook.startsWith("verification."),
+  );
+  if (unsupportedHooks || (effects?.deliveries?.length ?? 0) > 0) {
     throw new Error("Blood host does not support profile effects");
   }
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
+  const verification = hostVerificationOptions(profile);
   const idOptions = hostIdGeneration(profile);
   const ruleLines: string[] = [];
   for (const rule of policy.rateLimitRules) {
@@ -862,6 +920,19 @@ function hostConfigToml(profile: Profile): string {
     `max_password_length = ${emailPassword.maxPasswordLength}`,
     `disable_sign_up = ${emailPassword.disableSignUp ? "true" : "false"}`,
     `require_email_verification = ${emailPassword.requireEmailVerification ? "true" : "false"}`,
+    "",
+    "[auth.verification]",
+    `store_in_database = ${verification.storeInDatabase ? "true" : "false"}`,
+    `disable_cleanup = ${verification.disableCleanup ? "true" : "false"}`,
+    `identifier_mode = ${tomlString(verification.storeIdentifier.default.mode)}`,
+    `identifier_salt = ${tomlString(verification.storeIdentifier.default.salt)}`,
+    ...verification.storeIdentifier.overrides.flatMap((entry) => [
+      "",
+      "[[auth.verification.identifier_overrides]]",
+      `prefix = ${tomlString(entry.prefix)}`,
+      `mode = ${tomlString(entry.identifier.mode)}`,
+      `salt = ${tomlString(entry.identifier.salt)}`,
+    ]),
     "",
   ].join("\n");
 }
