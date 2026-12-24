@@ -49,12 +49,20 @@ scenario("same public host", async (s) => {
   ]);
 });
 
-it("exercises embedded and standalone Blood hosts in all mode", () => {
-  if (process.env.BLOODY_PAIR_MODE === "all") {
-    expect(startedHostModes).toContain("blood:embedded");
-    expect(startedHostModes).toContain("blood:standalone");
-  } else {
+it("exercises both host modes and every pairing by default", () => {
+  if (process.env.BLOODY_PAIR_MODE === "control") {
     expect(startedHostModes).toEqual(["upstream:upstream", "upstream:upstream"]);
+  } else {
+    expect(
+      startedHostModes.filter((mode) => mode === "upstream:upstream"),
+    ).toHaveLength(6);
+    expect(
+      startedHostModes.filter((mode) => mode === "blood:embedded"),
+    ).toHaveLength(4);
+    expect(
+      startedHostModes.filter((mode) => mode === "blood:standalone"),
+    ).toHaveLength(4);
+    expect(startedHostModes).toHaveLength(14);
   }
 });
 

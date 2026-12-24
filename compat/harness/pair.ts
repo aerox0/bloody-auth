@@ -22,7 +22,7 @@ import { attachPairRecorder, createPairRecorder } from "./trace.js";
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
 const SCENARIO_TIMEOUT_MS = 120_000;
-const ALL_MODE_SCENARIO_TIMEOUT_MS = 240_000;
+const ALL_MODE_SCENARIO_TIMEOUT_MS = 480_000;
 const BASELINE_CASE_STEMS = new Set(["control", "transport", "trace"]);
 
 export type Side = SideClient & {
@@ -124,7 +124,7 @@ export async function profileForCase(casePath: string): Promise<Profile> {
   return profileExport(module, "default");
 }
 
-async function loadSdkBundle(): Promise<string> {
+export async function loadSdkBundle(): Promise<string> {
   if (!sdkBundlePromise) {
     sdkBundlePromise = (async () => {
       const sdkEntry = await resolveCompatSdkEntry("better-auth/client");
@@ -152,12 +152,12 @@ async function loadSdkBundle(): Promise<string> {
   return sdkBundlePromise;
 }
 
-type PairMode = "control" | "all";
+export type PairMode = "control" | "all";
 
 function pairMode(): PairMode {
   const mode = process.env.BLOODY_PAIR_MODE;
-  if (mode === undefined || mode === "" || mode === "control") return "control";
-  if (mode === "all") return "all";
+  if (mode === undefined || mode === "" || mode === "all") return "all";
+  if (mode === "control") return "control";
   throw new Error(`Unsupported BLOODY_PAIR_MODE: ${mode}`);
 }
 
@@ -168,7 +168,10 @@ function pairingsForMode(mode: PairMode): Pairing[] {
   return [
     { a: "upstream", b: "upstream" },
     { a: "blood", b: "blood", bloodMode: "embedded" },
+    { a: "blood", b: "blood", bloodMode: "standalone" },
+    { a: "upstream", b: "blood", bloodMode: "embedded" },
     { a: "upstream", b: "blood", bloodMode: "standalone" },
+    { a: "blood", b: "upstream", bloodMode: "embedded" },
     { a: "blood", b: "upstream", bloodMode: "standalone" },
   ];
 }
@@ -191,8 +194,8 @@ async function startSide(
 async function runScenario(
   profile: Profile,
   run: (s: Pair) => Promise<void>,
+  mode: PairMode = pairMode(),
 ): Promise<void> {
-  const mode = pairMode();
   const pairings = pairingsForMode(mode);
   for (const pairing of pairings) {
     await runPairing(profile, pairing, run);
@@ -346,6 +349,7 @@ async function runPairing(
 export async function runPair(
   profile: Profile,
   run: (s: Pair) => Promise<void>,
+  options?: { mode?: PairMode },
 ): Promise<void> {
   if (!isProfile(profile)) {
     throw new TypeError("runPair requires a complete Profile");
@@ -353,7 +357,14 @@ export async function runPair(
   if (typeof run !== "function") {
     throw new TypeError("runPair requires a run function");
   }
-  await runScenario(profile, run);
+  if (
+    options?.mode !== undefined &&
+    options.mode !== "control" &&
+    options.mode !== "all"
+  ) {
+    throw new TypeError(`Unsupported pair mode: ${String(options.mode)}`);
+  }
+  await runScenario(profile, run, options?.mode ?? pairMode());
 }
 
 export function scenario(

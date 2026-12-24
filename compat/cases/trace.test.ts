@@ -267,6 +267,10 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ],
     },
   };
+  // This reference trace profile declares upstream-only email verification and
+  // hook/delivery effects; the Blood host explicitly refuses profile effects
+  // until delivery/hook plumbing lands in Plan 03. Keep this baseline trace
+  // test on the reference pair rather than silently dropping its effects.
   await runPair(profile, async (s: Pair) => {
     const fixture = s.profile.fixture();
     const signUp = await s.a.post("/sign-up/email", {
@@ -911,5 +915,5 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
-  });
+  }, { mode: "control" });
 });

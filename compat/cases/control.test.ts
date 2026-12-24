@@ -121,10 +121,17 @@ scenario("routes HTTP sides to named peers with one cookie jar", async (s) => {
   ]);
 
   const beforeSignUp = s.requests.length;
-  const signUp = await s.a.post("/sign-up/email", {
-    name: fixture.user.name,
-    email: fixture.user.email,
-    password: fixture.user.password,
+  const signUp = await s.a.request("/sign-up/email", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: s.profile.origin,
+    },
+    body: JSON.stringify({
+      name: fixture.user.name,
+      email: fixture.user.email,
+      password: fixture.user.password,
+    }),
   });
   expect(signUp.status).toBe(200);
   expect(signUp.headers.getSetCookie().length).toBeGreaterThan(0);
@@ -154,7 +161,14 @@ scenario("routes HTTP sides to named peers with one cookie jar", async (s) => {
   ]);
 
   const beforeSignOut = s.requests.length;
-  const signOut = await s.a.post("/sign-out", {});
+  const signOut = await s.a.request("/sign-out", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: s.profile.origin,
+    },
+    body: "{}",
+  });
   expect(signOut.status).toBe(200);
   expect(s.requests.slice(beforeSignOut)).toEqual([
     expect.objectContaining({
@@ -190,10 +204,17 @@ it(
         expect(s.profile.origin).not.toBe(defaultProfile.origin);
         const fixture = s.profile.fixture();
         const before = s.requests.length;
-        const response = await s.a.post("/sign-up/email", {
-          name: `${fixture.user.name} ${label}`,
-          email: fixture.user.email,
-          password: fixture.user.password,
+        const response = await s.a.request("/sign-up/email", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: s.profile.origin,
+          },
+          body: JSON.stringify({
+            name: `${fixture.user.name} ${label}`,
+            email: fixture.user.email,
+            password: fixture.user.password,
+          }),
         });
         expect(response.status).toBe(200);
         expect(s.requests.slice(before)).toEqual([
@@ -213,8 +234,10 @@ it(
       });
     };
     await Promise.all([run("one"), run("two")]);
-    expect(origins).toHaveLength(2);
-    expect(new Set(origins).size).toBe(2);
+    const expectedOrigins =
+      process.env.BLOODY_PAIR_MODE === "control" ? 2 : 2 * 7;
+    expect(origins).toHaveLength(expectedOrigins);
+    expect(new Set(origins).size).toBe(expectedOrigins);
   },
 );
 
