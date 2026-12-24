@@ -43,6 +43,8 @@ priv fn writes_test_events_eq(got: Vec<str>, want: [str]) -> bool {
 priv layer TestIdentityStore(
     mode: u64,
     veto: bool,
+    forced_error: Option<sql.Error>,
+    zero_changes: bool,
 ): sql.Db, IdentityHooks, IdentityWriteTrace {
     let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
@@ -82,6 +84,10 @@ priv layer TestIdentityStore(
         } else {
             writes_trace_push(events, "sql:other".clone())
         }
+        match forced_error {
+            .Some(err) => fail err,
+            .None => (),
+        }
         if mode == 1u64 && s.contains("\"account\"") {
             fail sql.Error.UniqueViolation
         }
@@ -105,7 +111,10 @@ priv layer TestIdentityStore(
             }
         }
         match kind {
-            sql.BatchKind.Exec => sql.BatchOut.Exec { changes: 1i64 },
+            sql.BatchKind.Exec => {
+                let changes: i64 = if zero_changes { 0i64 } else { 1i64 }
+                sql.BatchOut.Exec { changes: changes }
+            },
             _ => fail sql.Error.Internal,
         }
     }
@@ -208,9 +217,21 @@ priv fn writes_test_call() -> Call {
     }
 }
 
+priv fn writes_test_identity_error(
+    user: User,
+    encoded: str,
+) -> (str, u16) needs { sql.Db, IdentityHooks, std.sys.Random } {
+    try {
+        let _ = create_identity(user, encoded)?
+        ("".clone(), 0u16)
+    } catch {
+        e => (e.code.clone(), e.status),
+    }
+}
+
 test "identity_rolls_back_account_failure_without_effect" {
     let user: User = writes_test_user("user-1", "user1@example.test")
-    provide { TestIdentityStore(1u64, false), WritesTestRandom } {
+    provide { TestIdentityStore(1u64, false, .None, false), WritesTestRandom } {
         let failed: bool = try {
             let _ = create_identity(user.clone(), "synthetic-encoded-record")?
             false
@@ -228,7 +249,7 @@ test "identity_rolls_back_account_failure_without_effect" {
 
 test "identity_veto_rolls_back_staged_rows_without_effect" {
     let user: User = writes_test_user("user-2", "user2@example.test")
-    provide { TestIdentityStore(0u64, true), WritesTestRandom } {
+    provide { TestIdentityStore(0u64, true, .None, false), WritesTestRandom } {
         let rejected: bool = try {
             let _ = create_identity(user.clone(), "synthetic-encoded-record")?
             false
@@ -246,7 +267,7 @@ test "identity_veto_rolls_back_staged_rows_without_effect" {
 test "identity_session_unit_rolls_back_on_failure_and_veto" {
     let user: User = writes_test_user("user-3", "user3@example.test")
     let call: Call = writes_test_call()
-    provide { TestIdentityStore(2u64, false), WritesTestRandom, std.sys.Clock.Fixed } {
+    provide { TestIdentityStore(2u64, false, .None, false), WritesTestRandom, std.sys.Clock.Fixed } {
         let failed: bool = try {
             let _ = create_identity_with_session(
                 user.clone(),
@@ -269,7 +290,7 @@ test "identity_session_unit_rolls_back_on_failure_and_veto" {
             ],
         )
     }
-    provide { TestIdentityStore(0u64, true), WritesTestRandom, std.sys.Clock.Fixed } {
+    provide { TestIdentityStore(0u64, true, .None, false), WritesTestRandom, std.sys.Clock.Fixed } {
         let rejected: bool = try {
             let _ = create_identity_with_session(
                 user.clone(),
@@ -297,7 +318,7 @@ test "identity_session_unit_rolls_back_on_failure_and_veto" {
 
 test "identity_emits_effect_once_after_commit_and_never_on_failed_retry" {
     let user: User = writes_test_user("user-4", "user4@example.test")
-    provide { TestIdentityStore(3u64, false), WritesTestRandom } {
+    provide { TestIdentityStore(3u64, false, .None, false), WritesTestRandom } {
         let first_failed: bool = try {
             let _ = create_identity(user.clone(), "synthetic-encoded-record")?
             false
@@ -327,7 +348,7 @@ test "identity_emits_effect_once_after_commit_and_never_on_failed_retry" {
 
 test "identity_rejects_invalid_input_before_any_database_call" {
     let user: User = writes_test_user("", "invalid@example.test")
-    provide { TestIdentityStore(0u64, false), WritesTestRandom } {
+    provide { TestIdentityStore(0u64, false, .None, false), WritesTestRandom } {
         let rejected: bool = try {
             let _ = create_identity(user.clone(), "synthetic-encoded-record")?
             false
@@ -337,5 +358,61 @@ test "identity_rejects_invalid_input_before_any_database_call" {
         assert rejected
         assert IdentityWriteTrace.all().len() == 0u64
         assert IdentityWriteTrace.sqls().len() == 0u64
+    }
+}
+
+test "identity_maps_sql_errors_and_invariants_through_shared_helper" {
+    let user: User = writes_test_user("user-map", "map@example.test")
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.UniqueViolation), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "identity_conflict" && status == 422u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.ForeignKeyViolation), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "invalid_reference" && status == 400u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Constraint), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "invalid_identity" && status == 400u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Usage), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "invalid_identity" && status == 400u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Decode), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "invalid_identity" && status == 400u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Internal), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Connection), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Busy), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Timeout), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Transaction), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.NotFound), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_error" && status == 500u16
+    }
+    provide { TestIdentityStore(0u64, false, .Some(sql.Error.Syntax { at: 0u64 }), false), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_error" && status == 500u16
+    }
+    provide { TestIdentityStore(0u64, false, .None, true), WritesTestRandom } {
+        let (code, status) = writes_test_identity_error(user.clone(), "synthetic-encoded-record")
+        assert code == "storage_error" && status == 500u16
     }
 }

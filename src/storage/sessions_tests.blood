@@ -14,7 +14,11 @@ priv fn session_trace_push(
     })
 }
 
-priv layer SessionTestDb(mode: u64): sql.Db, SessionWriteTrace {
+priv layer SessionTestDb(
+    mode: u64,
+    forced_error: Option<sql.Error>,
+    zero_changes: bool,
+): sql.Db, SessionWriteTrace {
     let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
 
@@ -42,11 +46,18 @@ priv layer SessionTestDb(mode: u64): sql.Db, SessionWriteTrace {
         } else {
             session_trace_push(events, "sql:other".clone())
         }
+        match forced_error {
+            .Some(err) => fail err,
+            .None => (),
+        }
         if mode == 1u64 && s.contains("\"session\"") {
             fail sql.Error.ForeignKeyViolation
         }
         match kind {
-            sql.BatchKind.Exec => sql.BatchOut.Exec { changes: 1i64 },
+            sql.BatchKind.Exec => {
+                let changes: i64 = if zero_changes { 0i64 } else { 1i64 }
+                sql.BatchOut.Exec { changes: changes }
+            },
             _ => fail sql.Error.Internal,
         }
     }
@@ -138,9 +149,22 @@ priv fn session_test_events_eq(got: Vec<str>, want: [str]) -> bool {
     true
 }
 
+priv fn session_test_error(call: Call) -> (str, u16) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    try {
+        let _ = issue_session("user-1".clone(), call)?
+        ("".clone(), 0u16)
+    } catch {
+        e => (e.code.clone(), e.status),
+    }
+}
+
 test "session_issuance_uses_configured_lifetime_and_secure_tokens" {
     let call: Call = session_test_call(3600u64)
-    provide { SessionTestDb(0u64), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let session: Session = issue_session("user-1".clone(), call.clone())?
         assert session.id.len() == 32u64
         assert session.token.len() == 32u64
@@ -160,7 +184,7 @@ test "session_issuance_uses_configured_lifetime_and_secure_tokens" {
 
 test "session_issuance_rolls_back_unknown_user" {
     let call: Call = session_test_call(604800u64)
-    provide { SessionTestDb(1u64), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { SessionTestDb(1u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let failed: bool = try {
             let _ = issue_session("user-missing".clone(), call.clone())?
             false
@@ -189,5 +213,61 @@ test "session_id_generation_matches_configured_strategy" {
             e => e.code == "unsupported_id_generation"
         }
         assert serial_rejected
+    }
+}
+
+test "session_maps_sql_errors_and_invariants_through_shared_helper" {
+    let call: Call = session_test_call(3600u64)
+    provide { SessionTestDb(0u64, .Some(sql.Error.UniqueViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "session_conflict" && status == 422u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.ForeignKeyViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "invalid_reference" && status == 400u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Constraint), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "invalid_session" && status == 400u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Usage), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "invalid_session" && status == 400u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Decode), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "invalid_session" && status == 400u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Internal), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Connection), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Busy), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Timeout), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Transaction), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.NotFound), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_error" && status == 500u16
+    }
+    provide { SessionTestDb(0u64, .Some(sql.Error.Syntax { at: 0u64 }), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_error" && status == 500u16
+    }
+    provide { SessionTestDb(0u64, .None, true), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_error" && status == 500u16
     }
 }

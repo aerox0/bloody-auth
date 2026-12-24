@@ -108,11 +108,27 @@ priv fn storage_error() -> AuthError {
     AuthError.new(.Internal, 500u16, "storage_error", "database operation failed")
 }
 
-priv fn map_storage_error(err: sql.Error) -> AuthError {
+@derive(Copy, Eq)
+priv enum StorageErrorContext {
+    Identity,
+    Session,
+}
+
+/// Single authoritative `sql.Error` -> `AuthError` mapping shared by identity
+/// and session storage. Only the operation context selects between the
+/// identity and session validation/conflict codes; transport, transaction,
+/// constraint and unexpected-error classes map identically.
+priv fn storage_error_for(err: sql.Error, context: StorageErrorContext) -> AuthError {
     match err {
-        sql.Error.UniqueViolation => identity_conflict(),
+        sql.Error.UniqueViolation => match context {
+            .Identity => identity_conflict(),
+            .Session => session_conflict(),
+        },
         sql.Error.ForeignKeyViolation => invalid_reference(),
-        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => invalid_identity(),
+        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => match context {
+            .Identity => invalid_identity(),
+            .Session => invalid_session(),
+        },
         sql.Error.Connection
             | sql.Error.Busy
             | sql.Error.Timeout
@@ -122,6 +138,15 @@ priv fn map_storage_error(err: sql.Error) -> AuthError {
             | sql.Error.NotFound
             | sql.Error.MigrationMismatch { .. } => storage_error(),
     }
+}
+
+/// Convert a caught `sql.Error` into the task's `Result` shape through the
+/// shared mapping helper so every caller uses the same error ladder.
+priv fn map_caught_storage_error<T>(
+    err: sql.Error,
+    context: StorageErrorContext,
+) -> Result<T, AuthError> {
+    Result.Err(storage_error_for(err, context))
 }
 
 /// Generate a uniform alphanumeric text identifier from secure random bytes.
@@ -211,14 +236,30 @@ priv fn credential_account(account_id: str, user: User, encoded: str) -> Account
 priv fn insert_identity_rows(
     user: User,
     account: Account,
-) -> () needs { sql.Db } fails { sql.Error } {
-    let user_changes: i64 = User.insert(user)?
-    if user_changes != 1i64 {
-        fail sql.Error.Internal
+) -> () needs { sql.Db } fails { AuthError } {
+    let user_result: Result<i64, sql.Error> = try {
+        Result.Ok(User.insert(user)?)
+    } catch {
+        err => Result.Err(err),
     }
-    let account_changes: i64 = Account.insert(account)?
+    let user_changes: i64 = match user_result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+    if user_changes != 1i64 {
+        fail storage_error()
+    }
+    let account_result: Result<i64, sql.Error> = try {
+        Result.Ok(Account.insert(account)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let account_changes: i64 = match account_result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
     if account_changes != 1i64 {
-        fail sql.Error.Internal
+        fail storage_error()
     }
 }
 
@@ -238,17 +279,8 @@ pub fn create_identity(
     let account: Account = credential_account(account_id, user.clone(), encoded.clone())
     let attempt: Result<User, AuthError> = try {
         let created: User = sql.tx(|mut tx: sql.Tx| -> User {
-            let write_result: Result<(), sql.Error> = try {
-                provide { sql.InTx(tx.id()) } {
-                    insert_identity_rows(user.clone(), account.clone())?
-                    Result.Ok(())
-                }
-            } catch {
-                err => Result.Err(err),
-            }
-            match write_result {
-                .Err(err) => fail map_storage_error(err),
-                .Ok(()) => (),
+            provide { sql.InTx(tx.id()) } {
+                insert_identity_rows(user.clone(), account.clone())?
             }
             match IdentityHooks.before_commit(user.clone()) {
                 .Veto => fail identity_vetoed(),
@@ -258,23 +290,13 @@ pub fn create_identity(
         })?
         Result.Ok(created)
     } catch {
-        sql.Error.UniqueViolation => Result.Err(identity_conflict()),
-        sql.Error.ForeignKeyViolation => Result.Err(invalid_reference()),
-        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => Result.Err(invalid_identity()),
-        sql.Error.Connection
-            | sql.Error.Busy
-            | sql.Error.Timeout
-            | sql.Error.Transaction
-            | sql.Error.Internal => Result.Err(storage_unavailable()),
-        sql.Error.Syntax { .. }
-            | sql.Error.NotFound
-            | sql.Error.MigrationMismatch { .. } => Result.Err(storage_error()),
         AuthError { cause, status, code, message } => Result.Err(AuthError {
             cause: cause,
             status: status,
             code: code,
             message: message,
         }),
+        err => map_caught_storage_error<User>(err, .Identity),
     }
     let created: User = match attempt {
         .Ok(value) => value,
@@ -311,32 +333,9 @@ pub fn create_identity_with_session(
     let account: Account = credential_account(account_id, user.clone(), encoded.clone())
     let attempt: Result<(User, Session), AuthError> = try {
         let created: (User, Session) = sql.tx(|mut tx: sql.Tx| -> (User, Session) {
-            let staged: Result<Session, AuthError> = try {
-                provide { sql.InTx(tx.id()) } {
-                    let identity_result: Result<(), sql.Error> = try {
-                        insert_identity_rows(user.clone(), account.clone())?
-                        Result.Ok(())
-                    } catch {
-                        err => Result.Err(err),
-                    }
-                    match identity_result {
-                        .Err(err) => fail map_storage_error(err),
-                        .Ok(()) => (),
-                    }
-                    let session: Session = insert_session_in_tx(user.id.clone(), call.clone())?
-                    Result.Ok(session)
-                }
-            } catch {
-                AuthError { cause, status, code, message } => Result.Err(AuthError {
-                    cause: cause,
-                    status: status,
-                    code: code,
-                    message: message,
-                }),
-            }
-            let session: Session = match staged {
-                .Ok(value) => value,
-                .Err(err) => fail err,
+            let session: Session = provide { sql.InTx(tx.id()) } {
+                insert_identity_rows(user.clone(), account.clone())?
+                insert_session_in_tx(user.id.clone(), call.clone())?
             }
             match IdentityHooks.before_commit(user.clone()) {
                 .Veto => fail identity_vetoed(),
@@ -346,23 +345,13 @@ pub fn create_identity_with_session(
         })?
         Result.Ok(created)
     } catch {
-        sql.Error.UniqueViolation => Result.Err(identity_conflict()),
-        sql.Error.ForeignKeyViolation => Result.Err(invalid_reference()),
-        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => Result.Err(invalid_identity()),
-        sql.Error.Connection
-            | sql.Error.Busy
-            | sql.Error.Timeout
-            | sql.Error.Transaction
-            | sql.Error.Internal => Result.Err(storage_unavailable()),
-        sql.Error.Syntax { .. }
-            | sql.Error.NotFound
-            | sql.Error.MigrationMismatch { .. } => Result.Err(storage_error()),
         AuthError { cause, status, code, message } => Result.Err(AuthError {
             cause: cause,
             status: status,
             code: code,
             message: message,
         }),
+        err => map_caught_storage_error<(User, Session)>(err, .Identity),
     }
     let created: (User, Session) = match attempt {
         .Ok(value) => value,
@@ -395,7 +384,7 @@ pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { Au
     let user: User = match user_result {
         .Ok(.Some(value)) => value,
         .Ok(.None) => return .None,
-        .Err(err) => fail map_storage_error(err),
+        .Err(err) => fail storage_error_for(err, .Identity),
     }
     let account_result: Result<Option<Account>, sql.Error> = try {
         Result.Ok(sql.query_opt<Account>(
@@ -411,6 +400,6 @@ pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { Au
             account: account,
         }),
         .Ok(.None) => Option.None,
-        .Err(err) => fail map_storage_error(err),
+        .Err(err) => fail storage_error_for(err, .Identity),
     }
 }
