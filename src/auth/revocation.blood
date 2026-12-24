@@ -1,0 +1,557 @@
+namespace bloody_auth
+
+@derive(std.Json, Eq)
+priv struct RevocationStatusOutput {
+    pub status: bool,
+}
+
+@derive(std.Json, Eq)
+pub struct RevokeSessionInput {
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Copy)
+pub struct ListSessionsInput {}
+
+@derive(std.Json, Eq, Copy)
+pub struct RevokeSessionsInput {}
+
+@derive(std.Json, Eq, Copy)
+pub struct RevokeOtherSessionsInput {}
+
+@derive(std.Json, Eq, Copy)
+pub struct RevocationStatus {
+    pub status: bool,
+}
+
+@derive(Eq)
+priv struct RevokeSessionFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub token: BodyField,
+}
+
+priv fn revocation_unauthorized_error() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        401u16,
+        "UNAUTHORIZED".clone(),
+        "Unauthorized".clone(),
+    )
+}
+
+priv fn revocation_not_fresh_error() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        403u16,
+        "SESSION_NOT_FRESH".clone(),
+        "Session is not fresh".clone(),
+    )
+}
+
+priv fn revocation_internal_error() -> Reply {
+    credential_error(
+        500u16,
+        "INTERNAL_SERVER_ERROR".clone(),
+        "Internal Server Error".clone(),
+    )
+}
+
+priv fn revocation_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    let out: Reply = reply
+    let i: u64 = 0u64
+    while i < headers.len() {
+        out.headers.push(headers[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn revocation_status_reply(
+    status: bool,
+    headers: Vec<Header>,
+) -> Reply {
+    revocation_append_headers(
+        Reply.json(
+            200u16,
+            RevocationStatusOutput {
+                status: status,
+            },
+        ),
+        headers,
+    )
+}
+
+priv fn revocation_session_headers(reply: Reply) -> Vec<Header> {
+    let headers: Vec<Header> = Vec.new<Header>()
+    let i: u64 = 0u64
+    while i < reply.headers.len() {
+        if reply.headers[i].name.eq_ignore_ascii_case("set-cookie") {
+            headers.push(reply.headers[i].clone())
+        }
+        i += 1u64
+    }
+    headers
+}
+
+priv fn revocation_json_field(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    found = .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn revocation_json_str(obj: std.json.Value, name: str) -> Option<str> {
+    match revocation_json_field(obj, name) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn revocation_parse_session_body(text: str) -> Option<SessionJson> {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let session_obj: std.json.Value = match revocation_json_field(parsed, "session".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let expires_at: str = match revocation_json_str(session_obj.clone(), "expiresAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let token: str = match revocation_json_str(session_obj.clone(), "token".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let created_at: str = match revocation_json_str(session_obj.clone(), "createdAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated_at: str = match revocation_json_str(session_obj.clone(), "updatedAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let user_id: str = match revocation_json_str(session_obj.clone(), "userId".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let id: str = match revocation_json_str(session_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ip_address: Option<str> = match revocation_json_field(session_obj.clone(), "ipAddress".clone()) {
+        .Some(.Null) | .None => .None,
+        .Some(.Str { value }) => .Some(value),
+        _ => return .None,
+    }
+    let user_agent: Option<str> = match revocation_json_field(session_obj.clone(), "userAgent".clone()) {
+        .Some(.Null) | .None => .None,
+        .Some(.Str { value }) => .Some(value),
+        _ => return .None,
+    }
+    .Some(SessionJson {
+        expires_at: expires_at,
+        token: token,
+        created_at: created_at,
+        updated_at: updated_at,
+        ip_address: ip_address,
+        user_agent: user_agent,
+        user_id: user_id,
+        id: id,
+    })
+}
+
+/// Resolve the caller's session the way upstream middleware does: trusted
+/// direct calls use the explicit principal and require_session; HTTP requests
+/// run `get_session` (with forced authoritative `disableCookieCache` for
+/// sensitive Stored routes) and forward only its `Set-Cookie` headers.
+priv fn middleware_session(
+    call: Call,
+    policy: Policy,
+) -> (Option<SessionJson>, Vec<Header>) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if call.context.trusted {
+        let outcome: Result<Session, AuthError> = try {
+            Result.Ok(require_session(call.clone(), policy)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(session) => (Option.Some(session_json(session)), Vec.new<Header>()),
+            .Err(_) => (Option.None, Vec.new<Header>()),
+        }
+    }
+    let get_call: Call = call.clone()
+    get_call.method = http.Method.Get
+    if policy is Policy.Stored {
+        if get_call.query.is_empty() {
+            get_call.query = "disableCookieCache=true".clone()
+        } else {
+            get_call.query = "${get_call.query}&disableCookieCache=true"
+        }
+    }
+    let reply: Reply = get_session(get_call)
+    let headers: Vec<Header> = revocation_session_headers(reply.clone())
+    if reply.status != 200u16 {
+        return (Option.None, headers)
+    }
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    if body_text == "null" || body_text.is_empty() {
+        return (Option.None, headers)
+    }
+    match revocation_parse_session_body(body_text) {
+        .Some(session) => (Option.Some(session), headers),
+        .None => (Option.None, headers),
+    }
+}
+
+priv fn revocation_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// `GET /list-sessions`: Fresh session policy, active sessions only.
+pub fn list_sessions(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: (Option<SessionJson>, Vec<Header>) =
+        middleware_session(call.clone(), .Fresh)
+    let session_opt: Option<SessionJson> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let session: SessionJson = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return revocation_append_headers(
+                error_reply(revocation_unauthorized_error()),
+                headers,
+            )
+        },
+    }
+    let now_ms: i64 = revocation_now_ms()
+    let created_ms: i64 = match session_timestamp_ms(session.created_at.clone()) {
+        .Some(value) => value,
+        .None => {
+            return revocation_append_headers(
+                error_reply(revocation_not_fresh_error()),
+                headers,
+            )
+        },
+    }
+    if !session_is_fresh(
+        created_ms,
+        now_ms,
+        call.config.durations.session_fresh_age_seconds,
+    ) {
+        return revocation_append_headers(
+            error_reply(revocation_not_fresh_error()),
+            headers,
+        )
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let rows: Result<Vec<Session>, AuthError> = try {
+        Result.Ok(list_sessions_by_user_with_config(
+            call.config.clone(),
+            session.user_id.clone(),
+            true,
+            now_text,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let sessions: Vec<Session> = match rows {
+        .Ok(value) => value,
+        .Err(_) => return revocation_append_headers(revocation_internal_error(), headers),
+    }
+    let items: str = "["
+    let count: u64 = 0u64
+    let failed: bool = false
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let row: Session = sessions[i].clone()
+        let expires_ms: Option<i64> = session_timestamp_ms(row.expires_at.clone())
+        match expires_ms {
+            .Some(ms) => if ms > now_ms {
+                let json_result: Result<str, AuthError> = try {
+                    Result.Ok(session_json_text(call.config.clone(), row.clone())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match json_result {
+                    .Ok(text) => {
+                        if count > 0u64 {
+                            items.push(",")
+                        }
+                        items.push(text)
+                        count += 1u64
+                    },
+                    .Err(_) => failed = true,
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    if failed {
+        return revocation_append_headers(revocation_internal_error(), headers)
+    }
+    items.push("]")
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(items)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+    revocation_append_headers(reply, headers)
+}
+
+priv fn revocation_validate_revoke_session(
+    call: Call,
+) -> Result<str, Reply> {
+    let fields: RevokeSessionFields = match parse_credential_body(call.clone()) {
+        .Ok(body) => RevokeSessionFields {
+            is_object: body.is_object,
+            root_kind: body.root_kind.clone(),
+            token: body.field("token".clone()),
+        },
+        .Err(reply) => return Result.Err(reply),
+    }
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${kind}".clone(),
+        ))
+    }
+    match fields.token.clone() {
+        .Text { value } => Result.Ok(value),
+        other => {
+            let kind: str = field_kind(other)
+            Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body.token] Invalid input: expected string, received ${kind}".clone(),
+            ))
+        },
+    }
+}
+
+/// `POST /revoke-session`: Stored authoritative session, delete target when it
+/// belongs to the caller, return `{status:true}` safely for missing/foreign.
+pub fn revoke_session(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let target_token: str = match revocation_validate_revoke_session(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    let resolved: (Option<SessionJson>, Vec<Header>) =
+        middleware_session(call.clone(), .Stored)
+    let session_opt: Option<SessionJson> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let current: SessionJson = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return revocation_append_headers(
+                error_reply(revocation_unauthorized_error()),
+                headers,
+            )
+        },
+    }
+    let target_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(find_session_by_token_with_config(
+            call.config.clone(),
+            target_token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let target_opt: Option<Session> = match target_result {
+        .Ok(value) => value,
+        .Err(_) => return revocation_append_headers(revocation_internal_error(), headers),
+    }
+    match target_opt {
+        .Some(target) => if target.user_id == current.user_id {
+            let deleted: Result<(), AuthError> = try {
+                Result.Ok(delete_session_by_token_with_config(
+                    call.config.clone(),
+                    target_token.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match deleted {
+                .Ok(_) => (),
+                .Err(_) => {
+                    return revocation_append_headers(
+                        revocation_internal_error(),
+                        headers,
+                    )
+                },
+            }
+            let remaining_result: Result<Option<Session>, AuthError> = try {
+                Result.Ok(find_session_by_token_with_config(
+                    call.config.clone(),
+                    target_token.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match remaining_result {
+                .Ok(.Some(_)) => return revocation_status_reply(false, headers),
+                .Ok(.None) => (),
+                .Err(_) => {
+                    return revocation_append_headers(
+                        revocation_internal_error(),
+                        headers,
+                    )
+                },
+            }
+        },
+        .None => (),
+    }
+    let final_headers: Vec<Header> = headers
+    if target_token == current.token {
+        final_headers = delete_session_cookie_into_headers(
+            final_headers,
+            call.clone(),
+            call.config.clone(),
+            false,
+        )
+    }
+    revocation_status_reply(true, final_headers)
+}
+
+/// `POST /revoke-sessions`: Stored authoritative session, delete all sessions
+/// for the caller and expire session/cache/marker cookies.
+pub fn revoke_sessions(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: (Option<SessionJson>, Vec<Header>) =
+        middleware_session(call.clone(), .Stored)
+    let session_opt: Option<SessionJson> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let current: SessionJson = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return revocation_append_headers(
+                error_reply(revocation_unauthorized_error()),
+                headers,
+            )
+        },
+    }
+    let deleted: Result<(), AuthError> = try {
+        Result.Ok(delete_sessions_by_user_with_config(
+            call.config.clone(),
+            current.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match deleted {
+        .Ok(_) => (),
+        .Err(_) => return revocation_append_headers(revocation_internal_error(), headers),
+    }
+    let final_headers: Vec<Header> = delete_session_cookie_into_headers(
+        headers,
+        call.clone(),
+        call.config.clone(),
+        false,
+    )
+    revocation_status_reply(true, final_headers)
+}
+
+/// `POST /revoke-other-sessions`: Stored authoritative session, delete active
+/// sessions for the caller except the current token.
+pub fn revoke_other_sessions(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: (Option<SessionJson>, Vec<Header>) =
+        middleware_session(call.clone(), .Stored)
+    let session_opt: Option<SessionJson> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let current: SessionJson = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return revocation_append_headers(
+                error_reply(revocation_unauthorized_error()),
+                headers,
+            )
+        },
+    }
+    let rows: Result<Vec<Session>, AuthError> = try {
+        Result.Ok(list_sessions_by_user_with_config(
+            call.config.clone(),
+            current.user_id.clone(),
+            false,
+            format_iso_millis(std.sys.Clock.wall()),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let sessions: Vec<Session> = match rows {
+        .Ok(value) => value,
+        .Err(_) => return revocation_append_headers(revocation_internal_error(), headers),
+    }
+    let now_ms: i64 = revocation_now_ms()
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let row: Session = sessions[i].clone()
+        let expires_ms: Option<i64> = session_timestamp_ms(row.expires_at.clone())
+        let active: bool = match expires_ms {
+            .Some(ms) => ms > now_ms,
+            .None => false,
+        }
+        if active && row.token != current.token {
+            let deleted: Result<(), AuthError> = try {
+                Result.Ok(delete_session_by_token_with_config(
+                    call.config.clone(),
+                    row.token.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match deleted {
+                .Ok(_) => (),
+                .Err(_) => {
+                    return revocation_append_headers(
+                        revocation_internal_error(),
+                        headers,
+                    )
+                },
+            }
+        }
+        i += 1u64
+    }
+    revocation_status_reply(true, headers)
+}

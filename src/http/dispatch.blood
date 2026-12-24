@@ -360,7 +360,12 @@ priv fn authorize_operation(op: Operation, call: Call) -> () fails { AuthError }
         match op.policy {
             .Public => (),
             .Session | .Fresh | .Stored => {
-                if !has_principal(call) {
+                // Built-in session-policy handlers resolve and validate the
+                // session themselves (validation order matches upstream);
+                // custom handlers keep the dispatch-level principal gate.
+                if op.handler is OperationHandler.Builtin {
+                    ()
+                } else if !has_principal(call) {
                     fail unauthenticated()
                 }
             },
@@ -384,6 +389,7 @@ pub fn execute_operation(
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    CacheSigner,
 } fails { AuthError } {
     validate_input(auth, op.clone(), call)?
     authorize_operation(op.clone(), call)?
@@ -399,6 +405,14 @@ pub fn execute_operation(
                 get_session(call)
             } else if op.id == "signout" {
                 sign_out(call)
+            } else if op.id == "session.list" {
+                list_sessions(call)
+            } else if op.id == "session.revoke" {
+                revoke_session(call)
+            } else if op.id == "session.revoke_all" {
+                revoke_sessions(call)
+            } else if op.id == "session.revoke_others" {
+                revoke_other_sessions(call)
             } else {
                 fail internal_operation()
             }
@@ -419,10 +433,18 @@ pub fn dispatch_handle(
     std.sys.Random,
     RateLimitMemory,
     PasswordKdfBudget,
+    CacheSigner,
 } {
     let method: http.Method = req.method()
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
-    let full_path: str = normalize_path(raw_path)
+    let full_path: str = normalize_path(raw_path.clone())
+    let lookup_path: str = if raw_path.len > 1u64
+        && raw_path.byte(raw_path.len - 1u64) == 47u8
+    {
+        raw_path.clone()
+    } else {
+        full_path.clone()
+    }
 
     for d in auth.registry.disabled_paths {
         if d.method == method
@@ -439,7 +461,7 @@ pub fn dispatch_handle(
     let op_opt: Option<Operation> = find_public_operation(
         auth,
         method,
-        full_path.clone(),
+        lookup_path.clone(),
     )
     let route_max_body: Option<u64> = .None
     let route_rate_max: Option<u64> = .None
@@ -457,7 +479,15 @@ pub fn dispatch_handle(
         },
         .None => {},
     }
-    let allowed_types: Vec<str> = allowed_media_types_for_path(route_path.clone())
+    let allowed_types: Vec<str> = if method is http.Method.Post
+        && route_path == "/get-session"
+    {
+        // Upstream `/get-session` declares disableBody: true, so POST bodies
+        // (including malformed/non-JSON ones) are ignored rather than rejected.
+        Vec.new<str>()
+    } else {
+        allowed_media_types_for_path(route_path.clone())
+    }
     let request_policy: RequestPolicy = RequestPolicy.from_config(
         auth.config.clone(),
         allowed_types,
@@ -526,7 +556,7 @@ pub fn dispatch_handle(
     let op: Operation = match op_opt {
         .Some(found) => found,
         .None => {
-            let allow: str = allowed_methods(auth, full_path.clone())
+            let allow: str = allowed_methods(auth, lookup_path.clone())
             if !allow.is_empty() {
                 return http.Response.status(405u16).with_header("Allow", allow)
             }
@@ -616,6 +646,7 @@ pub fn dispatch_invoke(
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    CacheSigner,
 } fails { AuthError } {
     if !ctx.trusted {
         fail untrusted_context()

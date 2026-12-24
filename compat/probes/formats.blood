@@ -270,7 +270,86 @@ priv fn probe_password(case: FormatCase) -> FormatsResult {
     result
 }
 
-priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn cache_probe_config(
+    secret: str,
+    strategy: bloody_auth.SessionCacheStrategy,
+) -> bloody_auth.Config {
+    bloody_auth.Config {
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret.clone(),
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            session_cache: true,
+            ..bloody_auth.Features.default()
+        },
+        session_cache: bloody_auth.SessionCacheSettings {
+            enabled: true,
+            strategy: strategy,
+            max_age_seconds: 300u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..bloody_auth.Config.default()
+    }
+}
+
+priv fn cache_probe_call(config: bloody_auth.Config) -> bloody_auth.Call {
+    let policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    bloody_auth.Call {
+        input: "".clone(),
+        principal: Option.None,
+        policy: bloody_auth.Policy.Public,
+        context: bloody_auth.TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Get,
+        path: "/api/auth/get-session".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<bloody_auth.Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn cache_probe_decode_ok(
+    secret: str,
+    strategy: bloody_auth.SessionCacheStrategy,
+    value: str,
+    expected_expires_ms: u64,
+) -> bool needs { std.sys.Clock, bloody_auth.CacheSigner } {
+    let config: bloody_auth.Config = cache_probe_config(secret, strategy)
+    let call: bloody_auth.Call = cache_probe_call(config.clone())
+    match bloody_auth.decode_session_cache_value(call, config, value, 0i64) {
+        .Some(cache) => cache.expires_at_ms == expected_expires_ms.to_i64()
+            && cache.session_token == "synthetic-session-token-0001"
+            && cache.user_json.contains("\"email\":\"fixture@example.test\"")
+            && cache.version == "1",
+        .None => false,
+    }
+}
+
+priv fn probe_compact(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let decoded_text: str = decode_b64url_text(case.bytes)?
     let root: std.json.Value = parse_json(decoded_text)?
@@ -287,10 +366,17 @@ priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure 
     let expected_sig: str = field_str(case.expected, "signature")?
     let expected_payload: str = field_str(case.expected, "payloadJson")?
     let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Compact,
+        case.bytes.clone(),
+        expected_expires,
+    )
     let matched: bool = ct_str_eq(computed_sig, wire_signature)
         && computed_sig == expected_sig
         && session_json == expected_payload
         && expires_at == expected_expires
+        && cache_ok
     let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.matched = matched
@@ -300,7 +386,7 @@ priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure 
     result
 }
 
-priv fn probe_jwt(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn probe_jwt(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let parts: Vec<str> = case.bytes.split(".")
     if parts.len() != 3u64 {
@@ -318,11 +404,19 @@ priv fn probe_jwt(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     let expected_sig: str = field_str(case.expected, "signature")?
     let expected_payload: str = field_str(case.expected, "payloadJson")?
     let expected_header: str = field_str(case.expected, "headerJson")?
+    let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Jwt,
+        case.bytes.clone(),
+        expected_expires,
+    )
     let matched: bool = alg == "HS256"
         && ct_str_eq(computed_sig, sig_b64)
         && computed_sig == expected_sig
         && payload_json == expected_payload
         && header_json == expected_header
+        && cache_ok
     let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.matched = matched
@@ -367,7 +461,7 @@ priv fn probe_signed_cookie(case: FormatCase) -> FormatsResult fails { FormatsFa
     result
 }
 
-priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fails { FormatsFailure } {
+priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let salt: str = field_str(case.parameters, "salt")?
     let info: str = field_str(case.parameters, "info")?
@@ -437,12 +531,19 @@ priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fai
             .Err(_) => (),
         }
     }
-    let keys: bloody_auth.KeyRing = bloody_auth.KeyRing.single(secret)
+    let keys: bloody_auth.KeyRing = bloody_auth.KeyRing.single(secret.clone())
     let opened: Result<str, bloody_auth.AuthError> = try {
-        Result.Ok(bloody_auth.jwe_decode(case.bytes, keys, salt)?)
+        Result.Ok(bloody_auth.jwe_decode(case.bytes.clone(), keys, salt)?)
     } catch {
         err => Result.Err(err),
     }
+    let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Jwe,
+        case.bytes.clone(),
+        expected_expires,
+    )
     let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.computedKeyHex = computed_key.clone()
@@ -456,6 +557,7 @@ priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fai
                 && structure_matched
                 && kid_matched
                 && plaintext == expected_payload
+                && cache_ok
         },
         .Err(_) => {
             result.matched = false
@@ -777,10 +879,14 @@ priv fn parse_cookie_settings(obj: std.json.Value) -> bloody_auth.CookieSettings
     bloody_auth.CookieSettings {
         name: name,
         dont_remember_name: dont_remember_name,
+        session_data_name: "".clone(),
+        account_data_name: "".clone(),
         secure_prefix: secure_prefix,
         secret: secret,
         session_attributes: session_attributes,
         dont_remember_attributes: dont_remember_attributes,
+        session_data_attributes: bloody_auth.CookieAttributes.default(),
+        account_data_attributes: bloody_auth.CookieAttributes.default(),
     }
 }
 
@@ -979,7 +1085,7 @@ priv fn dispatch_operation(
     }
 }
 
-priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fails { FormatsFailure } {
+priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     if case.family == "password" {
         probe_password(case)
     } else if case.family == "compact" {
@@ -1023,7 +1129,7 @@ pub fn formats() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { FormatsFa
                 dispatch_operation(case)?
             }
         } else {
-            provide { std.sys.Clock.Live } {
+            provide { std.sys.Clock.Live, bloody_auth.CacheSigner.Default } {
                 dispatch(case)?
             }
         }

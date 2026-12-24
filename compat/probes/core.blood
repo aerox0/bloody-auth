@@ -170,6 +170,9 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "jwtVerify"
         || operation == "jweEncode"
         || operation == "jweDecode"
+        || operation == "sessionCache.decode"
+        || operation == "accountCookie.set"
+        || operation == "accountCookie.get"
 }
 
 @derive(std.Json)
@@ -764,6 +767,138 @@ priv fn jose_probe_decode(
     }
 }
 
+@derive(std.Json)
+priv struct ProbeHeaderList {
+    pub headers: Vec<str>,
+}
+
+priv fn probe_call_with_cookie(config: bloody_auth.Config, cookie: Option<str>) -> bloody_auth.Call {
+    bloody_auth.Call {
+        input: "".clone(),
+        principal: Option.None,
+        policy: bloody_auth.Policy.Public,
+        context: bloody_auth.TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Get,
+        path: "/probe".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: cookie.clone(),
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: bloody_auth.RequestPolicy.from_config(
+            config.clone(),
+            Vec.new<str>(),
+            Option.None,
+            Option.None,
+            Option.None,
+        ),
+        pending_headers: Vec.new<bloody_auth.Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn session_cache_probe_decode(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Clock,
+    bloody_auth.CacheSigner,
+} {
+    let value: str = match identity_required_str(input, "value") {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(err),
+    }
+    let call: bloody_auth.Call = probe_call_with_cookie(auth.config.clone(), Option.None)
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match bloody_auth.decode_session_cache_value(call, auth.config.clone(), value, now_ms) {
+        .Some(cache) => {
+            let body: str = "{\"session\":${cache.session_json},\"user\":${cache.user_json},\"expiresAt\":${std.text.show(cache.expires_at_ms)},\"version\":${bloody_auth.json_quote(cache.version)}}"
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(body)?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+            }
+            match parsed_opt {
+                .Some(parsed) => Result.Ok(parsed),
+                .None => Result.Err(identity_input_error("invalid decoded cache")),
+            }
+        },
+        .None => Result.Ok(std.json.Value.Null),
+    }
+}
+
+priv fn account_cookie_probe_set(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let data: std.json.Value = match identity_field_value(input.clone(), "data") {
+        .Some(v) => v,
+        .None => return Result.Err(identity_input_error("accountCookie.set requires data")),
+    }
+    let cookie: Option<str> = match identity_optional_str(input.clone(), "cookie") {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(err),
+    }
+    let call: bloody_auth.Call = probe_call_with_cookie(auth.config.clone(), cookie)
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let data_json: str = data.encode()
+    match bloody_auth.set_account_cookie_headers(call, auth.config.clone(), data_json, now_ms) {
+        .Ok(headers) => {
+            let values: Vec<str> = Vec.with_capacity<str>(headers.len())
+            let i: u64 = 0u64
+            while i < headers.len() {
+                values.push(headers[i].value.clone())
+                i += 1u64
+            }
+            identity_encode_json(ProbeHeaderList { headers: values })
+        },
+        .Err(err) => Result.Err(identity_auth_error(err)),
+    }
+}
+
+priv fn account_cookie_probe_get(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Clock,
+} {
+    let cookie: str = match identity_required_str(input, "cookie") {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(err),
+    }
+    let call: bloody_auth.Call =
+        probe_call_with_cookie(auth.config.clone(), Option.Some(cookie))
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match bloody_auth.get_account_cookie_value(call, auth.config.clone(), now_ms) {
+        .Some(value) => {
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(value)?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+            }
+            match parsed_opt {
+                .Some(parsed) => Result.Ok(parsed),
+                .None => Result.Ok(std.json.Value.Null),
+            }
+        },
+        .None => Result.Ok(std.json.Value.Null),
+    }
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
@@ -777,6 +912,7 @@ pub fn core_probe_execute(
     std.sys.Clock,
     std.sys.Random,
     std.sys.Stdio,
+    bloody_auth.CacheSigner,
 } {
     if operation == "seal" {
         return envelope_probe_seal(auth, input)
@@ -801,6 +937,15 @@ pub fn core_probe_execute(
     }
     if operation == "jweDecode" {
         return jose_probe_decode(auth, input)
+    }
+    if operation == "sessionCache.decode" {
+        return session_cache_probe_decode(auth, input)
+    }
+    if operation == "accountCookie.set" {
+        return account_cookie_probe_set(auth, input)
+    }
+    if operation == "accountCookie.get" {
+        return account_cookie_probe_get(auth, input)
     }
     if operation == "delivery.deliver" {
         return delivery_probe_deliver(auth, input)

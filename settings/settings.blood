@@ -916,6 +916,254 @@ priv fn resolve_delivery_runtime(
     }
 }
 
+priv fn parse_session_cache_strategy(
+    text: str,
+) -> bloody_auth.SessionCacheStrategy fails { HostError } {
+    if text == "compact" {
+        .Compact
+    } else if text == "jwt" {
+        .Jwt
+    } else if text == "jwe" {
+        .Jwe
+    } else {
+        fail invalid_config("unknown session_cache strategy")
+    }
+}
+
+priv fn parse_session_cache(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.SessionCacheSettings fails { HostError } {
+    let defaults: bloody_auth.SessionCacheSettings =
+        bloody_auth.SessionCacheSettings.default()
+    match table_field(auth, "session_cache")? {
+        .None => bloody_auth.SessionCacheSettings {
+            enabled: features.session_cache,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "strategy".clone(),
+                "max_age".clone(),
+                "version".clone(),
+                "refresh_cache".clone(),
+                "refresh_cache_update_age".clone(),
+            ], "auth.session_cache")?
+            let strategy: bloody_auth.SessionCacheStrategy =
+                parse_session_cache_strategy(opt_str(
+                    table.clone(),
+                    "strategy",
+                    "compact".clone(),
+                )?)?
+            let max_age: u64 = opt_u64(table.clone(), "max_age", defaults.max_age_seconds)?
+            let refresh_text: str = opt_str(
+                table.clone(),
+                "refresh_cache",
+                "disabled".clone(),
+            )?
+            let has_update_age: bool = table.get("refresh_cache_update_age") is .Some { .. }
+            let refresh: bloody_auth.SessionCacheRefresh = if refresh_text == "disabled" {
+                if has_update_age {
+                    fail invalid_config("refresh_cache_update_age requires refresh_cache = custom")
+                }
+                .Disabled
+            } else if refresh_text == "enabled" {
+                if has_update_age {
+                    fail invalid_config("refresh_cache_update_age requires refresh_cache = custom")
+                }
+                .Enabled
+            } else if refresh_text == "custom" {
+                let default_update: u64 = std.u64.saturating_mul(max_age, 20u64) / 100u64
+                let update_age: u64 = opt_u64(
+                    table.clone(),
+                    "refresh_cache_update_age",
+                    default_update,
+                )?
+                .Custom { update_age_seconds: update_age }
+            } else {
+                fail invalid_config("unknown session_cache refresh_cache mode")
+            }
+            bloody_auth.SessionCacheSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.session_cache)?,
+                strategy: strategy,
+                max_age_seconds: max_age,
+                version: opt_str(table, "version", defaults.version)?,
+                refresh_cache: refresh,
+            }
+        },
+    }
+}
+
+priv fn parse_cookie_same_site(text: str) -> bloody_auth.SameSite fails { HostError } {
+    if text == "strict" {
+        .Strict
+    } else if text == "lax" {
+        .Lax
+    } else if text == "none" {
+        .None
+    } else {
+        fail invalid_config("unknown cookie same_site")
+    }
+}
+
+priv fn parse_cookie_attributes(
+    table: toml.Value,
+    defaults: bloody_auth.CookieAttributes,
+    label: str,
+) -> bloody_auth.CookieAttributes fails { HostError } {
+    check_keys(table.clone(), [
+        "path".clone(),
+        "domain".clone(),
+        "secure".clone(),
+        "http_only".clone(),
+        "same_site".clone(),
+        "partitioned".clone(),
+        "max_age".clone(),
+    ], label)?
+    let path_text: Option<str> = match table.get("path") {
+        .None => defaults.path.clone(),
+        .Some(value) => match value {
+            .Str { v } => if v.is_empty() { Option.None } else { Option.Some(v) },
+            _ => fail invalid_config("${label}.path must be a string"),
+        },
+    }
+    let domain_text: Option<str> = match table.get("domain") {
+        .None => defaults.domain.clone(),
+        .Some(value) => match value {
+            .Str { v } => if v.is_empty() { Option.None } else { Option.Some(v) },
+            _ => fail invalid_config("${label}.domain must be a string"),
+        },
+    }
+    let default_same_site: str = match defaults.same_site {
+        .Strict => "strict".clone(),
+        .Lax => "lax".clone(),
+        .None => "none".clone(),
+    }
+    let same_site: bloody_auth.SameSite = parse_cookie_same_site(opt_str(
+        table.clone(),
+        "same_site",
+        default_same_site,
+    )?)?
+    let max_age: Option<u64> = match table.get("max_age") {
+        .None => defaults.max_age,
+        .Some(_) => Option.Some(opt_u64(table.clone(), "max_age", 0u64)?),
+    }
+    bloody_auth.CookieAttributes {
+        path: path_text,
+        domain: domain_text,
+        secure: opt_bool(table.clone(), "secure", defaults.secure)?,
+        http_only: opt_bool(table.clone(), "http_only", defaults.http_only)?,
+        same_site: same_site,
+        partitioned: opt_bool(table.clone(), "partitioned", defaults.partitioned)?,
+        max_age: max_age,
+    }
+}
+
+priv fn parse_cookies(
+    auth: toml.Value,
+) -> bloody_auth.CookieSettings fails { HostError } {
+    let defaults: bloody_auth.CookieSettings = bloody_auth.CookieSettings.default()
+    match table_field(auth, "cookies")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "session_token_name".clone(),
+                "session_data_name".clone(),
+                "account_data_name".clone(),
+                "dont_remember_name".clone(),
+                "secure_prefix".clone(),
+                "session_token".clone(),
+                "session_data".clone(),
+                "account_data".clone(),
+                "dont_remember".clone(),
+            ], "auth.cookies")?
+            let session_attributes: bloody_auth.CookieAttributes =
+                defaults.session_attributes.clone()
+            match table_field(table.clone(), "session_token")? {
+                .None => (),
+                .Some(sub) => {
+                    session_attributes = parse_cookie_attributes(
+                        sub,
+                        session_attributes,
+                        "auth.cookies.session_token",
+                    )?
+                },
+            }
+            let dont_remember_attributes: bloody_auth.CookieAttributes =
+                defaults.dont_remember_attributes.clone()
+            match table_field(table.clone(), "dont_remember")? {
+                .None => (),
+                .Some(sub) => {
+                    dont_remember_attributes = parse_cookie_attributes(
+                        sub,
+                        dont_remember_attributes,
+                        "auth.cookies.dont_remember",
+                    )?
+                },
+            }
+            let session_data_attributes: bloody_auth.CookieAttributes =
+                defaults.session_data_attributes.clone()
+            match table_field(table.clone(), "session_data")? {
+                .None => (),
+                .Some(sub) => {
+                    session_data_attributes = parse_cookie_attributes(
+                        sub,
+                        session_data_attributes,
+                        "auth.cookies.session_data",
+                    )?
+                },
+            }
+            let account_data_attributes: bloody_auth.CookieAttributes =
+                defaults.account_data_attributes.clone()
+            match table_field(table.clone(), "account_data")? {
+                .None => (),
+                .Some(sub) => {
+                    account_data_attributes = parse_cookie_attributes(
+                        sub,
+                        account_data_attributes,
+                        "auth.cookies.account_data",
+                    )?
+                },
+            }
+            bloody_auth.CookieSettings {
+                name: opt_str(table.clone(), "session_token_name", defaults.name)?,
+                dont_remember_name: opt_str(
+                    table.clone(),
+                    "dont_remember_name",
+                    defaults.dont_remember_name,
+                )?,
+                session_data_name: opt_str(
+                    table.clone(),
+                    "session_data_name",
+                    defaults.session_data_name,
+                )?,
+                account_data_name: opt_str(
+                    table.clone(),
+                    "account_data_name",
+                    defaults.account_data_name,
+                )?,
+                secure_prefix: opt_str(table.clone(), "secure_prefix", defaults.secure_prefix)?,
+                secret: defaults.secret,
+                session_attributes: session_attributes,
+                dont_remember_attributes: dont_remember_attributes,
+                session_data_attributes: session_data_attributes,
+                account_data_attributes: account_data_attributes,
+            }
+        },
+    }
+}
+
+priv fn parse_account_store_cookie(auth: toml.Value) -> bool fails { HostError } {
+    match table_field(auth, "account")? {
+        .None => false,
+        .Some(table) => {
+            check_keys(table, ["store_account_cookie".clone()], "auth.account")?
+            opt_bool(table, "store_account_cookie", false)?
+        },
+    }
+}
+
 priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
     let defaults: bloody_auth.Features = bloody_auth.Features.default()
     match table_field(auth, "features")? {
@@ -1110,6 +1358,9 @@ pub fn load_settings(
         "session_fresh_age".clone(),
         "session_defer_refresh".clone(),
         "session_disable_refresh".clone(),
+        "session_cache".clone(),
+        "cookies".clone(),
+        "account".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -1119,6 +1370,7 @@ pub fn load_settings(
         "rate_limit_rules".clone(),
         "trusted_origins".clone(),
         "trusted_proxies".clone(),
+        "trusted_proxy_headers".clone(),
         "ip_address_headers".clone(),
         "ipv6_subnet".clone(),
         "disable_ip_tracking".clone(),
@@ -1135,6 +1387,10 @@ pub fn load_settings(
     let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
     reject_plugins(auth)?
     let features: bloody_auth.Features = parse_features(auth)?
+    let session_cache: bloody_auth.SessionCacheSettings =
+        parse_session_cache(auth.clone(), features.clone())?
+    let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
+    let store_account_cookie: bool = parse_account_store_cookie(auth.clone())?
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth)?
     let verification: bloody_auth.VerificationSettings =
         parse_verification(auth.clone())?
@@ -1201,6 +1457,8 @@ pub fn load_settings(
         "trusted_proxies",
         Vec.new<str>(),
     )?
+    let trusted_proxy_headers: bool =
+        opt_bool(auth.clone(), "trusted_proxy_headers", false)?
     let ip_address_headers: Vec<str> = opt_str_array(
         auth.clone(),
         "ip_address_headers",
@@ -1256,7 +1514,7 @@ pub fn load_settings(
 
     let cookies: bloody_auth.CookieSettings = bloody_auth.CookieSettings {
         secret: keys.current.secret.clone(),
-        ..bloody_auth.CookieSettings.default()
+        ..parsed_cookies
     }
     let base_config: bloody_auth.Config = bloody_auth.Config {
         origin: origin,
@@ -1276,6 +1534,7 @@ pub fn load_settings(
         delivery: delivery_settings.clone(),
         trusted_origins: trusted_origins,
         trusted_proxies: trusted_proxies,
+        trusted_proxy_headers: trusted_proxy_headers,
         ip_address_headers: ip_address_headers,
         ipv6_subnet: ipv6_subnet,
         disable_ip_tracking: disable_ip_tracking,
@@ -1285,6 +1544,8 @@ pub fn load_settings(
         rate_limit_rules: rate_limit_rules,
         defer_session_refresh: defer_session_refresh,
         disable_session_refresh: disable_session_refresh,
+        session_cache: session_cache,
+        store_account_cookie: store_account_cookie,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

@@ -415,6 +415,31 @@ type ReferenceCryptoModule = ReferenceEnvelopeCrypto & {
   ): Promise<Record<string, unknown> | null>;
 };
 
+type ReferenceCookiesModule = {
+  getCookies(options: Record<string, unknown>): {
+    accountData: { name: string; attributes: Record<string, unknown> };
+    sessionData: { name: string; attributes: Record<string, unknown> };
+  };
+  decodeCookieCache(
+    ctx: Record<string, unknown>,
+    value: string,
+  ): Promise<{ session: Record<string, unknown>; expiresAt: number } | null>;
+  setAccountCookie(
+    ctx: Record<string, unknown>,
+    accountData: Record<string, unknown>,
+  ): Promise<void>;
+  getAccountCookie(ctx: Record<string, unknown>): Promise<unknown>;
+};
+
+type ReferenceBetterCallModule = {
+  serializeCookie(
+    name: string,
+    value: string,
+    options: Record<string, unknown>,
+  ): string;
+  parseCookies(header: string): Map<string, string>;
+};
+
 type ReferenceJoseModule = {
   SignJWT: new (payload: Record<string, unknown>) => {
     setProtectedHeader(header: Record<string, unknown>): {
@@ -993,6 +1018,112 @@ async function runReferenceJoseDirect(
   throw new Error(`Unknown direct operation: ${operation}`);
 }
 
+function referenceCookieContext(
+  profile: ReferenceProfile,
+  cookiesModule: ReferenceCookiesModule,
+  betterCall: ReferenceBetterCallModule,
+  cookieHeader: string | undefined,
+  outHeaders: string[] | null,
+): {
+  ctx: Record<string, unknown>;
+  options: Record<string, unknown>;
+  authCookies: ReturnType<ReferenceCookiesModule["getCookies"]>;
+} {
+  const options = referenceAuthOptions(profile, {});
+  const authCookies = cookiesModule.getCookies(options);
+  const headers = new Headers();
+  if (cookieHeader !== undefined && cookieHeader.length > 0) {
+    headers.set("cookie", cookieHeader);
+  }
+  const ctx: Record<string, unknown> = {
+    headers,
+    context: {
+      options,
+      authCookies,
+      secretConfig: referenceEnvelopeKey(profile.keys),
+      secret: profile.keys.secret,
+      logger: { warn() {}, debug() {}, error() {} },
+    },
+    getCookie(name: string): string | null {
+      const parsed = betterCall.parseCookies(headers.get("cookie") ?? "");
+      return parsed.get(name) ?? null;
+    },
+  };
+  if (outHeaders !== null) {
+    ctx.setCookie = (
+      name: string,
+      value: string,
+      attributes: Record<string, unknown>,
+    ): string => {
+      const serialized = betterCall.serializeCookie(name, value, attributes);
+      outHeaders.push(serialized);
+      return serialized;
+    };
+  }
+  return { ctx, options, authCookies };
+}
+
+async function runReferenceSessionCacheDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  cookiesModule: ReferenceCookiesModule,
+  betterCall: ReferenceBetterCallModule,
+): Promise<unknown> {
+  if (operation === "sessionCache.decode") {
+    const value = joseInputString(input, "value", true) ?? "";
+    const options = referenceAuthOptions(profile, {});
+    const decoded = await cookiesModule.decodeCookieCache(
+      {
+        context: {
+          options,
+          secretConfig: referenceEnvelopeKey(profile.keys),
+          secret: profile.keys.secret,
+          sessionConfig: {},
+        },
+      },
+      value,
+    );
+    if (!decoded) return null;
+    const payload = decoded.session as Record<string, unknown>;
+    return {
+      session: payload.session,
+      user: payload.user,
+      expiresAt: decoded.expiresAt,
+      version: payload.version,
+    };
+  }
+  if (operation === "accountCookie.set") {
+    if (!isRecord(input.data)) {
+      throw new Error("accountCookie.set requires data");
+    }
+    const cookie = joseInputString(input, "cookie", false);
+    const outHeaders: string[] = [];
+    const { ctx } = referenceCookieContext(
+      profile,
+      cookiesModule,
+      betterCall,
+      cookie,
+      outHeaders,
+    );
+    await cookiesModule.setAccountCookie(ctx, input.data);
+    return { headers: outHeaders };
+  }
+  if (operation === "accountCookie.get") {
+    const cookie = joseInputString(input, "cookie", true) ?? "";
+    const { ctx } = referenceCookieContext(
+      profile,
+      cookiesModule,
+      betterCall,
+      cookie,
+      null,
+    );
+    const account = await cookiesModule.getAccountCookie(ctx);
+    return account ?? null;
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -1006,6 +1137,8 @@ async function runReferenceWorker(): Promise<void> {
   let envelopeCrypto: ReferenceCryptoModule | null = null;
   let purposeCrypto: ReferencePurposeCrypto | null = null;
   let joseModule: ReferenceJoseModule | null = null;
+  let cookiesModule: ReferenceCookiesModule | null = null;
+  let betterCallModule: ReferenceBetterCallModule | null = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -1079,9 +1212,19 @@ async function runReferenceWorker(): Promise<void> {
           const joseLoaded = (await import(
             pathToFileURL(joseEntry).href
           )) as ReferenceJoseModule;
+          const cookiesEntry = cloneRequire.resolve("better-auth/cookies");
+          const cookiesLoaded = (await import(
+            pathToFileURL(cookiesEntry).href
+          )) as ReferenceCookiesModule;
+          const betterCallEntry = cloneRequire.resolve("better-call");
+          const betterCallLoaded = (await import(
+            pathToFileURL(betterCallEntry).href
+          )) as ReferenceBetterCallModule;
           envelopeCrypto = cryptoModule;
           purposeCrypto = purposeModule;
           joseModule = joseLoaded;
+          cookiesModule = cookiesLoaded;
+          betterCallModule = betterCallLoaded;
           const { toNodeHandler } = (await import(
             pathToFileURL(cloneRequire.resolve("better-auth/node")).href
           )) as {
@@ -1429,6 +1572,21 @@ async function runReferenceWorker(): Promise<void> {
               failure.name = "delivery_failed";
               throw failure;
             }
+          } else if (
+            message.operation === "sessionCache.decode" ||
+            message.operation === "accountCookie.set" ||
+            message.operation === "accountCookie.get"
+          ) {
+            if (!activeProfile || !cookiesModule || !betterCallModule) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceSessionCacheDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              cookiesModule,
+              betterCallModule,
+            );
           } else if (
             message.operation === "jwtSign" ||
             message.operation === "jwtVerify" ||

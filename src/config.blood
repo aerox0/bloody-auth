@@ -6,6 +6,9 @@ pub const DEFAULT_SCHEMA_NAME: str = "public"
 pub const DEFAULT_SESSION_EXPIRES_IN_SECONDS: u64 = 604800u64
 pub const DEFAULT_SESSION_UPDATE_AGE_SECONDS: u64 = 86400u64
 pub const DEFAULT_SESSION_FRESH_AGE_SECONDS: u64 = 86400u64
+pub const DEFAULT_SESSION_CACHE_MAX_AGE_SECONDS: u64 = 300u64
+pub const DEFAULT_SESSION_CACHE_VERSION: str = "1"
+pub const MAX_SESSION_CACHE_VERSION_BYTES: u64 = 256u64
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576u64
 pub const DEFAULT_MAX_HEADER_BYTES: u64 = 8192u64
 pub const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: u64 = 10u64
@@ -154,6 +157,50 @@ pub struct Durations {
     pub session_expires_in_seconds: u64,
     pub session_update_age_seconds: u64,
     pub session_fresh_age_seconds: u64,
+}
+
+/// Cookie-cache encoding strategy matching Better Auth `cookieCache.strategy`.
+@derive(Copy, Eq)
+pub enum SessionCacheStrategy {
+    Compact,
+    Jwt,
+    Jwe,
+}
+
+/// Configured `cookieCache.refreshCache` value. PostgreSQL is always a
+/// stateful authority, so upstream disables stateless cache refresh at runtime
+/// with a warning; the parsed value is retained for validation/mapping only.
+@derive(Copy, Eq)
+pub enum SessionCacheRefresh {
+    Disabled,
+    Enabled,
+    Custom { update_age_seconds: u64 },
+}
+
+/// Matched Better Auth `session.cookieCache` options.
+@derive(Eq)
+pub struct SessionCacheSettings {
+    pub enabled: bool,
+    pub strategy: SessionCacheStrategy,
+    pub max_age_seconds: u64,
+    pub version: str,
+    pub refresh_cache: SessionCacheRefresh,
+}
+
+pub fn SessionCacheSettings.default() -> SessionCacheSettings {
+    SessionCacheSettings {
+        enabled: false,
+        strategy: .Compact,
+        max_age_seconds: DEFAULT_SESSION_CACHE_MAX_AGE_SECONDS,
+        version: DEFAULT_SESSION_CACHE_VERSION.clone(),
+        refresh_cache: .Disabled,
+    }
+}
+
+/// Resolved stateful refresh-cache behavior: always disabled for PostgreSQL
+/// authority, matching upstream's stateful warning path.
+pub fn SessionCacheSettings.effective_refresh_enabled(settings: SessionCacheSettings) -> bool {
+    false
 }
 
 /// Enabled first-party features. Unsupported modes are rejected at startup.
@@ -380,6 +427,7 @@ pub struct RequestPolicy {
     pub origin: str,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
+    pub trusted_proxy_headers: bool,
     pub ip_address_headers: Vec<str>,
     pub ipv6_subnet: u64,
     pub disable_ip_tracking: bool,
@@ -423,6 +471,7 @@ pub fn RequestPolicy.from_config(
         origin: config.origin.clone(),
         trusted_origins: config.trusted_origins.clone(),
         trusted_proxies: config.trusted_proxies.clone(),
+        trusted_proxy_headers: config.trusted_proxy_headers,
         ip_address_headers: config.ip_address_headers.clone(),
         ipv6_subnet: config.ipv6_subnet,
         disable_ip_tracking: config.disable_ip_tracking,
@@ -468,6 +517,7 @@ pub struct Config {
     pub delivery: DeliverySettings,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
+    pub trusted_proxy_headers: bool,
     pub ip_address_headers: Vec<str>,
     pub ipv6_subnet: u64,
     pub disable_ip_tracking: bool,
@@ -477,6 +527,8 @@ pub struct Config {
     pub rate_limit_rules: Vec<RateLimitRule>,
     pub defer_session_refresh: bool,
     pub disable_session_refresh: bool,
+    pub session_cache: SessionCacheSettings,
+    pub store_account_cookie: bool,
 }
 
 pub fn Limits.default() -> Limits {
@@ -525,6 +577,7 @@ pub fn Config.default() -> Config {
         delivery: DeliverySettings.default(),
         trusted_origins: Vec.new<str>(),
         trusted_proxies: Vec.new<str>(),
+        trusted_proxy_headers: false,
         ip_address_headers: default_ip_address_headers(),
         ipv6_subnet: DEFAULT_IPV6_SUBNET,
         disable_ip_tracking: false,
@@ -534,6 +587,8 @@ pub fn Config.default() -> Config {
         rate_limit_rules: Vec.new<RateLimitRule>(),
         defer_session_refresh: false,
         disable_session_refresh: false,
+        session_cache: SessionCacheSettings.default(),
+        store_account_cookie: false,
     }
 }
 
@@ -858,11 +913,89 @@ priv fn valid_ip_header_names(headers: Vec<str>) -> bool {
     true
 }
 
+priv fn valid_ipv4_text(text: str) -> bool {
+    let parts: Vec<str> = text.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len > 3u64 {
+            return false
+        }
+        let value: u64 = 0u64
+        let i: u64 = 0u64
+        while i < part.len {
+            let b: u8 = part.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+            value = value * 10u64 + (b - 48u8).to_u64()
+            i += 1u64
+        }
+        if value > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_ipv6_text(text: str) -> bool {
+    let parsed: Option<std.sys.Ipv6Addr> = try {
+        Option.Some(std.sys.Ipv6Addr.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    parsed is .Some(_)
+}
+
+priv fn valid_ip_text(text: str) -> bool {
+    valid_ipv4_text(text.clone()) || valid_ipv6_text(text)
+}
+
+priv fn valid_trusted_proxy_entry(entry: str) -> bool {
+    let slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < entry.len {
+        if entry.byte(i) == 47u8 {
+            if slash is Option.Some { .. } {
+                return false
+            }
+            slash = .Some(i)
+        }
+        i += 1u64
+    }
+    match slash {
+        .None => valid_ip_text(entry),
+        .Some(at) => {
+            if at == 0u64 || at + 1u64 >= entry.len {
+                return false
+            }
+            let host: str = entry[0u64..at].clone()
+            let prefix_text: str = entry[at + 1u64..entry.len].clone()
+            let prefix: u64 = try {
+                std.num.parse_u64(prefix_text.clone())?
+            } catch {
+                _ => return false,
+            }
+            if valid_ipv4_text(host.clone()) {
+                prefix <= 32u64
+            } else if valid_ipv6_text(host) {
+                prefix <= 128u64
+            } else {
+                false
+            }
+        },
+    }
+}
+
 priv fn validate_request_policy(config: Config) -> () fails { AuthError } {
-    if !valid_pattern_list(config.trusted_origins.clone())
-        || !valid_pattern_list(config.trusted_proxies.clone())
-    {
+    if !valid_pattern_list(config.trusted_origins.clone()) {
         fail invalid_config()
+    }
+    for proxy in config.trusted_proxies {
+        if !valid_trusted_proxy_entry(proxy.trim().clone()) {
+            fail invalid_config()
+        }
     }
     if !valid_ip_header_names(config.ip_address_headers.clone()) {
         fail invalid_config()
@@ -872,7 +1005,10 @@ priv fn validate_request_policy(config: Config) -> () fails { AuthError } {
     }
     match config.ip_fallback {
         .Some(address) => {
-            if address.is_empty() || has_space_or_control(address.clone()) {
+            if address.is_empty()
+                || has_space_or_control(address.clone())
+                || !valid_ip_text(address.clone())
+            {
                 fail invalid_config()
             }
         },
@@ -914,6 +1050,42 @@ priv fn validate_verification(config: Config) -> () fails { AuthError } {
             fail invalid_config()
         }
         seen.push(entry.prefix.clone())
+    }
+}
+
+priv fn valid_session_cache_version(version: str) -> bool {
+    if version.len > MAX_SESSION_CACHE_VERSION_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < version.len {
+        let b: u8 = version.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_session_cache(config: Config) -> () fails { AuthError } {
+    let cache: SessionCacheSettings = config.session_cache
+    if config.features.session_cache != cache.enabled {
+        fail invalid_config()
+    }
+    if cache.max_age_seconds == 0u64 || cache.max_age_seconds > MAX_COOKIE_MAX_AGE {
+        fail invalid_config()
+    }
+    if !valid_session_cache_version(cache.version.clone()) {
+        fail invalid_config()
+    }
+    match cache.refresh_cache {
+        .Disabled | .Enabled => (),
+        .Custom { update_age_seconds } => {
+            if update_age_seconds > MAX_COOKIE_MAX_AGE {
+                fail invalid_config()
+            }
+        },
     }
 }
 
@@ -960,13 +1132,14 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_verification(config.clone())?
     validate_delivery_settings(config.delivery.clone())?
     validate_durations(config)?
+    validate_session_cache(config.clone())?
     if config.features.email_verification {
         match config.delivery.email.clone() {
             .Some(_) => (),
             .None => fail missing_delivery_service(),
         }
     }
-    if config.features.email_verification || config.features.session_cache {
+    if config.features.email_verification {
         fail unsupported_feature()
     }
 }
@@ -1016,20 +1189,75 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
     }
     assert secondary_rejected
 
-    let cached: Config = Config {
+    let cached_mismatch: Config = Config {
         features: Features {
             session_cache: true,
             ..base.features.clone()
         },
         ..base.clone()
     }
-    let cached_rejected: bool = try {
-        validate_config(cached)?
+    let cached_mismatch_rejected: bool = try {
+        validate_config(cached_mismatch)?
         false
     } catch {
-        e => e.code == "unsupported_feature"
+        e => e.code == "invalid_config"
     }
-    assert cached_rejected
+    assert cached_mismatch_rejected
+
+    let cached: Config = Config {
+        features: Features {
+            session_cache: true,
+            ..base.features.clone()
+        },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            ..SessionCacheSettings.default()
+        },
+        ..base.clone()
+    }
+    validate_config(cached.clone())?
+
+    let cached_zero_age: Config = Config {
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            max_age_seconds: 0u64,
+            ..cached.session_cache.clone()
+        },
+        ..cached.clone()
+    }
+    let cached_zero_age_rejected: bool = try {
+        validate_config(cached_zero_age)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert cached_zero_age_rejected
+
+    let cached_bad_version: Config = Config {
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            version: "bad\nversion".clone(),
+            ..cached.session_cache.clone()
+        },
+        ..cached.clone()
+    }
+    let cached_bad_version_rejected: bool = try {
+        validate_config(cached_bad_version)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert cached_bad_version_rejected
+
+    let cached_custom_refresh: Config = Config {
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            refresh_cache: .Custom { update_age_seconds: 60u64 },
+            ..cached.session_cache.clone()
+        },
+        ..cached.clone()
+    }
+    validate_config(cached_custom_refresh)?
 
     let verification: Config = Config {
         features: Features {
@@ -1490,4 +1718,60 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
         }
         assert rejected
     }
+}
+
+
+test "config_validates_trusted_proxies_and_ip_fallback_bounds" {
+    let secret: str = "synthetic-config-proxy-secret-0123456789"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let valid: Vec<Vec<str>> = [
+        ["10.0.0.0/8".clone()],
+        ["192.168.1.1".clone(), "2001:db8::/32".clone(), "::1".clone()],
+    ]
+    for entries in valid {
+        validate_config(Config {
+            trusted_proxies: entries.clone(),
+            ..base.clone()
+        })?
+    }
+    let invalid: Vec<Vec<str>> = [
+        ["10.0.0.0/8x".clone()],
+        ["999.1.1.1".clone()],
+        ["10.0.0.0/33".clone()],
+        ["2001:db8::/129".clone()],
+        ["not-an-ip".clone()],
+    ]
+    for entries in invalid {
+        let rejected: bool = try {
+            validate_config(Config {
+                trusted_proxies: entries.clone(),
+                ..base.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+    validate_config(Config {
+        ip_fallback: .Some("2001:db8::1".clone()),
+        ..base.clone()
+    })?
+    let bad_fallback: bool = try {
+        validate_config(Config {
+            ip_fallback: .Some("not-an-ip".clone()),
+            ..base.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_fallback
 }

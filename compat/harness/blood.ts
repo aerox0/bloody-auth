@@ -129,6 +129,7 @@ type HostPolicyOptions = {
   disableIpTracking: boolean;
   disableOriginCheck: boolean;
   disableCsrfCheck: boolean;
+  trustedProxyHeaders: boolean;
 };
 
 function hostPolicyOptions(profile: Profile): HostPolicyOptions {
@@ -165,6 +166,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     disableIpTracking: false,
     disableOriginCheck: false,
     disableCsrfCheck: false,
+    trustedProxyHeaders: false,
   };
 
   if (options.trustedOrigins !== undefined) {
@@ -261,7 +263,18 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     const advanced = requireRecord(options.advanced, "options.advanced");
     rejectUnknownKeys(
       advanced,
-      ["ipAddress", "disableOriginCheck", "disableCSRFCheck", "database"],
+      [
+        "ipAddress",
+        "disableOriginCheck",
+        "disableCSRFCheck",
+        "database",
+        "cookiePrefix",
+        "cookies",
+        "useSecureCookies",
+        "defaultCookieAttributes",
+        "crossSubDomainCookies",
+        "trustedProxyHeaders",
+      ],
       "options.advanced",
     );
     if (advanced.database !== undefined) {
@@ -283,6 +296,12 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
         throw new Error("options.advanced.disableCSRFCheck must be a boolean");
       }
       result.disableCsrfCheck = advanced.disableCSRFCheck;
+    }
+    if (advanced.trustedProxyHeaders !== undefined) {
+      if (typeof advanced.trustedProxyHeaders !== "boolean") {
+        throw new Error("options.advanced.trustedProxyHeaders must be a boolean");
+      }
+      result.trustedProxyHeaders = advanced.trustedProxyHeaders;
     }
     if (advanced.ipAddress !== undefined) {
       const ipAddress = requireRecord(
@@ -421,6 +440,11 @@ type HostSessionOptions = {
   deferSessionRefresh: boolean;
   disableSessionRefresh: boolean;
   cookieCacheEnabled: boolean;
+  cookieCacheStrategy: "compact" | "jwt" | "jwe";
+  cookieCacheMaxAge: number;
+  cookieCacheVersion: string;
+  cookieCacheRefresh: "disabled" | "enabled" | "custom";
+  cookieCacheRefreshUpdateAge: number | null;
 };
 
 function hostSessionOptions(profile: Profile): HostSessionOptions {
@@ -431,6 +455,11 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
     deferSessionRefresh: false,
     disableSessionRefresh: false,
     cookieCacheEnabled: false,
+    cookieCacheStrategy: "compact",
+    cookieCacheMaxAge: 300,
+    cookieCacheVersion: "1",
+    cookieCacheRefresh: "disabled",
+    cookieCacheRefreshUpdateAge: null,
   };
   const raw = profile.options.session;
   if (raw === undefined) return result;
@@ -487,7 +516,7 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
     );
     rejectUnknownKeys(
       cookieCache,
-      ["enabled"],
+      ["enabled", "strategy", "maxAge", "version", "refreshCache"],
       "options.session.cookieCache",
     );
     if (cookieCache.enabled !== undefined) {
@@ -495,6 +524,80 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
         throw new Error("options.session.cookieCache.enabled must be a boolean");
       }
       result.cookieCacheEnabled = cookieCache.enabled;
+    }
+    if (cookieCache.strategy !== undefined) {
+      if (
+        cookieCache.strategy !== "compact" &&
+        cookieCache.strategy !== "jwt" &&
+        cookieCache.strategy !== "jwe"
+      ) {
+        throw new Error(
+          "options.session.cookieCache.strategy must be compact, jwt, or jwe",
+        );
+      }
+      result.cookieCacheStrategy = cookieCache.strategy;
+    }
+    if (cookieCache.maxAge !== undefined) {
+      const maxAge = positiveInteger(
+        cookieCache.maxAge,
+        "options.session.cookieCache.maxAge",
+      );
+      if (maxAge > 34560000) {
+        throw new Error(
+          "options.session.cookieCache.maxAge must be at most 34560000",
+        );
+      }
+      result.cookieCacheMaxAge = maxAge;
+    }
+    if (cookieCache.version !== undefined) {
+      if (typeof cookieCache.version !== "string") {
+        throw new Error(
+          "options.session.cookieCache.version must be a string; function callbacks are not supported",
+        );
+      }
+      if (
+        cookieCache.version.length > 256 ||
+        /[\u0000-\u001f\u007f]/.test(cookieCache.version)
+      ) {
+        throw new Error("options.session.cookieCache.version is invalid");
+      }
+      result.cookieCacheVersion =
+        cookieCache.version.length === 0 ? "1" : cookieCache.version;
+    }
+    if (cookieCache.refreshCache !== undefined) {
+      if (typeof cookieCache.refreshCache === "boolean") {
+        result.cookieCacheRefresh = cookieCache.refreshCache
+          ? "enabled"
+          : "disabled";
+      } else {
+        const refresh = requireRecord(
+          cookieCache.refreshCache,
+          "options.session.cookieCache.refreshCache",
+        );
+        rejectUnknownKeys(
+          refresh,
+          ["updateAge"],
+          "options.session.cookieCache.refreshCache",
+        );
+        if (refresh.updateAge !== undefined) {
+          const updateAge = nonNegativeInteger(
+            refresh.updateAge,
+            "options.session.cookieCache.refreshCache.updateAge",
+          );
+          if (updateAge > 34560000) {
+            throw new Error(
+              "options.session.cookieCache.refreshCache.updateAge must be at most 34560000",
+            );
+          }
+          result.cookieCacheRefresh = "custom";
+          result.cookieCacheRefreshUpdateAge = updateAge;
+        } else {
+          result.cookieCacheRefresh = "custom";
+          result.cookieCacheRefreshUpdateAge = Math.floor(
+            result.cookieCacheMaxAge * 0.2,
+          );
+        }
+      }
     }
   }
   return result;
@@ -721,6 +824,12 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         ],
         `options.${model}`,
       );
+    } else if (model === "account") {
+      rejectUnknownKeys(
+        record,
+        ["modelName", "fields", "additionalFields", "storeAccountCookie"],
+        `options.${model}`,
+      );
     } else if (model !== "session") {
       rejectUnknownKeys(
         record,
@@ -797,6 +906,271 @@ function hostVerificationOptions(profile: Profile): HostVerificationOptions {
   return result;
 }
 
+type HostCookieAttributes = {
+  path: string | null;
+  domain: string | null;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: "strict" | "lax" | "none";
+  partitioned: boolean;
+  maxAge: number | null;
+};
+
+type HostCookieSettings = {
+  securePrefix: string;
+  sessionTokenName: string;
+  sessionDataName: string;
+  accountDataName: string;
+  dontRememberName: string;
+  sessionToken: HostCookieAttributes;
+  sessionData: HostCookieAttributes;
+  accountData: HostCookieAttributes;
+  dontRemember: HostCookieAttributes;
+};
+
+function defaultHostCookieAttributes(): HostCookieAttributes {
+  return {
+    path: "/",
+    domain: null,
+    secure: false,
+    httpOnly: true,
+    sameSite: "lax",
+    partitioned: false,
+    maxAge: null,
+  };
+}
+
+function parseCookieAttributePatch(
+  value: unknown,
+  label: string,
+): Partial<HostCookieAttributes> {
+  const record = requireRecord(value, label);
+  rejectUnknownKeys(
+    record,
+    ["path", "domain", "secure", "httpOnly", "sameSite", "partitioned", "maxAge"],
+    label,
+  );
+  const out: Partial<HostCookieAttributes> = {};
+  if (record.path !== undefined) {
+    if (record.path !== null && typeof record.path !== "string") {
+      throw new Error(`${label}.path must be a string or null`);
+    }
+    out.path = record.path === null || record.path === "" ? null : record.path;
+  }
+  if (record.domain !== undefined) {
+    if (record.domain !== null && typeof record.domain !== "string") {
+      throw new Error(`${label}.domain must be a string or null`);
+    }
+    out.domain =
+      record.domain === null || record.domain === "" ? null : record.domain;
+  }
+  if (record.secure !== undefined) {
+    if (typeof record.secure !== "boolean") {
+      throw new Error(`${label}.secure must be a boolean`);
+    }
+    out.secure = record.secure;
+  }
+  if (record.httpOnly !== undefined) {
+    if (typeof record.httpOnly !== "boolean") {
+      throw new Error(`${label}.httpOnly must be a boolean`);
+    }
+    out.httpOnly = record.httpOnly;
+  }
+  if (record.sameSite !== undefined) {
+    if (
+      record.sameSite !== "strict" &&
+      record.sameSite !== "lax" &&
+      record.sameSite !== "none"
+    ) {
+      throw new Error(`${label}.sameSite must be strict, lax, or none`);
+    }
+    out.sameSite = record.sameSite;
+  }
+  if (record.partitioned !== undefined) {
+    if (typeof record.partitioned !== "boolean") {
+      throw new Error(`${label}.partitioned must be a boolean`);
+    }
+    out.partitioned = record.partitioned;
+  }
+  if (record.maxAge !== undefined) {
+    if (record.maxAge === null) {
+      out.maxAge = null;
+    } else {
+      out.maxAge = nonNegativeInteger(record.maxAge, `${label}.maxAge`);
+      if (out.maxAge > 34560000) {
+        throw new Error(`${label}.maxAge must be at most 34560000`);
+      }
+    }
+  }
+  return out;
+}
+
+function hostCookieSettings(
+  profile: Profile,
+  sessionOptions: HostSessionOptions,
+): HostCookieSettings {
+  const options = profile.options as Record<string, unknown>;
+  const advanced = options.advanced === undefined
+    ? {}
+    : requireRecord(options.advanced, "options.advanced");
+  let prefix = "better-auth";
+  if (advanced.cookiePrefix !== undefined) {
+    if (typeof advanced.cookiePrefix !== "string" || advanced.cookiePrefix.length === 0) {
+      throw new Error("options.advanced.cookiePrefix must be a non-empty string");
+    }
+    if (/[;\s\u0000-\u001f\u007f]/.test(advanced.cookiePrefix)) {
+      throw new Error("options.advanced.cookiePrefix is invalid");
+    }
+    prefix = advanced.cookiePrefix;
+  }
+  let secure = false;
+  if (advanced.useSecureCookies !== undefined) {
+    if (typeof advanced.useSecureCookies !== "boolean") {
+      throw new Error("options.advanced.useSecureCookies must be a boolean");
+    }
+    secure = advanced.useSecureCookies;
+  }
+  let crossDomainEnabled = false;
+  let crossDomain: string | null = null;
+  if (advanced.crossSubDomainCookies !== undefined) {
+    const cross = requireRecord(
+      advanced.crossSubDomainCookies,
+      "options.advanced.crossSubDomainCookies",
+    );
+    rejectUnknownKeys(
+      cross,
+      ["enabled", "domain"],
+      "options.advanced.crossSubDomainCookies",
+    );
+    if (cross.enabled !== undefined) {
+      if (typeof cross.enabled !== "boolean") {
+        throw new Error(
+          "options.advanced.crossSubDomainCookies.enabled must be a boolean",
+        );
+      }
+      crossDomainEnabled = cross.enabled;
+    }
+    if (cross.domain !== undefined) {
+      if (typeof cross.domain !== "string" || cross.domain.length === 0) {
+        throw new Error(
+          "options.advanced.crossSubDomainCookies.domain must be a non-empty string",
+        );
+      }
+      crossDomain = cross.domain;
+    }
+    if (crossDomainEnabled && crossDomain === null) {
+      crossDomain = new URL(profile.origin).hostname;
+    }
+  }
+  const defaultPatch =
+    advanced.defaultCookieAttributes === undefined
+      ? {}
+      : parseCookieAttributePatch(
+          advanced.defaultCookieAttributes,
+          "options.advanced.defaultCookieAttributes",
+        );
+  const cookiesRecord =
+    advanced.cookies === undefined
+      ? {}
+      : requireRecord(advanced.cookies, "options.advanced.cookies");
+  rejectUnknownKeys(
+    cookiesRecord,
+    ["session_token", "session_data", "account_data", "dont_remember"],
+    "options.advanced.cookies",
+  );
+  type CookieEntry = { name?: string | undefined; attributes: Partial<HostCookieAttributes> };
+  const entries: Record<string, CookieEntry> = {};
+  for (const key of ["session_token", "session_data", "account_data", "dont_remember"]) {
+    const raw = cookiesRecord[key];
+    if (raw === undefined) {
+      entries[key] = { attributes: {} };
+      continue;
+    }
+    const record = requireRecord(raw, `options.advanced.cookies.${key}`);
+    rejectUnknownKeys(
+      record,
+      ["name", "attributes"],
+      `options.advanced.cookies.${key}`,
+    );
+    let name: string | undefined;
+    if (record.name !== undefined) {
+      if (typeof record.name !== "string" || record.name.length === 0) {
+        throw new Error(
+          `options.advanced.cookies.${key}.name must be a non-empty string`,
+        );
+      }
+      name = record.name;
+    }
+    const attributes =
+      record.attributes === undefined
+        ? {}
+        : parseCookieAttributePatch(
+            record.attributes,
+            `options.advanced.cookies.${key}.attributes`,
+          );
+    entries[key] = { name, attributes };
+  }
+  const base = defaultHostCookieAttributes();
+  base.secure = secure;
+  if (crossDomainEnabled && crossDomain !== null) base.domain = crossDomain;
+  const apply = (
+    maxAge: number | null,
+    key: string,
+  ): HostCookieAttributes => {
+    const merged: HostCookieAttributes = {
+      ...base,
+      ...defaultPatch,
+      maxAge,
+      ...entries[key]!.attributes,
+    };
+    return merged;
+  };
+  const sessionToken = apply(sessionOptions.expiresIn, "session_token");
+  if (
+    sessionToken.maxAge !== sessionOptions.expiresIn &&
+    entries.session_token!.attributes.maxAge !== undefined
+  ) {
+    throw new Error(
+      "options.advanced.cookies.session_token.attributes.maxAge must match options.session.expiresIn",
+    );
+  }
+  sessionToken.maxAge = sessionOptions.expiresIn;
+  const sessionData = apply(sessionOptions.cookieCacheMaxAge, "session_data");
+  const accountData = apply(sessionOptions.cookieCacheMaxAge, "account_data");
+  const dontRemember = apply(null, "dont_remember");
+  const rawName = (key: string, fallbackLeaf: string): string =>
+    entries[key]!.name ?? `${prefix}.${fallbackLeaf}`;
+  return {
+    securePrefix: secure ? "__Secure-" : "",
+    sessionTokenName: rawName("session_token", "session_token"),
+    sessionDataName: rawName("session_data", "session_data"),
+    accountDataName: rawName("account_data", "account_data"),
+    dontRememberName: rawName("dont_remember", "dont_remember"),
+    sessionToken,
+    sessionData,
+    accountData,
+    dontRemember,
+  };
+}
+
+function cookieAttributeLines(
+  attributes: HostCookieAttributes,
+  label: string,
+): string[] {
+  return [
+    `[auth.cookies.${label}]`,
+    `path = ${JSON.stringify(attributes.path ?? "")}`,
+    `domain = ${JSON.stringify(attributes.domain ?? "")}`,
+    `secure = ${attributes.secure ? "true" : "false"}`,
+    `http_only = ${attributes.httpOnly ? "true" : "false"}`,
+    `same_site = ${JSON.stringify(attributes.sameSite)}`,
+    `partitioned = ${attributes.partitioned ? "true" : "false"}`,
+    ...(attributes.maxAge === null
+      ? []
+      : [`max_age = ${attributes.maxAge}`]),
+  ];
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
@@ -819,6 +1193,18 @@ function hostConfigToml(profile: Profile): string {
     true;
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
+  const cookieSettings = hostCookieSettings(profile, sessionOptions);
+  const rawAccount = (profile.options as Record<string, unknown>).account;
+  let storeAccountCookie = false;
+  if (rawAccount !== undefined) {
+    const accountRecord = requireRecord(rawAccount, "options.account");
+    if (accountRecord.storeAccountCookie !== undefined) {
+      if (typeof accountRecord.storeAccountCookie !== "boolean") {
+        throw new Error("options.account.storeAccountCookie must be a boolean");
+      }
+      storeAccountCookie = accountRecord.storeAccountCookie;
+    }
+  }
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -906,6 +1292,7 @@ function hostConfigToml(profile: Profile): string {
     `rate_limit_max_requests = ${policy.rateLimitMax}`,
     `trusted_origins = ${JSON.stringify(policy.trustedOrigins)}`,
     `trusted_proxies = ${JSON.stringify(policy.trustedProxies)}`,
+    `trusted_proxy_headers = ${policy.trustedProxyHeaders ? "true" : "false"}`,
     `ip_address_headers = ${JSON.stringify(policy.ipAddressHeaders)}`,
     `ipv6_subnet = ${policy.ipv6Subnet}`,
     `disable_ip_tracking = ${policy.disableIpTracking ? "true" : "false"}`,
@@ -954,6 +1341,31 @@ function hostConfigToml(profile: Profile): string {
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,
     `email_verification = ${emailVerification ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
+    "",
+    "[auth.session_cache]",
+    `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
+    `strategy = ${JSON.stringify(sessionOptions.cookieCacheStrategy)}`,
+    `max_age = ${sessionOptions.cookieCacheMaxAge}`,
+    `version = ${JSON.stringify(sessionOptions.cookieCacheVersion)}`,
+    `refresh_cache = ${JSON.stringify(sessionOptions.cookieCacheRefresh)}`,
+    ...(sessionOptions.cookieCacheRefresh === "custom" &&
+    sessionOptions.cookieCacheRefreshUpdateAge !== null
+      ? [`refresh_cache_update_age = ${sessionOptions.cookieCacheRefreshUpdateAge}`]
+      : []),
+    "",
+    "[auth.account]",
+    `store_account_cookie = ${storeAccountCookie ? "true" : "false"}`,
+    "",
+    "[auth.cookies]",
+    `session_token_name = ${JSON.stringify(cookieSettings.sessionTokenName)}`,
+    `session_data_name = ${JSON.stringify(cookieSettings.sessionDataName)}`,
+    `account_data_name = ${JSON.stringify(cookieSettings.accountDataName)}`,
+    `dont_remember_name = ${JSON.stringify(cookieSettings.dontRememberName)}`,
+    `secure_prefix = ${JSON.stringify(cookieSettings.securePrefix)}`,
+    ...cookieAttributeLines(cookieSettings.sessionToken, "session_token"),
+    ...cookieAttributeLines(cookieSettings.sessionData, "session_data"),
+    ...cookieAttributeLines(cookieSettings.accountData, "account_data"),
+    ...cookieAttributeLines(cookieSettings.dontRemember, "dont_remember"),
     "",
     "[auth.email_password]",
     `auto_sign_in = ${emailPassword.autoSignIn ? "true" : "false"}`,

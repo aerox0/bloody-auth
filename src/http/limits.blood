@@ -279,10 +279,27 @@ pub fn validate_body(call: Call) -> () fails { AuthError } {
     if call.body_len > max_body {
         fail payload_too_large()
     }
+    let allowed: Vec<str> = call.request_policy.allowed_media_types.clone()
     if call.body_len == 0u64 {
+        // A zero-length body that still declares a Content-Type follows the
+        // same media-type/JSON rules as upstream getBody (415/400), while a
+        // request without Content-Type remains bodyless.
+        match call.content_type.clone() {
+            .Some(raw_type) => if !raw_type.trim().is_empty() && allowed.len() > 0u64 {
+                let media: str = media_type_of(raw_type.clone())
+                if !is_allowed_media_type(media.clone(), allowed.clone()) {
+                    fail unsupported_media_type(
+                        "Content-Type \"${raw_type}\" is not allowed. Allowed types: ${allowed_list(allowed)}",
+                    )
+                }
+                if is_json_media_type(media) {
+                    fail invalid_json_body()
+                }
+            },
+            .None => (),
+        }
         return
     }
-    let allowed: Vec<str> = call.request_policy.allowed_media_types.clone()
     if allowed.len() > 0u64 {
         let raw_type: str = call.content_type ?? ""
         let media: str = media_type_of(raw_type.clone())
@@ -755,6 +772,14 @@ pub fn resolve_rate_limit_rule(call: Call) -> Option<(u64, u64)> {
         },
         .None => {},
     }
+    match policy.route_rate_limit_window {
+        .Some(value) => window_seconds = value,
+        .None => {},
+    }
+    match policy.route_rate_limit_max {
+        .Some(value) => max_requests = value,
+        .None => {},
+    }
     for rule in policy.rate_limit_rules {
         if pattern_matches(rule.pattern.clone(), path.clone()) {
             if !rule.enabled {
@@ -764,14 +789,6 @@ pub fn resolve_rate_limit_rule(call: Call) -> Option<(u64, u64)> {
             max_requests = rule.max_requests
             break
         }
-    }
-    match policy.route_rate_limit_window {
-        .Some(value) => window_seconds = value,
-        .None => {},
-    }
-    match policy.route_rate_limit_max {
-        .Some(value) => max_requests = value,
-        .None => {},
     }
     if window_seconds == 0u64 || max_requests == 0u64 {
         return .None
