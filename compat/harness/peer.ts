@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { hkdfSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -391,6 +392,53 @@ type ReferenceEnvelopeCrypto = {
   symmetricDecrypt(options: { key: unknown; data: string }): Promise<string>;
 };
 
+type ReferenceCryptoModule = ReferenceEnvelopeCrypto & {
+  signJWT(
+    payload: Record<string, unknown>,
+    secret: string,
+    expiresIn?: number,
+  ): Promise<string>;
+  verifyJWT(
+    token: string,
+    secret: string,
+  ): Promise<Record<string, unknown> | null>;
+  symmetricEncodeJWT(
+    payload: Record<string, unknown>,
+    secret: unknown,
+    salt: string,
+    expiresIn?: number,
+  ): Promise<string>;
+  symmetricDecodeJWT(
+    token: string,
+    secret: unknown,
+    salt: string,
+  ): Promise<Record<string, unknown> | null>;
+};
+
+type ReferenceJoseModule = {
+  SignJWT: new (payload: Record<string, unknown>) => {
+    setProtectedHeader(header: Record<string, unknown>): {
+      sign(key: Uint8Array): Promise<string>;
+    };
+  };
+  jwtVerify(
+    token: string,
+    key: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Record<string, unknown> }>;
+  jwtDecrypt(
+    token: string,
+    key: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Record<string, unknown> }>;
+  decodeProtectedHeader(token: string): Record<string, unknown>;
+  calculateJwkThumbprint(
+    jwk: Record<string, unknown>,
+    hash?: string,
+  ): Promise<string>;
+  base64url: { encode(bytes: Uint8Array): string };
+};
+
 type ReferencePurposeCrypto = {
   derivePurposeKey(secret: unknown, purpose: string): unknown;
 };
@@ -683,6 +731,268 @@ function verificationHookData(row: unknown): {
   };
 }
 
+const JWE_HKDF_INFO = Buffer.from(
+  "BetterAuth.js Generated Encryption Key",
+  "ascii",
+);
+const JOSE_DEFAULT_SALT = "better-auth-session";
+const MAX_JOSE_SALT_BYTES = 1024;
+const JOSE_ERROR_MESSAGES: Record<string, string> = {
+  invalid_key_ring: "invalid key ring",
+  invalid_jwt: "invalid JWT",
+  invalid_jwe: "invalid JWE",
+  invalid_claims: "invalid claims",
+  invalid_jose_salt: "invalid JOSE salt",
+  unsupported_jose_algorithm: "unsupported JOSE algorithm",
+  jwt_authentication_failed: "JWT authentication failed",
+  jwe_authentication_failed: "JWE authentication failed",
+  jwe_key_derivation_failed: "JWE key derivation failed",
+  jose_random_unavailable: "secure randomness unavailable",
+};
+
+function joseReferenceError(code: string): Error {
+  const error = new Error(JOSE_ERROR_MESSAGES[code] ?? "JOSE operation failed");
+  error.name = code;
+  return error;
+}
+
+function joseInputString(
+  input: Record<string, unknown>,
+  key: string,
+  required: boolean,
+): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) {
+    if (required) {
+      const error = new Error(`jose requires field ${key}`);
+      error.name = "Error";
+      throw error;
+    }
+    return undefined;
+  }
+  const value = input[key];
+  if (value === null && !required) return undefined;
+  if (typeof value !== "string") {
+    const error = new Error(`jose field ${key} must be a string`);
+    error.name = "Error";
+    throw error;
+  }
+  return value;
+}
+
+function joseInputClaims(input: Record<string, unknown>): string {
+  if (!Object.prototype.hasOwnProperty.call(input, "claims") || input.claims === undefined) {
+    const error = new Error("jose requires field claims");
+    error.name = "Error";
+    throw error;
+  }
+  const value = input.claims;
+  if (typeof value === "string") return value;
+  if (isRecord(value)) return JSON.stringify(value);
+  const error = new Error("jose field claims must be a string or object");
+  error.name = "Error";
+  throw error;
+}
+
+function joseParseClaimsObject(claimsText: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(claimsText);
+  } catch {
+    throw joseReferenceError("invalid_claims");
+  }
+  if (!isRecord(parsed)) throw joseReferenceError("invalid_claims");
+  return parsed;
+}
+
+function joseInputSecret(
+  profile: ReferenceProfile,
+  input: Record<string, unknown>,
+): string {
+  const override = joseInputString(input, "secret", false);
+  if (override !== undefined) {
+    if (override.length === 0) throw joseReferenceError("invalid_key_ring");
+    return override;
+  }
+  return profile.keys.secret;
+}
+
+function joseInputSalt(input: Record<string, unknown>): string {
+  const value = joseInputString(input, "salt", false);
+  const salt = value ?? JOSE_DEFAULT_SALT;
+  if (salt.length === 0 || Buffer.byteLength(salt, "utf8") > MAX_JOSE_SALT_BYTES) {
+    throw joseReferenceError("invalid_jose_salt");
+  }
+  return salt;
+}
+
+function joseKeyCandidates(
+  keys: ReferenceProfile["keys"],
+): string[] {
+  if (keys.version === undefined) return [keys.secret];
+  const values: string[] = [keys.secret];
+  for (const entry of keys.previous ?? []) {
+    values.push(entry.secret);
+  }
+  if (
+    keys.legacySecret !== undefined &&
+    keys.legacySecret !== BETTER_AUTH_DEFAULT_SECRET &&
+    !values.includes(keys.legacySecret)
+  ) {
+    values.push(keys.legacySecret);
+  }
+  return values;
+}
+
+function deriveJoseEncryptionSecret(secret: string, salt: string): Buffer {
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      Buffer.from(secret, "utf8"),
+      Buffer.from(salt, "utf8"),
+      JWE_HKDF_INFO,
+      64,
+    ),
+  );
+}
+
+async function joseLegacyGcmDecode(
+  profile: ReferenceProfile,
+  token: string,
+  salt: string,
+  jose: ReferenceJoseModule,
+): Promise<Record<string, unknown> | null> {
+  let header: Record<string, unknown>;
+  try {
+    header = jose.decodeProtectedHeader(token);
+  } catch {
+    return null;
+  }
+  if (header.alg !== "dir" || header.enc !== "A256GCM") return null;
+  const hasKid = header.kid !== undefined;
+  const candidates = joseKeyCandidates(profile.keys);
+  const opts = {
+    clockTolerance: 15,
+    keyManagementAlgorithms: ["dir"],
+    contentEncryptionAlgorithms: ["A256GCM"],
+  };
+  if (hasKid) {
+    if (typeof header.kid !== "string") return null;
+    for (const secret of candidates) {
+      const derived = deriveJoseEncryptionSecret(secret, salt);
+      const thumbprint = await jose.calculateJwkThumbprint(
+        { kty: "oct", k: jose.base64url.encode(derived) },
+        "sha256",
+      );
+      if (thumbprint === header.kid) {
+        try {
+          const decrypted = await jose.jwtDecrypt(
+            token,
+            new Uint8Array(derived.subarray(0, 32)),
+            opts,
+          );
+          return decrypted.payload;
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+  for (const secret of candidates) {
+    const derived = deriveJoseEncryptionSecret(secret, salt);
+    try {
+      const decrypted = await jose.jwtDecrypt(
+        token,
+        new Uint8Array(derived.subarray(0, 32)),
+        opts,
+      );
+      return decrypted.payload;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+async function runReferenceJoseDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  crypto: ReferenceCryptoModule,
+  jose: ReferenceJoseModule,
+): Promise<unknown> {
+  if (operation === "jwtSign") {
+    const claimsText = joseInputClaims(input);
+    const payload = joseParseClaimsObject(claimsText);
+    const secret = joseInputSecret(profile, input);
+    try {
+      const jwt = await new jose.SignJWT(payload)
+        .setProtectedHeader({ alg: "HS256" })
+        .sign(new TextEncoder().encode(secret));
+      return jwt;
+    } catch {
+      throw joseReferenceError("invalid_claims");
+    }
+  }
+  if (operation === "jwtVerify") {
+    const token = joseInputString(input, "token", true) ?? "";
+    const secret = joseInputSecret(profile, input);
+    try {
+      const verified = await jose.jwtVerify(
+        token,
+        new TextEncoder().encode(secret),
+        { algorithms: ["HS256"] },
+      );
+      return JSON.stringify(verified.payload);
+    } catch {
+      return null;
+    }
+  }
+  if (operation === "jweEncode") {
+    const claimsText = joseInputClaims(input);
+    const payload = joseParseClaimsObject(claimsText);
+    const salt = joseInputSalt(input);
+    const keyConfig = referenceEnvelopeKey(profile.keys);
+    try {
+      return await crypto.symmetricEncodeJWT(payload, keyConfig, salt, 3600);
+    } catch {
+      throw joseReferenceError("invalid_claims");
+    }
+  }
+  if (operation === "jweDecode") {
+    const token = joseInputString(input, "token", true) ?? "";
+    const salt = joseInputSalt(input);
+    if (token.length === 0) return null;
+    let header: Record<string, unknown>;
+    try {
+      header = jose.decodeProtectedHeader(token);
+    } catch {
+      return null;
+    }
+    if (header.enc === "A256GCM") {
+      try {
+        const payload = await joseLegacyGcmDecode(
+          profile,
+          token,
+          salt,
+          jose,
+        );
+        return payload ? JSON.stringify(payload) : null;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const keyConfig = referenceEnvelopeKey(profile.keys);
+      const payload = await crypto.symmetricDecodeJWT(token, keyConfig, salt);
+      return payload ? JSON.stringify(payload) : null;
+    } catch {
+      return null;
+    }
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -693,8 +1003,9 @@ async function runReferenceWorker(): Promise<void> {
   let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
   let activeProfile: ReferenceProfile | null = null;
-  let envelopeCrypto: ReferenceEnvelopeCrypto | null = null;
+  let envelopeCrypto: ReferenceCryptoModule | null = null;
   let purposeCrypto: ReferencePurposeCrypto | null = null;
+  let joseModule: ReferenceJoseModule | null = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -759,13 +1070,18 @@ async function runReferenceWorker(): Promise<void> {
           const cryptoEntry = cloneRequire.resolve("better-auth/crypto");
           const cryptoModule = (await import(
             pathToFileURL(cryptoEntry).href
-          )) as ReferenceEnvelopeCrypto;
+          )) as ReferenceCryptoModule;
           const purposePath = resolve(dirname(cryptoEntry), "purpose.mjs");
           const purposeModule = (await import(
             pathToFileURL(purposePath).href
           )) as ReferencePurposeCrypto;
+          const joseEntry = cloneRequire.resolve("jose");
+          const joseLoaded = (await import(
+            pathToFileURL(joseEntry).href
+          )) as ReferenceJoseModule;
           envelopeCrypto = cryptoModule;
           purposeCrypto = purposeModule;
+          joseModule = joseLoaded;
           const { toNodeHandler } = (await import(
             pathToFileURL(cloneRequire.resolve("better-auth/node")).href
           )) as {
@@ -1113,6 +1429,22 @@ async function runReferenceWorker(): Promise<void> {
               failure.name = "delivery_failed";
               throw failure;
             }
+          } else if (
+            message.operation === "jwtSign" ||
+            message.operation === "jwtVerify" ||
+            message.operation === "jweEncode" ||
+            message.operation === "jweDecode"
+          ) {
+            if (!activeProfile || !envelopeCrypto || !joseModule) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceJoseDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              envelopeCrypto,
+              joseModule,
+            );
           } else if (
             message.operation === "seal" ||
             message.operation === "openSealed" ||

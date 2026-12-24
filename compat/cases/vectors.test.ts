@@ -454,6 +454,14 @@ it("runs the native probe and records every missing capability", async () => {
         expect(result.structureMatched).toBe(true);
         expect(result.computedKeyHex).toBe(expectedString(vector, "keyHex"));
         expect(result.computedPayload).toBe(expectedString(vector, "plaintext"));
+      } else if (vector.family === "jwe") {
+        expect(result.keyMatched).toBe(true);
+        expect(result.structureMatched).toBe(true);
+        expect(result.computedKeyHex).toBe(
+          expectedString(vector, "encryptionSecretHex"),
+        );
+        expect(result.computedPayload).toBe(expectedString(vector, "payloadJson"));
+        expect(result.computedValue).toBe(expectedString(vector, "kid"));
       } else {
         expect(result.computedSignature).toBe(expectedString(vector, "signature"));
       }
@@ -467,13 +475,6 @@ it("runs the native probe and records every missing capability", async () => {
       expect(result.matched).toBe(false);
       expect(entry.fixtureInterop).toBe(false);
       expect(entry.productionInterop).toBe(false);
-      if (vector.family === "jwe") {
-        expect(result.keyMatched).toBe(true);
-        expect(result.structureMatched).toBe(true);
-        expect(result.computedKeyHex).toBe(
-          expectedString(vector, "encryptionSecretHex"),
-        );
-      }
       if (vector.family === "password") {
         expect(result.keyMatched).toBe(false);
         expect(result.missing).toEqual(
@@ -487,6 +488,7 @@ it("runs the native probe and records every missing capability", async () => {
   for (const name of [
     "session-cache.compact",
     "session-cache.jwt",
+    "session-cache.jwe",
     "signed-cookie.plus-signature",
     "versioned-encryption.current-v2",
     "versioned-encryption.rotated-v1",
@@ -513,4 +515,10 @@ it("runs the native probe and records every missing capability", async () => {
   const tamperedEnvelopeResult = runProbe(probePath, tamperedEnvelope);
   expect(tamperedEnvelopeResult.status).toBe("compared");
   expect(tamperedEnvelopeResult.matched).toBe(false);
+
+  const tamperedJwe = structuredClone(byName(all, "session-cache.jwe"));
+  tamperedJwe.bytes = flipLast(tamperedJwe.bytes);
+  const tamperedJweResult = runProbe(probePath, tamperedJwe);
+  expect(tamperedJweResult.status).toBe("compared");
+  expect(tamperedJweResult.matched).toBe(false);
 });

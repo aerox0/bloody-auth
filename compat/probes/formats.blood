@@ -367,12 +367,14 @@ priv fn probe_signed_cookie(case: FormatCase) -> FormatsResult fails { FormatsFa
     result
 }
 
-priv fn probe_jwe(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let salt: str = field_str(case.parameters, "salt")?
     let info: str = field_str(case.parameters, "info")?
     let expected_key: str = field_str(case.expected, "encryptionSecretHex")?
     let expected_header: str = field_str(case.expected, "headerJson")?
+    let expected_payload: str = field_str(case.expected, "payloadJson")?
+    let expected_kid: str = field_str(case.expected, "kid")?
     let ikm: Vec<u8> = std.bytes.of_str(secret)
     let salt_bytes: Vec<u8> = std.bytes.of_str(salt)
     let info_bytes: Vec<u8> = std.bytes.of_str(info)
@@ -384,32 +386,81 @@ priv fn probe_jwe(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     }
     let computed_key: str = std.enc.hex_str(okm.view_of())
     let parts: Vec<str> = case.bytes.split(".")
-    let structure_matched: bool = if parts.len() == 5u64 {
-        if !parts[1u64].is_empty() {
-            false
-        } else {
-            let header_result: Result<str, FormatsFailure> = try {
-                Result.Ok(decode_b64url_text(parts[0u64].clone())?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match header_result {
-                .Ok(header_text) => header_text == expected_header,
-                .Err(_) => false,
-            }
+    let structure_matched: bool = false
+    let kid_matched: bool = false
+    let computed_kid: str = ""
+    if parts.len() == 5u64 && parts[1u64].is_empty() {
+        let header_result: Result<str, FormatsFailure> = try {
+            Result.Ok(decode_b64url_text(parts[0u64].clone())?)
+        } catch {
+            err => Result.Err(err),
         }
-    } else {
-        false
+        match header_result {
+            .Ok(header_text) => {
+                let header_matches: bool = header_text == expected_header
+                let header_value: Result<std.json.Value, FormatsFailure> = try {
+                    Result.Ok(parse_json(header_text)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match header_value {
+                    .Ok(value) => {
+                        let alg_ok: bool = match value.get_view("alg") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => text == "dir",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                        let enc_ok: bool = match value.get_view("enc") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => text == "A256CBC-HS512",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                        match value.get_view("kid") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => {
+                                    computed_kid = text.to_owned()
+                                    kid_matched = computed_kid == expected_kid
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        structure_matched = header_matches && alg_ok && enc_ok
+                    },
+                    .Err(_) => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let keys: bloody_auth.KeyRing = bloody_auth.KeyRing.single(secret)
+    let opened: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwe_decode(case.bytes, keys, salt)?)
+    } catch {
+        err => Result.Err(err),
     }
     let result: FormatsResult = base_result(case.name, case.family)
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("aes_256_cbc_pkcs7")
-    result.missing.push("jwe_dir_a256cbc_hs512")
-    result.tasks.push("3.6")
+    result.status = "compared"
     result.computedKeyHex = computed_key.clone()
     result.keyMatched = computed_key == expected_key
     result.structureMatched = structure_matched
+    result.computedValue = computed_kid
+    match opened {
+        .Ok(plaintext) => {
+            result.computedPayload = plaintext.clone()
+            result.matched = result.keyMatched
+                && structure_matched
+                && kid_matched
+                && plaintext == expected_payload
+        },
+        .Err(_) => {
+            result.matched = false
+        },
+    }
     result
 }
 
@@ -928,7 +979,7 @@ priv fn dispatch_operation(
     }
 }
 
-priv fn dispatch(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock } fails { FormatsFailure } {
     if case.family == "password" {
         probe_password(case)
     } else if case.family == "compact" {
@@ -972,7 +1023,9 @@ pub fn formats() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { FormatsFa
                 dispatch_operation(case)?
             }
         } else {
-            dispatch(case)?
+            provide { std.sys.Clock.Live } {
+                dispatch(case)?
+            }
         }
         let encoded: str = std.json.encode(result)
         let output: str = "${encoded}\n"

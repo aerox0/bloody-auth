@@ -166,6 +166,10 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "openSealed"
         || operation == "sealPurpose"
         || operation == "openPurpose"
+        || operation == "jwtSign"
+        || operation == "jwtVerify"
+        || operation == "jweEncode"
+        || operation == "jweDecode"
 }
 
 @derive(std.Json)
@@ -588,6 +592,178 @@ priv fn envelope_probe_open_purpose(
     }
 }
 
+priv fn jose_probe_error(code: str, message: str) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn jose_probe_required_str(
+    input: std.json.Value,
+    key: str,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match identity_field_value(input, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => Result.Ok(text),
+            .None => Result.Err(jose_probe_error(
+                "Error",
+                "jose field ${key} must be a string",
+            )),
+        },
+        .None => Result.Err(jose_probe_error(
+            "Error",
+            "jose requires field ${key}",
+        )),
+    }
+}
+
+priv fn jose_probe_optional_str(
+    input: std.json.Value,
+    key: str,
+) -> Result<Option<str>, bloody_auth_server.IpcError> {
+    match identity_field_value(input, key) {
+        .None => Result.Ok(Option.None),
+        .Some(value) => match value {
+            .Null => Result.Ok(Option.None),
+            .Str { value } => Result.Ok(Option.Some(value.clone())),
+            _ => Result.Err(jose_probe_error(
+                "Error",
+                "jose field ${key} must be a string",
+            )),
+        },
+    }
+}
+
+priv fn jose_probe_claims(
+    input: std.json.Value,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match identity_field_value(input, "claims") {
+        .None => Result.Err(jose_probe_error(
+            "Error",
+            "jose requires field claims",
+        )),
+        .Some(value) => match value {
+            .Str { value } => Result.Ok(value.clone()),
+            .Object { .. } => Result.Ok(value.encode()),
+            _ => Result.Err(jose_probe_error(
+                "Error",
+                "jose field claims must be a string or object",
+            )),
+        },
+    }
+}
+
+priv fn jose_probe_secret(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match jose_probe_optional_str(input, "secret")? {
+        .Some(secret) => {
+            if secret.is_empty() {
+                return Result.Err(jose_probe_error(
+                    "invalid_key_ring",
+                    "invalid key ring",
+                ))
+            }
+            Result.Ok(secret)
+        },
+        .None => Result.Ok(auth.config.keys.current.secret.clone()),
+    }
+}
+
+priv fn jose_probe_salt(
+    input: std.json.Value,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match jose_probe_optional_str(input, "salt")? {
+        .Some(salt) => {
+            if salt.is_empty() || salt.len > bloody_auth.MAX_JOSE_SALT_BYTES {
+                return Result.Err(jose_probe_error(
+                    "invalid_jose_salt",
+                    "invalid JOSE salt",
+                ))
+            }
+            Result.Ok(salt)
+        },
+        .None => Result.Ok("better-auth-session"),
+    }
+}
+
+priv fn jose_probe_sign(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let claims: str = jose_probe_claims(input)?
+    let secret: str = jose_probe_secret(auth, input)?
+    let outcome: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwt_sign(claims, secret)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(token) => Result.Ok(std.json.Value.Str { value: token }),
+        .Err(err) => Result.Err(identity_auth_error(err)),
+    }
+}
+
+priv fn jose_probe_verify(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Clock,
+} {
+    let token: str = jose_probe_required_str(input, "token")?
+    let secret: str = jose_probe_secret(auth, input)?
+    let outcome: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwt_verify(token, secret)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(claims) => Result.Ok(std.json.Value.Str { value: claims }),
+        .Err(_) => Result.Ok(std.json.Value.Null),
+    }
+}
+
+priv fn jose_probe_encode(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let claims: str = jose_probe_claims(input)?
+    let salt: str = jose_probe_salt(input)?
+    let outcome: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwe_encode(claims, auth.config.keys, salt)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(token) => Result.Ok(std.json.Value.Str { value: token }),
+        .Err(err) => Result.Err(identity_auth_error(err)),
+    }
+}
+
+priv fn jose_probe_decode(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    std.sys.Clock,
+} {
+    let token: str = jose_probe_required_str(input, "token")?
+    let salt: str = jose_probe_salt(input)?
+    let outcome: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwe_decode(token, auth.config.keys, salt)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(claims) => Result.Ok(std.json.Value.Str { value: claims }),
+        .Err(_) => Result.Ok(std.json.Value.Null),
+    }
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
@@ -613,6 +789,18 @@ pub fn core_probe_execute(
     }
     if operation == "openPurpose" {
         return envelope_probe_open_purpose(auth, input)
+    }
+    if operation == "jwtSign" {
+        return jose_probe_sign(auth, input)
+    }
+    if operation == "jwtVerify" {
+        return jose_probe_verify(auth, input)
+    }
+    if operation == "jweEncode" {
+        return jose_probe_encode(auth, input)
+    }
+    if operation == "jweDecode" {
+        return jose_probe_decode(auth, input)
     }
     if operation == "delivery.deliver" {
         return delivery_probe_deliver(auth, input)

@@ -1,0 +1,566 @@
+namespace bloody_auth
+
+priv const JOSE_TEST_NOW_SECONDS: i64 = 1767225600i64
+priv const JOSE_TEST_SECRET: str = "synthetic-better-auth-secret-0123456789abcdef"
+priv const JOSE_TEST_PREVIOUS: str = "synthetic-rotation-secret-a-0123456789"
+priv const JOSE_TEST_LEGACY: str = "synthetic-legacy-secret-0123456789abcdef"
+priv const JOSE_TEST_SALT: str = "better-auth-session"
+
+priv layer JoseTestClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { ns.to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn jose_test_ring() -> KeyRing {
+    KeyRing.versioned(
+        KeyEntry {
+            version: 2u64,
+            secret: JOSE_TEST_SECRET.clone(),
+        },
+        [KeyEntry {
+            version: 1u64,
+            secret: JOSE_TEST_PREVIOUS.clone(),
+        }],
+        .Some(JOSE_TEST_LEGACY.clone()),
+    )
+}
+
+priv fn jose_test_verify_code(token: str, secret: str) -> str needs { std.sys.Clock } {
+    try {
+        let _ = jwt_verify(token, secret)?
+        "ok".clone()
+    } catch {
+        e => e.code,
+    }
+}
+
+priv fn jose_test_decode_code(
+    token: str,
+    keys: KeyRing,
+    salt: str,
+) -> str needs { std.sys.Clock } {
+    try {
+        let _ = jwe_decode(token, keys, salt)?
+        "ok".clone()
+    } catch {
+        e => e.code,
+    }
+}
+
+priv fn jose_test_claims_with_times(exp: i64, nbf: i64) -> str {
+    let out: str = "{\"sub\":\"fixture\",\"iat\":"
+    std.text.push_i64(mut out, JOSE_TEST_NOW_SECONDS)
+    out.push(",\"exp\":")
+    std.text.push_i64(mut out, exp)
+    if nbf != -1i64 {
+        out.push(",\"nbf\":")
+        std.text.push_i64(mut out, nbf)
+    }
+    out.push("}")
+    out
+}
+
+priv fn jose_test_claims_without_exp() -> str {
+    let out: str = "{\"sub\":\"fixture\",\"iat\":"
+    std.text.push_i64(mut out, JOSE_TEST_NOW_SECONDS)
+    out.push("}")
+    out
+}
+
+priv fn jose_test_b64(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn jose_test_flip_last(value: str) -> str {
+    let last: u8 = value.byte(value.len - 1u64)
+    let replacement: str = if last == 65u8 { "B".clone() } else { "A".clone() }
+    "${value[0u64..value.len - 1u64]}${replacement}"
+}
+
+priv fn jose_test_replace_header(token: str, header_json: str) -> str {
+    let parts: Vec<str> = token.split(".")
+    "${jose_test_b64(header_json)}..${parts[2u64]}.${parts[3u64]}.${parts[4u64]}"
+}
+
+test "jwt_sign_and_verify_pinned_vectors_and_claims_boundaries" {
+    let claims: str =
+        "{\"sub\":\"fixture\",\"iat\":1767225600,\"exp\":4102444800}"
+    let expected: str =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9.He7TL53mzgsUsURJ003HaDtz8bcG1ssYWui0qonKeJ8"
+    let token: str = jwt_sign(claims.clone(), JOSE_TEST_SECRET.clone())?
+    assert token == expected
+    let typ_expected: str =
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9.Iv1PW4FeVJZQr1a917vytRVsNhlKJWMZyWwLWGI1HKw"
+
+    provide { JoseTestClock(JOSE_TEST_NOW_SECONDS * 1_000_000_000i64) } {
+        assert jwt_verify(token.clone(), JOSE_TEST_SECRET.clone())? == claims
+        assert jwt_verify(typ_expected.clone(), JOSE_TEST_SECRET.clone())? == claims
+
+        // exp boundary with jose jwtVerify's default zero tolerance.
+        let exp_ok: str = jwt_sign(
+            jose_test_claims_with_times(JOSE_TEST_NOW_SECONDS + 1i64, -1i64),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jwt_verify(exp_ok.clone(), JOSE_TEST_SECRET.clone())? ==
+            jose_test_claims_with_times(JOSE_TEST_NOW_SECONDS + 1i64, -1i64)
+        let exp_equal: str = jwt_sign(
+            jose_test_claims_with_times(JOSE_TEST_NOW_SECONDS, -1i64),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(exp_equal, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+        let exp_past: str = jwt_sign(
+            jose_test_claims_with_times(JOSE_TEST_NOW_SECONDS - 1i64, -1i64),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(exp_past, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+
+        // nbf boundary with zero tolerance.
+        let nbf_ok: str = jwt_sign(
+            jose_test_claims_with_times(
+                JOSE_TEST_NOW_SECONDS + 3600i64,
+                JOSE_TEST_NOW_SECONDS,
+            ),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(nbf_ok, JOSE_TEST_SECRET.clone()) == "ok"
+        let nbf_future: str = jwt_sign(
+            jose_test_claims_with_times(
+                JOSE_TEST_NOW_SECONDS + 3600i64,
+                JOSE_TEST_NOW_SECONDS + 1i64,
+            ),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(nbf_future, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+
+        // Missing exp/iat accepted; non-number iat rejected; future iat allowed.
+        let no_exp: str = jwt_sign(
+            jose_test_claims_without_exp(),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(no_exp, JOSE_TEST_SECRET.clone()) == "ok"
+        let bad_iat: str = jwt_sign(
+            "{\"sub\":\"fixture\",\"iat\":\"yesterday\"}".clone(),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(bad_iat, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+        let future_iat: str = jwt_sign(
+            "{\"sub\":\"fixture\",\"iat\":4102444800}".clone(),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(future_iat, JOSE_TEST_SECRET.clone()) == "ok"
+        let no_iat: str = jwt_sign(
+            "{\"sub\":\"fixture\"}".clone(),
+            JOSE_TEST_SECRET.clone(),
+        )?
+        assert jose_test_verify_code(no_iat, JOSE_TEST_SECRET.clone()) == "ok"
+    }
+}
+
+test "jwt_rejects_tamper_unsupported_algorithms_and_malformed_tokens" {
+    let claims: str =
+        "{\"sub\":\"fixture\",\"iat\":1767225600,\"exp\":4102444800}"
+    let token: str = jwt_sign(claims.clone(), JOSE_TEST_SECRET.clone())?
+    let parts: Vec<str> = token.split(".")
+    let tampered_signature: str =
+        "${parts[0u64]}.${parts[1u64]}.${jose_test_flip_last(parts[2u64].clone())}"
+    let tampered_payload: str =
+        "${parts[0u64]}.${jose_test_b64("{\"sub\":\"attacker\",\"iat\":1767225600,\"exp\":4102444800}")}.${parts[2u64]}"
+    let tampered_header: str =
+        "${jose_test_b64("{\"alg\":\"HS256\",\"kid\":\"x\"}")}.${parts[1u64]}.${parts[2u64]}"
+    let hs384: str =
+        "eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9.vGSlNdFoTeIu7mcVBrENxG060RklCtoPTvca3sMONHXCX8_x5-gQBJjuff92EF3H"
+    let none_empty_sig: str =
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9."
+    let none_with_sig: str =
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9.AAAA"
+    let rs256: str =
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIiwiaWF0IjoxNzY3MjI1NjAwLCJleHAiOjQxMDI0NDQ4MDB9.AAAA"
+
+    provide { JoseTestClock(JOSE_TEST_NOW_SECONDS * 1_000_000_000i64) } {
+        assert jose_test_verify_code(token.clone(), "wrong-secret".clone()) ==
+            "jwt_authentication_failed"
+        assert jose_test_verify_code(tampered_signature, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+        assert jose_test_verify_code(tampered_payload, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+        assert jose_test_verify_code(tampered_header, JOSE_TEST_SECRET.clone()) ==
+            "jwt_authentication_failed"
+        assert jose_test_verify_code(hs384, JOSE_TEST_SECRET.clone()) ==
+            "unsupported_jose_algorithm"
+        assert jose_test_verify_code(none_with_sig, JOSE_TEST_SECRET.clone()) ==
+            "unsupported_jose_algorithm"
+        assert jose_test_verify_code(rs256, JOSE_TEST_SECRET.clone()) ==
+            "unsupported_jose_algorithm"
+        let none_code: str = jose_test_verify_code(
+            none_empty_sig,
+            JOSE_TEST_SECRET.clone(),
+        )
+        assert none_code != "ok"
+        let malformed_tokens: Vec<str> = [
+            "".clone(),
+            "a".clone(),
+            "a.b".clone(),
+            "a.b.c.d".clone(),
+            "..".clone(),
+            "!!!.!!!.!!!".clone(),
+            "e30.e30.AAAA".clone(),
+        ]
+        for malformed in malformed_tokens {
+            let code: str = jose_test_verify_code(
+                malformed.clone(),
+                JOSE_TEST_SECRET.clone(),
+            )
+            assert code != "ok"
+        }
+        assert jose_test_verify_code(token, "".clone()) == "invalid_key_ring"
+    }
+
+    let rejected_claims: bool = try {
+        let _ = jwt_sign("[]".clone(), JOSE_TEST_SECRET.clone())?
+        false
+    } catch {
+        e => e.code == "invalid_claims"
+    }
+    assert rejected_claims
+    let rejected_secret: bool = try {
+        let _ = jwt_sign(claims, "".clone())?
+        false
+    } catch {
+        e => e.code == "invalid_key_ring"
+    }
+    assert rejected_secret
+}
+
+test "jwe_key_derivation_thumbprint_and_pinned_decode_vectors" {
+    let derived: [u8; 64] = jwe_derive_key(
+        JOSE_TEST_SECRET.clone(),
+        JOSE_TEST_SALT.clone(),
+    )?
+    assert std.enc.hex_str(derived) ==
+        "da72b65e63e0eabff85eddf7bf0400ec402de7986654d81f13cad1dbe6f6c98b090342ac3d82b08afa83a97bd5f972699161641ccbe99dbcf34be4fc8f770646"
+    assert jwe_thumbprint(derived)? == "5wZGOM_BeSAnxb3TZHFpboXVbfhtCDPvLihnQKnPvMQ"
+
+    let kid_token: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-SDIuoXjj9cJlg_zmsW6KaiNj6lqfwWHy6t4xMbzHEZ4g.ntgjjCG6zoMC4Lw-F21C6LgxbiBJfttxkVv3TW4g8es"
+    let kid_prev_token: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoic1pnU2dtX1gtR1UxSDM3YmZWUHlkbTU3M0pSRGJhMmdDNThEZ3VqbG8wcyJ9..AAECAwQFBgcICQoLDA0ODw.nQtkro7el-2piGDiFC5hTyiQSlFJVxMnuUvSLvi6Usm6c_zdKG2apAe-hZqbdffetnE4nxqSeIvYxp9NbSh4dA.j50RMiLCgjm5W-Aa-ZnMGzC1ry-55ll_4b9Tpb9Xgb8"
+    let kid_legacy_token: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiY3ZEaXpkbFYtSDhTTjhYNDZxV0QxVEVHTlo4TlhKdzg2TlNzc2JwMENwMCJ9..AAECAwQFBgcICQoLDA0ODw.Mrj-ShQnJRUl0XvKNre3BWysPWHxOOb46uwZYewuMmGhwZwuAFFsRpeMhmYQX-0chp18Sd4zdYep-3Eawt1h5Q.sn6M1msSI33I6DlD45RaWlmQQW5EibAI7Oz67xU2IqA"
+    let no_kid_current: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIn0..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-SDIuoXjj9cJlg_zmsW6KaiNj6lqfwWHy6t4xMbzHEZ4g.sfx7AU-WY4ntWlXaK9TjAvsWjeJ7Dop3sE711CY1Jok"
+    let no_kid_prev: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIn0..AAECAwQFBgcICQoLDA0ODw.nQtkro7el-2piGDiFC5hTyiQSlFJVxMnuUvSLvi6Usm6c_zdKG2apAe-hZqbdffetnE4nxqSeIvYxp9NbSh4dA.gbyS1yORxknkbVtbKnOWf6AviT4EzBSHt6OYR1rkXsQ"
+    let no_kid_legacy: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIn0..AAECAwQFBgcICQoLDA0ODw.Mrj-ShQnJRUl0XvKNre3BWysPWHxOOb46uwZYewuMmGhwZwuAFFsRpeMhmYQX-0chp18Sd4zdYep-3Eawt1h5Q.rhqd6LQL7ouKWnw-L_7BkKLlroRRre9cRJlQKgObmXY"
+    let gcm_kid_token: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoL.nAPz3wEiPdTm8sAWGM5icOJSjG273a7LVOleZ6b46AI3CPPOcN8C9sIBXFyA4jqStyJP.oGadnhQXT-ycKc_EQXc97Q"
+    let gcm_no_kid: str =
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAECAwQFBgcICQoL.nAPz3wEiPdTm8sAWGM5icOJSjG273a7LVOleZ6b46AI3CPPOcN8C9sIBXFyA4jqStyJP._pugw3qVAIE1qj_QaZSLvA"
+    let expected: str =
+        "{\"sub\":\"fixture\",\"iat\":1767225600,\"exp\":4102444800}"
+    let ring: KeyRing = jose_test_ring()
+
+    provide { JoseTestClock(JOSE_TEST_NOW_SECONDS * 1_000_000_000i64) } {
+        let valid_tokens: Vec<str> = [
+            kid_token.clone(),
+            kid_prev_token.clone(),
+            kid_legacy_token.clone(),
+            no_kid_current.clone(),
+            no_kid_prev.clone(),
+            no_kid_legacy.clone(),
+            gcm_kid_token.clone(),
+            gcm_no_kid.clone(),
+        ]
+        for token in valid_tokens {
+            assert jwe_decode(token, ring.clone(), JOSE_TEST_SALT.clone())? ==
+                expected
+        }
+
+        // Wrong salt, wrong key, and kid mismatch fail closed without fallback.
+        assert jose_test_decode_code(
+            kid_token.clone(),
+            ring.clone(),
+            "wrong-salt".clone(),
+        ) == "jwe_authentication_failed"
+        assert jose_test_decode_code(
+            kid_token.clone(),
+            KeyRing.single("synthetic-wrong-secret-0123456789abcdef".clone()),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+
+        // Retired ring (current=previous secret only): only previous artifacts open.
+        let retired: KeyRing = KeyRing.versioned(
+            KeyEntry {
+                version: 1u64,
+                secret: JOSE_TEST_PREVIOUS.clone(),
+            },
+            Vec.new<KeyEntry>(),
+            .None,
+        )
+        assert jose_test_decode_code(
+            kid_prev_token.clone(),
+            retired.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "ok"
+        assert jose_test_decode_code(
+            no_kid_prev.clone(),
+            retired.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "ok"
+        assert jose_test_decode_code(
+            kid_token.clone(),
+            retired.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+        assert jose_test_decode_code(
+            no_kid_current.clone(),
+            retired.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+        assert jose_test_decode_code(
+            kid_legacy_token.clone(),
+            retired,
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+
+        // Wrong-secret token (unknown kid) never falls back.
+        let wrong_token: str =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoidFlUbGpJZU9OMElpams4ZDJ0V2haTXllbE5PcWxRRlp4QjJ4TC03TnBvQSJ9..AAECAwQFBgcICQoLDA0ODw.WVrRsv62B63Wx12PmBfxoy5UnJD5LTZBo-oNPHqZ34SV3exQhM8dxI2BR7FGyzl5H3B7lMMc85WLsux0KUjxFA.pE1-0WE9Y2FMlGtyDepaDraBRyN99RfLABi9ZtsmV60"
+        assert jose_test_decode_code(
+            wrong_token,
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+
+        // Tampered segments and structural malformations.
+        let parts: Vec<str> = kid_token.split(".")
+        let tampered_tag: str =
+            "${parts[0u64]}.${parts[1u64]}.${parts[2u64]}.${parts[3u64]}.${jose_test_flip_last(parts[4u64].clone())}"
+        let tampered_ct: str =
+            "${parts[0u64]}.${parts[1u64]}.${parts[2u64]}.${jose_test_flip_last(parts[3u64].clone())}.${parts[4u64]}"
+        let tampered_iv: str =
+            "${parts[0u64]}.${parts[1u64]}.${jose_test_flip_last(parts[2u64].clone())}.${parts[3u64]}.${parts[4u64]}"
+        let tampered_header: str =
+            "${jose_test_b64("{\"alg\":\"dir\",\"enc\":\"A256CBC-HS512\",\"kid\":\"x\"}")}.${parts[1u64]}.${parts[2u64]}.${parts[3u64]}.${parts[4u64]}"
+        let non_empty_key: str =
+            "${parts[0u64]}.AAAA.${parts[2u64]}.${parts[3u64]}.${parts[4u64]}"
+        let tampered_tokens: Vec<str> = [
+            tampered_tag,
+            tampered_ct,
+            tampered_iv,
+            tampered_header,
+            non_empty_key,
+            "a.b.c".clone(),
+            "a.b.c.d.e.f".clone(),
+            "..a.b.c".clone(),
+        ]
+        for tampered in tampered_tokens {
+            let code: str = jose_test_decode_code(
+                tampered.clone(),
+                ring.clone(),
+                JOSE_TEST_SALT.clone(),
+            )
+            assert code != "ok"
+        }
+
+        // Unsupported alg/enc values are rejected before decryption.
+        let bad_headers: Vec<str> = [
+            "{\"alg\":\"A256KW\",\"enc\":\"A256CBC-HS512\"}".clone(),
+            "{\"alg\":\"none\",\"enc\":\"A256CBC-HS512\"}".clone(),
+            "{\"alg\":\"dir\",\"enc\":\"A128GCM\"}".clone(),
+            "{\"alg\":\"dir\",\"enc\":\"A256CBC-HS256\"}".clone(),
+            "{\"alg\":\"dir\",\"enc\":\"A256CBC-HS512\",\"zip\":\"DEF\"}".clone(),
+            "{\"alg\":\"dir\",\"enc\":\"A256CBC-HS512\",\"crit\":[\"x\"]}".clone(),
+        ]
+        for header in bad_headers {
+            let bad: str = jose_test_replace_header(kid_token.clone(), header)
+            assert jose_test_decode_code(
+                bad,
+                ring.clone(),
+                JOSE_TEST_SALT.clone(),
+            ) == "unsupported_jose_algorithm"
+        }
+
+        // 15-second clock tolerance boundaries.
+        let exp_minus_15: str =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-T9V-VWi8X4h0vhE9bqmTADybpLaWQYTVQ1OW3cySGBRg.N7uVWpsRsm_iv4a9wnWukPQ4nj97GtlI8_BVSaQP3XA"
+        let exp_minus_14: str =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-T9V-VWi8X4h0vhE9bqmTADNdT6jFZ5CSlT75Hv4m7lCw.wEhPLnCOQg9tFB8hnaNCA5b_tnAq-LDZ021VRNcs9_A"
+        let nbf_plus_15: str =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-T9FvCO-557GeSubB1CnOFVydOv6hMixtpZvTNo0jqXn2NsEjFMOSfvPMp3aVWeCjE.eL26puyUerVGEbZuyFYovPf2Ij5u1Tw44I6CISpgWvo"
+        let nbf_plus_16: str =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwia2lkIjoiNXdaR09NX0JlU0FueGIzVFpIRnBib1hWYmZodENEUHZMaWhuUUtuUHZNUSJ9..AAECAwQFBgcICQoLDA0ODw.5yWU8YzFtTUd_gZqBIttGRmuuENqGgfZXPObOUXtK-T9FvCO-557GeSubB1CnOFVydOv6hMixtpZvTNo0jqXn_dOteDfouTTVqtRxD5WC10.gwuABQiTGHCUC9aR4I1S2GdbhLg99BUoOU9u9Pzoyxg"
+        assert jose_test_decode_code(
+            exp_minus_15,
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+        assert jose_test_decode_code(
+            exp_minus_14,
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "ok"
+        assert jose_test_decode_code(
+            nbf_plus_15,
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        ) == "ok"
+        assert jose_test_decode_code(
+            nbf_plus_16,
+            ring,
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+    }
+}
+
+test "jwe_encode_roundtrip_overrides_claims_and_rejects_invalid_inputs" {
+    let ring: KeyRing = jose_test_ring()
+    let claims: str =
+        "{\"sub\":\"fixture\",\"iat\":1,\"exp\":2,\"jti\":\"old-jti\"}"
+    provide {
+        JoseTestClock(JOSE_TEST_NOW_SECONDS * 1_000_000_000i64),
+        std.sys.Random.Fixed,
+    } {
+        let token: str = jwe_encode(
+            claims.clone(),
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        )?
+        assert !token.contains("fixture")
+        assert !token.contains(JOSE_TEST_SECRET.clone())
+        assert !token.contains(JOSE_TEST_PREVIOUS.clone())
+        assert !token.contains(JOSE_TEST_LEGACY.clone())
+        let parts: Vec<str> = token.split(".")
+        assert parts.len() == 5u64
+        assert parts[1u64].is_empty()
+        let header_text: str = try {
+            let header_bytes: Vec<u8> = std.enc.base64_decode_vec(
+                std.bytes.of_str(parts[0u64].clone()).view_of(),
+                std.enc.Base64.UrlNoPad,
+            )?
+            std.bytes.to_str(header_bytes.view_of())?
+        } catch {
+            _ => fail jose_invalid_jwe(),
+        }
+        let header: std.json.Value = std.json.Value.parse(header_text)?
+        let kid: str = match header.clone().get_view("kid") {
+            .Some(view) => match view.as_str_view() {
+                .Some(text) => text.to_owned(),
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        let derived: [u8; 64] = jwe_derive_key(
+            JOSE_TEST_SECRET.clone(),
+            JOSE_TEST_SALT.clone(),
+        )?
+        assert kid == jwe_thumbprint(derived)?
+
+        let decoded: str = jwe_decode(
+            token.clone(),
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        )?
+        assert decoded.contains("\"sub\":\"fixture\"")
+        assert decoded.contains("\"iat\":1767225600")
+        assert decoded.contains("\"exp\":1767229200")
+        assert !decoded.contains("old-jti")
+        let payload: std.json.Value = std.json.Value.parse(decoded.clone())?
+        let jti: str = match payload.get_view("jti") {
+            .Some(view) => match view.as_str_view() {
+                .Some(text) => text.to_owned(),
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        assert jti.len == 36u64
+        assert jti.byte(8u64) == 45u8 && jti.byte(13u64) == 45u8
+        assert jti.byte(18u64) == 45u8 && jti.byte(23u64) == 45u8
+
+        // Rotation: encoding with the previous key is readable by the main ring.
+        let prev_only: KeyRing = KeyRing.versioned(
+            KeyEntry {
+                version: 1u64,
+                secret: JOSE_TEST_PREVIOUS.clone(),
+            },
+            Vec.new<KeyEntry>(),
+            .None,
+        )
+        let prev_token: str = jwe_encode(
+            claims.clone(),
+            prev_only.clone(),
+            JOSE_TEST_SALT.clone(),
+        )?
+        let prev_decoded: str = jwe_decode(
+            prev_token.clone(),
+            ring.clone(),
+            JOSE_TEST_SALT.clone(),
+        )?
+        assert prev_decoded.contains("\"sub\":\"fixture\"")
+        assert prev_decoded.contains("\"iat\":1767225600")
+        assert jose_test_decode_code(
+            token.clone(),
+            KeyRing.single("synthetic-wrong-secret-0123456789abcdef".clone()),
+            JOSE_TEST_SALT.clone(),
+        ) == "jwe_authentication_failed"
+
+        // Empty/invalid salt and invalid claims/rings reject with sanitized errors.
+        let empty_salt: bool = try {
+            let _ = jwe_encode(
+                claims.clone(),
+                ring.clone(),
+                "".clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "invalid_jose_salt"
+        }
+        assert empty_salt
+        let empty_salt_decode: bool = try {
+            let _ = jwe_decode(token.clone(), ring.clone(), "".clone())?
+            false
+        } catch {
+            e => e.code == "invalid_jose_salt"
+        }
+        assert empty_salt_decode
+        let bad_claims: bool = try {
+            let _ = jwe_encode("[]".clone(), ring.clone(), JOSE_TEST_SALT.clone())?
+            false
+        } catch {
+            e => e.code == "invalid_claims"
+        }
+        assert bad_claims
+        let bad_ring: bool = try {
+            let _ = jwe_encode(
+                claims.clone(),
+                KeyRing.single("".clone()),
+                JOSE_TEST_SALT.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "invalid_key_ring"
+        }
+        assert bad_ring
+        let bad_decode_ring: bool = try {
+            let _ = jwe_decode(token.clone(), KeyRing.single("".clone()), JOSE_TEST_SALT.clone())?
+            false
+        } catch {
+            e => e.code == "invalid_key_ring"
+        }
+        assert bad_decode_ring
+        let bad_key: bool = try {
+            let _ = jwe_derive_key("".clone(), JOSE_TEST_SALT.clone())?
+            false
+        } catch {
+            e => e.code == "invalid_key_ring"
+        }
+        assert bad_key
+    }
+}

@@ -153,6 +153,11 @@ type PinnedJose = {
   ): Promise<string>;
   base64url: { encode(bytes: Uint8Array): string };
   decodeProtectedHeader(token: string): Record<string, unknown>;
+  jwtDecrypt(
+    token: string,
+    key: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Record<string, unknown> }>;
 };
 
 export type PinnedReference = {
