@@ -3,7 +3,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentResourceOwner } from "./ownership.js";
-import { livePeers, type Peer, type PeerEffectEvent, type PeerEffectListener } from "./peer.js";
+import {
+  assertLoopbackPostgresUrl,
+  delay,
+  isRecord,
+  normalizeDirectInput,
+  parsePeerEffectEvent,
+  redactError,
+  redactionSecrets,
+  redactSecrets,
+} from "./peer-common.js";
+import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import type { Profile } from "./profile.js";
 import { ensureBloodHosts } from "./probes.js";
 
@@ -35,77 +45,6 @@ type SpawnedProcess = {
   isExited(): boolean;
   exitInfo(): Promise<ExitInfo>;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolveDelay) => {
-    const timer = setTimeout(resolveDelay, ms);
-    timer.unref();
-  });
-}
-
-function assertLoopbackPostgresUrl(url: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error("Blood database URL is malformed");
-  }
-  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
-    throw new Error("Blood database URL must use PostgreSQL");
-  }
-  if (parsed.hostname !== "127.0.0.1") {
-    throw new Error("Blood database URL must be loopback-only");
-  }
-  if (!parsed.port) {
-    throw new Error("Blood database URL must include a port");
-  }
-  if (parsed.pathname.length <= 1) {
-    throw new Error("Blood database URL must name a database");
-  }
-}
-
-function redactionSecrets(url: string, profile: Pick<Profile, "keys">): string[] {
-  const secrets = new Set<string>();
-  if (url) secrets.add(url);
-  if (profile.keys.secret) secrets.add(profile.keys.secret);
-  try {
-    const password = new URL(url).password;
-    if (password) {
-      secrets.add(password);
-      const decoded = decodeURIComponent(password);
-      if (decoded) secrets.add(decoded);
-    }
-  } catch {
-    // URL validation runs before secrets are built on the normal paths.
-  }
-  return [...secrets]
-    .filter((secret) => secret.length > 0)
-    .sort((a, b) => b.length - a.length);
-}
-
-function redactSecrets(text: string, secrets: readonly string[]): string {
-  let redacted = text;
-  for (const secret of secrets) {
-    redacted = redacted.split(secret).join("[redacted]");
-  }
-  return redacted;
-}
-
-function redactError(error: unknown, secrets: readonly string[]): Error {
-  if (error instanceof Error) {
-    const sanitized = new Error(redactSecrets(error.message, secrets));
-    sanitized.name = redactSecrets(error.name, secrets);
-    if (typeof error.stack === "string") {
-      sanitized.stack = redactSecrets(error.stack, secrets);
-    }
-    return sanitized;
-  }
-  return new Error(redactSecrets(String(error), secrets));
-}
 
 function hostConfigToml(profile: Profile): string {
   const emailAndPassword =
@@ -316,57 +255,6 @@ function spawnProcess(
   };
 }
 
-function normalizeDirectHeaders(headers: unknown): unknown {
-  if (headers instanceof Headers) {
-    return [...headers.entries()];
-  }
-  if (Array.isArray(headers)) {
-    for (const entry of headers) {
-      if (
-        !Array.isArray(entry) ||
-        entry.length !== 2 ||
-        typeof entry[0] !== "string" ||
-        typeof entry[1] !== "string"
-      ) {
-        throw new TypeError(
-          "direct headers array entries must be [name, value] string pairs",
-        );
-      }
-    }
-    return headers;
-  }
-  if (isRecord(headers)) {
-    const prototype = Object.getPrototypeOf(headers);
-    if (prototype !== Object.prototype && prototype !== null) {
-      throw new TypeError(
-        "direct headers must be a Headers instance, string pairs, or a plain string map",
-      );
-    }
-    for (const value of Object.values(headers)) {
-      if (typeof value !== "string") {
-        throw new TypeError("direct headers map values must be strings");
-      }
-    }
-    return headers;
-  }
-  throw new TypeError(
-    "direct headers must be a Headers instance, string pairs, or a plain string map",
-  );
-}
-
-function normalizeDirectInput(input: object): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    ...(input as Record<string, unknown>),
-  };
-  if (
-    Object.prototype.hasOwnProperty.call(payload, "headers") &&
-    payload.headers !== undefined
-  ) {
-    payload.headers = normalizeDirectHeaders(payload.headers);
-  }
-  return payload;
-}
-
 function parseLoopbackOrigin(
   value: string,
   label: string,
@@ -422,33 +310,6 @@ async function waitForReadiness(
   );
 }
 
-function parsePeerEffectEvent(value: unknown): PeerEffectEvent | null {
-  if (!isRecord(value)) return null;
-  if (value.kind === "hook" && typeof value.name === "string") {
-    const event: PeerEffectEvent = { kind: "hook", name: value.name };
-    if (value.data !== undefined) event.data = value.data;
-    return event;
-  }
-  if (
-    value.kind === "delivery" &&
-    typeof value.name === "string" &&
-    typeof value.channel === "string" &&
-    typeof value.target === "string" &&
-    typeof value.url === "string"
-  ) {
-    const event: PeerEffectEvent = {
-      kind: "delivery",
-      name: value.name,
-      channel: value.channel,
-      target: value.target,
-      url: value.url,
-    };
-    if (value.data !== undefined) event.data = value.data;
-    return event;
-  }
-  return null;
-}
-
 async function terminateProcess(process: SpawnedProcess): Promise<void> {
   if (process.isExited()) return;
   process.child.kill("SIGTERM");
@@ -470,7 +331,7 @@ export async function startBlood(
   if (mode !== "embedded" && mode !== "standalone") {
     throw new TypeError(`Unsupported Blood host mode: ${String(mode)}`);
   }
-  assertLoopbackPostgresUrl(url);
+  assertLoopbackPostgresUrl(url, "Blood");
   const secrets = redactionSecrets(url, profile);
   const redact = (text: string): string => redactSecrets(text, secrets);
   const hosts = await ensureBloodHosts();

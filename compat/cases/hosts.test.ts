@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureBloodHosts } from "../harness/blood.js";
-import { closeDatabaseFixture } from "../harness/database.js";
+import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
+import { migrateReference } from "../harness/peer.js";
 import { scenario } from "../harness/pair.js";
+import { defaultProfile } from "../profiles/default.js";
 
 afterAll(async () => {
   await closeDatabaseFixture();
@@ -66,6 +68,7 @@ function startupToml(overrides: {
   secretsEnv?: string;
   schema?: string;
   plugins?: string[];
+  maxHeaderBytes?: number;
 }): string {
   const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
   const secretsEnv = overrides.secretsEnv ?? "BETTER_AUTH_SECRETS";
@@ -102,7 +105,7 @@ function startupToml(overrides: {
     'id_generation = "text"',
     "session_expires_in = 604800",
     "max_body_bytes = 1048576",
-    "max_header_bytes = 8192",
+    `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
     ...pluginLines,
     "",
     "[auth.features]",
@@ -240,6 +243,155 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+  );
+
+  it(
+    "rejects configured header caps other than the fixed 8192-byte host cap",
+    { timeout: 120_000 },
+    async () => {
+      for (const maxHeaderBytes of [4096, 16384]) {
+        const result = await runStartup(
+          startupToml({ maxHeaderBytes }),
+          startupEnv(),
+        );
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+        expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+        expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+      }
+    },
+  );
+});
+
+async function waitForEmbeddedReady(
+  child: ReturnType<typeof spawn>,
+  timeoutMs: number,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Timed out waiting for embedded host readiness"));
+    }, timeoutMs);
+    const finish = (): void => {
+      settled = true;
+      clearTimeout(timer);
+    };
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8192);
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      const lines = stdout.split("\n");
+      stdout = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as { kind?: string };
+          if (parsed.kind === "ready" && !settled) {
+            finish();
+            resolve();
+            return;
+          }
+        } catch {
+          // Ignore non-JSON output.
+        }
+      }
+    });
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      finish();
+      reject(
+        new Error(
+          `Embedded host exited before ready (code ${String(code)}, signal ${String(signal)}): ${stderr.trim()}`,
+        ),
+      );
+    });
+  });
+}
+
+async function waitForExit(
+  child: ReturnType<typeof spawn>,
+  timeoutMs: number,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
+  const exited = new Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child.exitCode, signal: child.signalCode });
+      return;
+    }
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  const result = await Promise.race([
+    exited.then((value) => ({ ...value, timedOut: false })),
+    new Promise<{ code: null; signal: null; timedOut: true }>((resolve) => {
+      const timer = setTimeout(
+        () => resolve({ code: null, signal: null, timedOut: true }),
+        timeoutMs,
+      );
+      timer.unref();
+    }),
+  ]);
+  if (result.timedOut) {
+    child.kill("SIGKILL");
+    await exited;
+  }
+  return result;
+}
+
+describe("embedded host shutdown", () => {
+  it(
+    "exits within a bounded time on SIGTERM and SIGINT while stdin stays open",
+    { timeout: 120_000 },
+    async () => {
+      const hosts = await ensureBloodHosts();
+      await withDatabase(async (url) => {
+        await migrateReference(defaultProfile, url);
+        for (const signal of ["SIGTERM", "SIGINT"] as const) {
+          await mkdir("/tmp/opencode", { recursive: true });
+          const directory = await mkdtemp("/tmp/opencode/bloody-auth-signal-");
+          const configPath = join(directory, "config.toml");
+          await writeFile(configPath, startupToml({}), {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+          const child = spawn(hosts.probe, ["serve", configPath], {
+            cwd: process.cwd(),
+            env: startupEnv({ DATABASE_URL: url }),
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          try {
+            await waitForEmbeddedReady(child, 15_000);
+            const started = Date.now();
+            child.kill(signal);
+            const result = await waitForExit(child, 5_000);
+            expect(result.timedOut).toBe(false);
+            expect(result.code).toBe(0);
+            expect(Date.now() - started).toBeLessThan(5_000);
+          } finally {
+            child.stdin?.end();
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+              await waitForExit(child, 2_000);
+            }
+            await rm(directory, { recursive: true, force: true });
+          }
+          expect(
+            await stat(directory)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+        }
+      });
     },
   );
 });

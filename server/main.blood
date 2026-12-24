@@ -406,76 +406,163 @@ priv fn execute_direct(
     })
 }
 
+@derive(Copy, Eq)
+priv enum IpcStep {
+    Continue,
+    CleanExit,
+    Failed,
+}
+
+priv fn ipc_stop_requested(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+        stop,
+        |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        },
+    )
+}
+
+priv fn ipc_handle_line(
+    auth: bloody_auth.Auth,
+    settings: Settings,
+    text: str,
+) -> IpcStep needs { std.sys.Stdio, sql.Db } {
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() {
+        return IpcStep.Continue
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => return IpcStep.Failed,
+    }
+    let kind: str = json_field_str(root.clone(), "kind") ?? ""
+    if kind == "shutdown" {
+        return IpcStep.CleanExit
+    }
+    if kind != "direct" {
+        let written: bool = write_ipc_result(
+            0u64,
+            false,
+            std.json.Value.Null,
+            "Error".clone(),
+            "unsupported IPC message".clone(),
+        )
+        if written {
+            return IpcStep.Continue
+        }
+        return IpcStep.Failed
+    }
+    let id: u64 = json_field_u64(root.clone(), "id") ?? 0u64
+    let operation: str = json_field_str(root.clone(), "operation") ?? ""
+    let input: std.json.Value = json_field_value(root.clone(), "input") ?? std.json.Value.Null
+    match execute_direct(auth, settings, operation, input) {
+        .Ok(value) => {
+            if write_ipc_result(id, true, value, "".clone(), "".clone()) {
+                IpcStep.Continue
+            } else {
+                IpcStep.Failed
+            }
+        },
+        .Err(err) => {
+            if write_ipc_result(
+                id,
+                false,
+                std.json.Value.Null,
+                err.name.clone(),
+                err.message.clone(),
+            ) {
+                IpcStep.Continue
+            } else {
+                IpcStep.Failed
+            }
+        },
+    }
+}
+
 /// Allowlisted newline-delimited JSON stdin IPC. Only this probe host accepts
-/// direct calls; the shipped server never reads stdin. Returns true on clean
-/// shutdown/EOF, false on malformed input or I/O failure.
+/// direct calls; the shipped server never reads stdin. Stdin is polled with a
+/// bounded timeout and the shared stop flag so SIGTERM/SIGINT can end the IPC
+/// task even while the parent keeps stdin open. Returns true on clean
+/// shutdown/EOF/stop, false on malformed input or I/O failure.
 priv fn ipc_loop(
     auth: bloody_auth.Auth,
     settings: Settings,
-) -> bool needs { std.sys.Stdio, sql.Db } {
-    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(
-        std.io.Options.bounded(65_536u64),
-    )
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Stdio, std.sys.Poll, sql.Db } {
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return false,
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let stdin_handle: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin_handle) }
+    let token: std.sys.Token = std.sys.Token { raw: 3u64 }
+    try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            stdin_handle.borrow(),
+            token,
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        _ => return false,
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
     loop {
-        let line: Option<str> = try {
-            reader.next_line()?
+        if ipc_stop_requested(stop) {
+            return true
+        }
+        let ready_count: u64 = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
         } catch {
             _ => return false,
         }
-        match line {
-            .None => return true,
-            .Some(text) => {
-                let trimmed: str = text.trim().clone()
-                if trimmed.is_empty() {
-                    continue
-                }
-                let root: std.json.Value = try {
-                    std.json.Value.parse(trimmed)?
-                } catch {
-                    _ => return false,
-                }
-                let kind: str = json_field_str(root.clone(), "kind") ?? ""
-                if kind == "shutdown" {
-                    return true
-                }
-                if kind != "direct" {
-                    let _ = write_ipc_result(
-                        0u64,
-                        false,
-                        std.json.Value.Null,
-                        "Error".clone(),
-                        "unsupported IPC message".clone(),
-                    )
-                    continue
-                }
-                let id: u64 = json_field_u64(root.clone(), "id") ?? 0u64
-                let operation: str = json_field_str(root.clone(), "operation") ?? ""
-                let input: std.json.Value = json_field_value(root.clone(), "input") ?? std.json.Value.Null
-                match execute_direct(auth, settings, operation, input) {
-                    .Ok(value) => {
-                        if !write_ipc_result(
-                            id,
-                            true,
-                            value,
-                            "".clone(),
-                            "".clone(),
-                        ) {
-                            return false
-                        }
-                    },
-                    .Err(err) => {
-                        if !write_ipc_result(
-                            id,
-                            false,
-                            std.json.Value.Null,
-                            err.name.clone(),
-                            err.message.clone(),
-                        ) {
-                            return false
-                        }
-                    },
-                }
-            },
+        if ready_count == 0u64 {
+            continue
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+        let got: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            _ => return false,
+        }
+        if got == 0u64 {
+            return true
+        }
+        input.push_bytes(chunk.view_of())
+        let scan: u64 = 0u64
+        loop {
+            let view: [u8] = input.view_of()
+            let nl: u64 = std.bytes.find_byte(view, scan, view.len, 10u8)
+            if nl >= view.len {
+                break
+            }
+            let text: str = try {
+                std.bytes.to_str(input.view_range(scan, nl))?
+            } catch {
+                _ => return false,
+            }
+            scan = nl + 1u64
+            match ipc_handle_line(auth, settings, text) {
+                .Continue => (),
+                .CleanExit => return true,
+                .Failed => return false,
+            }
+        }
+        if scan > 0u64 {
+            let remaining: u64 = input.len() - scan
+            if remaining > 0u64 {
+                let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(remaining)
+                next.push_bytes(input.view_range(scan, input.len()))
+                input = next
+            } else {
+                input.clear()
+            }
         }
     }
 }
@@ -519,6 +606,7 @@ priv fn report_probe_error(code: str) needs { std.sys.Stdio } {
 priv fn run_ipc_context(
     ctx: IpcContext,
     handle: http.ServerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs {
     std.sys.Net,
     std.sys.Dns,
@@ -539,7 +627,7 @@ priv fn run_ipc_context(
     }
     let outcome: Result<bool, HostError> = try {
         provide { sql.pg.Open(pool_cfg) } {
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings)
+            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
         }
     } catch {
@@ -558,6 +646,7 @@ priv fn run_ipc_context(
 priv fn run_ipc_shared(
     ipc_shared: std.sync.Shared<std.sync.Mutex<IpcContext>>,
     handle: http.ServerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs {
     std.sys.Net,
     std.sys.Dns,
@@ -570,7 +659,7 @@ priv fn run_ipc_shared(
     std.sync.Shared.with_mutex<IpcContext, bool>(
         ipc_shared,
         |mut ctx: IpcContext| -> bool {
-            run_ipc_context(ctx, handle)
+            run_ipc_context(ctx, handle, stop)
         },
     )
 }
@@ -602,10 +691,11 @@ pub fn run_sidecar(path: str) -> u8 needs {
             return 1u8
         },
     }
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let outcome: Result<bool, HostError> = try {
         provide { sql.pg.Open(pool_cfg) } {
             print_ready(0u16, 0u16, false)?
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings)
+            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
         }
     } catch {
@@ -615,6 +705,7 @@ pub fn run_sidecar(path: str) -> u8 needs {
         }),
         _ => Result.Err(HostError.new("database_error", "database operation failed")),
     }
+    std.sync.Shared.release_atomic<bool>(move stop)
     match outcome {
         .Ok(ok) => {
             if ok { 0u8 } else { 1u8 }
@@ -714,6 +805,19 @@ priv fn serve_bound(
             fail err
         },
     }
+    let watcher_result: Result<std.sys.SignalWatcher, HostError> = try {
+        Result.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        _ => Result.Err(HostError.new("signals_failed", "failed to watch shutdown signals")),
+    }
+    let watcher: std.sys.SignalWatcher = match watcher_result {
+        .Ok(value) => move value,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_fd)
+            public_server.close()
+            fail err
+        },
+    }
     let public_port: u16 = public_server.port()
     let ready_raw: i32 = std.os.into_raw(move ready_fd)
     let printed: Result<(), HostError> = try {
@@ -725,6 +829,7 @@ priv fn serve_bound(
     match printed {
         .Ok(()) => (),
         .Err(err) => {
+            let _ = try { watcher.close()? } catch { _ => () }
             let fd: std.os.Fd = std.os.from_raw(ready_raw)
             std.sys.Net.close_quiet(move fd)
             public_server.close()
@@ -743,67 +848,46 @@ priv fn serve_bound(
         defer ipc_handle.release()
         let ipc_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
             if ipc {
-                run_ipc_shared(ipc_shared, ipc_handle)
+                run_ipc_shared(ipc_shared, ipc_handle, stop)
             } else {
                 true
             }
         }
-        let watcher_result: Result<std.sys.SignalWatcher, HostError> = try {
-            Result.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        let run_error: Result<(), HostError> = try {
+            provide {
+                AuthExchange(auth),
+                bloody_auth.DispatchHooks.None,
+                bloody_auth.CustomOperations.None,
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                public_server.run_on_signals(watcher)?
+            }
+            Result.Ok(())
         } catch {
-            _ => Result.Err(HostError.new("signals_failed", "failed to watch shutdown signals")),
+            std.sys.IoError { .. } => Result.Err(HostError.new("serve_failed", "HTTP server failed")),
+            _ => Result.Err(HostError.new("route_conflict", "HTTP route registration failed")),
         }
-        match watcher_result {
-            .Ok(watcher) => {
-                defer {
-                    let _ = try { watcher.close()? } catch { _ => () }
-                }
-                let run_error: Result<(), HostError> = try {
-                    provide {
-                        AuthExchange(auth),
-                        bloody_auth.DispatchHooks.None,
-                        bloody_auth.CustomOperations.None,
-                        http.Ticker.None,
-                        http.SseHub.None,
-                        http.WorkerLane.None,
-                        http.PipeLane.None,
-                    } {
-                        public_server.run_on_signals(watcher)?
-                    }
+        let _ = try { watcher.close()? } catch { _ => () }
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+            a.store(true, std.sync.Ordering.Release)
+        })
+        public_handle.shutdown()
+        let _ = std.tasks.Task.join_ok<()>(move ready_task)
+        let ipc_ok: bool = std.tasks.Task.join_ok<bool>(move ipc_task)
+        std.sync.Shared.release_mutex<IpcContext>(move ipc_shared)
+        std.sync.Shared.release_atomic<bool>(move stop)
+        match run_error {
+            .Ok(()) => {
+                if ipc_ok {
                     Result.Ok(())
-                } catch {
-                    std.sys.IoError { .. } => Result.Err(HostError.new("serve_failed", "HTTP server failed")),
-                    _ => Result.Err(HostError.new("route_conflict", "HTTP route registration failed")),
-                }
-                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
-                    a.store(true, std.sync.Ordering.Release)
-                })
-                let _ = std.tasks.Task.join_ok<()>(move ready_task)
-                let ipc_ok: bool = std.tasks.Task.join_ok<bool>(move ipc_task)
-                std.sync.Shared.release_mutex<IpcContext>(move ipc_shared)
-                std.sync.Shared.release_atomic<bool>(move stop)
-                match run_error {
-                    .Ok(()) => {
-                        if ipc_ok {
-                            Result.Ok(())
-                        } else {
-                            Result.Err(HostError.new("ipc_failed", "direct-call host failed"))
-                        }
-                    },
-                    .Err(err) => Result.Err(err),
+                } else {
+                    Result.Err(HostError.new("ipc_failed", "direct-call host failed"))
                 }
             },
-            .Err(err) => {
-                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
-                    a.store(true, std.sync.Ordering.Release)
-                })
-                let _ = std.tasks.Task.join_ok<()>(move ready_task)
-                let _ = std.tasks.Task.join_ok<bool>(move ipc_task)
-                std.sync.Shared.release_mutex<IpcContext>(move ipc_shared)
-                std.sync.Shared.release_atomic<bool>(move stop)
-                public_server.close()
-                Result.Err(err)
-            },
+            .Err(err) => Result.Err(err),
         }
     }
     match outcome {
