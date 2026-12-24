@@ -1,0 +1,485 @@
+import {
+  Agent,
+  createServer,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { CookieJar } from "tough-cookie";
+
+export type SideId = "a" | "b";
+
+export type ProxyRequest = {
+  side: SideId;
+  method: string;
+  path: string;
+};
+
+export type SideClient = {
+  get(path: string): Promise<Response>;
+  post(path: string, body: object): Promise<Response>;
+  request(path: string, init: RequestInit): Promise<Response>;
+};
+
+export type TestProxy = {
+  url: string;
+  side(id: SideId): SideClient;
+  route(id: SideId): void;
+  setUpstreams(upstreams: Record<SideId, string>): void;
+  requests: readonly ProxyRequest[];
+  close(): Promise<void>;
+};
+
+export type StartProxyOptions = {
+  origin: string;
+  basePath: string;
+  upstreams?: Record<SideId, string>;
+};
+
+const SELECTOR_KEY = "__bloody_test_peer";
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function isSideId(value: string): value is SideId {
+  return value === "a" || value === "b";
+}
+
+function parseLoopbackOrigin(
+  value: string,
+  label: string,
+  allowPortZero: boolean,
+): URL {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty URL string`);
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${label} must be a valid URL`);
+  }
+  if (url.protocol !== "http:") {
+    throw new Error(`${label} must use http`);
+  }
+  if (url.hostname !== "127.0.0.1") {
+    throw new Error(`${label} must be a loopback 127.0.0.1 origin`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`${label} must not include credentials`);
+  }
+  if (url.pathname !== "/" || url.search || url.hash) {
+    throw new Error(`${label} must be an origin without a path or query`);
+  }
+  if (!url.port) {
+    throw new Error(`${label} must include an explicit port`);
+  }
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`${label} must include a valid port`);
+  }
+  if (port === 0 && !allowPortZero) {
+    throw new Error(`${label} must use a fixed port`);
+  }
+  return url;
+}
+
+function normalizeBasePath(basePath: string): string {
+  if (
+    typeof basePath !== "string" ||
+    !basePath.startsWith("/") ||
+    basePath.startsWith("//") ||
+    basePath.includes("?") ||
+    basePath.includes("#")
+  ) {
+    throw new TypeError("basePath must start with a single slash and have no query");
+  }
+  if (basePath.length > 1 && basePath.endsWith("/")) {
+    return basePath.replace(/\/+$/, "") || "/";
+  }
+  return basePath;
+}
+
+function resolveTargetUrl(origin: string, basePath: string, path: string): URL {
+  if (typeof path !== "string" || path.length === 0) {
+    throw new TypeError("path must be a non-empty string");
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path) || path.startsWith("//")) {
+    throw new Error("Paths must stay on the test origin");
+  }
+  const originUrl = new URL(origin);
+  let target: URL;
+  if (path === "~" || path.startsWith("~/")) {
+    const rootRelative = path === "~" ? "/" : path.slice(1);
+    target = new URL(
+      rootRelative.startsWith("/") ? rootRelative : `/${rootRelative}`,
+      `${originUrl.origin}/`,
+    );
+  } else {
+    const base = basePath.endsWith("/") ? basePath : `${basePath}/`;
+    const mountRelative = path.startsWith("/") ? path.slice(1) : path;
+    target = new URL(mountRelative, `${originUrl.origin}${base}`);
+  }
+  if (target.origin !== originUrl.origin) {
+    throw new Error("Paths must stay on the test origin");
+  }
+  if (target.searchParams.has(SELECTOR_KEY)) {
+    throw new Error("Path must not include the reserved test selector");
+  }
+  return target;
+}
+
+class OriginCookieJar {
+  private readonly jar = new CookieJar();
+
+  constructor(private readonly origin: string) {}
+
+  private assertOrigin(url: URL): void {
+    if (url.origin !== this.origin) {
+      throw new Error("Cookie jar is scoped to the test origin");
+    }
+  }
+
+  getCookieHeader(url: URL): string | undefined {
+    this.assertOrigin(url);
+    const header = this.jar.getCookieStringSync(url.href);
+    return header || undefined;
+  }
+
+  store(url: URL, setCookies: readonly string[]): void {
+    this.assertOrigin(url);
+    for (const cookie of setCookies) {
+      try {
+        this.jar.setCookieSync(cookie, url.href);
+      } catch {
+        // Browsers ignore malformed Set-Cookie fields; mirror that behavior.
+      }
+    }
+  }
+}
+
+function createSideClient(
+  proxyOrigin: string,
+  basePath: string,
+  id: SideId,
+  jar: OriginCookieJar,
+): SideClient {
+  const send = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    const target = resolveTargetUrl(proxyOrigin, basePath, path);
+    const separator = target.search ? "&" : "?";
+    const fetchUrl = `${target.origin}${target.pathname}${target.search}${separator}${SELECTOR_KEY}=${id}`;
+    const useJar = init.credentials !== "omit";
+    const headers = new Headers(init.headers);
+    if (useJar && !headers.has("cookie")) {
+      const cookie = jar.getCookieHeader(target);
+      if (cookie) headers.set("cookie", cookie);
+    }
+    const response = await fetch(fetchUrl, {
+      ...init,
+      method: init.method ?? "GET",
+      headers,
+      redirect: "manual",
+    });
+    if (useJar) {
+      jar.store(target, response.headers.getSetCookie());
+    }
+    return response;
+  };
+
+  return {
+    request(path, init) {
+      return send(path, init);
+    },
+    get(path) {
+      return send(path, { method: "GET" });
+    },
+    post(path, body) {
+      return send(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    },
+  };
+}
+
+function stripSelector(rawUrl: string): { side: SideId | null; path: string } {
+  const queryIndex = rawUrl.indexOf("?");
+  if (queryIndex < 0) {
+    return { side: null, path: rawUrl };
+  }
+  const pathname = rawUrl.slice(0, queryIndex);
+  const query = rawUrl.slice(queryIndex + 1);
+  const parts = query.split("&");
+  const kept: string[] = [];
+  let side: SideId | null = null;
+  let changed = false;
+  for (const part of parts) {
+    const equals = part.indexOf("=");
+    const rawKey = equals < 0 ? part : part.slice(0, equals);
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/g, " "));
+    } catch {
+      throw new Error("Malformed query string");
+    }
+    if (key !== SELECTOR_KEY) {
+      kept.push(part);
+      continue;
+    }
+    changed = true;
+    if (side !== null) {
+      throw new Error("Duplicate test selector");
+    }
+    const rawValue = equals < 0 ? "" : part.slice(equals + 1);
+    let value: string;
+    try {
+      value = decodeURIComponent(rawValue.replace(/\+/g, " "));
+    } catch {
+      throw new Error("Malformed test selector");
+    }
+    if (!isSideId(value)) {
+      throw new Error("Invalid test selector");
+    }
+    side = value;
+  }
+  if (!changed) {
+    return { side: null, path: rawUrl };
+  }
+  const rebuilt = kept.length > 0 ? `${pathname}?${kept.join("&")}` : pathname;
+  return { side, path: rebuilt };
+}
+
+function connectionTokens(rawHeaders: readonly string[]): Set<string> {
+  const tokens = new Set<string>();
+  for (let index = 0; index < rawHeaders.length; index += 2) {
+    const name = rawHeaders[index];
+    if (name?.toLowerCase() !== "connection") continue;
+    const value = rawHeaders[index + 1] ?? "";
+    for (const token of value.split(",")) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) tokens.add(normalized);
+    }
+  }
+  return tokens;
+}
+
+function filterHeaders(
+  rawHeaders: readonly string[],
+  extraSkip: ReadonlySet<string> = new Set(),
+): string[] {
+  const connection = connectionTokens(rawHeaders);
+  const forwarded: string[] = [];
+  for (let index = 0; index < rawHeaders.length; index += 2) {
+    const name = rawHeaders[index];
+    const value = rawHeaders[index + 1];
+    if (name === undefined || value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (
+      HOP_BY_HOP_HEADERS.has(lower) ||
+      connection.has(lower) ||
+      extraSkip.has(lower)
+    ) {
+      continue;
+    }
+    forwarded.push(name, value);
+  }
+  return forwarded;
+}
+
+function writeError(
+  response: ServerResponse,
+  status: number,
+  message: string,
+): void {
+  if (!response.headersSent) {
+    response.writeHead(status, { "content-type": "text/plain" });
+  }
+  response.end(message);
+}
+
+function redactQueryValues(path: string): string {
+  const queryIndex = path.indexOf("?");
+  if (queryIndex < 0) return path;
+  const pathname = path.slice(0, queryIndex);
+  const query = path.slice(queryIndex + 1);
+  if (query.length === 0) return pathname;
+  const parts = query.split("&").map((part) => {
+    const equals = part.indexOf("=");
+    return equals < 0 ? part : `${part.slice(0, equals)}=[redacted]`;
+  });
+  return `${pathname}?${parts.join("&")}`;
+}
+
+function parseUpstreams(
+  upstreams: Record<SideId, string>,
+): Record<SideId, URL> {
+  if (
+    typeof upstreams !== "object" ||
+    upstreams === null ||
+    typeof upstreams.a !== "string" ||
+    typeof upstreams.b !== "string"
+  ) {
+    throw new TypeError("Proxy upstreams must name both a and b");
+  }
+  return {
+    a: parseLoopbackOrigin(upstreams.a, "Upstream a", false),
+    b: parseLoopbackOrigin(upstreams.b, "Upstream b", false),
+  };
+}
+
+export async function startProxy(options: StartProxyOptions): Promise<TestProxy> {
+  const originUrl = parseLoopbackOrigin(options.origin, "Proxy origin", true);
+  const basePath = normalizeBasePath(options.basePath);
+  let upstreams: Partial<Record<SideId, URL>> = options.upstreams
+    ? parseUpstreams(options.upstreams)
+    : {};
+  let proxyHost = originUrl.host;
+
+  const requests: ProxyRequest[] = [];
+  const agent = new Agent({ keepAlive: true });
+  let browserSide: SideId = "a";
+
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const rawUrl = request.url ?? "";
+    if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+      writeError(response, 400, "Invalid request URL");
+      return;
+    }
+    let selected: { side: SideId | null; path: string };
+    try {
+      selected = stripSelector(rawUrl);
+    } catch {
+      writeError(response, 400, "Invalid test routing selector");
+      return;
+    }
+    const side = selected.side ?? browserSide;
+    const upstreamPath = selected.path;
+    requests.push({
+      side,
+      method: request.method ?? "GET",
+      path: redactQueryValues(upstreamPath),
+    });
+
+    const upstream = upstreams[side];
+    if (!upstream) {
+      writeError(response, 502, "Bad Gateway");
+      return;
+    }
+    const forwardedHeaders = filterHeaders(request.rawHeaders);
+    let hasHost = false;
+    for (let index = 0; index < forwardedHeaders.length; index += 2) {
+      if (forwardedHeaders[index]?.toLowerCase() === "host") {
+        hasHost = true;
+        break;
+      }
+    }
+    if (!hasHost) {
+      forwardedHeaders.push("Host", proxyHost);
+    }
+
+    let upstreamRequest: ClientRequest;
+    try {
+      upstreamRequest = httpRequest({
+        protocol: "http:",
+        hostname: upstream.hostname,
+        port: Number(upstream.port),
+        method: request.method ?? "GET",
+        path: upstreamPath,
+        headers: forwardedHeaders,
+        agent,
+      });
+    } catch {
+      writeError(response, 502, "Bad Gateway");
+      return;
+    }
+
+    upstreamRequest.on("response", (upstreamResponse) => {
+      const responseHeaders = filterHeaders(upstreamResponse.rawHeaders);
+      response.writeHead(
+        upstreamResponse.statusCode ?? 502,
+        upstreamResponse.statusMessage,
+        responseHeaders,
+      );
+      upstreamResponse.pipe(response);
+      upstreamResponse.on("error", () => {
+        if (!response.writableEnded) response.destroy();
+      });
+    });
+    upstreamRequest.on("error", () => {
+      if (!response.headersSent) {
+        writeError(response, 502, "Bad Gateway");
+      } else if (!response.writableEnded) {
+        response.destroy();
+      }
+    });
+    request.on("error", () => upstreamRequest.destroy());
+    response.on("close", () => {
+      if (!response.writableEnded) upstreamRequest.destroy();
+    });
+    request.pipe(upstreamRequest);
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(Number(originUrl.port), originUrl.hostname, () => resolve());
+    });
+  } catch (error) {
+    agent.destroy();
+    throw error;
+  }
+
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    agent.destroy();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    throw new Error("Proxy did not bind to a TCP port");
+  }
+  const actualUrl = `http://127.0.0.1:${address.port}`;
+  proxyHost = new URL(actualUrl).host;
+  const jar = new OriginCookieJar(actualUrl);
+
+  let closePromise: Promise<void> | null = null;
+  return {
+    url: actualUrl,
+    side(id) {
+      if (!isSideId(id)) {
+        throw new TypeError("side must be a or b");
+      }
+      return createSideClient(actualUrl, basePath, id, jar);
+    },
+    route(id) {
+      if (!isSideId(id)) {
+        throw new TypeError("route must be a or b");
+      }
+      browserSide = id;
+    },
+    setUpstreams(next) {
+      upstreams = parseUpstreams(next);
+    },
+    requests,
+    close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        agent.destroy();
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      })();
+      return closePromise;
+    },
+  };
+}

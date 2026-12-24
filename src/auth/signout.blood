@@ -1,0 +1,112 @@
+namespace bloody_auth
+
+/// Exact local-only sign-out response shape. Upstream `signOutResponse()`
+/// includes `url`/`redirect` only when a social provider can end its session;
+/// `JSON.stringify` drops those undefined properties, leaving `{success:true}`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SignOutOutput {
+    pub success: bool,
+    @std.Json(omit_empty: true) pub url: Option<str> = .None,
+    @std.Json(omit_empty: true) pub redirect: Option<bool> = .None,
+}
+
+@derive(Eq)
+priv struct SignOutFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub callback_url: BodyField,
+    pub disable_redirect: BodyField,
+    pub state: BodyField,
+}
+
+priv fn signout_fields(body: ParsedBody) -> SignOutFields {
+    SignOutFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        callback_url: body.field("callbackURL".clone()),
+        disable_redirect: body.field("disableRedirect".clone()),
+        state: body.field("state".clone()),
+    }
+}
+
+/// Mirror `signOutBodySchema`: the body is optional, so a bodyless request is
+/// valid; when present it must be an object with optional string callbackURL,
+/// optional boolean disableRedirect and optional string state. Unknown fields
+/// are ignored like zod's default object parsing.
+priv fn validate_signout_fields(fields: SignOutFields) -> Option<str> {
+    if fields.root_kind == "undefined" {
+        return .None
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    check_optional_string(
+        mut errors,
+        "callbackURL".clone(),
+        fields.callback_url.clone(),
+    )
+    match fields.disable_redirect.clone() {
+        .Missing | .Boolean { .. } => (),
+        other => push_expected_error(
+            mut errors,
+            "disableRedirect".clone(),
+            "boolean".clone(),
+            other,
+        ),
+    }
+    check_optional_string(mut errors, "state".clone(), fields.state.clone())
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+priv fn try_delete_signout_session(token: str) -> bool needs { sql.Db } {
+    try {
+        delete_session_by_token(token)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn signout_ok_reply(settings: CookieSettings) -> Reply {
+    let reply: Reply = Reply.json(200u16, SignOutOutput { success: true })
+    let out: Reply = reply
+    for h in expire_session_headers(settings) {
+        out = out.with_added_header(h.name.clone(), h.value.clone())
+    }
+    out
+}
+
+/// Mirror Better Auth `POST /sign-out` for the local-only fixture: validate the
+/// optional body, delete only the session row named by a valid signed session
+/// cookie (never all sessions for the user), tolerate missing, invalid,
+/// repeated or database-failing deletions like upstream, and always expire the
+/// session token, session_data and dont_remember cookies in upstream order.
+pub fn sign_out(call: Call) -> Reply needs { sql.Db } {
+    let config: Config = call.config.clone()
+    let settings: CookieSettings = config.cookies.clone()
+    let fields: SignOutFields = match parse_credential_body(call.clone()) {
+        .Ok(body) => signout_fields(body),
+        .Err(reply) => return reply,
+    }
+    match validate_signout_fields(fields) {
+        .Some(message) => {
+            return credential_error(400u16, "VALIDATION_ERROR", message)
+        },
+        .None => (),
+    }
+    match session_token_from_cookie(call.clone(), settings.clone()) {
+        .Some(token) => {
+            let _ = try_delete_signout_session(token)
+        },
+        .None => (),
+    }
+    signout_ok_reply(settings)
+}

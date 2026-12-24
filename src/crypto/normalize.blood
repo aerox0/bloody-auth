@@ -1,0 +1,196 @@
+namespace bloody_auth
+
+priv fn hex_value(b: u8) -> u32 {
+    let x: u32 = b.to_u32()
+    if x >= 48u32 && x <= 57u32 {
+        x - 48u32
+    } else if x >= 65u32 && x <= 70u32 {
+        x - 55u32
+    } else if x >= 97u32 && x <= 102u32 {
+        x - 87u32
+    } else {
+        0u32
+    }
+}
+
+priv fn hex_at(text: str, offset: u64, digits: u64) -> u32 {
+    let value: u32 = 0u32
+    let i: u64 = 0u64
+    while i < digits {
+        value = value * 16u32 + hex_value(text.byte(offset + i))
+        i += 1u64
+    }
+    value
+}
+
+priv fn find_decomp_index(cp: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = DECOMP_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let key: u32 = hex_at(DECOMP_KEYS, mid * 6u64, 6u64)
+        if key == cp {
+            return .Some(mid)
+        }
+        if key < cp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn combining_class(cp: u32) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = CCC_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let key: u32 = hex_at(CCC_KEYS, mid * 6u64, 6u64)
+        if key == cp {
+            return hex_at(CCC_VALUES, mid * 2u64, 2u64)
+        }
+        if key < cp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u32
+}
+
+priv fn hangul_compose(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100u32 && a < 0x1113u32 && b >= 0x1161u32 && b < 0x1176u32 {
+        let l_index: u32 = a - 0x1100u32
+        let v_index: u32 = b - 0x1161u32
+        return .Some(0xAC00u32 + (l_index * 21u32 + v_index) * 28u32)
+    }
+    if a >= 0xAC00u32 && a < 0xD7A4u32 && (a - 0xAC00u32) % 28u32 == 0u32 && b > 0x11A7u32 && b < 0x11C3u32 {
+        return .Some(a + (b - 0x11A7u32))
+    }
+    .None
+}
+
+priv fn compose_pair(a: u32, b: u32) -> Option<u32> {
+    let hangul: Option<u32> = hangul_compose(a, b)
+    if hangul is .Some(composite) {
+        return .Some(composite)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = COMPOSE_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let offset: u64 = mid * 12u64
+        let first: u32 = hex_at(COMPOSE_KEYS, offset, 6u64)
+        let second: u32 = hex_at(COMPOSE_KEYS, offset + 6u64, 6u64)
+        if first == a && second == b {
+            return .Some(hex_at(COMPOSE_VALUES, mid * 6u64, 6u64))
+        }
+        let less: bool = first < a || (first == a && second < b)
+        if less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Unicode Normalization Form KC (compatibility decomposition, canonical
+/// ordering, canonical composition) from Unicode 17.0.0 UCD tables.
+/// This is password normalization only; email case mapping is separate.
+pub fn nfkc(input: str) -> str fails { AuthError } {
+    if input.is_empty() {
+        return ""
+    }
+    let decomposed: Vec<u32> = Vec.with_capacity(input.len())
+    for cp: u32 in input.chars() {
+        if cp >= 0xAC00u32 && cp < 0xD7A4u32 {
+            let s_index: u32 = cp - 0xAC00u32
+            let l: u32 = 0x1100u32 + s_index / 588u32
+            let v: u32 = 0x1161u32 + (s_index % 588u32) / 28u32
+            let t: u32 = s_index % 28u32
+            decomposed.push(l)
+            decomposed.push(v)
+            if t != 0u32 {
+                decomposed.push(0x11A7u32 + t)
+            }
+        } else {
+            let found: Option<u64> = find_decomp_index(cp)
+            match found {
+                .Some(index) => {
+                    let start: u64 = if index == 0u64 {
+                        0u64
+                    } else {
+                        hex_at(DECOMP_OFFSETS, (index - 1u64) * 5u64, 5u64).to_u64()
+                    }
+                    let end: u64 = hex_at(DECOMP_OFFSETS, index * 5u64, 5u64).to_u64()
+                    let j: u64 = start
+                    while j < end {
+                        let target: u32 = hex_at(DECOMP_VALUES, j * 6u64, 6u64)
+                        decomposed.push(target)
+                        j += 1u64
+                    }
+                }
+                .None => {
+                    decomposed.push(cp)
+                }
+            }
+        }
+    }
+
+    let i: u64 = 1u64
+    while i < decomposed.len() {
+        let current: u32 = decomposed[i]
+        let current_class: u32 = combining_class(current)
+        if current_class != 0u32 {
+            let j: u64 = i
+            while j > 0u64 {
+                let previous: u32 = decomposed[j - 1u64]
+                let previous_class: u32 = combining_class(previous)
+                if previous_class > current_class && previous_class != 0u32 {
+                    decomposed[j] = previous
+                    decomposed[j - 1u64] = current
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let composed: Vec<u32> = Vec.with_capacity(decomposed.len())
+    let starter_pos: u64 = 0u64
+    let starter_ch: u32 = decomposed[0]
+    let last_class: u32 = combining_class(decomposed[0])
+    composed.push(decomposed[0])
+    let k: u64 = 1u64
+    while k < decomposed.len() {
+        let ch: u32 = decomposed[k]
+        let ch_class: u32 = combining_class(ch)
+        let composite: Option<u32> = if last_class < ch_class || last_class == 0u32 {
+            compose_pair(starter_ch, ch)
+        } else {
+            .None
+        }
+        if composite is .Some(comp) {
+            composed[starter_pos] = comp
+            starter_ch = comp
+        } else {
+            if ch_class == 0u32 {
+                starter_pos = composed.len()
+                starter_ch = ch
+            }
+            last_class = ch_class
+            composed.push(ch)
+        }
+        k += 1u64
+    }
+
+    let out: str = ""
+    for cp in composed {
+        out.push_scalar(cp)
+    }
+    out
+}

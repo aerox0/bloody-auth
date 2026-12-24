@@ -1,0 +1,562 @@
+namespace bloody_auth_probe
+
+@derive(std.Json)
+pub struct IdentityWriteView {
+    pub userId: str,
+    pub name: str,
+    pub email: str,
+    pub emailVerified: bool,
+    pub image: str,
+    pub hasImage: bool,
+    pub createdAt: str,
+    pub updatedAt: str,
+    pub accountRowId: str,
+    pub accountId: str,
+    pub providerId: str,
+    pub accountUserId: str,
+    pub hasPassword: bool,
+    pub sessionIssued: bool,
+    pub sessionId: str,
+    pub sessionUserId: str,
+    pub sessionExpiresAt: str,
+    pub sessionCreatedAt: str,
+    pub sessionUpdatedAt: str,
+    pub sessionIpAddress: str,
+    pub sessionUserAgent: str,
+    pub hasSessionToken: bool,
+}
+
+@derive(std.Json)
+pub struct IdentityFindView {
+    pub found: bool,
+    pub userId: str,
+    pub name: str,
+    pub email: str,
+    pub emailVerified: bool,
+    pub image: str,
+    pub hasImage: bool,
+    pub createdAt: str,
+    pub updatedAt: str,
+    pub accountRowId: str,
+    pub accountId: str,
+    pub providerId: str,
+    pub accountUserId: str,
+    pub accountCreatedAt: str,
+    pub accountUpdatedAt: str,
+    pub hasPassword: bool,
+}
+
+@derive(std.Json)
+pub struct SessionView {
+    pub id: str,
+    pub userId: str,
+    pub expiresAt: str,
+    pub createdAt: str,
+    pub updatedAt: str,
+    pub ipAddress: str,
+    pub userAgent: str,
+    pub hasToken: bool,
+}
+
+@derive(std.Json)
+priv struct EffectUser {
+    id: str,
+    name: str,
+    email: str,
+    emailVerified: bool,
+    image: Option<str>,
+    createdAt: str,
+    updatedAt: str,
+}
+
+@derive(std.Json)
+priv struct EffectData {
+    user: EffectUser,
+}
+
+@derive(std.Json)
+priv struct EffectPayload {
+    kind: str,
+    name: str,
+    data: EffectData,
+}
+
+@derive(std.Json)
+priv struct EffectLine {
+    kind: str,
+    effect: EffectPayload,
+}
+
+priv fn identity_input_error(message: str) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: "Error".clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn identity_auth_error(err: bloody_auth.AuthError) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: err.code.clone(),
+        message: err.message.clone(),
+    }
+}
+
+priv fn identity_field_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn identity_required_str(
+    obj: std.json.Value,
+    key: str,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match identity_field_value(obj, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => Result.Ok(text),
+            .None => Result.Err(identity_input_error("identity field ${key} must be a string")),
+        },
+        .None => Result.Err(identity_input_error("identity requires field ${key}")),
+    }
+}
+
+priv fn identity_optional_str(
+    obj: std.json.Value,
+    key: str,
+) -> Result<Option<str>, bloody_auth_server.IpcError> {
+    match obj.get_view(key) {
+        .None => Result.Ok(Option.None),
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            match value {
+                .Null => Result.Ok(Option.None),
+                .Str { value } => Result.Ok(Option.Some(value)),
+                _ => Result.Err(identity_input_error(
+                    "identity field ${key} must be a string or null",
+                )),
+            }
+        },
+    }
+}
+
+priv fn identity_bool_or(
+    obj: std.json.Value,
+    key: str,
+    fallback: bool,
+) -> Result<bool, bloody_auth_server.IpcError> {
+    match obj.get_view(key) {
+        .None => Result.Ok(fallback),
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            match value.as_bool() {
+                .Some(flag) => Result.Ok(flag),
+                .None => Result.Err(identity_input_error("identity field ${key} must be a boolean")),
+            }
+        },
+    }
+}
+
+priv fn identity_parse_user(input: std.json.Value) -> Result<bloody_auth.User, bloody_auth_server.IpcError> {
+    let .Some(user_value) = identity_field_value(input.clone(), "user") else {
+        return Result.Err(identity_input_error("identity.create requires a user object"))
+    }
+    let id: str = identity_required_str(user_value.clone(), "id")?
+    let name: str = identity_required_str(user_value.clone(), "name")?
+    let email: str = identity_required_str(user_value.clone(), "email")?
+    let created_at: str = identity_required_str(user_value.clone(), "createdAt")?
+    let updated_at: str = identity_required_str(user_value.clone(), "updatedAt")?
+    let email_verified: bool = identity_bool_or(user_value.clone(), "emailVerified", false)?
+    let image: Option<str> = identity_optional_str(user_value.clone(), "image")?
+    Result.Ok(bloody_auth.User {
+        id: id,
+        name: name,
+        email: email,
+        email_verified: email_verified,
+        image: image,
+        created_at: created_at,
+        updated_at: updated_at,
+    })
+}
+
+priv fn identity_parse_call(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<bloody_auth.Call, bloody_auth_server.IpcError> {
+    let call_value: std.json.Value = match identity_field_value(input.clone(), "call") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let remote_addr: str = match identity_optional_str(call_value.clone(), "remoteAddr")? {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let user_agent: Option<str> = identity_optional_str(call_value.clone(), "userAgent")?
+    let policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+        auth.config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    Result.Ok(bloody_auth.Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: bloody_auth.Policy.Trusted,
+        context: bloody_auth.TrustedContext.library(),
+        origin: .None,
+        method: http.Method.Post,
+        path: "/internal/identity".clone(),
+        base_path: auth.config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: remote_addr,
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: .None,
+        user_agent: user_agent,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<bloody_auth.Header>(),
+    })
+}
+
+priv fn identity_encode_json<T: std.Json>(
+    value: T,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let encoded: str = std.json.encode(value)
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(encoded)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(value) => Result.Ok(value),
+        .Err(_) => Result.Err(identity_input_error("failed to encode identity probe result")),
+    }
+}
+
+priv fn identity_image_text(image: Option<str>) -> str {
+    match image {
+        .Some(value) => value.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn identity_image_present(image: Option<str>) -> bool {
+    match image {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn identity_write_view(
+    user: bloody_auth.User,
+    account_row_id: str,
+    session: Option<bloody_auth.Session>,
+) -> IdentityWriteView {
+    let session_issued: bool = match session {
+        .Some(_) => true,
+        .None => false,
+    }
+    let session_id: str = ""
+    let session_user_id: str = ""
+    let session_expires_at: str = ""
+    let session_created_at: str = ""
+    let session_updated_at: str = ""
+    let session_ip: str = ""
+    let session_agent: str = ""
+    let has_session_token: bool = false
+    match session {
+        .Some(value) => {
+            session_id = value.id.clone()
+            session_user_id = value.user_id.clone()
+            session_expires_at = value.expires_at.clone()
+            session_created_at = value.created_at.clone()
+            session_updated_at = value.updated_at.clone()
+            session_ip = identity_image_text(value.ip_address.clone())
+            session_agent = identity_image_text(value.user_agent.clone())
+            has_session_token = !value.token.is_empty()
+        },
+        .None => (),
+    }
+    IdentityWriteView {
+        userId: user.id.clone(),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        emailVerified: user.email_verified,
+        image: identity_image_text(user.image.clone()),
+        hasImage: identity_image_present(user.image.clone()),
+        createdAt: user.created_at.clone(),
+        updatedAt: user.updated_at.clone(),
+        accountRowId: account_row_id.clone(),
+        accountId: user.id.clone(),
+        providerId: "credential".clone(),
+        accountUserId: user.id.clone(),
+        hasPassword: true,
+        sessionIssued: session_issued,
+        sessionId: session_id,
+        sessionUserId: session_user_id,
+        sessionExpiresAt: session_expires_at,
+        sessionCreatedAt: session_created_at,
+        sessionUpdatedAt: session_updated_at,
+        sessionIpAddress: session_ip,
+        sessionUserAgent: session_agent,
+        hasSessionToken: has_session_token,
+    }
+}
+
+priv fn identity_find_view(identity: bloody_auth.Identity) -> IdentityFindView {
+    let user: bloody_auth.User = identity.user
+    let account: bloody_auth.Account = identity.account
+    let has_password: bool = match account.password {
+        .Some(_) => true,
+        .None => false,
+    }
+    IdentityFindView {
+        found: true,
+        userId: user.id.clone(),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        emailVerified: user.email_verified,
+        image: identity_image_text(user.image.clone()),
+        hasImage: identity_image_present(user.image.clone()),
+        createdAt: user.created_at.clone(),
+        updatedAt: user.updated_at.clone(),
+        accountRowId: account.id.clone(),
+        accountId: account.account_id.clone(),
+        providerId: account.provider_id.clone(),
+        accountUserId: account.user_id.clone(),
+        accountCreatedAt: account.created_at.clone(),
+        accountUpdatedAt: account.updated_at.clone(),
+        hasPassword: has_password,
+    }
+}
+
+priv fn identity_empty_find_view() -> IdentityFindView {
+    IdentityFindView {
+        found: false,
+        userId: "".clone(),
+        name: "".clone(),
+        email: "".clone(),
+        emailVerified: false,
+        image: "".clone(),
+        hasImage: false,
+        createdAt: "".clone(),
+        updatedAt: "".clone(),
+        accountRowId: "".clone(),
+        accountId: "".clone(),
+        providerId: "".clone(),
+        accountUserId: "".clone(),
+        accountCreatedAt: "".clone(),
+        accountUpdatedAt: "".clone(),
+        hasPassword: false,
+    }
+}
+
+priv fn identity_session_view(session: bloody_auth.Session) -> SessionView {
+    SessionView {
+        id: session.id.clone(),
+        userId: session.user_id.clone(),
+        expiresAt: session.expires_at.clone(),
+        createdAt: session.created_at.clone(),
+        updatedAt: session.updated_at.clone(),
+        ipAddress: identity_image_text(session.ip_address.clone()),
+        userAgent: identity_image_text(session.user_agent.clone()),
+        hasToken: !session.token.is_empty(),
+    }
+}
+
+priv fn identity_account_row_id(email: str) -> str needs { sql.Db } {
+    let found: Result<Option<bloody_auth.Identity>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.find_identity(email.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match found {
+        .Ok(.Some(identity)) => identity.account.id.clone(),
+        .Ok(.None) => "".clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+priv fn identity_run_operation(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if operation == "identity.create" {
+        let user: bloody_auth.User = identity_parse_user(input.clone())?
+        let encoded: str = identity_required_str(input.clone(), "encoded")?
+        let with_session: bool = identity_bool_or(input.clone(), "session", false)?
+        if with_session {
+            let call: bloody_auth.Call = identity_parse_call(auth, input.clone())?
+            let outcome: Result<
+                (bloody_auth.User, bloody_auth.Session),
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.create_identity_with_session(
+                    user.clone(),
+                    encoded.clone(),
+                    call.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match outcome {
+                .Ok(created) => {
+                    let account_row_id: str = identity_account_row_id(created.0.email.clone())
+                    identity_encode_json(identity_write_view(
+                        created.0,
+                        account_row_id,
+                        .Some(created.1),
+                    ))
+                },
+                .Err(err) => Result.Err(identity_auth_error(err)),
+            }
+        } else {
+            let outcome: Result<bloody_auth.User, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.create_identity(user.clone(), encoded.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match outcome {
+                .Ok(created) => {
+                    let account_row_id: str = identity_account_row_id(created.email.clone())
+                    identity_encode_json(identity_write_view(
+                        created,
+                        account_row_id,
+                        .None,
+                    ))
+                },
+                .Err(err) => Result.Err(identity_auth_error(err)),
+            }
+        }
+    } else if operation == "identity.find" {
+        let email: str = identity_required_str(input.clone(), "email")?
+        let outcome: Result<Option<bloody_auth.Identity>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.find_identity(email.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Ok(.Some(identity)) => identity_encode_json(identity_find_view(identity)),
+            .Ok(.None) => identity_encode_json(identity_empty_find_view()),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    } else if operation == "identity.session" {
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let call: bloody_auth.Call = identity_parse_call(auth, input.clone())?
+        let outcome: Result<bloody_auth.Session, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.issue_session(user_id.clone(), call.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Ok(session) => identity_encode_json(identity_session_view(session)),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    } else {
+        Result.Err(identity_input_error("unknown direct operation"))
+    }
+}
+
+priv layer ProbeIdentityHooks(
+    veto: bool,
+    hook_name: Option<str>,
+): bloody_auth.IdentityHooks needs { std.sys.Stdio } {
+    fn before_commit(_user: bloody_auth.User) -> bloody_auth.IdentityHookDecision {
+        if veto { .Veto } else { .Continue }
+    }
+
+    fn after_create(effect: bloody_auth.IdentityEffect) -> () {
+        match hook_name.clone() {
+            .None => (),
+            .Some(name) => {
+                let line: EffectLine = EffectLine {
+                    kind: "effect".clone(),
+                    effect: EffectPayload {
+                        kind: "hook".clone(),
+                        name: name.clone(),
+                        data: EffectData {
+                            user: EffectUser {
+                                id: effect.user.id.clone(),
+                                name: effect.user.name.clone(),
+                                email: effect.user.email.clone(),
+                                emailVerified: effect.user.email_verified,
+                                image: effect.user.image.clone(),
+                                createdAt: effect.user.created_at.clone(),
+                                updatedAt: effect.user.updated_at.clone(),
+                            },
+                        },
+                    },
+                }
+                let encoded: str = std.json.encode(line)
+                let output: str = "${encoded}\n"
+                let bytes: Vec<u8> = std.bytes.of_str(output)
+                let _ = try { std.sys.Stdio.write_out(bytes)? } catch { _ => () }
+            },
+        }
+    }
+}
+
+/// Probe-only implementation of the host's direct-call extension point. It
+/// opens its own short-lived pool so the probe package can exercise the
+/// library without adding test operations to the shipped server.
+pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
+    fn execute(
+        auth: bloody_auth.Auth,
+        settings: bloody_auth_server.Settings,
+        operation: str,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+        if !operation.starts_with("identity.") {
+            return Result.Err(identity_input_error("unknown direct operation"))
+        }
+        let pool_result: Result<sql.pg.Pool, sql.Error> = try {
+            Result.Ok(sql.pg.Pool.open_url(settings.database_url.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let pool: sql.pg.Pool = match pool_result {
+            .Ok(value) => value,
+            .Err(_) => return Result.Err(identity_input_error(
+                "identity probe database unavailable",
+            )),
+        }
+        defer sql.pg.Pool.close(pool)
+        let veto: bool = match identity_bool_or(input.clone(), "veto", false) {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        }
+        let hook_name: Option<str> = match identity_optional_str(input.clone(), "hook") {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        }
+        provide {
+            sql.pg.Pooled(pool),
+            ProbeIdentityHooks(veto, hook_name.clone()),
+        } {
+            identity_run_operation(auth, operation, input)
+        }
+    }
+}

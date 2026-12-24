@@ -1,0 +1,1038 @@
+namespace bloody_auth
+
+/// ID generation strategy for the physical primary-key and reference columns.
+/// The first fixture uses text IDs; UUID and serial follow the pinned
+/// Better Auth PostgreSQL DDL and can be selected from configuration.
+@derive(Copy, Eq)
+pub enum IdGeneration {
+    Text,
+    Uuid,
+    Serial,
+}
+
+@derive(Copy, Eq)
+pub enum IdentityKind {
+    None,
+    ByDefault,
+    Always,
+}
+
+@derive(Eq)
+pub struct ColumnSpec {
+    pub name: str,
+    pub data_type: str,
+    pub nullable: bool,
+    pub has_default: bool,
+    pub default_expr: str,
+    pub identity: IdentityKind,
+}
+
+@derive(Eq)
+pub struct ForeignKeySpec {
+    pub table: str,
+    pub column: str,
+    pub ref_table: str,
+    pub ref_column: str,
+    pub on_delete: str,
+}
+
+@derive(Eq)
+pub struct IndexSpec {
+    pub table: str,
+    pub columns: Vec<str>,
+    pub unique: bool,
+}
+
+@derive(Eq)
+pub struct TableSpec {
+    pub name: str,
+    pub columns: Vec<ColumnSpec>,
+    pub primary_key: Vec<str>,
+    pub foreign_keys: Vec<ForeignKeySpec>,
+    pub indexes: Vec<IndexSpec>,
+}
+
+@derive(Eq)
+pub struct Schema {
+    pub schema_name: str,
+    pub id_generation: IdGeneration,
+    pub tables: Vec<TableSpec>,
+}
+
+@derive(Eq)
+pub struct SchemaReport {
+    pub accepted: bool,
+    pub drift: Vec<str>,
+    pub details: Vec<str>,
+}
+
+@derive(sql.Row)
+priv struct TableRow {
+    table_name: str,
+}
+
+@derive(sql.Row)
+priv struct ColumnRow {
+    table_name: str,
+    column_name: str,
+    data_type: str,
+    not_null: bool,
+    identity_kind: str,
+    default_expr: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct ConstraintRow {
+    table_name: str,
+    constraint_name: str,
+    constraint_type: str,
+    column_name: str,
+    position: u64,
+    ref_table: Option<str>,
+    ref_column: Option<str>,
+    on_delete: str,
+}
+
+@derive(sql.Row)
+priv struct IndexRow {
+    table_name: str,
+    index_name: str,
+    is_unique: bool,
+    is_primary: bool,
+    is_valid: bool,
+    is_partial: bool,
+    method: str,
+    column_name: str,
+    position: u64,
+}
+
+priv struct ActualColumn {
+    table: str,
+    name: str,
+    data_type: str,
+    not_null: bool,
+    identity: IdentityKind,
+    has_default: bool,
+    default_expr: str,
+}
+
+priv struct ActualForeignKey {
+    table: str,
+    columns: Vec<str>,
+    ref_table: str,
+    ref_columns: Vec<str>,
+    on_delete: str,
+}
+
+priv struct ActualPrimaryKey {
+    table: str,
+    columns: Vec<str>,
+}
+
+priv struct ActualIndex {
+    table: str,
+    name: str,
+    columns: Vec<str>,
+    unique: bool,
+    primary: bool,
+    valid: bool,
+    partial: bool,
+    method: str,
+}
+
+priv fn schema_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "schema_unavailable",
+        "database schema inspection unavailable",
+    )
+}
+
+priv fn schema_mismatch() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        503u16,
+        "schema_mismatch",
+        "database schema does not match the required PostgreSQL schema",
+    )
+}
+
+priv fn column(
+    name: str,
+    data_type: str,
+    nullable: bool,
+    has_default: bool,
+    default_expr: str,
+    identity: IdentityKind,
+) -> ColumnSpec {
+    ColumnSpec {
+        name: name.clone(),
+        data_type: data_type.clone(),
+        nullable: nullable,
+        has_default: has_default,
+        default_expr: default_expr.clone(),
+        identity: identity,
+    }
+}
+
+priv fn text_column(name: str, nullable: bool) -> ColumnSpec {
+    column(name, "text", nullable, false, "", .None)
+}
+
+priv fn timestamp_column(
+    name: str,
+    nullable: bool,
+    default_now: bool,
+) -> ColumnSpec {
+    if default_now {
+        column(
+            name,
+            "timestamp with time zone",
+            nullable,
+            true,
+            "current_timestamp",
+            .None,
+        )
+    } else {
+        column(name, "timestamp with time zone", nullable, false, "", .None)
+    }
+}
+
+priv fn id_column(generation: IdGeneration) -> ColumnSpec {
+    match generation {
+        .Text => text_column("id", false),
+        .Uuid => column("id", "uuid", false, true, "gen_random_uuid()", .None),
+        .Serial => column("id", "integer", false, false, "", .ByDefault),
+    }
+}
+
+priv fn reference_type(generation: IdGeneration) -> str {
+    match generation {
+        .Text => "text".clone(),
+        .Uuid => "uuid".clone(),
+        .Serial => "integer".clone(),
+    }
+}
+
+priv fn make_table(
+    name: str,
+    columns: Vec<ColumnSpec>,
+    foreign_keys: Vec<ForeignKeySpec>,
+    indexes: Vec<IndexSpec>,
+) -> TableSpec {
+    let primary_key: Vec<str> = Vec.new<str>()
+    primary_key.push("id".clone())
+    TableSpec {
+        name: name.clone(),
+        columns: columns.clone(),
+        primary_key: primary_key,
+        foreign_keys: foreign_keys.clone(),
+        indexes: indexes.clone(),
+    }
+}
+
+priv fn index(table: str, columns: [str], unique: bool) -> IndexSpec {
+    let copied: Vec<str> = Vec.with_capacity<str>(columns.len())
+    for name in columns {
+        copied.push(name.clone())
+    }
+    IndexSpec {
+        table: table.clone(),
+        columns: copied,
+        unique: unique,
+    }
+}
+
+priv fn fk(table: str, column_name: str, ref_table: str) -> ForeignKeySpec {
+    ForeignKeySpec {
+        table: table.clone(),
+        column: column_name.clone(),
+        ref_table: ref_table.clone(),
+        ref_column: "id".clone(),
+        on_delete: "cascade".clone(),
+    }
+}
+
+priv fn expected_tables(config: Config) -> Vec<TableSpec> {
+    let tables: Vec<TableSpec> = Vec.new<TableSpec>()
+    let fk_type: str = reference_type(config.id_generation)
+
+    // account
+    let account_columns: Vec<ColumnSpec> = Vec.new<ColumnSpec>()
+    account_columns.push(id_column(config.id_generation))
+    account_columns.push(text_column("accountId", false))
+    account_columns.push(text_column("providerId", false))
+    account_columns.push(column(
+        "userId",
+        fk_type.clone(),
+        false,
+        false,
+        "",
+        .None,
+    ))
+    account_columns.push(text_column("accessToken", true))
+    account_columns.push(text_column("refreshToken", true))
+    account_columns.push(text_column("idToken", true))
+    account_columns.push(timestamp_column("accessTokenExpiresAt", true, false))
+    account_columns.push(timestamp_column("refreshTokenExpiresAt", true, false))
+    account_columns.push(text_column("scope", true))
+    account_columns.push(text_column("password", true))
+    account_columns.push(timestamp_column("createdAt", false, true))
+    account_columns.push(timestamp_column("updatedAt", false, false))
+    let account_fks: Vec<ForeignKeySpec> = Vec.new<ForeignKeySpec>()
+    account_fks.push(fk("account", "userId", "user"))
+    let account_indexes: Vec<IndexSpec> = Vec.new<IndexSpec>()
+    account_indexes.push(index("account", ["userId"], false))
+    tables.push(make_table(
+        "account",
+        account_columns,
+        account_fks,
+        account_indexes,
+    ))
+
+    // rateLimit is optional unless database rate-limit storage is configured.
+    if config.limits.rate_limit_storage is RateLimitStorage.Database {
+        let rate_columns: Vec<ColumnSpec> = Vec.new<ColumnSpec>()
+        rate_columns.push(id_column(config.id_generation))
+        rate_columns.push(text_column("key", false))
+        rate_columns.push(column("count", "integer", false, false, "", .None))
+        rate_columns.push(column(
+            "lastRequest",
+            "bigint",
+            false,
+            false,
+            "",
+            .None,
+        ))
+        let rate_fks: Vec<ForeignKeySpec> = Vec.new<ForeignKeySpec>()
+        let rate_indexes: Vec<IndexSpec> = Vec.new<IndexSpec>()
+        rate_indexes.push(index("rateLimit", ["key"], true))
+        tables.push(make_table(
+            "rateLimit",
+            rate_columns,
+            rate_fks,
+            rate_indexes,
+        ))
+    }
+
+    // session
+    let session_columns: Vec<ColumnSpec> = Vec.new<ColumnSpec>()
+    session_columns.push(id_column(config.id_generation))
+    session_columns.push(timestamp_column("expiresAt", false, false))
+    session_columns.push(text_column("token", false))
+    session_columns.push(timestamp_column("createdAt", false, true))
+    session_columns.push(timestamp_column("updatedAt", false, false))
+    session_columns.push(text_column("ipAddress", true))
+    session_columns.push(text_column("userAgent", true))
+    session_columns.push(column(
+        "userId",
+        fk_type.clone(),
+        false,
+        false,
+        "",
+        .None,
+    ))
+    let session_fks: Vec<ForeignKeySpec> = Vec.new<ForeignKeySpec>()
+    session_fks.push(fk("session", "userId", "user"))
+    let session_indexes: Vec<IndexSpec> = Vec.new<IndexSpec>()
+    session_indexes.push(index("session", ["token"], true))
+    session_indexes.push(index("session", ["userId"], false))
+    tables.push(make_table(
+        "session",
+        session_columns,
+        session_fks,
+        session_indexes,
+    ))
+
+    // user
+    let user_columns: Vec<ColumnSpec> = Vec.new<ColumnSpec>()
+    user_columns.push(id_column(config.id_generation))
+    user_columns.push(text_column("name", false))
+    user_columns.push(text_column("email", false))
+    user_columns.push(column(
+        "emailVerified",
+        "boolean",
+        false,
+        false,
+        "",
+        .None,
+    ))
+    user_columns.push(text_column("image", true))
+    user_columns.push(timestamp_column("createdAt", false, true))
+    user_columns.push(timestamp_column("updatedAt", false, true))
+    let user_fks: Vec<ForeignKeySpec> = Vec.new<ForeignKeySpec>()
+    let user_indexes: Vec<IndexSpec> = Vec.new<IndexSpec>()
+    user_indexes.push(index("user", ["email"], true))
+    tables.push(make_table("user", user_columns, user_fks, user_indexes))
+
+    // verification
+    let verification_columns: Vec<ColumnSpec> = Vec.new<ColumnSpec>()
+    verification_columns.push(id_column(config.id_generation))
+    verification_columns.push(text_column("identifier", false))
+    verification_columns.push(text_column("value", false))
+    verification_columns.push(timestamp_column("expiresAt", false, false))
+    verification_columns.push(timestamp_column("createdAt", false, true))
+    verification_columns.push(timestamp_column("updatedAt", false, true))
+    let verification_fks: Vec<ForeignKeySpec> = Vec.new<ForeignKeySpec>()
+    let verification_indexes: Vec<IndexSpec> = Vec.new<IndexSpec>()
+    verification_indexes.push(index("verification", ["identifier"], false))
+    tables.push(make_table(
+        "verification",
+        verification_columns,
+        verification_fks,
+        verification_indexes,
+    ))
+
+    tables
+}
+
+/// Build the expected physical schema for `config`. This is read-only and
+/// verifies that the provided `sql.Db` is PostgreSQL.
+pub fn schema(config: Config) -> Schema needs { sql.Db } fails { AuthError } {
+    validate_config(config)?
+    if !(sql.Db.dialect() is sql.Dialect.Postgres) {
+        fail AuthError.new(
+            .Unsupported,
+            503u16,
+            "unsupported_authority",
+            "only explicit PostgreSQL authority is supported",
+        )
+    }
+    Schema {
+        schema_name: config.schema_name.clone(),
+        id_generation: config.id_generation,
+        tables: expected_tables(config),
+    }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) >= 128u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_lower(text: str) -> str {
+    if !is_ascii(text) {
+        return text.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower & 127u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn normalize_default(raw: Option<str>) -> str {
+    match raw {
+        .None => "".clone(),
+        .Some(value) => {
+            let lower: str = ascii_lower(value.trim())
+            if lower == "now()" || lower == "current_timestamp" {
+                "current_timestamp".clone()
+            } else if lower.starts_with("pg_catalog.") {
+                lower[11u64..lower.len].clone()
+            } else {
+                lower
+            }
+        },
+    }
+}
+
+priv fn identity_kind_from_text(text: str) -> IdentityKind {
+    if text == "always" {
+        .Always
+    } else if text == "by_default" {
+        .ByDefault
+    } else {
+        .None
+    }
+}
+
+priv fn identity_expectation(kind: IdentityKind) -> str {
+    match kind {
+        .None => "no identity".clone(),
+        .ByDefault => "identity by default".clone(),
+        .Always => "identity always".clone(),
+    }
+}
+
+priv fn nullability_expectation(nullable: bool) -> str {
+    if nullable {
+        "nullable".clone()
+    } else {
+        "NOT NULL".clone()
+    }
+}
+
+priv fn on_delete_expectation(action: str) -> str {
+    if action == "cascade" {
+        "CASCADE".clone()
+    } else if action == "set_null" {
+        "SET NULL".clone()
+    } else if action == "restrict" {
+        "RESTRICT".clone()
+    } else if action == "set_default" {
+        "SET DEFAULT".clone()
+    } else {
+        "NO ACTION".clone()
+    }
+}
+
+priv fn index_label(unique: bool) -> str {
+    if unique {
+        "unique index".clone()
+    } else {
+        "index".clone()
+    }
+}
+
+priv fn name_in_list(names: [str], wanted: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == wanted {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn join_names(parts: [str], separator: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            std.text.push(mut out, separator.clone())
+        }
+        std.text.push(mut out, parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn same_names(left: [str], right: [str]) -> bool {
+    if left.len() != right.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_column(
+    columns: [ActualColumn],
+    table: str,
+    name: str,
+) -> Option<ActualColumn> {
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if columns[i].table == table && columns[i].name == name {
+            return .Some(columns[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_primary_key(
+    keys: [ActualPrimaryKey],
+    table: str,
+) -> Option<ActualPrimaryKey> {
+    let i: u64 = 0u64
+    while i < keys.len {
+        if keys[i].table == table {
+            return .Some(keys[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_index(
+    indexes: [ActualIndex],
+    table: str,
+    columns: [str],
+    unique: bool,
+) -> Option<ActualIndex> {
+    let i: u64 = 0u64
+    while i < indexes.len {
+        if indexes[i].table == table
+            && indexes[i].unique == unique
+            && same_names(indexes[i].columns.view_of(), columns)
+        {
+            return .Some(indexes[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn managed_column(table: TableSpec, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < table.columns.len() {
+        if table.columns[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn all_managed_columns(table: TableSpec, columns: [str]) -> bool {
+    if columns.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if !managed_column(table, columns[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn single_name_matches(names: [str], name: str) -> bool {
+    names.len() == 1u64 && names[0u64] == name
+}
+
+priv fn foreign_key_matches(
+    expected: ForeignKeySpec,
+    actual: ActualForeignKey,
+) -> bool {
+    if actual.table != expected.table
+        || actual.ref_table != expected.ref_table
+    {
+        return false
+    }
+    if !single_name_matches(actual.columns.view_of(), expected.column) {
+        return false
+    }
+    single_name_matches(actual.ref_columns.view_of(), expected.ref_column)
+}
+
+priv fn has_expected_foreign_key(
+    table: TableSpec,
+    actual: ActualForeignKey,
+) -> bool {
+    let i: u64 = 0u64
+    while i < table.foreign_keys.len() {
+        let spec: ForeignKeySpec = table.foreign_keys[i].clone()
+        if foreign_key_matches(spec, actual.clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_expected_unique_index(
+    table: TableSpec,
+    actual: ActualIndex,
+) -> bool {
+    let i: u64 = 0u64
+    while i < table.indexes.len() {
+        let spec: IndexSpec = table.indexes[i].clone()
+        if spec.unique
+            && same_names(spec.columns.view_of(), actual.columns.view_of())
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn compare_schema(
+    expected: Schema,
+    tables: [str],
+    columns: [ActualColumn],
+    primary_keys: [ActualPrimaryKey],
+    foreign_keys: [ActualForeignKey],
+    indexes: [ActualIndex],
+) -> Vec<str> {
+    let drift: Vec<str> = Vec.new<str>()
+    for table in expected.tables {
+        let table_present: bool = name_in_list(tables, table.name)
+        if !table_present {
+            drift.push("${table.name}: missing table")
+            continue
+        }
+
+        let ci: u64 = 0u64
+        while ci < table.columns.len() {
+            let spec: ColumnSpec = table.columns[ci].clone()
+            let key: str = "${table.name}.${spec.name}"
+            match find_column(columns, table.name, spec.name) {
+                .None => drift.push("${key}: missing column"),
+                .Some(actual) => {
+                    if actual.data_type != spec.data_type {
+                        drift.push(
+                            "${key}: expected type ${spec.data_type}, found ${actual.data_type}",
+                        )
+                    }
+                    let expected_not_null: bool = !spec.nullable
+                    if actual.not_null != expected_not_null {
+                        drift.push(
+                            "${key}: expected ${nullability_expectation(spec.nullable)}",
+                        )
+                    }
+                    if spec.has_default {
+                        if !actual.has_default
+                            || actual.default_expr != spec.default_expr
+                        {
+                            drift.push(
+                                "${key}: expected default ${spec.default_expr}",
+                            )
+                        }
+                    } else if actual.has_default {
+                        drift.push("${key}: expected no default")
+                    }
+                    if actual.identity != spec.identity {
+                        drift.push(
+                            "${key}: expected ${identity_expectation(spec.identity)}",
+                        )
+                    }
+                },
+            }
+            ci += 1u64
+        }
+
+        let expected_pk: str = join_names(table.primary_key.view_of(), ".")
+        match find_primary_key(primary_keys, table.name) {
+            .None => drift.push("${table.name}.${expected_pk}: missing primary key"),
+            .Some(actual_pk) => {
+                if !same_names(
+                    actual_pk.columns.view_of(),
+                    table.primary_key.view_of(),
+                ) {
+                    let found_pk: str =
+                        join_names(actual_pk.columns.view_of(), ".")
+                    drift.push(
+                        "${table.name}: expected primary key (${expected_pk}), found (${found_pk})",
+                    )
+                }
+            },
+        }
+
+        let fi: u64 = 0u64
+        while fi < table.foreign_keys.len() {
+            let spec: ForeignKeySpec = table.foreign_keys[fi].clone()
+            let key: str = "${spec.table}.${spec.column}"
+            let found: Option<ActualForeignKey> = .None
+            let i: u64 = 0u64
+            while i < foreign_keys.len {
+                if foreign_key_matches(spec, foreign_keys[i]) {
+                    found = .Some(foreign_keys[i].clone())
+                    break
+                }
+                i += 1u64
+            }
+            match found {
+                .None => {
+                    drift.push(
+                        "${key}: missing foreign key to ${spec.ref_table}.${spec.ref_column}",
+                    )
+                },
+                .Some(actual_fk) => {
+                    if actual_fk.on_delete != spec.on_delete {
+                        drift.push(
+                            "${key}: expected ON DELETE ${on_delete_expectation(spec.on_delete)}",
+                        )
+                    }
+                },
+            }
+            fi += 1u64
+        }
+
+        let f: u64 = 0u64
+        while f < foreign_keys.len {
+            let actual_fk: ActualForeignKey = foreign_keys[f].clone().clone()
+            if actual_fk.table == table.name
+                && all_managed_columns(table, actual_fk.columns.view_of())
+            {
+                if !has_expected_foreign_key(table, actual_fk.clone()) {
+                    let cols: str = join_names(actual_fk.columns.view_of(), ".")
+                    drift.push("${table.name}.${cols}: unexpected foreign key")
+                }
+            }
+            f += 1u64
+        }
+
+        let ii: u64 = 0u64
+        while ii < table.indexes.len() {
+            let spec: IndexSpec = table.indexes[ii].clone()
+            let key: str =
+                "${table.name}.${join_names(spec.columns.view_of(), ".")}"
+            match find_index(
+                indexes,
+                table.name,
+                spec.columns.view_of(),
+                spec.unique,
+            ) {
+                .None => {
+                    drift.push(
+                        "${key}: missing ${index_label(spec.unique)}",
+                    )
+                },
+                .Some(actual_index) => {
+                    if actual_index.method != "btree"
+                        || !actual_index.valid
+                        || actual_index.partial
+                    {
+                        drift.push(
+                            "${key}: ${index_label(spec.unique)} is not a valid btree index",
+                        )
+                    }
+                },
+            }
+            ii += 1u64
+        }
+
+        let idx_i: u64 = 0u64
+        while idx_i < indexes.len {
+            let actual_index: ActualIndex = indexes[idx_i].clone().clone()
+            if actual_index.table == table.name
+                && !actual_index.primary
+                && actual_index.unique
+                && all_managed_columns(table, actual_index.columns.view_of())
+            {
+                if !has_expected_unique_index(table, actual_index.clone()) {
+                    let cols: str =
+                        join_names(actual_index.columns.view_of(), ".")
+                    drift.push(
+                        "${table.name}.${cols}: unexpected unique index",
+                    )
+                }
+            }
+            idx_i += 1u64
+        }
+    }
+    drift
+}
+
+/// Read the physical PostgreSQL schema and compare it with `expected`
+/// without running any DDL or mutating catalog state.
+pub fn inspect_schema(expected: Schema) -> SchemaReport needs { sql.Db } fails { AuthError } {
+    if !(sql.Db.dialect() is sql.Dialect.Postgres) {
+        fail AuthError.new(
+            .Unsupported,
+            503u16,
+            "unsupported_authority",
+            "only explicit PostgreSQL authority is supported",
+        )
+    }
+    let table_rows: Vec<TableRow> = try {
+        sql.query_as<TableRow>(
+            "SELECT c.relname AS table_name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ? AND c.relkind IN ('r', 'p') ORDER BY c.relname",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let column_rows: Vec<ColumnRow> = try {
+        sql.query_as<ColumnRow>(
+            "SELECT c.relname AS table_name, a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnotnull AS not_null, CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by_default' ELSE 'none' END AS identity_kind, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expr FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE n.nspname = ? AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let constraint_rows: Vec<ConstraintRow> = try {
+        sql.query_as<ConstraintRow>(
+            "SELECT c.relname AS table_name, con.conname AS constraint_name, con.contype::text AS constraint_type, a.attname AS column_name, ord.pos AS position, rf.relname AS ref_table, ra.attname AS ref_column, CASE con.confdeltype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set_null' WHEN 'r' THEN 'restrict' WHEN 'd' THEN 'set_default' ELSE 'no_action' END AS on_delete FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS ord(attnum, pos) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ord.attnum LEFT JOIN pg_catalog.pg_class rf ON rf.oid = con.confrelid LEFT JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[ord.pos] WHERE n.nspname = ? AND con.contype IN ('p', 'f') ORDER BY c.relname, con.conname, ord.pos",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let index_rows: Vec<IndexRow> = try {
+        sql.query_as<IndexRow>(
+            "SELECT t.relname AS table_name, i.relname AS index_name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary, ix.indisvalid AS is_valid, (ix.indpred IS NOT NULL) AS is_partial, am.amname AS method, COALESCE(a.attname, '<expression>') AS column_name, k.pos AS position FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_am am ON am.oid = i.relam JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, pos) ON k.pos <= ix.indnkeyatts LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE n.nspname = ? AND t.relkind IN ('r', 'p') ORDER BY t.relname, i.relname, k.pos",
+            [sql.text(expected.schema_name.clone())],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+
+    let table_names: Vec<str> = Vec.with_capacity<str>(table_rows.len())
+    for row in table_rows {
+        table_names.push(row.table_name.clone())
+    }
+    let columns: Vec<ActualColumn> = Vec.with_capacity<ActualColumn>(column_rows.len())
+    for row in column_rows {
+        columns.push(ActualColumn {
+            table: row.table_name.clone(),
+            name: row.column_name.clone(),
+            data_type: row.data_type.clone(),
+            not_null: row.not_null,
+            identity: identity_kind_from_text(row.identity_kind.clone()),
+            has_default: row.default_expr is Option.Some { .. },
+            default_expr: normalize_default(row.default_expr.clone()),
+        })
+    }
+
+    let primary_keys: Vec<ActualPrimaryKey> = Vec.new<ActualPrimaryKey>()
+    let foreign_keys: Vec<ActualForeignKey> = Vec.new<ActualForeignKey>()
+    let i: u64 = 0u64
+    while i < constraint_rows.len() {
+        let first: ConstraintRow = constraint_rows[i].clone()
+        let table_name: str = first.table_name.clone()
+        let constraint_name: str = first.constraint_name.clone()
+        let constraint_type: str = first.constraint_type.clone()
+        let ref_table: str = first.ref_table ?? ""
+        let on_delete: str = first.on_delete.clone()
+        let cols: Vec<str> = Vec.new<str>()
+        let ref_cols: Vec<str> = Vec.new<str>()
+        while i < constraint_rows.len()
+            && constraint_rows[i].table_name == table_name
+            && constraint_rows[i].constraint_name == constraint_name
+            && constraint_rows[i].constraint_type == constraint_type
+        {
+            cols.push(constraint_rows[i].column_name.clone())
+            match constraint_rows[i].ref_column {
+                .Some(value) => ref_cols.push(value.clone()),
+                .None => {},
+            }
+            i += 1u64
+        }
+        if constraint_type == "p" {
+            primary_keys.push(ActualPrimaryKey {
+                table: table_name.clone(),
+                columns: cols,
+            })
+        } else if constraint_type == "f" {
+            foreign_keys.push(ActualForeignKey {
+                table: table_name.clone(),
+                columns: cols,
+                ref_table: ref_table.clone(),
+                ref_columns: ref_cols,
+                on_delete: on_delete.clone(),
+            })
+        }
+    }
+
+    let indexes: Vec<ActualIndex> = Vec.new<ActualIndex>()
+    let j: u64 = 0u64
+    while j < index_rows.len() {
+        let first: IndexRow = index_rows[j].clone()
+        let table_name: str = first.table_name.clone()
+        let index_name: str = first.index_name.clone()
+        let is_unique: bool = first.is_unique
+        let is_primary: bool = first.is_primary
+        let is_valid: bool = first.is_valid
+        let is_partial: bool = first.is_partial
+        let method: str = first.method.clone()
+        let cols: Vec<str> = Vec.new<str>()
+        while j < index_rows.len()
+            && index_rows[j].table_name == table_name
+            && index_rows[j].index_name == index_name
+        {
+            cols.push(index_rows[j].column_name.clone())
+            j += 1u64
+        }
+        indexes.push(ActualIndex {
+            table: table_name.clone(),
+            name: index_name.clone(),
+            columns: cols,
+            unique: is_unique,
+            primary: is_primary,
+            valid: is_valid,
+            partial: is_partial,
+            method: method.clone(),
+        })
+    }
+
+    let details: Vec<str> = compare_schema(
+        expected,
+        table_names.view_of(),
+        columns.view_of(),
+        primary_keys.view_of(),
+        foreign_keys.view_of(),
+        indexes.view_of(),
+    )
+    let drift: Vec<str> = Vec.new<str>()
+    for detail in details {
+        let parts: Vec<str> = detail.split(": ")
+        let key: str = parts[0u64].clone()
+        if !drift.contains(key.clone()) {
+            drift.push(key)
+        }
+    }
+    SchemaReport {
+        accepted: details.is_empty(),
+        drift: drift,
+        details: details,
+    }
+}
+
+/// Startup schema check. Fails with a safe `AuthError` when the physical
+/// PostgreSQL schema drifts from `expected`; performs no DDL.
+pub fn check_schema(expected: Schema) -> () needs { sql.Db } fails { AuthError } {
+    let report: SchemaReport = inspect_schema(expected)?
+    if !report.accepted {
+        fail schema_mismatch()
+    }
+}
+
+test "schema_expects_core_tables_without_rate_limit_by_default" {
+    let secret: str = "synthetic-schema-secret-0123456789abcdef"
+    let config: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let tables: Vec<TableSpec> = expected_tables(config)
+    assert tables.len() == 4u64
+    assert tables[0u64].name == "account"
+    assert tables[1u64].name == "session"
+    assert tables[2u64].name == "user"
+    assert tables[3u64].name == "verification"
+    assert tables[3u64].indexes.len() == 1u64
+    assert !tables[3u64].indexes[0u64].unique
+
+    let db_config: Config = Config {
+        limits: Limits {
+            rate_limit_enabled: true,
+            rate_limit_storage: .Database,
+            ..config.limits
+        },
+        ..config.clone()
+    }
+    let with_rate: Vec<TableSpec> = expected_tables(db_config)
+    assert with_rate.len() == 5u64
+    assert with_rate[1u64].name == "rateLimit"
+    assert with_rate[1u64].indexes[0u64].unique
+
+    // Upstream creates rateLimit whenever storage is database, even while the
+    // runtime limiter is disabled.
+    let disabled_db_config: Config = Config {
+        limits: Limits {
+            rate_limit_enabled: false,
+            rate_limit_storage: .Database,
+            ..config.limits
+        },
+        ..config
+    }
+    let with_disabled_rate: Vec<TableSpec> = expected_tables(disabled_db_config)
+    assert with_disabled_rate.len() == 5u64
+    assert with_disabled_rate[1u64].name == "rateLimit"
+}

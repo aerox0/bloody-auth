@@ -1,0 +1,1038 @@
+namespace bloody_auth
+
+const NO_TRUSTED_IP_KEY: str = "no-trusted-ip"
+const MEMORY_STORE_MAX_ENTRIES: u64 = 100_000u64
+const MAX_DATABASE_LIMIT_ATTEMPTS: u64 = 128u64
+
+/// One in-process rolling-window counter. The layer holds a mutex-protected
+/// vector so read-decide-write is atomic for concurrent requests in one host.
+@derive(Eq)
+pub struct MemoryLimitEntry {
+    pub key: str,
+    pub count: u64,
+    pub last_request_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Process-local rate-limit storage. A returned number is retry seconds.
+pub service RateLimitMemory {
+    fn consume(
+        key: str,
+        window_seconds: u64,
+        max_requests: u64,
+        now_ms: i64,
+    ) -> Option<u64>;
+}
+
+/// Default process-local store. One layer instance lives for the host process,
+/// matching Better Auth's module-level memory map.
+pub layer RateLimitMemory.Default: RateLimitMemory {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+
+    fn consume(
+        key: str,
+        window_seconds: u64,
+        max_requests: u64,
+        now_ms: i64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex<Vec<MemoryLimitEntry>, Option<u64>>(
+            entries,
+            |mut xs: Vec<MemoryLimitEntry>| -> Option<u64> {
+                // Sweep expired entries, then cap the live set by dropping the
+                // oldest inserted keys.
+                let live: Vec<MemoryLimitEntry> = Vec.new<MemoryLimitEntry>()
+                for entry in xs {
+                    if now_ms < entry.expires_at_ms {
+                        live.push(entry.clone())
+                    }
+                }
+                if live.len() > MEMORY_STORE_MAX_ENTRIES {
+                    let overflow: u64 = live.len() - MEMORY_STORE_MAX_ENTRIES
+                    let trimmed: Vec<MemoryLimitEntry> =
+                        Vec.with_capacity<MemoryLimitEntry>(MEMORY_STORE_MAX_ENTRIES)
+                    let i: u64 = overflow
+                    while i < live.len() {
+                        trimmed.push(live[i].clone())
+                        i += 1u64
+                    }
+                    xs = trimmed
+                } else {
+                    xs = live
+                }
+
+                let found: Option<u64> = .None
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if xs[i].key == key {
+                        found = .Some(i)
+                        break
+                    }
+                    i += 1u64
+                }
+
+                let window_ms: i64 = std.u64
+                    .saturating_mul(window_seconds, 1000u64)
+                    .to_i64()
+                let next_count: u64 = 1u64
+                let next_last: i64 = now_ms
+                let allowed: bool = true
+                let retry: Option<u64> = .None
+
+                match found {
+                    .None => {},
+                    .Some(idx) => {
+                        let current: MemoryLimitEntry = xs[idx].clone()
+                        if now_ms - current.last_request_ms >= window_ms {
+                            next_count = 1u64
+                            next_last = now_ms
+                        } else if current.count >= max_requests {
+                            allowed = false
+                            retry = .Some(retry_seconds(
+                                current.last_request_ms,
+                                window_ms,
+                                now_ms,
+                            ))
+                        } else {
+                            next_count = current.count + 1u64
+                            next_last = now_ms
+                        }
+                    },
+                }
+
+                if allowed {
+                    let next: MemoryLimitEntry = MemoryLimitEntry {
+                        key: key.clone(),
+                        count: next_count,
+                        last_request_ms: next_last,
+                        expires_at_ms: now_ms + window_ms,
+                    }
+                    match found {
+                        .Some(idx) => xs[idx] = next,
+                        .None => xs.push(next),
+                    }
+                }
+                retry
+            },
+        )
+    }
+}
+
+priv fn rate_limit_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "rate_limit_unavailable",
+        "rate limit unavailable",
+    )
+}
+
+priv fn payload_too_large() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        413u16,
+        "PAYLOAD_TOO_LARGE",
+        "Request body too large",
+    )
+}
+
+priv fn unsupported_media_type(message: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        415u16,
+        "UNSUPPORTED_MEDIA_TYPE",
+        message,
+    )
+}
+
+priv fn invalid_json_body() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "BAD_REQUEST",
+        "Invalid JSON in request body",
+    )
+}
+
+priv fn retry_seconds(last_request_ms: i64, window_ms: i64, now_ms: i64) -> u64 {
+    let remaining: i64 = last_request_ms + window_ms - now_ms
+    if remaining <= 0i64 {
+        1u64
+    } else {
+        ((remaining + 999i64) / 1000i64).to_u64()
+    }
+}
+
+/// Request path relative to the configured mount, with trailing slashes
+/// removed. Rate-limit keys and special rules use this normalized path.
+pub fn relative_path(full_path: str, base_path: str) -> str {
+    let full: str = normalize_path(full_path)
+    let base: str = base_path
+    let end: u64 = base.len
+    while end > 1u64 && base.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let normalized_base: str = if base.is_empty() {
+        "/".clone()
+    } else {
+        base[0u64..end].clone()
+    }
+    if normalized_base.is_empty() || normalized_base == "/" {
+        return full
+    }
+    if full == normalized_base {
+        return "/".clone()
+    }
+    let prefix: str = normalized_base
+    if full.starts_with(prefix.clone()) && full.len > prefix.len {
+        if full.byte(prefix.len) == 47u8 {
+            return normalize_path(full[prefix.len..full.len].clone())
+        }
+    }
+    full
+}
+
+pub fn request_path(call: Call) -> str {
+    relative_path(call.path.clone(), call.base_path.clone())
+}
+
+priv fn is_callback_form_route(path: str) -> bool {
+    let prefix: str = "/callback/"
+    if !path.starts_with(prefix.clone()) || path.len() <= prefix.len() {
+        return false
+    }
+    let rest: str = path[prefix.len()..path.len].clone()
+    !rest.contains("/")
+}
+
+/// Media types accepted by a route. Only the upstream routes that declare
+/// `allowedMediaTypes` accept URL-encoded forms (`/sign-in/email`,
+/// `/sign-up/email`, `/callback/:id`); every other route accepts JSON only.
+pub fn allowed_media_types_for_path(path: str) -> Vec<str> {
+    let normalized: str = normalize_path(path)
+    let types: Vec<str> = Vec.new<str>()
+    let form: bool = normalized == "/sign-in/email"
+        || normalized == "/sign-up/email"
+        || is_callback_form_route(normalized.clone())
+    if form {
+        types.push("application/x-www-form-urlencoded".clone())
+    }
+    types.push("application/json".clone())
+    types
+}
+
+fn limit_ascii_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+priv fn media_type_of(content_type: str) -> str {
+    let lower: str = limit_ascii_lower(content_type)
+    let parts: Vec<str> = lower.split(";")
+    if parts.len() == 0u64 {
+        return "".clone()
+    }
+    parts[0u64].trim().clone()
+}
+
+priv fn allowed_list(types: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < types.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(types[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_allowed_media_type(media: str, allowed: Vec<str>) -> bool {
+    for candidate in allowed {
+        if media == limit_ascii_lower(candidate.trim().clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_json_media_type(media: str) -> bool {
+    if !media.starts_with("application/") {
+        return false
+    }
+    let rest: str = media[12u64..media.len].clone()
+    rest.starts_with("json") || rest.ends_with("+json")
+}
+
+/// Enforce the configured body cap, route media types and bounded JSON
+/// parsing. Bodyless requests need no Content-Type, matching getBody.
+pub fn validate_body(call: Call) -> () fails { AuthError } {
+    let max_body: u64 = call.request_policy.max_body_bytes
+    if call.body_len > max_body {
+        fail payload_too_large()
+    }
+    if call.body_len == 0u64 {
+        return
+    }
+    let allowed: Vec<str> = call.request_policy.allowed_media_types.clone()
+    if allowed.len() > 0u64 {
+        let raw_type: str = call.content_type ?? ""
+        let media: str = media_type_of(raw_type.clone())
+        if !is_allowed_media_type(media.clone(), allowed.clone()) {
+            if raw_type.trim().is_empty() {
+                fail unsupported_media_type(
+                    "Content-Type is required. Allowed types: ${allowed_list(allowed)}",
+                )
+            }
+            fail unsupported_media_type(
+                "Content-Type \"${raw_type}\" is not allowed. Allowed types: ${allowed_list(allowed)}",
+            )
+        }
+        if is_json_media_type(media) {
+            let bytes: Vec<u8> = std.bytes.of_str(call.input.clone())
+            let valid: bool = try {
+                let _ = std.json.decode_bytes<std.json.Value>(bytes.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !valid {
+                fail invalid_json_body()
+            }
+        }
+    }
+}
+
+priv fn is_ipv4(text: str) -> bool {
+    let parsed: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ipv4_bytes(text: str) -> Option<[u8; 4]> {
+    let parsed: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(addr) => .Some(addr.octets()),
+        .None => .None,
+    }
+}
+
+priv fn is_ipv6(text: str) -> bool {
+    let parsed: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ipv6_bytes(text: str) -> Option<[u8; 16]> {
+    let parsed: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(addr) => .Some(addr.octets()),
+        .None => .None,
+    }
+}
+
+priv fn is_mapped_v4(bytes: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if bytes[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    bytes[10u64] == 255u8 && bytes[11u64] == 255u8
+}
+
+/// Raw bytes for CIDR comparison: IPv4 (or IPv4-mapped IPv6) is four bytes,
+/// any other IPv6 is sixteen.
+pub fn ip_to_bytes(text: str) -> Option<Vec<u8>> {
+    match ipv4_bytes(text) {
+        .Some(v4) => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(4u64)
+            for b in v4 {
+                out.push(b)
+            }
+            .Some(out)
+        },
+        .None => match ipv6_bytes(text) {
+            .Some(v6) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+                if is_mapped_v4(v6) {
+                    out.push(v6[12u64])
+                    out.push(v6[13u64])
+                    out.push(v6[14u64])
+                    out.push(v6[15u64])
+                } else {
+                    for b in v6 {
+                        out.push(b)
+                    }
+                }
+                .Some(out)
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv struct IpNetwork {
+    priv bytes: Vec<u8>,
+    priv prefix: u64,
+}
+
+priv fn parse_cidr(value: str) -> Option<IpNetwork> {
+    let slash: Option<u64> = try {
+        .Some(std.text.find(value, "/")?)
+    } catch {
+        _ => .None,
+    }
+    let address_text: str = match slash {
+        .Some(at) => value[0u64..at].clone(),
+        .None => value.clone(),
+    }
+    let bytes: Option<Vec<u8>> = ip_to_bytes(address_text)
+    let actual: Vec<u8> = match bytes {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let max_bits: u64 = actual.len() * 8u64
+    match slash {
+        .None => .Some(IpNetwork { bytes: actual, prefix: max_bits }),
+        .Some(at) => {
+            let prefix_text: str = value[at + 1u64..value.len].clone()
+            if prefix_text.is_empty() {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < prefix_text.len {
+                let b: u8 = prefix_text.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                i += 1u64
+            }
+            let prefix: Option<u64> = try {
+                .Some(std.num.parse_u64(prefix_text)?)
+            } catch {
+                _ => .None,
+            }
+            match prefix {
+                .Some(value_bits) => {
+                    if value_bits <= max_bits {
+                        .Some(IpNetwork { bytes: actual, prefix: value_bits })
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn matches_cidr(ip_bytes: Vec<u8>, network: IpNetwork) -> bool {
+    if ip_bytes.len() != network.bytes.len() {
+        return false
+    }
+    let remaining: u64 = network.prefix
+    let i: u64 = 0u64
+    while i < ip_bytes.len() && remaining > 0u64 {
+        let take: u64 = if remaining >= 8u64 { 8u64 } else { remaining }
+        let mask: u8 = if take == 8u64 {
+            255u8
+        } else {
+            (255u8 << (8u64 - take).to_u8()) & 255u8
+        }
+        if (ip_bytes[i] & mask) != (network.bytes[i] & mask) {
+            return false
+        }
+        remaining -= take
+        i += 1u64
+    }
+    true
+}
+
+/// Canonical IP normalization matching Better Auth: IPv4 stays dotted,
+/// IPv4-mapped IPv6 becomes IPv4, IPv6 collapses to a masked lowercase form.
+pub fn normalize_ip(ip: str, ipv6_subnet: u64) -> str {
+    match ipv4_bytes(ip.clone()) {
+        .Some(v4) => return std.sys.Ipv4Addr.from_octets(v4).text(),
+        .None => {},
+    }
+    let v6: Option<[u8; 16]> = ipv6_bytes(ip.clone())
+    let bytes: [u8; 16] = match v6 {
+        .Some(value) => value,
+        .None => return limit_ascii_lower(ip),
+    }
+    if is_mapped_v4(bytes) {
+        let v4: [u8; 4] = [bytes[12u64], bytes[13u64], bytes[14u64], bytes[15u64]]
+        return std.sys.Ipv4Addr.from_octets(v4).text()
+    }
+    let prefix: u64 = if ipv6_subnet > 128u64 { 128u64 } else { ipv6_subnet }
+    let masked: [u8; 16] = bytes
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let bit_start: u64 = i * 8u64
+        if bit_start >= prefix {
+            masked[i] = 0u8
+        } else if bit_start + 8u64 > prefix {
+            let keep: u64 = prefix - bit_start
+            let mask: u8 = (255u8 << (8u64 - keep).to_u8()) & 255u8
+            masked[i] = masked[i] & mask
+        }
+        i += 1u64
+    }
+    let hex: str = "0123456789abcdef"
+    let out: str = ""
+    let g: u64 = 0u64
+    while g < 8u64 {
+        if g > 0u64 {
+            out.push(":")
+        }
+        let hi: u8 = masked[g * 2u64]
+        let lo: u8 = masked[g * 2u64 + 1u64]
+        std.text.push_byte(mut out, hex.byte((hi >> 4u8).to_u64()))
+        std.text.push_byte(mut out, hex.byte((hi & 15u8).to_u64()))
+        std.text.push_byte(mut out, hex.byte((lo >> 4u8).to_u64()))
+        std.text.push_byte(mut out, hex.byte((lo & 15u8).to_u64()))
+        g += 1u64
+    }
+    out
+}
+
+priv fn parse_trusted_proxies(entries: Vec<str>) -> Vec<IpNetwork> {
+    let networks: Vec<IpNetwork> = Vec.new<IpNetwork>()
+    for entry in entries {
+        match parse_cidr(entry.trim().clone()) {
+            .Some(network) => networks.push(network),
+            .None => {},
+        }
+    }
+    networks
+}
+
+/// Resolve the client IP from one forwarded header. Without valid trusted
+/// proxies only a single-hop header is trusted; with them the chain is
+/// stripped right-to-left to the first untrusted hop.
+pub fn get_ip_from_header(
+    value: str,
+    trusted_proxies: Vec<str>,
+    ipv6_subnet: u64,
+) -> Option<str> {
+    let parts: Vec<str> = value.split(",")
+    let forwarded: Vec<str> = Vec.new<str>()
+    for part in parts {
+        let trimmed: str = part.trim().clone()
+        if !trimmed.is_empty() {
+            forwarded.push(trimmed)
+        }
+    }
+    if forwarded.len() == 0u64 {
+        return .None
+    }
+    let networks: Vec<IpNetwork> = parse_trusted_proxies(trusted_proxies)
+    if networks.len() > 0u64 {
+        let i: u64 = forwarded.len()
+        while i > 0u64 {
+            i -= 1u64
+            let candidate: str = forwarded[i].clone()
+            let bytes: Option<Vec<u8>> = ip_to_bytes(candidate.clone())
+            let ip_bytes: Vec<u8> = match bytes {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let trusted: bool = false
+            for network in networks {
+                if matches_cidr(ip_bytes.clone(), network.clone()) {
+                    trusted = true
+                    break
+                }
+            }
+            if trusted {
+                continue
+            }
+            return .Some(normalize_ip(candidate, ipv6_subnet))
+        }
+        return .None
+    }
+    if forwarded.len() != 1u64 {
+        return .None
+    }
+    let selected: str = forwarded[0u64].clone()
+    if ip_to_bytes(selected.clone()).is_none() {
+        return .None
+    }
+    .Some(normalize_ip(selected, ipv6_subnet))
+}
+
+/// Resolve the client address using configured headers and fallback.
+pub fn resolve_ip(call: Call) -> Option<str> {
+    let policy: RequestPolicy = call.request_policy
+    if policy.disable_ip_tracking {
+        return .None
+    }
+    if !call.remote_addr.is_empty() {
+        return .Some(call.remote_addr.clone())
+    }
+    let i: u64 = 0u64
+    while i < policy.ip_address_headers.len() && i < call.ip_header_values.len() {
+        match call.ip_header_values[i] {
+            .Some(value) => {
+                let resolved: Option<str> = get_ip_from_header(
+                    value.clone(),
+                    policy.trusted_proxies.clone(),
+                    policy.ipv6_subnet,
+                )
+                match resolved {
+                    .Some(ip) => return .Some(ip),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if call.ip_header_values.len() == 0u64 {
+        match call.forwarded_for {
+            .Some(value) => {
+                match get_ip_from_header(
+                    value,
+                    policy.trusted_proxies.clone(),
+                    policy.ipv6_subnet,
+                ) {
+                    .Some(ip) => return .Some(ip),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    policy.ip_fallback.clone()
+}
+
+/// Better Auth's rate-limit key encoding: normalized IP, `|`, normalized path.
+pub fn create_rate_limit_key(ip: Option<str>, path: str) -> str {
+    let address: str = match ip {
+        .Some(value) => value,
+        .None => NO_TRUSTED_IP_KEY.clone(),
+    }
+    "${address}|${path}"
+}
+
+/// Wildcard match used by trusted-origin patterns and rate-limit custom
+/// rules. `*` and `?` stay within a path segment; `**` crosses `/`.
+pub fn wildcard_match(pattern: str, sample: str) -> bool {
+    let tokens: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < pattern.len {
+        let b: u8 = pattern.byte(i)
+        if b == 42u8 && i + 1u64 < pattern.len && pattern.byte(i + 1u64) == 42u8 {
+            tokens.push("**".clone())
+            i += 2u64
+        } else if b == 42u8 {
+            tokens.push("*".clone())
+            i += 1u64
+        } else if b == 63u8 {
+            tokens.push("?".clone())
+            i += 1u64
+        } else {
+            tokens.push(pattern[i..i + 1u64].clone())
+            i += 1u64
+        }
+    }
+    let cols: u64 = sample.len + 1u64
+    let rows: u64 = tokens.len() + 1u64
+    let table: Vec<Vec<bool>> = Vec.with_capacity<Vec<bool>>(rows)
+    let r: u64 = 0u64
+    while r < rows {
+        let row: Vec<bool> = Vec.with_capacity<bool>(cols)
+        let c: u64 = 0u64
+        while c < cols {
+            row.push(false)
+            c += 1u64
+        }
+        table.push(row)
+        r += 1u64
+    }
+    table[0u64][0u64] = true
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let token: str = tokens[ti].clone()
+        let si: u64 = 0u64
+        while si <= sample.len {
+            if table[ti][si] {
+                if token == "**" {
+                    table[ti + 1u64][si] = true
+                    if si < sample.len {
+                        table[ti][si + 1u64] = true
+                    }
+                } else if token == "*" {
+                    table[ti + 1u64][si] = true
+                    if si < sample.len && sample.byte(si) != 47u8 {
+                        table[ti][si + 1u64] = true
+                    }
+                } else if token == "?" {
+                    if si < sample.len && sample.byte(si) != 47u8 {
+                        table[ti + 1u64][si + 1u64] = true
+                    }
+                } else if si < sample.len
+                    && sample.byte(si) == token.byte(0u64)
+                {
+                    table[ti + 1u64][si + 1u64] = true
+                }
+            }
+            si += 1u64
+        }
+        ti += 1u64
+    }
+    table[tokens.len()][sample.len]
+}
+
+priv fn special_rule(path: str) -> Option<(u64, u64)> {
+    if path.starts_with("/sign-in")
+        || path.starts_with("/sign-up")
+        || path.starts_with("/change-password")
+        || path.starts_with("/change-email")
+    {
+        return .Some((10u64, 3u64))
+    }
+    if path == "/request-password-reset"
+        || path == "/send-verification-email"
+        || path.starts_with("/forget-password")
+        || path == "/email-otp/send-verification-otp"
+        || path == "/email-otp/request-password-reset"
+    {
+        return .Some((60u64, 3u64))
+    }
+    .None
+}
+
+priv fn pattern_matches(pattern: str, path: str) -> bool {
+    if pattern.contains("*") || pattern.contains("?") {
+        wildcard_match(pattern, path)
+    } else {
+        pattern == path
+    }
+}
+
+/// Resolve the effective window and max for a request, or None when a custom
+/// rule disables limiting for the path.
+pub fn resolve_rate_limit_rule(call: Call) -> Option<(u64, u64)> {
+    let policy: RequestPolicy = call.request_policy
+    let path: str = request_path(call)
+    let window_seconds: u64 = policy.rate_limit_window_seconds
+    let max_requests: u64 = policy.rate_limit_max_requests
+    match special_rule(path.clone()) {
+        .Some(rule) => {
+            window_seconds = rule.0
+            max_requests = rule.1
+        },
+        .None => {},
+    }
+    for rule in policy.rate_limit_rules {
+        if pattern_matches(rule.pattern.clone(), path.clone()) {
+            if !rule.enabled {
+                return .None
+            }
+            window_seconds = rule.window_seconds
+            max_requests = rule.max_requests
+            break
+        }
+    }
+    match policy.route_rate_limit_window {
+        .Some(value) => window_seconds = value,
+        .None => {},
+    }
+    match policy.route_rate_limit_max {
+        .Some(value) => max_requests = value,
+        .None => {},
+    }
+    if window_seconds == 0u64 || max_requests == 0u64 {
+        return .None
+    }
+    .Some((window_seconds, max_requests))
+}
+
+priv fn longest_window_seconds(call: Call) -> u64 {
+    let policy: RequestPolicy = call.request_policy
+    let longest: u64 = policy.rate_limit_window_seconds
+    if longest < 10u64 {
+        longest = 10u64
+    }
+    if longest < 60u64 {
+        longest = 60u64
+    }
+    for rule in policy.rate_limit_rules {
+        if rule.enabled && rule.window_seconds > longest {
+            longest = rule.window_seconds
+        }
+    }
+    match policy.route_rate_limit_window {
+        .Some(value) => {
+            if value > longest {
+                longest = value
+            }
+        },
+        .None => {},
+    }
+    if longest == 0u64 { 1u64 } else { longest }
+}
+
+priv fn rate_limit_table(schema_name: str) -> str {
+    if schema_name.is_empty() || schema_name == "public" {
+        "\"rateLimit\"".clone()
+    } else {
+        "\"${schema_name}\".\"rateLimit\""
+    }
+}
+
+@derive(sql.Row)
+priv struct RateLimitRow {
+    count: i64,
+    last_request: i64,
+}
+
+priv fn random_rate_limit_id() -> str needs { std.sys.Random } fails { AuthError } {
+    let alphabet: str =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => fail rate_limit_unavailable(),
+    }
+    if bytes.len() != 32u64 {
+        fail rate_limit_unavailable()
+    }
+    let out: str = ""
+    for b in bytes {
+        let idx: u64 = b.to_u64() % 62u64
+        std.text.push_byte(mut out, alphabet.byte(idx))
+    }
+    out
+}
+
+priv fn read_rate_limit_row(
+    table: str,
+    key: str,
+) -> Option<RateLimitRow> needs { sql.Db } fails { AuthError } {
+    let row: Option<RateLimitRow> = try {
+        sql.query_opt<RateLimitRow>(
+            "SELECT \"count\", \"lastRequest\" AS last_request FROM ${table} WHERE \"key\" = ? LIMIT 1",
+            [sql.text(key)],
+        )?
+    } catch {
+        _ => fail rate_limit_unavailable(),
+    }
+    row
+}
+
+priv fn insert_rate_limit_row(
+    call: Call,
+    table: str,
+    key: str,
+    now_ms: i64,
+) -> bool needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let affected: i64 = match call.request_policy.id_generation {
+        .Text => {
+            let id: str = random_rate_limit_id()?
+            try {
+                sql.exec(
+                    "INSERT INTO ${table} (\"id\", \"key\", \"count\", \"lastRequest\") VALUES (?, ?, ?, ?) ON CONFLICT (\"key\") DO NOTHING",
+                    [sql.text(id), sql.text(key), sql.int(1i64), sql.int(now_ms)],
+                )?
+            } catch {
+                _ => fail rate_limit_unavailable(),
+            }
+        },
+        .Uuid | .Serial => {
+            try {
+                sql.exec(
+                    "INSERT INTO ${table} (\"key\", \"count\", \"lastRequest\") VALUES (?, ?, ?) ON CONFLICT (\"key\") DO NOTHING",
+                    [sql.text(key), sql.int(1i64), sql.int(now_ms)],
+                )?
+            } catch {
+                _ => fail rate_limit_unavailable(),
+            }
+        },
+    }
+    affected == 1i64
+}
+
+priv fn prune_rate_limit_rows(
+    table: str,
+    now_ms: i64,
+    longest_window: u64,
+) needs { sql.Db } {
+    let cutoff: i64 = now_ms
+        - std.u64.saturating_mul(longest_window, 1000u64).to_i64()
+    let _ = try {
+        sql.exec(
+            "DELETE FROM ${table} WHERE \"lastRequest\" < ?",
+            [sql.int(cutoff)],
+        )?
+    } catch {
+        _ => 0i64,
+    }
+}
+
+priv fn consume_database_limit(
+    call: Call,
+    key: str,
+    window_seconds: u64,
+    max_requests: u64,
+    now_ms: i64,
+) -> Option<u64> needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let table: str = rate_limit_table(call.request_policy.schema_name.clone())
+    let window_ms: i64 = std.u64
+        .saturating_mul(window_seconds, 1000u64)
+        .to_i64()
+    let longest: u64 = longest_window_seconds(call)
+    let attempts: u64 = 0u64
+    loop {
+        if attempts >= MAX_DATABASE_LIMIT_ATTEMPTS {
+            fail rate_limit_unavailable()
+        }
+        attempts += 1u64
+        let row: Option<RateLimitRow> = read_rate_limit_row(table.clone(), key.clone())?
+        match row {
+            .None => {
+                if insert_rate_limit_row(call, table.clone(), key.clone(), now_ms)? {
+                    return .None
+                }
+            },
+            .Some(current) => {
+                if now_ms - current.last_request >= window_ms {
+                    let updated: i64 = try {
+                        sql.exec(
+                            "UPDATE ${table} SET \"count\" = 1, \"lastRequest\" = ? WHERE \"key\" = ? AND \"lastRequest\" <= ?",
+                            [
+                                sql.int(now_ms),
+                                sql.text(key.clone()),
+                                sql.int(current.last_request),
+                            ],
+                        )?
+                    } catch {
+                        _ => fail rate_limit_unavailable(),
+                    }
+                    if updated == 1i64 {
+                        prune_rate_limit_rows(table.clone(), now_ms, longest)
+                        return .None
+                    }
+                } else {
+                    let window_start: i64 = now_ms - window_ms
+                    let updated: i64 = try {
+                        sql.exec(
+                            "UPDATE ${table} SET \"count\" = \"count\" + 1, \"lastRequest\" = ? WHERE \"key\" = ? AND \"lastRequest\" > ? AND \"count\" < ?",
+                            [
+                                sql.int(now_ms),
+                                sql.text(key.clone()),
+                                sql.int(window_start),
+                                sql.int(max_requests.to_i64()),
+                            ],
+                        )?
+                    } catch {
+                        _ => fail rate_limit_unavailable(),
+                    }
+                    if updated == 1i64 {
+                        return .None
+                    }
+                    let fresh: Option<RateLimitRow> =
+                        read_rate_limit_row(table.clone(), key.clone())?
+                    match fresh {
+                        .None => {},
+                        .Some(value) => {
+                            if now_ms - value.last_request >= window_ms {
+                                // Window rolled between read and conditional update.
+                            } else {
+                                return .Some(retry_seconds(
+                                    value.last_request,
+                                    window_ms,
+                                    now_ms,
+                                ))
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Consume one request from the configured rolling window. Returns None when
+/// allowed, or Some(retry_seconds) when limited. Database errors fail closed.
+pub fn consume_limit(
+    call: Call,
+) -> Option<u64> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    RateLimitMemory,
+} fails { AuthError } {
+    if !call.request_policy.rate_limit_enabled {
+        return .None
+    }
+    if call.request_policy.disable_ip_tracking {
+        return .None
+    }
+    let resolved: Option<(u64, u64)> = resolve_rate_limit_rule(call)
+    let (window_seconds, max_requests) = match resolved {
+        .Some(rule) => rule,
+        .None => return .None,
+    }
+    let path: str = request_path(call)
+    let key: str = create_rate_limit_key(resolve_ip(call), path)
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+    match call.request_policy.rate_limit_storage {
+        .Memory => RateLimitMemory.consume(
+            key,
+            window_seconds,
+            max_requests,
+            now_ms,
+        ),
+        .Database => consume_database_limit(
+            call,
+            key,
+            window_seconds,
+            max_requests,
+            now_ms,
+        )?,
+    }
+}
+
+pub fn rate_limit_reply(retry_after: u64) -> Reply {
+    let retry_text: str = "${retry_after}"
+    Reply.bytes(
+        429u16,
+        std.bytes.of_str(
+            "{\"message\":\"Too many requests. Please try again later.\"}",
+        ),
+    )
+        .with_added_header("Content-Type", "application/json")
+        .with_added_header("X-Retry-After", retry_text)
+}

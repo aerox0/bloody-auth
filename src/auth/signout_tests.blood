@@ -1,0 +1,592 @@
+namespace bloody_auth
+
+priv service SignoutTestTrace {
+    fn events() -> Vec<str>;
+    fn tokens() -> Vec<str>;
+}
+
+priv fn signout_val_text(value: sql.Val) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv layer SignoutTestDb(
+    delete_fails: bool,
+    changes: i64,
+): sql.Db, SignoutTestTrace {
+    let event_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let deleted_tokens: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn events() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(event_log, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+
+    fn tokens() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(
+            deleted_tokens,
+            |mut xs: Vec<str>| -> Vec<str> { xs.clone() },
+        )
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.contains("DELETE FROM \"session\"") {
+                    let token: str = if params.len() > 0u64 {
+                        signout_val_text(params[0u64].clone())
+                    } else {
+                        "".clone()
+                    }
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        event_log,
+                        |mut xs: Vec<str>| { xs.push("delete:session".clone()) },
+                    )
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        deleted_tokens,
+                        |mut xs: Vec<str>| { xs.push(token.clone()) },
+                    )
+                    if delete_fails {
+                        fail sql.Error.Internal
+                    }
+                    sql.BatchOut.Exec { changes: changes }
+                } else {
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        event_log,
+                        |mut xs: Vec<str>| { xs.push("sql:other".clone()) },
+                    )
+                    fail sql.Error.Internal
+                }
+            },
+            _ => {
+                std.sync.Shared.with_mutex<Vec<str>, ()>(
+                    event_log,
+                    |mut xs: Vec<str>| { xs.push("sql:other".clone()) },
+                )
+                fail sql.Error.Internal
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+}
+
+priv fn signout_test_config() -> Config {
+    let secret: str = "synthetic-signout-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn signout_test_call(
+    config: Config,
+    body: str,
+    content_type: Option<str>,
+    cookie: Option<str>,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/sign-out".clone()),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: body.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: "/api/auth/sign-out".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: body.len,
+        cookie: cookie.clone(),
+        user_agent: .Some("synthetic-signout-agent".clone()),
+        content_type: content_type.clone(),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn signout_test_cookie(config: Config, token: str) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    let wire: str = sign_cookie(token.clone(), settings.secret.clone())
+    "${settings.secure_prefix}${settings.name}=${wire}"
+}
+
+priv fn signout_test_text(reply: Reply) -> str {
+    std.bytes.to_str(reply.body.view_of()) ?? ""
+}
+
+priv fn signout_test_cookies(reply: Reply) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case("Set-Cookie") {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn signout_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn signout_expect_default_expiry(reply: Reply) -> bool {
+    let cookies: Vec<Header> = signout_test_cookies(reply)
+    if cookies.len() != 3u64 {
+        return false
+    }
+    cookies[0u64].value == "better-auth.session_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+        && cookies[1u64].value == "better-auth.session_data=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+        && cookies[2u64].value == "better-auth.dont_remember=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+}
+
+test "signout_deletes_only_signed_current_token" {
+    let config: Config = signout_test_config()
+    let token: str = "synthetic-signout-token-1".clone()
+    let secret: str = config.cookies.secret.clone()
+    let wire: str = sign_cookie(token.clone(), secret.clone())
+    let header: str =
+        "other=ignored; better-auth.session_token=${wire}; better-auth.dont_remember=ignored"
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some(header.clone()),
+    )
+    provide { SignoutTestDb(false, 1i64) } {
+        let reply: Reply = sign_out(call)
+        assert reply.status == 200u16
+        assert reply.header("Content-Type") == .Some("application/json".clone())
+        assert reply.header("cache-control").is_none()
+        assert reply.header("pragma").is_none()
+        assert reply.header("Location").is_none()
+        let text: str = signout_test_text(reply.clone())
+        assert text == "{\"success\":true}"
+        assert !text.contains(token.clone())
+        assert !text.contains(wire.clone())
+        assert signout_expect_default_expiry(reply.clone())
+        for h in signout_test_cookies(reply) {
+            assert !h.value.contains(token.clone())
+            assert !h.value.contains(wire.clone())
+        }
+        assert signout_events_eq(SignoutTestTrace.events(), ["delete:session"])
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+        assert !deleted[0u64].contains("ignored")
+    }
+}
+
+test "signout_parses_quoted_cookie_value_once" {
+    let config: Config = signout_test_config()
+    let token: str = "synthetic-quoted-token-1".clone()
+    let wire: str = sign_cookie(token.clone(), config.cookies.secret.clone())
+    let header: str = "better-auth.session_token=\"${wire}\""
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some(header.clone()),
+    )
+    provide { SignoutTestDb(false, 1i64) } {
+        let reply: Reply = sign_out(call)
+        assert reply.status == 200u16
+        assert signout_expect_default_expiry(reply)
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+}
+
+test "signout_missing_invalid_and_repeated_tokens_are_safe" {
+    let config: Config = signout_test_config()
+    let token: str = "synthetic-repeated-token-1".clone()
+    let wire: str = sign_cookie(token.clone(), config.cookies.secret.clone())
+
+    // Absent cookie never touches storage and still expires associated cookies.
+    provide { SignoutTestDb(false, 0i64) } {
+        let reply: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        assert signout_expect_default_expiry(reply.clone())
+        assert signout_test_text(reply) == "{\"success\":true}"
+        assert SignoutTestTrace.events().len() == 0u64
+    }
+
+    // Wrong cookie name, malformed value and invalid signature skip deletion.
+    let invalid_headers: Vec<str> = [
+        "other=${wire}".clone(),
+        "better-auth.session_token=invalid.signature".clone(),
+        "better-auth.session_token=".clone(),
+        "better-auth.session_token".clone(),
+    ]
+    for header in invalid_headers {
+        provide { SignoutTestDb(false, 1i64) } {
+            let reply: Reply = sign_out(signout_test_call(
+                config.clone(),
+                "{}".clone(),
+                .Some("application/json".clone()),
+                .Some(header.clone()),
+            ))
+            assert reply.status == 200u16
+            assert signout_expect_default_expiry(reply.clone())
+            assert SignoutTestTrace.events().len() == 0u64
+        }
+    }
+
+    // Repeated deletion with a valid signed token affects zero rows and is safe.
+    let valid_cookie: Option<str> = .Some(signout_test_cookie(config.clone(), token.clone()))
+    provide { SignoutTestDb(false, 0i64) } {
+        let first: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{}".clone(),
+            .Some("application/json".clone()),
+            valid_cookie.clone(),
+        ))
+        assert first.status == 200u16
+        assert signout_expect_default_expiry(first.clone())
+        assert signout_events_eq(SignoutTestTrace.events(), ["delete:session"])
+        let second: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "".clone(),
+            .None,
+            valid_cookie.clone(),
+        ))
+        assert second.status == 200u16
+        assert signout_expect_default_expiry(second)
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 2u64
+        assert deleted[0u64] == token
+        assert deleted[1u64] == token
+    }
+}
+
+test "signout_preserves_custom_cookie_attributes_on_expiry" {
+    let base: Config = signout_test_config()
+    let custom_attributes: CookieAttributes = CookieAttributes {
+        path: .Some("/app".clone()),
+        http_only: true,
+        same_site: .Strict,
+        max_age: .Some(120u64),
+        ..CookieAttributes.default()
+    }
+    let marker_attributes: CookieAttributes = CookieAttributes {
+        path: .Some("/app".clone()),
+        http_only: true,
+        same_site: .Strict,
+        ..CookieAttributes.default()
+    }
+    let config: Config = Config {
+        cookies: CookieSettings {
+            name: "custom.session_token".clone(),
+            dont_remember_name: "custom.dont_remember".clone(),
+            secure_prefix: SECURE_COOKIE_PREFIX.clone(),
+            secret: base.cookies.secret.clone(),
+            session_attributes: custom_attributes,
+            dont_remember_attributes: marker_attributes,
+        },
+        ..base.clone()
+    }
+    let token: str = "synthetic-custom-token-1".clone()
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some(signout_test_cookie(config.clone(), token.clone())),
+    )
+    provide { SignoutTestDb(false, 1i64) } {
+        let reply: Reply = sign_out(call)
+        assert reply.status == 200u16
+        let cookies: Vec<Header> = signout_test_cookies(reply)
+        assert cookies.len() == 3u64
+        assert cookies[0u64].value == "__Secure-custom.session_token=; Max-Age=0; Path=/app; HttpOnly; Secure; SameSite=Strict"
+        assert cookies[1u64].value == "__Secure-custom.session_data=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"
+        assert cookies[2u64].value == "__Secure-custom.dont_remember=; Max-Age=0; Path=/app; HttpOnly; Secure; SameSite=Strict"
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+}
+
+test "signout_validation_and_bodyless_policy" {
+    let config: Config = signout_test_config()
+    let token: str = "synthetic-validation-token-1".clone()
+    let valid_cookie: Option<str> = .Some(signout_test_cookie(config.clone(), token.clone()))
+
+    // Bodyless and empty-object requests succeed and expire cookies.
+    provide { SignoutTestDb(false, 1i64) } {
+        let bodyless: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "".clone(),
+            .None,
+            .None,
+        ))
+        assert bodyless.status == 200u16
+        assert signout_expect_default_expiry(bodyless.clone())
+        assert signout_test_text(bodyless) == "{\"success\":true}"
+        assert SignoutTestTrace.events().len() == 0u64
+
+        let empty_object: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert empty_object.status == 200u16
+        assert signout_expect_default_expiry(empty_object)
+
+        let unknown_fields: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{\"callbackURL\":\"/after\",\"disableRedirect\":true,\"state\":\"synthetic-state\",\"extra\":1}".clone(),
+            .Some("application/json".clone()),
+            valid_cookie.clone(),
+        ))
+        assert unknown_fields.status == 200u16
+        assert signout_expect_default_expiry(unknown_fields)
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+
+    // Wrong field types fail schema validation before touching storage or cookies.
+    let invalid_cases: Vec<(str, str)> = [
+        (
+            "{\"callbackURL\":5}".clone(),
+            "[body.callbackURL] Invalid input: expected string, received number".clone(),
+        ),
+        (
+            "{\"disableRedirect\":\"yes\"}".clone(),
+            "[body.disableRedirect] Invalid input: expected boolean, received string".clone(),
+        ),
+        (
+            "{\"state\":null}".clone(),
+            "[body.state] Invalid input: expected string, received null".clone(),
+        ),
+        (
+            "{\"callbackURL\":5,\"disableRedirect\":\"yes\",\"state\":null}".clone(),
+            "[body.callbackURL] Invalid input: expected string, received number; [body.disableRedirect] Invalid input: expected boolean, received string; [body.state] Invalid input: expected string, received null".clone(),
+        ),
+        (
+            "[]".clone(),
+            "[body] Invalid input: expected object, received array".clone(),
+        ),
+        (
+            "null".clone(),
+            "[body] Invalid input: expected object, received null".clone(),
+        ),
+        (
+            "\"x\"".clone(),
+            "[body] Invalid input: expected object, received string".clone(),
+        ),
+        (
+            "3".clone(),
+            "[body] Invalid input: expected object, received number".clone(),
+        ),
+        (
+            "true".clone(),
+            "[body] Invalid input: expected object, received boolean".clone(),
+        ),
+    ]
+    for pair in invalid_cases {
+        provide { SignoutTestDb(false, 1i64) } {
+            let reply: Reply = sign_out(signout_test_call(
+                config.clone(),
+                pair.0.clone(),
+                .Some("application/json".clone()),
+                valid_cookie.clone(),
+            ))
+            assert reply.status == 400u16
+            let text: str = signout_test_text(reply.clone())
+            assert text.contains("\"code\":\"VALIDATION_ERROR\"")
+            assert text.contains(pair.1.clone())
+            assert signout_test_cookies(reply).len() == 0u64
+            assert SignoutTestTrace.events().len() == 0u64
+        }
+    }
+
+    provide { SignoutTestDb(false, 1i64) } {
+        let bad_json: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{".clone(),
+            .Some("application/json".clone()),
+            valid_cookie.clone(),
+        ))
+        assert bad_json.status == 400u16
+        assert signout_test_text(bad_json.clone()).contains("\"code\":\"BAD_REQUEST\"")
+        assert signout_test_text(bad_json.clone()).contains("Invalid JSON in request body")
+        assert signout_test_cookies(bad_json).len() == 0u64
+
+        let wrong_media: Reply = sign_out(signout_test_call(
+            config.clone(),
+            "{}".clone(),
+            .Some("text/plain".clone()),
+            valid_cookie.clone(),
+        ))
+        assert wrong_media.status == 415u16
+        assert signout_test_text(wrong_media.clone()).contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"")
+        assert signout_test_cookies(wrong_media).len() == 0u64
+        assert SignoutTestTrace.events().len() == 0u64
+    }
+}
+
+test "signout_database_failure_still_succeeds_safely" {
+    let config: Config = signout_test_config()
+    let token: str = "synthetic-db-failure-token-1".clone()
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some(signout_test_cookie(config.clone(), token.clone())),
+    )
+    provide { SignoutTestDb(true, 1i64) } {
+        let reply: Reply = sign_out(call)
+        assert reply.status == 200u16
+        let text: str = signout_test_text(reply.clone())
+        assert text == "{\"success\":true}"
+        assert !text.contains(token.clone())
+        assert !text.contains("storage")
+        assert !text.contains("internal")
+        assert signout_expect_default_expiry(reply)
+        assert signout_events_eq(SignoutTestTrace.events(), ["delete:session"])
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+}
+
+test "signout_shared_session_token_cookie_helper" {
+    let config: Config = signout_test_config()
+    let settings: CookieSettings = config.cookies.clone()
+    let token: str = "synthetic-shared-signout-token".clone()
+    let wire: str = sign_cookie(token.clone(), settings.secret.clone())
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some("other=ignored; better-auth.session_token=\"${wire}\"; better-auth.dont_remember=ignored".clone()),
+    )
+    match session_token_from_cookie(call, settings.clone()) {
+        .Some(value) => assert value == token,
+        .None => assert false,
+    }
+    let invalid_call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some("better-auth.session_token=invalid.signature".clone()),
+    )
+    assert session_token_from_cookie(invalid_call, settings) is .None
+}
+
+test "signout_typed_facade_uses_explicit_cookie" {
+    let config: Config = signout_test_config()
+    let auth: Auth = configure(config.clone())?
+    let token: str = "synthetic-facade-token-1".clone()
+    let cookie: str = signout_test_cookie(config.clone(), token.clone())
+    let input: SignOutInput = SignOutInput {
+        callback_url: .None,
+        disable_redirect: .None,
+        state: .None,
+    }
+    assert std.json.encode(input.clone()) == "{}"
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        SignoutTestDb(false, 1i64),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let ctx: TrustedContext =
+            TrustedContext.with_cookie(TrustedContext.library(), cookie.clone())
+        let out: SignOutOutput = api_sign_out(auth, ctx, input.clone())?
+        assert out.success
+        assert out.url is .None
+        assert out.redirect is .None
+        assert signout_events_eq(SignoutTestTrace.events(), ["delete:session"])
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        SignoutTestDb(false, 1i64),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let rejected: bool = try {
+            let _ = api_sign_out(
+                auth,
+                TrustedContext.untrusted(),
+                input.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "untrusted_context"
+        }
+        assert rejected
+        assert SignoutTestTrace.events().len() == 0u64
+    }
+}

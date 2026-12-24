@@ -1,0 +1,146 @@
+import { describe, expect, it } from "vitest";
+import { profileForCase } from "../harness/pair.js";
+import { livePeers, startReference } from "../harness/peer.js";
+import {
+  referenceAuthOptions,
+  referenceProfile,
+  withOrigin,
+  type Profile,
+} from "../harness/profile.js";
+import { defaultProfile } from "../profiles/default.js";
+
+describe("scenario profiles", () => {
+  it("falls back to default only for explicit baseline case stems", async () => {
+    const baseline = await profileForCase("/synthetic/control.test.ts");
+    expect(baseline.id).toBe("default");
+    await expect(
+      profileForCase("/synthetic/unknown-case.test.ts"),
+    ).rejects.toThrow(/profiles\/unknown-case\.ts/);
+  });
+
+  it("rejects unsupported callbacks and non-serializable option data", () => {
+    const withOptions = (options: Record<string, unknown>): Profile =>
+      ({
+        ...defaultProfile,
+        options: { ...defaultProfile.options, ...options },
+      }) as unknown as Profile;
+
+    expect(() =>
+      referenceProfile(withOptions({ onEvent: () => undefined })),
+    ).toThrow(/function.*options\.onEvent/i);
+    expect(() => referenceProfile(withOptions({ missing: undefined }))).toThrow(
+      /undefined.*options\.missing/i,
+    );
+    expect(() =>
+      referenceProfile(withOptions({ when: new Date(0) })),
+    ).toThrow(/plain object.*options\.when/i);
+    expect(() => referenceProfile(withOptions({ map: new Map() }))).toThrow(
+      /plain object.*options\.map/i,
+    );
+    expect(() => referenceProfile(withOptions({ count: Number.NaN }))).toThrow(
+      /finite number.*options\.count/i,
+    );
+    expect(() =>
+      referenceProfile(withOptions({ baseURL: "http://127.0.0.1:1" })),
+    ).toThrow(/reserved.*baseURL/i);
+  });
+
+  it("rejects unsupported trustedOrigins values", () => {
+    const profile = {
+      ...defaultProfile,
+      options: {
+        ...defaultProfile.options,
+        trustedOrigins: () => ["https://extra.example.test"],
+      },
+    } as unknown as Profile;
+    expect(() => referenceProfile(profile)).toThrow(
+      /trustedOrigins.*string array/i,
+    );
+    const mixed = {
+      ...defaultProfile,
+      options: {
+        ...defaultProfile.options,
+        trustedOrigins: ["https://extra.example.test", 42],
+      },
+    } as unknown as Profile;
+    expect(() => referenceProfile(mixed)).toThrow(
+      /trustedOrigins\[1\].*string/i,
+    );
+  });
+
+  it("merges additional trusted origins with the public origin", () => {
+    const profile = {
+      ...defaultProfile,
+      options: {
+        ...defaultProfile.options,
+        trustedOrigins: [
+          "https://extra.example.test",
+          defaultProfile.origin,
+          "https://extra.example.test",
+          "https://second.example.test",
+        ],
+      },
+    } as unknown as Profile;
+    const reference = referenceProfile(profile);
+    const auth = referenceAuthOptions(reference, { marker: "database" });
+    expect(auth.trustedOrigins).toEqual([
+      defaultProfile.origin,
+      "https://extra.example.test",
+      "https://second.example.test",
+    ]);
+    expect(auth.baseURL).toBe(defaultProfile.origin);
+    expect(auth.basePath).toBe(defaultProfile.basePath);
+    expect(auth.secret).toBe(defaultProfile.keys.secret);
+    expect(auth.database).toEqual({ marker: "database" });
+  });
+
+  it("keeps the fixture factory in the parent and serializable effects for workers", () => {
+    const profile: Profile = {
+      ...defaultProfile,
+      effects: {
+        hooks: [{ hook: "user.create.after", name: "user.afterCreate" }],
+        deliveries: [
+          {
+            delivery: "emailVerification",
+            name: "email.verification",
+            channel: "email",
+          },
+        ],
+      },
+    };
+    const reference = referenceProfile(profile);
+    expect("fixture" in reference).toBe(false);
+    expect(reference.effects).toEqual(profile.effects);
+    expect(reference.effects).not.toBe(profile.effects);
+    expect(typeof profile.fixture).toBe("function");
+    expect(profile.fixture().user.email).toMatch(/@example\.test$/);
+  });
+
+  it("rejects unsupported option callbacks before spawning a reference worker", async () => {
+    const profile = {
+      ...defaultProfile,
+      options: {
+        ...defaultProfile.options,
+        hooks: { after: () => undefined },
+      },
+    } as unknown as Profile;
+    await expect(
+      startReference(
+        profile,
+        "postgresql://postgres:synthetic@127.0.0.1:1/synthetic",
+      ),
+    ).rejects.toThrow(/function.*options\.hooks\.after/i);
+    expect(livePeers.size).toBe(0);
+  });
+
+  it("overrides only the public origin for a run", () => {
+    const original = defaultProfile;
+    const origin = "http://127.0.0.1:54321";
+    const runProfile = withOrigin(original, origin);
+    expect(runProfile.origin).toBe(origin);
+    expect(runProfile.id).toBe(original.id);
+    expect(runProfile.basePath).toBe(original.basePath);
+    expect(runProfile.fixture).toBe(original.fixture);
+    expect(original.origin).toBe("http://127.0.0.1:4317");
+  });
+});

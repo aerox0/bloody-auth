@@ -1,0 +1,365 @@
+namespace bloody_auth
+
+priv fn test_cookie_settings(secret: str) -> CookieSettings {
+    CookieSettings {
+        secret: secret.clone(),
+        ..CookieSettings.default()
+    }
+}
+
+priv fn test_attributes(
+    path: Option<str>,
+    domain: Option<str>,
+    secure: bool,
+    http_only: bool,
+    same_site: SameSite,
+    partitioned: bool,
+    max_age: Option<u64>,
+) -> CookieAttributes {
+    CookieAttributes {
+        path: path.clone(),
+        domain: domain.clone(),
+        secure: secure,
+        http_only: http_only,
+        same_site: same_site,
+        partitioned: partitioned,
+        max_age: max_age,
+    }
+}
+
+priv fn settings_error_code(settings: CookieSettings) -> str {
+    try {
+        validate_settings(settings)?
+        "ok"
+    } catch {
+        e => e.code,
+    }
+}
+
+test "sign_cookie_plus_signature_and_reader_controls" {
+    let secret: str = "synthetic-signed-cookie-secret-0123456789abcdef"
+    let value: str = "synthetic-session-token-0"
+    let expected_wire: str =
+        "synthetic-session-token-0.KXLsdxyQHMEKGKV%2BVqmpvGV5SDuhCw2PQ8HlOepdDRY%3D"
+    let wire: str = sign_cookie(value, secret)
+    assert wire == expected_wire
+    assert wire.contains("%2B")
+    assert read_signed(wire, secret) == .Some(value.clone())
+
+    let raw: str = "synthetic-session-token-0.KXLsdxyQHMEKGKV+VqmpvGV5SDuhCw2PQ8HlOepdDRY="
+    assert read_signed(raw, secret) == .Some(value.clone())
+
+    let double_encoded: str = ""
+    std.url.encode_component(mut double_encoded, wire)
+    assert double_encoded.contains("%25")
+    assert read_signed(double_encoded, secret) == .None
+
+    let tampered_payload: str = wire.replace(value, "synthetic-session-token-1")
+    assert read_signed(tampered_payload, secret) == .None
+    let tampered_signature: str = wire.replace("KXL", "MXL")
+    assert read_signed(tampered_signature, secret) == .None
+    assert read_signed(wire, "wrong-secret") == .None
+
+    let no_padding: str = wire.replace("%3D", "")
+    let malformed: Vec<str> = [
+        "".clone(),
+        "no-dot".clone(),
+        ".KXLsdxyQHMEKGKV%2BVqmpvGV5SDuhCw2PQ8HlOepdDRY%3D".clone(),
+        "synthetic-session-token-0.".clone(),
+        no_padding,
+        "${wire}AAAA".clone(),
+        "${wire}%".clone(),
+        "${wire}%ZZ".clone(),
+        "synthetic-session-token-0.%FF".clone(),
+    ]
+    for candidate in malformed {
+        assert read_signed(candidate, secret) == .None
+    }
+
+    let dotted: str = sign_cookie("token.with.dots", secret)
+    assert read_signed(dotted, secret) == .Some("token.with.dots".clone())
+
+    let escaped_value: str = "token with spaces+plus/slash=equals"
+    let escaped_wire: str = sign_cookie(escaped_value, secret)
+    assert escaped_wire.contains("%20")
+    assert escaped_wire.contains("%2B")
+    assert escaped_wire.contains("%2F")
+    assert escaped_wire.contains("%3D")
+    assert read_signed(escaped_wire, secret) == .Some(escaped_value.clone())
+
+    let component_value: str = "token!'()*~-._"
+    let component_wire: str = sign_cookie(component_value, secret)
+    assert component_wire.starts_with("token!'()*~-._.")
+    assert read_signed(component_wire, secret) == .Some(component_value.clone())
+    assert has_dont_remember_marker(sign_cookie("true", secret), secret)
+    assert !has_dont_remember_marker("", secret)
+    assert !has_dont_remember_marker(sign_cookie("true", secret), "wrong-secret")
+}
+
+test "session_headers_defaults_and_lifecycle" {
+    let secret: str = "synthetic-cookie-lifecycle-secret-0123456789"
+    let token: str = "synthetic-session-token-lifecycle-0001"
+    let settings: CookieSettings = test_cookie_settings(secret)
+    let token_wire: str = sign_cookie(token, secret)
+    let marker_wire: str = sign_cookie("true", secret)
+
+    let persistent: Vec<Header> = session_headers(token, settings, true)
+    assert persistent.len() == 1u64
+    assert persistent[0u64].name == "Set-Cookie"
+    assert persistent[0u64].value ==
+        "better-auth.session_token=${token_wire}; Max-Age=604800; Path=/; HttpOnly; SameSite=Lax"
+
+    let persistent_with_state: Vec<Header> = session_headers_with_marker(token, settings, true, false)
+    assert persistent_with_state.len() == 1u64
+    assert persistent_with_state[0u64].value == persistent[0u64].value
+
+    let session_only: Vec<Header> = session_headers_with_marker(token, settings, false, false)
+    assert session_only.len() == 2u64
+    assert session_only[0u64].value ==
+        "better-auth.session_token=${token_wire}; Path=/; HttpOnly; SameSite=Lax"
+    assert session_only[1u64].value ==
+        "better-auth.dont_remember=${marker_wire}; Path=/; HttpOnly; SameSite=Lax"
+
+    let session_only_plain: Vec<Header> = session_headers(token, settings, false)
+    assert session_only_plain.len() == 2u64
+    assert session_only_plain[1u64].value == session_only[1u64].value
+
+    let reissued: Vec<Header> = session_headers_with_marker(token, settings, false, true)
+    assert reissued.len() == 2u64
+    assert reissued[1u64].value == session_only[1u64].value
+
+    let cleared: Vec<Header> = session_headers_with_marker(token, settings, true, true)
+    assert cleared.len() == 2u64
+    assert cleared[0u64].value == persistent[0u64].value
+    assert cleared[1u64].value ==
+        "better-auth.dont_remember=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+}
+
+test "session_headers_prefixes_and_attribute_overrides" {
+    let secret: str = "synthetic-cookie-prefix-secret-0123456789"
+    let token: str = "synthetic-session-token-prefix-0001"
+    let token_wire: str = sign_cookie(token, secret)
+    let marker_wire: str = sign_cookie("true", secret)
+
+    let secure_settings: CookieSettings = CookieSettings {
+        name: "better-auth.session_token".clone(),
+        dont_remember_name: "better-auth.dont_remember".clone(),
+        secure_prefix: "__Secure-".clone(),
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/app".clone()),
+            .Some("example.test".clone()),
+            false,
+            false,
+            .Lax,
+            false,
+            .Some(120u64),
+        ),
+        dont_remember_attributes: test_attributes(
+            .Some("/marker".clone()),
+            .Some("marker.test".clone()),
+            false,
+            true,
+            .Strict,
+            false,
+            .Some(60u64),
+        ),
+    }
+    let secure_headers: Vec<Header> = session_headers_with_marker(token, secure_settings, false, false)
+    assert secure_headers.len() == 2u64
+    assert secure_headers[0u64].value ==
+        "__Secure-better-auth.session_token=${token_wire}; Domain=example.test; Path=/app; Secure; SameSite=Lax"
+    assert secure_headers[1u64].value ==
+        "__Secure-better-auth.dont_remember=${marker_wire}; Max-Age=60; Domain=marker.test; Path=/marker; HttpOnly; Secure; SameSite=Strict"
+
+    let host_settings: CookieSettings = CookieSettings {
+        name: "better-auth.session_token".clone(),
+        dont_remember_name: "better-auth.dont_remember".clone(),
+        secure_prefix: "__Host-".clone(),
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/ignored".clone()),
+            .Some("example.test".clone()),
+            false,
+            true,
+            .None,
+            true,
+            .None,
+        ),
+        dont_remember_attributes: CookieAttributes.default(),
+    }
+    let host_headers: Vec<Header> = session_headers(token, host_settings, true)
+    assert host_headers.len() == 1u64
+    assert host_headers[0u64].value ==
+        "__Host-better-auth.session_token=${token_wire}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned"
+
+    let custom_settings: CookieSettings = CookieSettings {
+        name: "custom.session".clone(),
+        dont_remember_name: "custom.remember".clone(),
+        secure_prefix: "".clone(),
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/s".clone()),
+            .None,
+            false,
+            true,
+            .None,
+            false,
+            .Some(30u64),
+        ),
+        dont_remember_attributes: CookieAttributes.default(),
+    }
+    let custom_headers: Vec<Header> = session_headers(token, custom_settings, true)
+    assert custom_headers.len() == 1u64
+    assert custom_headers[0u64].value ==
+        "custom.session=${token_wire}; Max-Age=30; Path=/s; HttpOnly; Secure; SameSite=None"
+
+    let minimal_settings: CookieSettings = CookieSettings {
+        name: "minimal.session".clone(),
+        dont_remember_name: "minimal.remember".clone(),
+        secure_prefix: "".clone(),
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .None,
+            .None,
+            false,
+            false,
+            .Lax,
+            false,
+            .Some(10u64),
+        ),
+        dont_remember_attributes: CookieAttributes.default(),
+    }
+    let minimal_headers: Vec<Header> = session_headers(token, minimal_settings, true)
+    assert minimal_headers.len() == 1u64
+    assert minimal_headers[0u64].value ==
+        "minimal.session=${token_wire}; Max-Age=10; SameSite=Lax"
+}
+
+test "expire_headers_keep_original_scope_and_validation" {
+    let secret: str = "synthetic-cookie-expire-secret-0123456789"
+    let settings: CookieSettings = CookieSettings {
+        name: "better-auth.session_token".clone(),
+        dont_remember_name: "better-auth.dont_remember".clone(),
+        secure_prefix: "__Secure-".clone(),
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/account".clone()),
+            .Some("example.test".clone()),
+            true,
+            true,
+            .Strict,
+            false,
+            .Some(604800u64),
+        ),
+        dont_remember_attributes: test_attributes(
+            .Some("/account".clone()),
+            .Some("example.test".clone()),
+            true,
+            true,
+            .Strict,
+            false,
+            .None,
+        ),
+    }
+    let expired: Vec<Header> = expire_headers(settings)
+    assert expired.len() == 2u64
+    assert expired[0u64].value ==
+        "__Secure-better-auth.session_token=; Max-Age=0; Domain=example.test; Path=/account; HttpOnly; Secure; SameSite=Strict"
+    assert expired[1u64].value ==
+        "__Secure-better-auth.dont_remember=; Max-Age=0; Domain=example.test; Path=/account; HttpOnly; Secure; SameSite=Strict"
+
+    let empty_secret: CookieSettings = CookieSettings.default()
+    assert settings_error_code(empty_secret) == "invalid_cookie_settings"
+    assert session_headers("token", empty_secret, true).is_empty()
+    assert expire_headers(empty_secret).is_empty()
+
+    let bad_prefix: CookieSettings = CookieSettings {
+        secure_prefix: "Bad-".clone(),
+        secret: secret.clone(),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(bad_prefix) == "invalid_cookie_settings"
+    assert session_headers("token", bad_prefix, true).is_empty()
+
+    let empty_name: CookieSettings = CookieSettings {
+        name: "".clone(),
+        secret: secret.clone(),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(empty_name) == "invalid_cookie_settings"
+
+    let too_long: CookieSettings = CookieSettings {
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/".clone()),
+            .None,
+            false,
+            true,
+            .Lax,
+            false,
+            .Some(MAX_COOKIE_MAX_AGE + 1u64),
+        ),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(too_long) == "invalid_cookie_settings"
+    assert session_headers_with_marker("token", too_long, true, false).is_empty()
+    assert expire_headers(too_long).is_empty()
+
+    let boundary: CookieSettings = CookieSettings {
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/".clone()),
+            .None,
+            false,
+            true,
+            .Lax,
+            false,
+            .Some(MAX_COOKIE_MAX_AGE),
+        ),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(boundary) == "ok"
+    assert session_headers("token", boundary, true).len() == 1u64
+
+    let injected_name: CookieSettings = CookieSettings {
+        name: "bad;name".clone(),
+        secret: secret.clone(),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(injected_name) == "invalid_cookie_settings"
+    let injected_path: CookieSettings = CookieSettings {
+        secret: secret.clone(),
+        session_attributes: test_attributes(
+            .Some("/bad\npath".clone()),
+            .None,
+            false,
+            true,
+            .Lax,
+            false,
+            .Some(60u64),
+        ),
+        ..CookieSettings.default()
+    }
+    assert settings_error_code(injected_path) == "invalid_cookie_settings"
+
+    let direct_attributes: CookieAttributes = test_attributes(
+        .Some("/direct".clone()),
+        .Some("example.test".clone()),
+        true,
+        true,
+        .Lax,
+        false,
+        .Some(45u64),
+    )
+    let direct: Header = serialize_cookie_header(settings, "better-auth.session_data", "opaque", direct_attributes)?
+    assert direct.name == "Set-Cookie"
+    assert direct.value ==
+        "__Secure-better-auth.session_data=opaque; Max-Age=45; Domain=example.test; Path=/direct; HttpOnly; Secure; SameSite=Lax"
+    assert try {
+        let _ = serialize_cookie_header(settings, "bad;name", "opaque", direct_attributes)?
+        false
+    } catch {
+        AuthError { .. } => true,
+    }
+}

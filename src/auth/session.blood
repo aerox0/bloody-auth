@@ -1,0 +1,487 @@
+namespace bloody_auth
+
+/// Public session projection in Better Auth's parsed session output order.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SessionJson {
+    pub expires_at: str,
+    pub token: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub ip_address: Option<str>,
+    pub user_agent: Option<str>,
+    pub user_id: str,
+    pub id: str,
+}
+
+/// `/get-session` response shape. Non-deferred responses omit `needsRefresh`;
+/// deferred responses include it. A missing session is represented by `null`
+/// at the operation boundary and by `None` in the typed façade.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct GetSessionOutput {
+    pub session: SessionJson,
+    pub user: SignUpUser,
+    @std.Json(omit_empty: true) pub needs_refresh: Option<bool> = .None,
+}
+
+/// Deferred GET response shape, matching upstream `{session,user,needsRefresh}`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DeferredSessionOutput {
+    pub session: SessionJson,
+    pub user: SignUpUser,
+    pub needs_refresh: bool,
+}
+
+@derive(std.Json, Eq)
+priv struct SessionErrorBody {
+    pub message: str,
+    pub code: str,
+}
+
+priv fn session_unauthorized_error() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "UNAUTHORIZED".clone(), "Unauthorized".clone())
+}
+
+priv fn session_not_fresh_error() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        403u16,
+        "SESSION_NOT_FRESH".clone(),
+        "Session is not fresh".clone(),
+    )
+}
+
+priv fn session_not_found_error() -> AuthError {
+    AuthError.new(.Unsupported, 404u16, "not_found".clone(), "not found".clone())
+}
+
+priv fn session_invalid_policy_error() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_policy".clone(),
+        "session policy required".clone(),
+    )
+}
+
+pub fn session_json(session: Session) -> SessionJson {
+    SessionJson {
+        expires_at: normalize_iso_millis(session.expires_at.clone()),
+        token: session.token.clone(),
+        created_at: normalize_iso_millis(session.created_at.clone()),
+        updated_at: normalize_iso_millis(session.updated_at.clone()),
+        ip_address: session.ip_address.clone(),
+        user_agent: session.user_agent.clone(),
+        user_id: session.user_id.clone(),
+        id: session.id.clone(),
+    }
+}
+
+/// Parse a stored timestamp (PostgreSQL `timestamptz` text or ISO string) into
+/// epoch milliseconds, matching JavaScript `Date.getTime()` precision.
+pub fn session_timestamp_ms(text: str) -> Option<i64> {
+    let normalized: str = normalize_iso_millis(text.clone())
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(normalized)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(ts) => Option.Some(ts.ns / 1_000_000i64),
+        .None => Option.None,
+    }
+}
+
+/// Upstream refresh threshold in milliseconds:
+/// `expiresAt - expiresIn * 1000 + updateAge * 1000 <= now`.
+pub fn session_needs_refresh(
+    expires_at_ms: i64,
+    now_ms: i64,
+    expires_in_seconds: u64,
+    update_age_seconds: u64,
+) -> bool {
+    let expires_in_ms: i64 = std.u64.saturating_mul(expires_in_seconds, 1000u64).to_i64()
+    let update_age_ms: i64 = std.u64.saturating_mul(update_age_seconds, 1000u64).to_i64()
+    expires_at_ms - expires_in_ms + update_age_ms <= now_ms
+}
+
+/// Freshness boundary matching upstream `freshSessionMiddleware`: a zero
+/// `freshAge` skips the check; otherwise a session is stale once
+/// `now - createdAt >= freshAge * 1000`.
+pub fn session_is_fresh(
+    created_at_ms: i64,
+    now_ms: i64,
+    fresh_age_seconds: u64,
+) -> bool {
+    if fresh_age_seconds == 0u64 {
+        return true
+    }
+    let fresh_ms: i64 = std.u64.saturating_mul(fresh_age_seconds, 1000u64).to_i64()
+    now_ms - created_at_ms < fresh_ms
+}
+
+priv fn session_json_reply(status: u16, body: str) -> Reply {
+    let headers: Vec<Header> = Vec.new<Header>()
+    headers.push(Header {
+        name: "cache-control".clone(),
+        value: "no-store".clone(),
+    })
+    headers.push(Header {
+        name: "Content-Type".clone(),
+        value: "application/json".clone(),
+    })
+    headers.push(Header {
+        name: "pragma".clone(),
+        value: "no-cache".clone(),
+    })
+    Reply {
+        status: status,
+        body: std.bytes.of_str(body),
+        headers: headers,
+    }
+}
+
+priv fn session_error_reply(status: u16, code: str, message: str) -> Reply {
+    let encoded: str = std.json.encode(SessionErrorBody {
+        message: message.clone(),
+        code: code.clone(),
+    })
+    session_json_reply(status, encoded)
+}
+
+priv fn session_internal_error_reply() -> Reply {
+    session_error_reply(
+        500u16,
+        "FAILED_TO_GET_SESSION".clone(),
+        "Failed to get session".clone(),
+    )
+}
+
+priv fn session_failed_update_reply() -> Reply {
+    session_error_reply(
+        401u16,
+        "FAILED_TO_GET_SESSION".clone(),
+        "Failed to get session".clone(),
+    )
+}
+
+priv fn append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    for h in headers {
+        reply.headers.push(h.clone())
+    }
+    reply
+}
+
+priv fn query_param_truthy(query: str, name: str) -> bool {
+    if query.is_empty() {
+        return false
+    }
+    let found: bool = false
+    for part in query.split("&") {
+        if !part.is_empty() {
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key: str = decode_form(pair[0u64].clone())
+            if key == name {
+                let raw: str = if pair.len() > 1u64 {
+                    pair[1u64].clone()
+                } else {
+                    "".clone()
+                }
+                let value: str = decode_form(raw)
+                found = !value.is_empty()
+            }
+        }
+    }
+    found
+}
+
+priv fn try_find_session(token: str) -> Result<Option<Session>, AuthError> needs { sql.Db } {
+    try {
+        Result.Ok(find_session_by_token(token)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn try_find_user(user_id: str) -> Result<Option<User>, AuthError> needs { sql.Db } {
+    try {
+        Result.Ok(find_user_by_id(user_id)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn try_refresh_session(
+    token: str,
+    new_expires_at: str,
+    updated_at: str,
+    now: str,
+) -> Result<Option<Session>, AuthError> needs { sql.Db } {
+    try {
+        Result.Ok(refresh_session_by_token(
+            token,
+            new_expires_at,
+            updated_at,
+            now,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn try_delete_session(token: str) -> Result<(), AuthError> needs { sql.Db } {
+    try {
+        delete_session_by_token(token)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn session_ok_reply(session: Session, user: User) -> Reply {
+    let encoded: str = std.json.encode(GetSessionOutput {
+        session: session_json(session),
+        user: public_user_json_from_user(user),
+        needs_refresh: .None,
+    })
+    session_json_reply(200u16, encoded)
+}
+
+/// Mirror Better Auth `GET`/`POST /get-session` for one request. Returns
+/// uncached JSON `null` on absent, invalid, expired or deleted sessions;
+/// refreshes a due remembered session with a guarded update that can never
+/// recreate a deleted row; and supports deferred GET/POST refresh semantics.
+pub fn get_session(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
+    let config: Config = call.config.clone()
+    let settings: CookieSettings = config.cookies.clone()
+    let is_post: bool = call.method is http.Method.Post
+
+    if is_post && !config.defer_session_refresh {
+        return session_error_reply(
+            405u16,
+            "METHOD_NOT_ALLOWED_DEFER_SESSION_REQUIRED".clone(),
+            "POST method requires deferSessionRefresh to be enabled in session config".clone(),
+        )
+    }
+
+    let token: str = match session_token_from_cookie(call.clone(), settings.clone()) {
+        .Some(value) => value,
+        .None => return session_json_reply(200u16, "null".clone()),
+    }
+
+    let found: Result<Option<Session>, AuthError> = try_find_session(token.clone())
+    let session_opt: Option<Session> = match found {
+        .Ok(value) => value,
+        .Err(_) => return session_internal_error_reply(),
+    }
+    let session: Session = match session_opt {
+        .Some(value) => value,
+        .None => {
+            let reply: Reply = session_json_reply(200u16, "null".clone())
+            return append_headers(reply, expire_session_headers(settings.clone()))
+        },
+    }
+
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms_value: i64 = now_ts.ns / 1_000_000i64
+    let expires_ms: i64 = match session_timestamp_ms(session.expires_at.clone()) {
+        .Some(value) => value,
+        .None => 0i64,
+    }
+    if expires_ms <= now_ms_value {
+        if !config.defer_session_refresh || is_post {
+            match try_delete_session(token.clone()) {
+                .Ok(_) => (),
+                .Err(_) => {
+                    let reply: Reply = session_internal_error_reply()
+                    return append_headers(
+                        reply,
+                        expire_session_headers(settings.clone()),
+                    )
+                },
+            }
+        }
+        let reply: Reply = session_json_reply(200u16, "null".clone())
+        return append_headers(reply, expire_session_headers(settings.clone()))
+    }
+
+    let user_opt: Option<User> = match try_find_user(session.user_id.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return session_internal_error_reply(),
+    }
+    let user: User = match user_opt {
+        .Some(value) => value,
+        .None => {
+            let reply: Reply = session_json_reply(200u16, "null".clone())
+            return append_headers(reply, expire_session_headers(settings.clone()))
+        },
+    }
+
+    let dont_remember: bool = request_has_dont_remember(call.clone(), settings.clone())
+    let disable_refresh_query: bool =
+        query_param_truthy(call.query.clone(), "disableRefresh".clone())
+    if dont_remember || disable_refresh_query {
+        return session_ok_reply(session, user)
+    }
+
+    let expires_in: u64 = config.durations.session_expires_in_seconds
+    let update_age: u64 = config.durations.session_update_age_seconds
+    let should_update: bool =
+        session_needs_refresh(expires_ms, now_ms_value, expires_in, update_age)
+    let disable_refresh: bool =
+        disable_refresh_query || config.disable_session_refresh
+    let needs_refresh: bool = should_update && !disable_refresh
+
+    if config.defer_session_refresh && !is_post {
+        let encoded: str = std.json.encode(DeferredSessionOutput {
+            session: session_json(session),
+            user: public_user_json_from_user(user),
+            needs_refresh: needs_refresh,
+        })
+        return session_json_reply(200u16, encoded)
+    }
+
+    if needs_refresh {
+        let updated_ts: std.time.Timestamp = std.sys.Clock.wall()
+        let expires_result: Option<std.time.Timestamp> = try {
+            Option.Some(std.time.add(
+                updated_ts,
+                std.time.seconds(expires_in.to_i64()),
+            )?)
+        } catch {
+            _ => Option.None,
+        }
+        let new_expires_ts: std.time.Timestamp = match expires_result {
+            .Some(value) => value,
+            .None => return session_internal_error_reply(),
+        }
+        let new_expires_at: str = format_iso_millis(new_expires_ts)
+        let updated_at: str = format_iso_millis(updated_ts)
+        let now_guard: str = format_iso_millis(updated_ts)
+        let refreshed: Result<Option<Session>, AuthError> = try_refresh_session(
+            token.clone(),
+            new_expires_at,
+            updated_at,
+            now_guard,
+        )
+        let updated_opt: Option<Session> = match refreshed {
+            .Ok(value) => value,
+            .Err(_) => return session_internal_error_reply(),
+        }
+        let updated: Session = match updated_opt {
+            .Some(value) => value,
+            .None => {
+                let reply: Reply = session_failed_update_reply()
+                return append_headers(reply, expire_session_headers(settings.clone()))
+            },
+        }
+        let reply: Reply = session_ok_reply(updated.clone(), user)
+        let cookies: Vec<Header> =
+            session_headers(updated.token.clone(), settings.clone(), true)
+        return append_headers(reply, cookies)
+    }
+
+    session_ok_reply(session, user)
+}
+
+priv fn session_from_principal(
+    principal: Principal,
+    now_ms: i64,
+) -> Session needs { sql.Db } fails { AuthError } {
+    let session_opt: Option<Session> =
+        find_session_by_id(principal.session_id.clone())?
+    let session: Session = match session_opt {
+        .Some(value) => value,
+        .None => fail session_unauthorized_error(),
+    }
+    if session.user_id != principal.user_id {
+        fail session_unauthorized_error()
+    }
+    let expires_ms: i64 = match session_timestamp_ms(session.expires_at.clone()) {
+        .Some(value) => value,
+        .None => fail session_unauthorized_error(),
+    }
+    if expires_ms <= now_ms {
+        fail session_unauthorized_error()
+    }
+    session
+}
+
+priv fn session_from_cookie(
+    call: Call,
+    settings: CookieSettings,
+    now_ms: i64,
+) -> Session needs { sql.Db } fails { AuthError } {
+    let token: str = match session_token_from_cookie(call, settings) {
+        .Some(value) => value,
+        .None => fail session_unauthorized_error(),
+    }
+    let session_opt: Option<Session> = find_session_by_token(token)?
+    let session: Session = match session_opt {
+        .Some(value) => value,
+        .None => fail session_unauthorized_error(),
+    }
+    let expires_ms: i64 = match session_timestamp_ms(session.expires_at.clone()) {
+        .Some(value) => value,
+        .None => fail session_unauthorized_error(),
+    }
+    if expires_ms <= now_ms {
+        fail session_unauthorized_error()
+    }
+    session
+}
+
+/// Resolve and validate the session required by an operation policy. Always
+/// performs an authoritative database read (no cookie cache). `Fresh` rejects
+/// sessions created at or before `now - freshAge`; `Stored` and `Session`
+/// require a live row. Trusted direct contexts resolve their explicit
+/// principal instead of a cookie, matching existing dispatch policy.
+pub fn require_session(
+    call: Call,
+    policy: Policy,
+) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let settings: CookieSettings = call.config.cookies.clone()
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms_value: i64 = now_ts.ns / 1_000_000i64
+
+    match policy {
+        .Trusted => {
+            if !call.context.trusted {
+                fail session_not_found_error()
+            }
+            let principal: Principal = match call.principal.clone() {
+                .Some(value) => value,
+                .None => fail session_unauthorized_error(),
+            }
+            session_from_principal(principal, now_ms_value)?
+        },
+        .Public => fail session_invalid_policy_error(),
+        .Session | .Stored | .Fresh => {
+            let session: Session = if call.context.trusted {
+                let principal: Principal = match call.principal.clone() {
+                    .Some(value) => value,
+                    .None => fail session_unauthorized_error(),
+                }
+                session_from_principal(principal, now_ms_value)?
+            } else {
+                session_from_cookie(call.clone(), settings, now_ms_value)?
+            };
+            if policy is Policy.Fresh {
+                let created_ms: i64 = match session_timestamp_ms(session.created_at.clone()) {
+                    .Some(value) => value,
+                    .None => now_ms_value,
+                }
+                if !session_is_fresh(
+                    created_ms,
+                    now_ms_value,
+                    call.config.durations.session_fresh_age_seconds,
+                ) {
+                    fail session_not_fresh_error()
+                }
+            }
+            session
+        },
+    }
+}

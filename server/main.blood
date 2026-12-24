@@ -1,0 +1,1106 @@
+namespace bloody_auth_server
+
+@derive(std.Json)
+priv struct ReadyLine {
+    pub kind: str,
+    pub url: str,
+    pub readyUrl: str,
+}
+
+@derive(sql.Row)
+priv struct TableNameRow {
+    pub table_name: str,
+}
+
+@derive(std.Json)
+pub struct IpcError {
+    pub name: str,
+    pub message: str,
+}
+
+/// Probe-only extension point for allowlisted direct test operations. The
+/// production server provides `ProbeDirect.None`; the probe package supplies
+/// its own implementation and effect hooks.
+pub service ProbeDirect {
+    fn execute(
+        auth: bloody_auth.Auth,
+        settings: Settings,
+        operation: str,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, IpcError>;
+}
+
+pub layer ProbeDirect.None: ProbeDirect {
+    fn execute(
+        _auth: bloody_auth.Auth,
+        _settings: Settings,
+        _operation: str,
+        _input: std.json.Value,
+    ) -> Result<std.json.Value, IpcError> {
+        Result.Err(IpcError {
+            name: "Error".clone(),
+            message: "unknown direct operation".clone(),
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct IpcResult {
+    pub kind: str,
+    pub id: u64,
+    pub ok: bool,
+    pub value: std.json.Value,
+    pub error: IpcError,
+}
+
+@derive(std.Show)
+priv struct DirectFailure {
+    msg: str,
+}
+
+priv const PUBLIC_MAX_CONNS: u64 = 1024u64
+priv const PUBLIC_DRAIN_MS: u64 = 5_000u64
+priv const PUBLIC_IDLE_MS: u64 = 30_000u64
+priv const PUBLIC_WRITE_MS: u64 = 30_000u64
+priv const PUBLIC_LINGER_MS: u64 = 2_000u64
+priv const PUBLIC_MAX_REQUESTS: u64 = 1_000u64
+
+/// Public HTTP exchange: every method/path is mounted to the library handler,
+/// which owns public-route matching and rejects unmounted/private routes. The
+/// route policy carries the configured request-body cap.
+priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
+    bloody_auth.DispatchHooks,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let max_body: u64 = auth.config.limits.max_body_bytes
+        let policy: http.RoutePolicy = http.RoutePolicy { max_body: .Some(max_body) }
+        b.add(http.Method.Get, "/*rest", 1u32, policy)?
+        b.add(http.Method.Head, "/*rest", 2u32, policy)?
+        b.add(http.Method.Post, "/*rest", 3u32, policy)?
+        b.add(http.Method.Put, "/*rest", 4u32, policy)?
+        b.add(http.Method.Delete, "/*rest", 5u32, policy)?
+        b.add(http.Method.Patch, "/*rest", 6u32, policy)?
+        b.add(http.Method.Options, "/*rest", 7u32, policy)?
+        b.add(http.Method.Trace, "/*rest", 8u32, policy)?
+        b.add(http.Method.Query, "/*rest", 9u32, policy)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        http.Outcome.Reply(bloody_auth.handle(auth, req))
+    }
+}
+
+priv fn host_error_from_auth(err: bloody_auth.AuthError) -> HostError {
+    HostError.new(err.code.clone(), err.message.clone())
+}
+
+priv fn check_schema_host(
+    config: bloody_auth.Config,
+) -> () needs { sql.Db } fails { HostError } {
+    let expected: bloody_auth.Schema = try {
+        bloody_auth.schema(config)?
+    } catch {
+        e => fail host_error_from_auth(e),
+    }
+    try {
+        bloody_auth.check_schema(expected)?
+    } catch {
+        e => fail host_error_from_auth(e),
+    }
+}
+
+priv fn pool_config_for(settings: Settings) -> Result<sql.pg.PoolConfig, HostError> needs { } {
+    let parsed: pg.Config = try {
+        pg.Config.from_url(settings.database_url.clone())?
+    } catch {
+        _ => return Result.Err(HostError.new(
+            "invalid_database_url",
+            "invalid database URL",
+        )),
+    }
+    let pg_cfg: pg.Config = pg.Config {
+        connect_timeout_ms: settings.pool.connect_timeout_ms,
+        application_name: "bloody_auth_server".clone(),
+        ..parsed
+    }
+    let base: sql.pg.PoolConfig = sql.pg.PoolConfig.from_pg(pg_cfg)
+    let ms_ns: u64 = 1_000_000u64
+    Result.Ok(sql.pg.PoolConfig {
+        max_size: settings.pool.max_size,
+        min_idle: settings.pool.min_idle,
+        acquire_timeout_ms: settings.pool.acquire_timeout_ms,
+        idle_ttl_ns: std.u64.saturating_mul(settings.pool.idle_ttl_ms, ms_ns),
+        max_lifetime_ns: std.u64.saturating_mul(settings.pool.max_lifetime_ms, ms_ns),
+        test_on_checkout: settings.pool.test_on_checkout,
+        ..base
+    })
+}
+
+priv fn write_line(line: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(bytes)?
+}
+
+priv fn print_ready(public_port: u16, ready_port: u16, with_urls: bool) -> () needs { std.sys.Stdio } fails { HostError } {
+    let url: str = if with_urls {
+        "http://127.0.0.1:${public_port}"
+    } else {
+        ""
+    }
+    let ready_url: str = if with_urls {
+        "http://127.0.0.1:${ready_port}/ready"
+    } else {
+        ""
+    }
+    let encoded: str = std.json.encode(ReadyLine {
+        kind: "ready".clone(),
+        url: url,
+        readyUrl: ready_url,
+    })
+    let line: str = "${encoded}\n"
+    try {
+        write_line(line)?
+    } catch {
+        _ => fail HostError.new("stdio_failed", "failed to write readiness announcement"),
+    }
+}
+
+priv fn ready_response(ok: bool) -> str {
+    let body: str = if ok {
+        "{\"ready\":true}\n"
+    } else {
+        "{\"ready\":false}\n"
+    }
+    let status: str = if ok { "200 OK" } else { "404 Not Found" }
+    let response: str = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut response, body.len)
+    response.push("\r\nConnection: close\r\n\r\n")
+    response.push(body)
+    response
+}
+
+priv fn ready_conn(move conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try { std.sys.Net.set_nonblocking(conn, true)? } catch { _ => return }
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return,
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let token: std.sys.Token = std.sys.Token { raw: 2u64 }
+    try {
+        std.sys.Poll.register_fd(mut poll, conn.borrow(), token, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => return,
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let n: u64 = try {
+        std.sys.Poll.wait(mut poll, mut ready, .Some(500_000_000u64))?
+    } catch {
+        _ => return,
+    }
+    if n == 0u64 {
+        return
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = try {
+        std.sys.Net.recv_upto(conn, mut rx, 1024u64)?
+    } catch {
+        _ => return,
+    }
+    let request: str = std.bytes.to_str(rx.view_of()) ?? ""
+    let response: str = ready_response(request.starts_with("GET /ready") || request.starts_with("GET /healthz"))
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(response.len)
+    tx.push_str(response)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let moved: u64 = try {
+            std.sys.Net.send_from(conn, tx, sent)?
+        } catch {
+            _ => return,
+        }
+        if moved == 0u64 {
+            return
+        }
+        sent += moved
+    }
+}
+
+/// Minimal loopback readiness listener driven beside the public reactor.
+priv fn ready_loop(
+    listener_raw: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let listener: std.os.Fd = std.os.from_raw(listener_raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return,
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let token: std.sys.Token = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), token, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => return,
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let stopping: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            stop,
+            |a: std.sync.Atomic<bool>| -> bool {
+                a.load(std.sync.Ordering.Acquire)
+            },
+        )
+        if stopping {
+            break
+        }
+        let n: u64 = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+        } catch {
+            _ => break,
+        }
+        if n > 0u64 {
+            let accepting: bool = true
+            while accepting {
+                let accepted: Option<std.os.Fd> = try {
+                    Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    _ => Option.None,
+                }
+            match accepted {
+                .Some(conn) => ready_conn(move conn),
+                .None => accepting = false,
+            }
+            }
+        }
+    }
+}
+
+priv fn json_field_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
+    match json_field_value(obj, key) {
+        .Some(value) => value.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match json_field_value(obj, key) {
+        .Some(value) => value.as_u64(),
+        .None => Option.None,
+    }
+}
+
+priv fn encode_tables(names: Vec<str>) -> std.json.Value {
+    let encoded: str = "["
+    let i: u64 = 0u64
+    while i < names.len() {
+        if i > 0u64 {
+            encoded.push(",")
+        }
+        encoded.push(std.json.Value.encode(std.json.Value.Str {
+            value: names[i].clone(),
+        }))
+        i += 1u64
+    }
+    encoded.push("]")
+    try {
+        std.json.Value.parse(encoded)?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn fixture_tables(schema_name: str) -> Vec<str> needs { sql.Db } fails { DirectFailure } {
+    let rows: Vec<TableNameRow> = try {
+        sql.query_as<TableNameRow>(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN ('account', 'session', 'user', 'verification') ORDER BY table_name",
+            [sql.text(schema_name.clone())],
+        )?
+    } catch {
+        _ => fail DirectFailure { msg: "fixture.tables query failed" },
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for row in rows {
+        names.push(row.table_name.clone())
+    }
+    names
+}
+
+priv fn write_ipc_result(
+    id: u64,
+    ok: bool,
+    value: std.json.Value,
+    error_name: str,
+    error_message: str,
+) -> bool needs { std.sys.Stdio } {
+    let encoded: str = std.json.encode(IpcResult {
+        kind: "result".clone(),
+        id: id,
+        ok: ok,
+        value: value.clone(),
+        error: IpcError {
+            name: error_name.clone(),
+            message: error_message.clone(),
+        },
+    })
+    let line: str = "${encoded}\n"
+    try {
+        write_line(line)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn execute_direct(
+    auth: bloody_auth.Auth,
+    settings: Settings,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, IpcError> needs {
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
+    if operation.starts_with("identity.") {
+        return ProbeDirect.execute(auth, settings, operation, input)
+    }
+    if operation == "fixture.tables" {
+        let names: Vec<str> = try {
+            fixture_tables(settings.config.schema_name.clone())?
+        } catch {
+            e => return Result.Err(IpcError {
+                name: "Error".clone(),
+                message: e.msg.clone(),
+            }),
+        }
+        return Result.Ok(encode_tables(names))
+    }
+    if operation == "fixture.fail" {
+        let message: str = match json_field_str(input.clone(), "message") {
+            .Some(text) => text,
+            .None => "fixture.fail requires a string message".clone(),
+        }
+        return Result.Err(IpcError {
+            name: "Error".clone(),
+            message: message,
+        })
+    }
+    if operation == "api.ok" {
+        let reply: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+            provide { bloody_auth.CustomOperations.None } {
+                Result.Ok(bloody_auth.invoke(
+                    auth,
+                    bloody_auth.TrustedContext.library(),
+                    "ok",
+                    "{}",
+                )?)
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        match reply {
+            .Ok(value) => {
+                let text: str = std.bytes.to_str(value.body.view_of()) ?? ""
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(text)?
+                } catch {
+                    _ => return Result.Err(IpcError {
+                        name: "Error".clone(),
+                        message: "invalid operation output".clone(),
+                    }),
+                }
+                return Result.Ok(parsed)
+            },
+            .Err(err) => return Result.Err(IpcError {
+                name: "AuthError".clone(),
+                message: err.message.clone(),
+            }),
+        }
+    }
+    Result.Err(IpcError {
+        name: "Error".clone(),
+        message: "unknown direct operation".clone(),
+    })
+}
+
+@derive(Copy, Eq)
+priv enum IpcStep {
+    Continue,
+    CleanExit,
+    Failed,
+}
+
+priv fn ipc_stop_requested(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+        stop,
+        |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        },
+    )
+}
+
+priv fn ipc_handle_line(
+    auth: bloody_auth.Auth,
+    settings: Settings,
+    text: str,
+) -> IpcStep needs {
+    std.sys.Stdio,
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() {
+        return IpcStep.Continue
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => return IpcStep.Failed,
+    }
+    let kind: str = json_field_str(root.clone(), "kind") ?? ""
+    if kind == "shutdown" {
+        return IpcStep.CleanExit
+    }
+    if kind != "direct" {
+        let written: bool = write_ipc_result(
+            0u64,
+            false,
+            std.json.Value.Null,
+            "Error".clone(),
+            "unsupported IPC message".clone(),
+        )
+        if written {
+            return IpcStep.Continue
+        }
+        return IpcStep.Failed
+    }
+    let id: u64 = json_field_u64(root.clone(), "id") ?? 0u64
+    let operation: str = json_field_str(root.clone(), "operation") ?? ""
+    let input: std.json.Value = json_field_value(root.clone(), "input") ?? std.json.Value.Null
+    match execute_direct(auth, settings, operation, input) {
+        .Ok(value) => {
+            if write_ipc_result(id, true, value, "".clone(), "".clone()) {
+                IpcStep.Continue
+            } else {
+                IpcStep.Failed
+            }
+        },
+        .Err(err) => {
+            if write_ipc_result(
+                id,
+                false,
+                std.json.Value.Null,
+                err.name.clone(),
+                err.message.clone(),
+            ) {
+                IpcStep.Continue
+            } else {
+                IpcStep.Failed
+            }
+        },
+    }
+}
+
+/// Allowlisted newline-delimited JSON stdin IPC. Only this probe host accepts
+/// direct calls; the shipped server never reads stdin. Stdin is polled with a
+/// bounded timeout and the shared stop flag so SIGTERM/SIGINT can end the IPC
+/// task even while the parent keeps stdin open. Returns true on clean
+/// shutdown/EOF/stop, false on malformed input or I/O failure.
+priv fn ipc_loop(
+    auth: bloody_auth.Auth,
+    settings: Settings,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+} {
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return false,
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let stdin_handle: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin_handle) }
+    let token: std.sys.Token = std.sys.Token { raw: 3u64 }
+    try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            stdin_handle.borrow(),
+            token,
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        _ => return false,
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    loop {
+        if ipc_stop_requested(stop) {
+            return true
+        }
+        let ready_count: u64 = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+        } catch {
+            _ => return false,
+        }
+        if ready_count == 0u64 {
+            continue
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+        let got: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            _ => return false,
+        }
+        if got == 0u64 {
+            return true
+        }
+        input.push_bytes(chunk.view_of())
+        let scan: u64 = 0u64
+        loop {
+            let view: [u8] = input.view_of()
+            let nl: u64 = std.bytes.find_byte(view, scan, view.len, 10u8)
+            if nl >= view.len {
+                break
+            }
+            let text: str = try {
+                std.bytes.to_str(input.view_range(scan, nl))?
+            } catch {
+                _ => return false,
+            }
+            scan = nl + 1u64
+            match ipc_handle_line(auth, settings, text) {
+                .Continue => (),
+                .CleanExit => return true,
+                .Failed => return false,
+            }
+        }
+        if scan > 0u64 {
+            let remaining: u64 = input.len() - scan
+            if remaining > 0u64 {
+                let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(remaining)
+                next.push_bytes(input.view_range(scan, input.len()))
+                input = next
+            } else {
+                input.clear()
+            }
+        }
+    }
+}
+
+priv struct IpcContext {
+    pub settings: Settings,
+    pub auth: bloody_auth.Auth,
+}
+
+priv fn prepare_ipc(
+    path: str,
+) -> Result<IpcContext, HostError> needs { std.sys.Env, std.sys.Fs } {
+    let settings_result: Result<Settings, HostError> = try {
+        Result.Ok(load_settings(path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let settings: Settings = match settings_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let auth_result: Result<bloody_auth.Auth, HostError> = try {
+        Result.Ok(bloody_auth.configure(settings.config.clone())?)
+    } catch {
+        e => Result.Err(host_error_from_auth(e)),
+    }
+    let auth: bloody_auth.Auth = match auth_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    Result.Ok(IpcContext {
+        settings: settings,
+        auth: auth,
+    })
+}
+
+priv fn report_probe_error(code: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_probe: ${code}")
+}
+
+priv fn run_ipc_context(
+    ctx: IpcContext,
+    handle: http.ServerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    ProbeDirect,
+} {
+    let pool_result: Result<sql.pg.PoolConfig, HostError> = pool_config_for(ctx.settings)
+    let pool_cfg: sql.pg.PoolConfig = match pool_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            report_probe_error(err.code.clone())
+            handle.shutdown()
+            return false
+        },
+    }
+    let outcome: Result<bool, HostError> = try {
+        provide {
+            sql.pg.Open(pool_cfg),
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+            Result.Ok(ok)
+        }
+    } catch {
+        _ => Result.Err(HostError.new("database_error", "database operation failed")),
+    }
+    handle.shutdown()
+    match outcome {
+        .Ok(value) => value,
+        .Err(err) => {
+            report_probe_error(err.code.clone())
+            false
+        },
+    }
+}
+
+priv fn run_ipc_shared(
+    ipc_shared: std.sync.Shared<std.sync.Mutex<IpcContext>>,
+    handle: http.ServerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    ProbeDirect,
+} {
+    std.sync.Shared.with_mutex<IpcContext, bool>(
+        ipc_shared,
+        |mut ctx: IpcContext| -> bool {
+            run_ipc_context(ctx, handle, stop)
+        },
+    )
+}
+
+pub fn run_sidecar(path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    ProbeDirect,
+} {
+    let prepared: Result<IpcContext, HostError> = prepare_ipc(path)
+    let ctx: IpcContext = match prepared {
+        .Ok(value) => value,
+        .Err(err) => {
+            report_probe_error(err.code.clone())
+            return 1u8
+        },
+    }
+    let pool_result: Result<sql.pg.PoolConfig, HostError> = pool_config_for(ctx.settings)
+    let pool_cfg: sql.pg.PoolConfig = match pool_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            report_probe_error(err.code.clone())
+            return 1u8
+        },
+    }
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let outcome: Result<bool, HostError> = try {
+        provide {
+            sql.pg.Open(pool_cfg),
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            print_ready(0u16, 0u16, false)?
+            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+            Result.Ok(ok)
+        }
+    } catch {
+        HostError { code, message } => Result.Err(HostError {
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        _ => Result.Err(HostError.new("database_error", "database operation failed")),
+    }
+    std.sync.Shared.release_atomic<bool>(move stop)
+    match outcome {
+        .Ok(ok) => {
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(err) => {
+            report_probe_error(err.code.clone())
+            1u8
+        },
+    }
+}
+
+priv fn serve_bound(
+    settings: Settings,
+    auth: bloody_auth.Auth,
+    path: str,
+    ipc: bool,
+) -> () needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    sql.Db,
+    ProbeDirect,
+} fails { HostError } {
+    let ipc_prepared: Result<IpcContext, HostError> = prepare_ipc(path)
+    let ipc_context: IpcContext = match ipc_prepared {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let server_config: http.ServerConfig = http.ServerConfig {
+        addr: settings.listen_addr,
+        port: settings.listen_port,
+        max_conns: PUBLIC_MAX_CONNS,
+        drain_ms: PUBLIC_DRAIN_MS,
+        config: http.Config {
+            max_body: settings.config.limits.max_body_bytes,
+            idle_ms: PUBLIC_IDLE_MS,
+            write_ms: PUBLIC_WRITE_MS,
+            linger_ms: PUBLIC_LINGER_MS,
+            max_requests: PUBLIC_MAX_REQUESTS,
+        },
+    }
+    let (public_server, public_handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(server_config)?
+    } catch {
+        _ => fail HostError.new("bind_failed", "failed to bind public listener"),
+    }
+    defer public_handle.release()
+
+    let ready_fd: std.os.Fd = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.v4(
+                std.sys.Ipv4Addr.from_bits(settings.ready_addr),
+                settings.ready_port,
+            ),
+            std.sys.ListenOptions {},
+        )?
+    } catch {
+        _ => {
+            public_server.close()
+            fail HostError.new("bind_failed", "failed to bind readiness listener")
+        },
+    }
+    let ready_port_result: Result<u16, HostError> = try {
+        if settings.ready_port == 0u16 {
+            Result.Ok(std.sys.Net.local_port(ready_fd)?)
+        } else {
+            Result.Ok(settings.ready_port)
+        }
+    } catch {
+        _ => Result.Err(HostError.new("bind_failed", "failed to resolve readiness port")),
+    }
+    let ready_port: u16 = match ready_port_result {
+        .Ok(port) => port,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_fd)
+            public_server.close()
+            fail err
+        },
+    }
+    let nonblock: Result<(), HostError> = try {
+        std.sys.Net.set_nonblocking(ready_fd, true)?
+        Result.Ok(())
+    } catch {
+        _ => Result.Err(HostError.new("bind_failed", "failed to configure readiness listener")),
+    }
+    match nonblock {
+        .Ok(()) => (),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_fd)
+            public_server.close()
+            fail err
+        },
+    }
+    let watcher_result: Result<std.sys.SignalWatcher, HostError> = try {
+        Result.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        _ => Result.Err(HostError.new("signals_failed", "failed to watch shutdown signals")),
+    }
+    let watcher: std.sys.SignalWatcher = match watcher_result {
+        .Ok(value) => move value,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_fd)
+            public_server.close()
+            fail err
+        },
+    }
+    let public_port: u16 = public_server.port()
+    let ready_raw: i32 = std.os.into_raw(move ready_fd)
+    let printed: Result<(), HostError> = try {
+        print_ready(public_port, ready_port, true)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match printed {
+        .Ok(()) => (),
+        .Err(err) => {
+            let _ = try { watcher.close()? } catch { _ => () }
+            let fd: std.os.Fd = std.os.from_raw(ready_raw)
+            std.sys.Net.close_quiet(move fd)
+            public_server.close()
+            fail err
+        },
+    }
+
+    let ipc_shared: std.sync.Shared<std.sync.Mutex<IpcContext>> =
+        std.sync.Shared.new_mutex<IpcContext>(ipc_context)
+    let outcome: Result<(), HostError> = scope {
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let ready_task = fork {
+            ready_loop(ready_raw, stop)
+        }
+        let ipc_handle: http.ServerHandle = public_handle.share()
+        defer ipc_handle.release()
+        let ipc_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+            if ipc {
+                run_ipc_shared(ipc_shared, ipc_handle, stop)
+            } else {
+                true
+            }
+        }
+        let run_error: Result<(), HostError> = try {
+            provide {
+                AuthExchange(auth),
+                bloody_auth.DispatchHooks.None,
+                bloody_auth.CustomOperations.None,
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+                bloody_auth.RateLimitMemory.Default,
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                public_server.run_on_signals(watcher)?
+            }
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err(HostError.new("serve_failed", "HTTP server failed")),
+            _ => Result.Err(HostError.new("route_conflict", "HTTP route registration failed")),
+        }
+        let _ = try { watcher.close()? } catch { _ => () }
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+            a.store(true, std.sync.Ordering.Release)
+        })
+        public_handle.shutdown()
+        let _ = std.tasks.Task.join_ok<()>(move ready_task)
+        let ipc_ok: bool = std.tasks.Task.join_ok<bool>(move ipc_task)
+        std.sync.Shared.release_mutex<IpcContext>(move ipc_shared)
+        std.sync.Shared.release_atomic<bool>(move stop)
+        match run_error {
+            .Ok(()) => {
+                if ipc_ok {
+                    Result.Ok(())
+                } else {
+                    Result.Err(HostError.new("ipc_failed", "direct-call host failed"))
+                }
+            },
+            .Err(err) => Result.Err(err),
+        }
+    }
+    match outcome {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn host_http(path: str, ipc: bool) -> Result<(), HostError> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    ProbeDirect,
+} {
+    let settings_result: Result<Settings, HostError> = try {
+        Result.Ok(load_settings(path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let settings: Settings = match settings_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let auth_result: Result<bloody_auth.Auth, HostError> = try {
+        Result.Ok(bloody_auth.configure(settings.config.clone())?)
+    } catch {
+        e => Result.Err(host_error_from_auth(e)),
+    }
+    let auth: bloody_auth.Auth = match auth_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let pool_result: Result<sql.pg.PoolConfig, HostError> = pool_config_for(settings)
+    let pool_cfg: sql.pg.PoolConfig = match pool_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let outcome: Result<(), HostError> = try {
+        provide { sql.pg.Open(pool_cfg) } {
+            check_schema_host(settings.config.clone())?
+            serve_bound(settings, auth, path, ipc)?
+            Result.Ok(())
+        }
+    } catch {
+        HostError { code, message } => Result.Err(HostError {
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        _ => Result.Err(HostError.new("database_error", "database operation failed")),
+    }
+    outcome
+}
+
+pub fn run_standalone(path: str) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let outcome: Result<(), HostError> = provide { ProbeDirect.None } {
+        host_http(path, false)
+    }
+    match outcome {
+        .Ok(()) => 0u8,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloody_auth_server: ${err.code}")
+            1u8
+        },
+    }
+}
+
+pub fn run_embedded(path: str) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    ProbeDirect,
+} {
+    match host_http(path, true) {
+        .Ok(()) => 0u8,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloody_auth_probe: ${err.code}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command: Option<str> = std.sys.Env.arg(0u64)
+        let path: Option<str> = std.sys.Env.arg(1u64)
+        match command {
+            .Some(name) => {
+                if name == "serve" {
+                    match path {
+                        .Some(config_path) => run_standalone(config_path),
+                        .None => {
+                            std.sys.Stdio.eprintln("bloody_auth_server: usage: serve <config.toml>")
+                            1u8
+                        },
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("bloody_auth_server: usage: serve <config.toml>")
+                    1u8
+                }
+            },
+            .None => {
+                std.sys.Stdio.eprintln("bloody_auth_server: usage: serve <config.toml>")
+                1u8
+            },
+        }
+    }
+}

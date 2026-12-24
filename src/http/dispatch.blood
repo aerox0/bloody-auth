@@ -1,0 +1,674 @@
+namespace bloody_auth
+
+/// Shared operation policy. `Public` is anonymous; `Session`, `Fresh` and
+/// `Stored` are wired to real sessions in Task 2.11; `Trusted` is a
+/// server/library-only operation that must never be mounted publicly.
+@derive(Copy, Eq)
+pub enum Policy {
+    Public,
+    Session,
+    Fresh,
+    Stored,
+    Trusted,
+}
+
+@derive(Eq)
+pub struct Principal {
+    pub user_id: str,
+    pub session_id: str,
+}
+
+pub fn Principal.new(user_id: str, session_id: str) -> Principal {
+    Principal {
+        user_id: user_id.clone(),
+        session_id: session_id.clone(),
+    }
+}
+
+/// Explicit caller context. Only a context with `trusted == true` may use the
+/// library invocation façade; public HTTP requests always carry an untrusted
+/// context. Trusted callers may supply an explicit Cookie header for
+/// cookie-backed public operations such as session reads and sign-out.
+@derive(Eq)
+pub struct TrustedContext {
+    pub trusted: bool,
+    pub caller: str,
+    pub principal: Option<Principal>,
+    pub cookie: Option<str>,
+}
+
+pub fn TrustedContext.library() -> TrustedContext {
+    TrustedContext {
+        trusted: true,
+        caller: "library".clone(),
+        principal: .None,
+        cookie: .None,
+    }
+}
+
+pub fn TrustedContext.library_as(principal: Principal) -> TrustedContext {
+    TrustedContext {
+        trusted: true,
+        caller: "library".clone(),
+        principal: .Some(principal.clone()),
+        cookie: .None,
+    }
+}
+
+pub fn TrustedContext.untrusted() -> TrustedContext {
+    TrustedContext {
+        trusted: false,
+        caller: "http".clone(),
+        principal: .None,
+        cookie: .None,
+    }
+}
+
+pub fn TrustedContext.with_principal(ctx: TrustedContext, principal: Principal) -> TrustedContext {
+    TrustedContext {
+        principal: .Some(principal.clone()),
+        ..ctx.clone()
+    }
+}
+
+pub fn TrustedContext.with_cookie(ctx: TrustedContext, cookie: str) -> TrustedContext {
+    TrustedContext {
+        cookie: .Some(cookie.clone()),
+        ..ctx.clone()
+    }
+}
+
+/// Request-local dispatch state. Every request builds a fresh `Call`; no
+/// principal, input or pending response header survives into the next request.
+@derive(Eq)
+pub struct Call {
+    pub input: str,
+    pub principal: Option<Principal>,
+    pub policy: Policy,
+    pub context: TrustedContext,
+    pub origin: Option<str>,
+    pub method: http.Method,
+    pub path: str,
+    pub base_path: str,
+    pub query: str,
+    pub host: str,
+    pub remote_addr: str,
+    pub forwarded_for: Option<str>,
+    pub referer: Option<str>,
+    pub sec_fetch_site: Option<str>,
+    pub sec_fetch_mode: Option<str>,
+    pub sec_fetch_dest: Option<str>,
+    pub forwarded_proto: Option<str>,
+    pub body_len: u64,
+    pub cookie: Option<str>,
+    pub user_agent: Option<str>,
+    pub content_type: Option<str>,
+    pub ip_header_values: Vec<Option<str>>,
+    pub request_policy: RequestPolicy,
+    pub pending_headers: Vec<Header>,
+    pub config: Config = Config.default(),
+}
+
+/// One operation answer: status, body bytes and ordered headers. Multiple
+/// `Set-Cookie` headers stay separate and in order.
+@derive(Eq)
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<Header>,
+}
+
+pub fn Reply.empty(status: u16) -> Reply {
+    Reply {
+        status: status,
+        body: Vec.new<u8>(),
+        headers: Vec.new<Header>(),
+    }
+}
+
+pub fn Reply.bytes(status: u16, move body: Vec<u8>) -> Reply {
+    Reply {
+        status: status,
+        body: move body,
+        headers: Vec.new<Header>(),
+    }
+}
+
+pub fn Reply.text(status: u16, text: str) -> Reply {
+    let reply: Reply = Reply.bytes(status, std.bytes.of_str(text.clone()))
+    reply.with_added_header("Content-Type", "text/plain; charset=utf-8")
+}
+
+pub fn Reply.json<T: std.Json>(status: u16, value: T) -> Reply {
+    let encoded: str = std.json.encode(value)
+    let reply: Reply = Reply.bytes(status, std.bytes.of_str(encoded))
+    reply.with_added_header("Content-Type", "application/json")
+}
+
+pub fn Reply.redirect(location: str, status: u16) -> Reply {
+    Reply.empty(status).with_header("Location", location)
+}
+
+pub fn Reply.header(reply: Reply, name: str) -> Option<str> {
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Reply.with_header(move reply: Reply, name: str, value: str) -> Reply {
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in reply.headers {
+        if !h.name.eq_ignore_ascii_case(name) {
+            out.push(h.clone())
+        }
+    }
+    out.push(Header { name: name.clone(), value: value.clone() })
+    reply.headers = out
+    reply
+}
+
+pub fn Reply.with_added_header(move reply: Reply, name: str, value: str) -> Reply {
+    reply.headers.push(Header { name: name.clone(), value: value.clone() })
+    reply
+}
+
+/// Merge before-hook pending headers into the operation reply. Pending
+/// `Set-Cookie` headers accumulate in order; other pending headers only fill
+/// absent names so the operation's own headers win.
+pub fn merge_pending_headers(move reply: Reply, pending: Vec<Header>) -> Reply {
+    if pending.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in pending {
+        if h.name.eq_ignore_ascii_case("set-cookie") {
+            out.push(h.clone())
+        } else if reply.header(h.name.clone()) is .None {
+            out.push(h.clone())
+        }
+    }
+    for h in reply.headers {
+        out.push(h.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+@derive(std.Json, Eq)
+priv struct ErrorBody {
+    pub message: str,
+    pub code: str,
+}
+
+pub fn error_reply(err: AuthError) -> Reply {
+    Reply.json(
+        err.status,
+        ErrorBody {
+            message: err.message.clone(),
+            code: err.code.clone(),
+        },
+    )
+}
+
+priv fn reply_to_response(move reply: Reply) -> http.Response {
+    let Reply { status, body, headers } = move reply
+    let out: http.Response = http.Response.empty(status)
+    for h in move headers {
+        out = out.with_added_header(h.name.clone(), h.value.clone())
+    }
+    out.body = http.Body.Bytes(move body)
+    out
+}
+
+priv fn invalid_input() -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "invalid_input", "invalid input")
+}
+
+priv fn unauthenticated() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "unauthenticated", "authentication required")
+}
+
+priv fn untrusted_context() -> AuthError {
+    AuthError.new(.Unsupported, 403u16, "untrusted_context", "trusted context required")
+}
+
+priv fn unknown_operation() -> AuthError {
+    AuthError.new(.Unsupported, 404u16, "unknown_operation", "unknown operation")
+}
+
+priv fn not_found() -> AuthError {
+    AuthError.new(.Unsupported, 404u16, "not_found", "not found")
+}
+
+priv fn internal_operation() -> AuthError {
+    AuthError.new(.Internal, 500u16, "internal_operation", "operation is unavailable")
+}
+
+pub fn find_operation(auth: Auth, op_id: str) -> Option<Operation> {
+    for op in auth.registry.operations {
+        if op.id == op_id {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_public_operation(
+    auth: Auth,
+    method: http.Method,
+    full_path: str,
+) -> Option<Operation> {
+    for op in auth.registry.operations {
+        if op.visibility is Visibility.Public
+            && op.method == method
+            && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
+        {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+priv fn allowed_methods(auth: Auth, full_path: str) -> str {
+    let out: str = ""
+    for op in auth.registry.operations {
+        if op.visibility is Visibility.Public
+            && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
+        {
+            let name: str = http.method_name(op.method)
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn has_hook(auth: Auth, phase: HookPhase) -> bool {
+    for p in auth.registry.hook_order {
+        if p == phase {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_input(auth: Auth, op: Operation, call: Call) -> () fails { AuthError } {
+    match op.validator {
+        .None => (),
+        .Some(name) => {
+            let found: Option<ValidatorSpec> = .None
+            for spec in auth.registry.validators {
+                if spec.name == name {
+                    found = .Some(spec.clone())
+                }
+            }
+            match found {
+                .Some(spec) => {
+                    if spec.kind == "json" {
+                        let bytes: Vec<u8> = std.bytes.of_str(call.input.clone())
+                        let valid: bool = try {
+                            let _ = std.json.decode_bytes<std.json.Value>(bytes.view_of())?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        if !valid {
+                            fail invalid_input()
+                        }
+                    } else if spec.kind == "empty" {
+                        if !call.input.is_empty() {
+                            fail invalid_input()
+                        }
+                    } else if spec.kind == "text" {
+                        ()
+                    } else {
+                        fail internal_operation()
+                    }
+                },
+                .None => fail internal_operation(),
+            }
+        },
+    }
+}
+
+priv fn has_principal(call: Call) -> bool {
+    match call.principal {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn authorize_operation(op: Operation, call: Call) -> () fails { AuthError } {
+    if call.context.trusted {
+        match op.policy {
+            .Public | .Trusted => (),
+            .Session | .Fresh | .Stored => {
+                if !has_principal(call) {
+                    fail unauthenticated()
+                }
+            },
+        }
+    } else {
+        if op.visibility is Visibility.Private || op.policy is Policy.Trusted {
+            fail not_found()
+        }
+        match op.policy {
+            .Public => (),
+            .Session | .Fresh | .Stored => {
+                if !has_principal(call) {
+                    fail unauthenticated()
+                }
+            },
+            .Trusted => fail not_found(),
+        }
+    }
+}
+
+priv fn ok_reply() -> Reply {
+    Reply.json(200u16, OkOutput { ok: true })
+}
+
+pub fn execute_operation(
+    auth: Auth,
+    op: Operation,
+    call: Call,
+) -> Reply needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+} fails { AuthError } {
+    validate_input(auth, op.clone(), call)?
+    authorize_operation(op.clone(), call)?
+    match op.handler {
+        .Builtin => {
+            if op.id == "ok" {
+                ok_reply()
+            } else if op.id == "signup.email" {
+                sign_up_email(call)
+            } else if op.id == "signin.email" {
+                sign_in_email(call)
+            } else if op.id == "session.get" || op.id == "session.post" {
+                get_session(call)
+            } else if op.id == "signout" {
+                sign_out(call)
+            } else {
+                fail internal_operation()
+            }
+        },
+        .Custom => CustomOperations.execute(op.id.clone(), call)?,
+    }
+}
+
+pub fn dispatch_handle(
+    auth: Auth,
+    req: http.Request,
+) -> http.Response needs {
+    DispatchHooks,
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    RateLimitMemory,
+    PasswordKdfBudget,
+} {
+    let method: http.Method = req.method()
+    let raw_path: str = std.bytes.to_str(req.path()) ?? ""
+    let full_path: str = normalize_path(raw_path)
+
+    for d in auth.registry.disabled_paths {
+        if d.method == method
+            && join_path(auth.config.base_path.clone(), d.path.clone()) == full_path
+        {
+            return http.Response.status(404u16)
+        }
+    }
+
+    let route_path: str = relative_path(
+        full_path.clone(),
+        auth.config.base_path.clone(),
+    )
+    let op_opt: Option<Operation> = find_public_operation(
+        auth,
+        method,
+        full_path.clone(),
+    )
+    let route_max_body: Option<u64> = .None
+    let route_rate_max: Option<u64> = .None
+    let route_rate_window: Option<u64> = .None
+    match op_opt {
+        .Some(found) => {
+            match found.limit {
+                .Some(limit) => {
+                    route_max_body = limit.max_body_bytes
+                    route_rate_max = limit.rate_limit_max_requests
+                    route_rate_window = limit.rate_limit_window_seconds
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let allowed_types: Vec<str> = allowed_media_types_for_path(route_path.clone())
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        auth.config.clone(),
+        allowed_types,
+        route_max_body,
+        route_rate_max,
+        route_rate_window,
+    )
+
+    let body_bytes: [u8] = req.body_bytes()
+    let input: str = std.bytes.to_str(body_bytes) ?? ""
+    let query: str = std.bytes.to_str(req.query()) ?? ""
+    let ip_header_values: Vec<Option<str>> = Vec.new<Option<str>>()
+    for header_name in auth.config.ip_address_headers {
+        ip_header_values.push(req.header(header_name.clone()))
+    }
+    let policy_value: Policy = match op_opt {
+        .Some(found) => found.policy,
+        .None => Policy.Public,
+    }
+    let call: Call = Call {
+        input: input,
+        principal: .None,
+        policy: policy_value,
+        context: TrustedContext.untrusted(),
+        origin: req.header("Origin"),
+        method: method,
+        path: full_path.clone(),
+        base_path: auth.config.base_path.clone(),
+        query: query,
+        host: req.header("Host") ?? "",
+        remote_addr: "",
+        forwarded_for: req.header("X-Forwarded-For"),
+        referer: req.header("Referer"),
+        sec_fetch_site: req.header("Sec-Fetch-Site"),
+        sec_fetch_mode: req.header("Sec-Fetch-Mode"),
+        sec_fetch_dest: req.header("Sec-Fetch-Dest"),
+        forwarded_proto: req.header("X-Forwarded-Proto"),
+        body_len: body_bytes.len(),
+        cookie: req.header("Cookie"),
+        user_agent: req.header("User-Agent"),
+        content_type: req.header("Content-Type"),
+        ip_header_values: ip_header_values,
+        request_policy: request_policy,
+        pending_headers: Vec.new<Header>(),
+        config: auth.config.clone(),
+    }
+    let resolved: Option<str> = resolve_ip(call)
+    match resolved {
+        .Some(address) => call.remote_addr = address,
+        .None => {},
+    }
+
+    let limit_outcome: Result<Option<u64>, AuthError> = try {
+        Result.Ok(consume_limit(call)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match limit_outcome {
+        .Ok(.Some(retry_after)) => {
+            return reply_to_response(rate_limit_reply(retry_after))
+        },
+        .Ok(.None) => (),
+        .Err(err) => return reply_to_response(error_reply(err)),
+    }
+
+    let op: Operation = match op_opt {
+        .Some(found) => found,
+        .None => {
+            let allow: str = allowed_methods(auth, full_path.clone())
+            if !allow.is_empty() {
+                return http.Response.status(405u16).with_header("Allow", allow)
+            }
+            return http.Response.status(404u16)
+        },
+    }
+
+    let middleware_outcome: Result<(), AuthError> = try {
+        validate_body(call)?
+        validate_origin(call)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match middleware_outcome {
+        .Ok(()) => (),
+        .Err(err) => return reply_to_response(error_reply(err)),
+    }
+
+    if has_hook(auth, .BeforeFeature) {
+        match DispatchHooks.before_feature(mut call) {
+            .Continue => (),
+            .ShortCircuit { reply } => {
+                let merged: Reply = merge_pending_headers(
+                    move reply,
+                    call.pending_headers.clone(),
+                )
+                return reply_to_response(move merged)
+            },
+        }
+    }
+    if has_hook(auth, .BeforeRoute) {
+        match DispatchHooks.before_route(mut call) {
+            .Continue => (),
+            .ShortCircuit { reply } => {
+                let merged: Reply = merge_pending_headers(
+                    move reply,
+                    call.pending_headers.clone(),
+                )
+                return reply_to_response(move merged)
+            },
+        }
+    }
+
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(execute_operation(auth, op, call)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let reply: Reply = match outcome {
+        .Ok(r) => r,
+        .Err(err) => {
+            let base: Reply = error_reply(err)
+            if has_hook(auth, .Error) {
+                DispatchHooks.on_error(mut call, move err, move base)
+            } else {
+                base
+            }
+        },
+    }
+    let reply_pending: Reply = merge_pending_headers(
+        move reply,
+        call.pending_headers.clone(),
+    )
+    let reply_route: Reply = if has_hook(auth, .AfterRoute) {
+        DispatchHooks.after_route(mut call, move reply_pending)
+    } else {
+        reply_pending
+    }
+    let reply_feature: Reply = if has_hook(auth, .AfterFeature) {
+        DispatchHooks.after_feature(mut call, move reply_route)
+    } else {
+        reply_route
+    }
+    reply_to_response(move reply_feature)
+}
+
+pub fn dispatch_invoke(
+    auth: Auth,
+    ctx: TrustedContext,
+    op: str,
+    input: str,
+) -> Reply needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+} fails { AuthError } {
+    if !ctx.trusted {
+        fail untrusted_context()
+    }
+    let operation: Operation = match find_operation(auth, op) {
+        .Some(found) => found,
+        .None => fail unknown_operation(),
+    }
+    let full_path: str = join_path(auth.config.base_path.clone(), operation.path.clone())
+    let route_path: str = relative_path(
+        full_path.clone(),
+        auth.config.base_path.clone(),
+    )
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        auth.config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    let has_body: bool = !input.is_empty()
+    let content_type: Option<str> = if has_body {
+        .Some("application/json".clone())
+    } else {
+        .None
+    }
+    let body_len: u64 = if has_body { input.len } else { 0u64 }
+    let call: Call = Call {
+        input: input.clone(),
+        principal: ctx.principal.clone(),
+        policy: operation.policy,
+        context: ctx.clone(),
+        origin: .None,
+        method: operation.method,
+        path: full_path,
+        base_path: auth.config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: body_len,
+        cookie: ctx.cookie.clone(),
+        user_agent: .None,
+        content_type: content_type,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: request_policy,
+        pending_headers: Vec.new<Header>(),
+        config: auth.config.clone(),
+    }
+    execute_operation(auth, operation, call)?
+}

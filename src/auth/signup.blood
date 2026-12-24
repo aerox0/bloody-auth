@@ -1,0 +1,322 @@
+namespace bloody_auth
+
+/// Public user projection returned by email/password registration, in the
+/// same field order as Better Auth's parsed user output.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SignUpUser {
+    pub name: str,
+    pub email: str,
+    pub email_verified: bool,
+    pub image: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub id: str,
+}
+
+/// Exact registration response shape: `{ "token": string | null, "user": ... }`.
+@derive(std.Json, Eq)
+pub struct SignUpEmailOutput {
+    pub token: Option<str>,
+    pub user: SignUpUser,
+}
+
+@derive(Eq)
+priv struct SignUpFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub name: BodyField,
+    pub email: BodyField,
+    pub password: BodyField,
+    pub image: BodyField,
+    pub callback_url: BodyField,
+    pub remember_me: BodyField,
+}
+
+priv fn signup_fields(body: ParsedBody) -> SignUpFields {
+    SignUpFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        name: body.field("name".clone()),
+        email: body.field("email".clone()),
+        password: body.field("password".clone()),
+        image: body.field("image".clone()),
+        callback_url: body.field("callbackURL".clone()),
+        remember_me: body.field("rememberMe".clone()),
+    }
+}
+
+/// Mirrors the Better Auth sign-up body schema: object + record root, required
+/// string name/email/password, optional string image/callbackURL and optional
+/// boolean rememberMe. Unknown fields are allowed and later filtered by the
+/// user input parser (there are no additional user fields in this fixture).
+priv fn validate_signup_fields(fields: SignUpFields) -> Option<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        errors.push("[body] Invalid input: expected record, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    check_required_string(mut errors, "name".clone(), fields.name.clone())
+    match fields.email.clone() {
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.email] Invalid email address".clone())
+        },
+        other => push_expected_error(mut errors, "email".clone(), "string".clone(), other),
+    }
+    match fields.password.clone() {
+        .Text { value } => if utf16_length(value) == 0u64 {
+            errors.push(
+                "[body.password] Too small: expected string to have >=1 characters".clone(),
+            )
+        },
+        other => push_expected_error(mut errors, "password".clone(), "string".clone(), other),
+    }
+    check_optional_string(mut errors, "image".clone(), fields.image.clone())
+    check_optional_string(mut errors, "callbackURL".clone(), fields.callback_url.clone())
+    match fields.remember_me.clone() {
+        .Missing | .Boolean { .. } => (),
+        other => push_expected_error(mut errors, "rememberMe".clone(), "boolean".clone(), other),
+    }
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+pub fn public_user_json_from_user(user: User) -> SignUpUser {
+    SignUpUser {
+        name: user.name.clone(),
+        email: user.email.clone(),
+        email_verified: user.email_verified,
+        image: user.image.clone(),
+        created_at: normalize_iso_millis(user.created_at.clone()),
+        updated_at: normalize_iso_millis(user.updated_at.clone()),
+        id: user.id.clone(),
+    }
+}
+
+priv fn synthetic_signup_user(
+    name: str,
+    email: str,
+    image: Option<str>,
+    id: str,
+    now: str,
+) -> SignUpUser {
+    SignUpUser {
+        name: name.clone(),
+        email: email.clone(),
+        email_verified: false,
+        image: image.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        id: id.clone(),
+    }
+}
+
+priv fn try_new_signup_id(
+    generation: IdGeneration,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    try {
+        Result.Ok(new_id(generation)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn synthetic_signup_id(
+    call: Call,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match call.request_policy.id_generation {
+        .Text => try {
+            Result.Ok(new_text_id()?)
+        } catch {
+            err => Result.Err(err)
+        },
+        .Uuid => try_new_signup_id(.Uuid),
+        .Serial => try_new_signup_id(.Serial),
+    }
+}
+
+
+priv fn failed_create_user() -> Reply {
+    credential_error(422u16, "FAILED_TO_CREATE_USER", "Failed to create user")
+}
+
+/// Register a user with email and password, mirroring Better Auth's
+/// `POST /sign-up/email`: validate JSON or form-urlencoded input, normalize
+/// the email with lowercase, enforce UTF-16 password length bounds, hash the
+/// password before any write, persist identity (and session when auto sign-in
+/// applies) atomically, and emit session cookies only after commit.
+pub fn sign_up_email(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+} {
+    let config: Config = call.config.clone()
+    if !config.features.email_and_password || config.email_password.disable_sign_up {
+        return credential_error(
+            400u16,
+            "EMAIL_PASSWORD_SIGN_UP_DISABLED",
+            "Email and password sign up is not enabled",
+        )
+    }
+    let fields: SignUpFields = match parse_credential_body(call.clone()) {
+        .Ok(body) => signup_fields(body),
+        .Err(reply) => return reply,
+    }
+    match validate_signup_fields(fields.clone()) {
+        .Some(message) => {
+            return credential_error(400u16, "VALIDATION_ERROR", message)
+        },
+        .None => (),
+    }
+    let name: str = field_text(fields.name.clone())
+    let email: str = field_text(fields.email.clone())
+    let password: str = field_text(fields.password.clone())
+    let image: Option<str> = optional_field_text(fields.image.clone())
+    let remember_me: Option<bool> = optional_field_bool(fields.remember_me.clone())
+    let remember: bool = match remember_me {
+        .Some(false) => false,
+        _ => true,
+    }
+
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL", "Invalid email")
+    }
+    if password.is_empty() {
+        return credential_error(400u16, "INVALID_PASSWORD", "Invalid password")
+    }
+    let password_units: u64 = utf16_length(password.clone())
+    if password_units < effective_min_password(config.email_password) {
+        return credential_error(400u16, "PASSWORD_TOO_SHORT", "Password too short")
+    }
+    if password_units > effective_max_password(config.email_password) {
+        return credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
+    }
+
+    let generic_duplicate: bool =
+        config.email_password.require_email_verification
+        || !config.email_password.auto_sign_in
+    let skip_auto_sign_in: bool =
+        !config.email_password.auto_sign_in || generic_duplicate
+    let normalized_email: str = credential_ascii_lower(email.clone())
+
+    let existing: Option<User> = match try_find_user_by_email(
+        normalized_email.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    }
+    match existing {
+        .Some(_) => {
+            if generic_duplicate {
+                match try_hash_password(password.clone()) {
+                    .Ok(_) => (),
+                    .Err(_) => return Reply.empty(500u16),
+                }
+                let now: str = format_iso_millis(std.sys.Clock.wall())
+                let id: str = match synthetic_signup_id(call.clone()) {
+                    .Ok(value) => value,
+                    .Err(_) => return Reply.empty(500u16),
+                }
+                let user: SignUpUser = synthetic_signup_user(
+                    name.clone(),
+                    normalized_email.clone(),
+                    image.clone(),
+                    id,
+                    now,
+                )
+                return Reply.json(
+                    200u16,
+                    SignUpEmailOutput { token: .None, user: user },
+                )
+            }
+            return credential_error(
+                422u16,
+                "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+                "User already exists. Use another email.",
+            )
+        },
+        .None => (),
+    }
+
+    let encoded: str = match try_hash_password(password.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    }
+    let now: str = format_iso_millis(std.sys.Clock.wall())
+    let user_id: str = match try_new_signup_id(call.request_policy.id_generation) {
+        .Ok(value) => value,
+        .Err(_) => return failed_create_user(),
+    }
+    let user: User = User {
+        id: user_id,
+        name: name.clone(),
+        email: normalized_email.clone(),
+        email_verified: false,
+        image: image.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+
+    if skip_auto_sign_in {
+        let created: Result<User, AuthError> = try {
+            Result.Ok(create_identity(user.clone(), encoded.clone())?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let created_user: User = match created {
+            .Ok(value) => value,
+            .Err(_) => return failed_create_user(),
+        }
+        return Reply.json(
+            200u16,
+            SignUpEmailOutput {
+                token: .None,
+                user: public_user_json_from_user(created_user),
+            },
+        )
+    }
+
+    let created: Result<(User, Session), AuthError> = try {
+        Result.Ok(create_identity_with_session_remembered(
+            user.clone(),
+            encoded.clone(),
+            call.clone(),
+            remember,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let created_pair: (User, Session) = match created {
+        .Ok(value) => value,
+        .Err(_) => return failed_create_user(),
+    }
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    let headers: Vec<Header> = session_headers_with_marker(
+        created_pair.1.token.clone(),
+        config.cookies.clone(),
+        remember,
+        had_marker,
+    )
+    let reply: Reply = Reply.json(
+        200u16,
+        SignUpEmailOutput {
+            token: .Some(created_pair.1.token.clone()),
+            user: public_user_json_from_user(created_pair.0),
+        },
+    )
+    let out: Reply = reply
+    for h in headers {
+        out = out.with_added_header(h.name.clone(), h.value.clone())
+    }
+    out
+}
