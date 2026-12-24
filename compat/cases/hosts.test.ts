@@ -78,6 +78,7 @@ function startupToml(overrides: {
   plugins?: string[];
   maxHeaderBytes?: number;
   idGeneration?: string;
+  authExtra?: string[];
 }): string {
   const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
   const secretsEnv = overrides.secretsEnv ?? "BETTER_AUTH_SECRETS";
@@ -117,6 +118,7 @@ function startupToml(overrides: {
     "max_body_bytes = 1048576",
     `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
     ...pluginLines,
+    ...(overrides.authExtra ?? []),
     "",
     "[auth.features]",
     "email_and_password = true",
@@ -276,18 +278,122 @@ describe("host startup validation", () => {
   );
 
   it(
-    "rejects unsupported uuid and serial id generation before serving",
+    "accepts uuid, serial and configured id generation past configuration validation",
     { timeout: 120_000 },
     async () => {
-      for (const idGeneration of ["uuid", "serial"]) {
+      const configuredExtra = [
+        "",
+        "[auth.id_generator]",
+        'kind = "deterministic"',
+        'prefix = "cfg_"',
+        "start = 1",
+      ];
+      for (const idGeneration of ["uuid", "serial", "configured"]) {
         const result = await runStartup(
-          startupToml({ idGeneration }),
+          startupToml({
+            idGeneration,
+            ...(idGeneration === "configured" ? { authExtra: configuredExtra } : {}),
+          }),
           startupEnv(),
         );
         expect(result.exitCode).not.toBe(0);
         expect(result.exitCode).not.toBeNull();
         expect(result.ready).toBe(false);
-        expect(result.stderr.includes("unsupported_id_generation")).toBe(true);
+        expect(result.stderr.includes("unsupported_id_generation")).toBe(false);
+        expect(result.stderr.includes("invalid_config")).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_SECRET)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_DB_URL)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
+      }
+    },
+  );
+
+  it(
+    "rejects unknown id generation and invalid mapping configuration before serving",
+    { timeout: 120_000 },
+    async () => {
+      const invalidConfigs: string[] = [
+        startupToml({ idGeneration: "bogus" }),
+        startupToml({ idGeneration: "configured" }),
+        startupToml({
+          idGeneration: "text",
+          authExtra: [
+            "",
+            "[auth.id_generator]",
+            'kind = "deterministic"',
+            'prefix = "cfg_"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "unknown"',
+            'table = "unknown_table"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "bad-table!"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user_two"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.fields]]",
+            'canonical = "notAField"',
+            'column = "other"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "hidden"',
+            'column = "hidden"',
+            'type = "unknown-type"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "hidden"',
+            'column = "hidden"',
+            'type = "string"',
+            'default_json = "{not-json"',
+          ],
+        }),
+      ];
+      for (const configToml of invalidConfigs) {
+        const result = await runStartup(configToml, startupEnv());
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr.includes("invalid_config")).toBe(true);
         expect(result.stderr.includes(SYNTHETIC_SECRET)).toBe(false);
         expect(result.stderr.includes(SYNTHETIC_DB_URL)).toBe(false);
         expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);

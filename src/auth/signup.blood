@@ -116,30 +116,189 @@ priv fn synthetic_signup_user(
     }
 }
 
-priv fn try_new_signup_id(
-    generation: IdGeneration,
-) -> Result<str, AuthError> needs { std.sys.Random } {
-    try {
-        Result.Ok(new_id(generation)?)
-    } catch {
-        err => Result.Err(err)
-    }
+priv fn json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
 }
 
-priv fn synthetic_signup_id(
-    call: Call,
-) -> Result<str, AuthError> needs { std.sys.Random } {
-    match call.request_policy.id_generation {
-        .Text => try {
-            Result.Ok(new_text_id()?)
+priv fn reserved_signup_field(name: str) -> bool {
+    name == "name"
+        || name == "email"
+        || name == "password"
+        || name == "image"
+        || name == "callbackURL"
+        || name == "rememberMe"
+}
+
+priv fn extra_json_from_pairs(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() {
+        first = json_object_entry(
+            mut out,
+            first,
+            keys[i].clone(),
+            values[i].clone().encode(),
+        )
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn signup_extra_fields_json(call: Call) -> Result<str, Reply> {
+    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
+    if !has_body {
+        return Result.Ok("{}".clone())
+    }
+    let raw_type: str = call.content_type ?? ""
+    let media: str = media_type(raw_type)
+    if credential_is_json_media_type(media) {
+        let parsed: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(call.input.clone())?)
         } catch {
-            err => Result.Err(err)
-        },
-        .Uuid => try_new_signup_id(.Uuid),
-        .Serial => try_new_signup_id(.Serial),
+            _ => Option.None,
+        }
+        match parsed {
+            .Some(.Object { keys: raw_keys, values: raw_values }) => {
+                let out_keys: Vec<str> = Vec.new<str>()
+                let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let j: u64 = 0u64
+                while j < raw_keys.len() && j < raw_values.len() {
+                    if !reserved_signup_field(raw_keys[j].clone()) {
+                        let found: Option<u64> = .None
+                        let k: u64 = 0u64
+                        while k < out_keys.len() {
+                            if out_keys[k] == raw_keys[j] {
+                                found = .Some(k)
+                            }
+                            k += 1u64
+                        }
+                        match found {
+                            .Some(index) => out_values[index] = raw_values[j].clone(),
+                            .None => {
+                                out_keys.push(raw_keys[j].clone())
+                                out_values.push(raw_values[j].clone())
+                            },
+                        }
+                    }
+                    j += 1u64
+                }
+                Result.Ok(extra_json_from_pairs(out_keys, out_values))
+            },
+            .Some(_) => Result.Ok("{}".clone()),
+            .None => Result.Err(credential_error(
+                400u16,
+                "BAD_REQUEST",
+                "Invalid JSON in request body",
+            )),
+        }
+    } else if media == "application/x-www-form-urlencoded" {
+        let out_keys: Vec<str> = Vec.new<str>()
+        let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let parts: Vec<str> = call.input.split("&")
+        for part in parts {
+            if !part.is_empty() {
+                let pair: Vec<str> = part.splitn("=", 2u64)
+                let key: str = decode_form(pair[0u64].clone())
+                let raw: str = if pair.len() > 1u64 {
+                    pair[1u64].clone()
+                } else {
+                    "".clone()
+                }
+                if !reserved_signup_field(key.clone()) {
+                    let value: std.json.Value = std.json.Value.Str {
+                        value: decode_form(raw),
+                    }
+                    let found: Option<u64> = .None
+                    let k: u64 = 0u64
+                    while k < out_keys.len() {
+                        if out_keys[k] == key {
+                            found = .Some(k)
+                        }
+                        k += 1u64
+                    }
+                    match found {
+                        .Some(index) => out_values[index] = value,
+                        .None => {
+                            out_keys.push(key)
+                            out_values.push(value)
+                        },
+                    }
+                }
+            }
+        }
+        Result.Ok(extra_json_from_pairs(out_keys, out_values))
+    } else {
+        Result.Ok("{}".clone())
     }
 }
 
+pub fn public_user_json_text(
+    config: Config,
+    user: User,
+) -> str needs { sql.Db } fails { AuthError } {
+    let core: str = std.json.encode(public_user_json_from_user(user.clone()))
+    if !has_returned_additional(config.clone(), "user".clone()) {
+        return core
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user.id.clone(),
+    )?
+    let extra: str = match fetch_public_additional_row(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => project_additional_output(row, "user".clone(), config)?,
+        .None => "{}".clone(),
+    }
+    merge_json_objects(core, extra)?
+}
+
+pub fn public_user_json_with_canonical_extras(
+    config: Config,
+    user: User,
+    additional_canonical: str,
+) -> str fails { AuthError } {
+    let core: str = std.json.encode(public_user_json_from_user(user.clone()))
+    if !has_returned_additional(config.clone(), "user".clone()) {
+        return core
+    }
+    let extra: str = project_canonical_additional_output(
+        additional_canonical,
+        "user".clone(),
+        config,
+    )?
+    merge_json_objects(core, extra)?
+}
+
+pub fn public_synthetic_user_json_with_extras(
+    config: Config,
+    user: SignUpUser,
+    additional_canonical: str,
+) -> str fails { AuthError } {
+    let core: str = std.json.encode(user.clone())
+    if !has_returned_additional(config.clone(), "user".clone()) {
+        return core
+    }
+    let extra: str = project_canonical_additional_output(
+        additional_canonical,
+        "user".clone(),
+        config,
+    )?
+    merge_json_objects(core, extra)?
+}
 
 priv fn failed_create_user() -> Reply {
     credential_error(422u16, "FAILED_TO_CREATE_USER", "Failed to create user")
@@ -199,6 +358,26 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         return credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
     }
 
+    let extras_raw: str = match signup_extra_fields_json(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    let additional_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_input(
+            extras_raw,
+            "user".clone(),
+            config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let additional_fields: str = match additional_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            return credential_error(400u16, err.code.clone(), err.message.clone())
+        },
+    }
+
     let generic_duplicate: bool =
         config.email_password.require_email_verification
         || !config.email_password.auto_sign_in
@@ -206,7 +385,8 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         !config.email_password.auto_sign_in || generic_duplicate
     let normalized_email: str = credential_ascii_lower(email.clone())
 
-    let existing: Option<User> = match try_find_user_by_email(
+    let existing: Option<User> = match try_find_user_by_email_with_config(
+        config.clone(),
         normalized_email.clone(),
     ) {
         .Ok(value) => value,
@@ -220,7 +400,12 @@ pub fn sign_up_email(call: Call) -> Reply needs {
                     .Err(_) => return Reply.empty(500u16),
                 }
                 let now: str = format_iso_millis(std.sys.Clock.wall())
-                let id: str = match synthetic_signup_id(call.clone()) {
+                let id_result: Result<str, AuthError> = try {
+                    Result.Ok(new_synthetic_id(config.clone(), "user".clone())?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                let id: str = match id_result {
                     .Ok(value) => value,
                     .Err(_) => return Reply.empty(500u16),
                 }
@@ -231,6 +416,25 @@ pub fn sign_up_email(call: Call) -> Reply needs {
                     id,
                     now,
                 )
+                if has_returned_additional(config.clone(), "user".clone()) {
+                    let user_json_result: Result<str, AuthError> = try {
+                        Result.Ok(public_synthetic_user_json_with_extras(
+                            config.clone(),
+                            user.clone(),
+                            additional_fields.clone(),
+                        )?)
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    let user_json: str = match user_json_result {
+                        .Ok(value) => value,
+                        .Err(_) => return Reply.empty(500u16),
+                    }
+                    return json_text_reply(
+                        200u16,
+                        "{\"token\":null,\"user\":${user_json}}",
+                    )
+                }
                 return Reply.json(
                     200u16,
                     SignUpEmailOutput { token: .None, user: user },
@@ -250,8 +454,14 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         .Err(_) => return Reply.empty(500u16),
     }
     let now: str = format_iso_millis(std.sys.Clock.wall())
-    let user_id: str = match try_new_signup_id(call.request_policy.id_generation) {
-        .Ok(value) => value,
+    let user_id_result: Result<Option<str>, AuthError> = try {
+        Result.Ok(explicit_insert_id(config.clone(), "user".clone())?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let user_id: str = match user_id_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => "".clone(),
         .Err(_) => return failed_create_user(),
     }
     let user: User = User {
@@ -266,13 +476,37 @@ pub fn sign_up_email(call: Call) -> Reply needs {
 
     if skip_auto_sign_in {
         let created: Result<User, AuthError> = try {
-            Result.Ok(create_identity(user.clone(), encoded.clone())?)
+            Result.Ok(create_identity_with_config(
+                config.clone(),
+                user.clone(),
+                encoded.clone(),
+                additional_fields.clone(),
+            )?)
         } catch {
             err => Result.Err(err)
         }
         let created_user: User = match created {
             .Ok(value) => value,
             .Err(_) => return failed_create_user(),
+        }
+        if has_returned_additional(config.clone(), "user".clone()) {
+            let user_json_result: Result<str, AuthError> = try {
+                Result.Ok(public_user_json_with_canonical_extras(
+                    config.clone(),
+                    created_user.clone(),
+                    additional_fields.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            }
+            let user_json: str = match user_json_result {
+                .Ok(value) => value,
+                .Err(_) => return Reply.empty(500u16),
+            }
+            return json_text_reply(
+                200u16,
+                "{\"token\":null,\"user\":${user_json}}",
+            )
         }
         return Reply.json(
             200u16,
@@ -284,9 +518,10 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     }
 
     let created: Result<(User, Session), AuthError> = try {
-        Result.Ok(create_identity_with_session_remembered(
+        Result.Ok(create_identity_with_session_fields_remembered(
             user.clone(),
             encoded.clone(),
+            additional_fields.clone(),
             call.clone(),
             remember,
         )?)
@@ -307,13 +542,33 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         remember,
         had_marker,
     )
-    let reply: Reply = Reply.json(
-        200u16,
-        SignUpEmailOutput {
-            token: .Some(created_pair.1.token.clone()),
-            user: public_user_json_from_user(created_pair.0),
-        },
-    )
+    let reply: Reply = if has_returned_additional(config.clone(), "user".clone()) {
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_with_canonical_extras(
+                config.clone(),
+                created_pair.0.clone(),
+                additional_fields.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        }
+        json_text_reply(
+            200u16,
+            "{\"token\":${json_quote(created_pair.1.token.clone())},\"user\":${user_json}}",
+        )
+    } else {
+        Reply.json(
+            200u16,
+            SignUpEmailOutput {
+                token: .Some(created_pair.1.token.clone()),
+                user: public_user_json_from_user(created_pair.0),
+            },
+        )
+    }
     let out: Reply = reply
     for h in headers {
         out = out.with_added_header(h.name.clone(), h.value.clone())

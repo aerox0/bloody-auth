@@ -20,6 +20,23 @@ priv fn session_conflict() -> AuthError {
 /// upstream's fixed 86400-second lifetime. The token/id are generated from
 /// secure randomness according to the configured ID strategy. No cookie
 /// headers are issued here; cookie wiring happens after commit.
+priv fn session_core_json(session: Session, include_id: bool) -> str {
+    let out: str = "{"
+    let first: bool = true
+    if include_id {
+        first = json_object_entry(mut out, first, "id".clone(), json_quote(session.id.clone()))
+    }
+    first = json_object_entry(mut out, first, "expiresAt".clone(), json_quote(session.expires_at.clone()))
+    first = json_object_entry(mut out, first, "token".clone(), json_quote(session.token.clone()))
+    first = json_object_entry(mut out, first, "createdAt".clone(), json_quote(session.created_at.clone()))
+    first = json_object_entry(mut out, first, "updatedAt".clone(), json_quote(session.updated_at.clone()))
+    first = json_object_entry(mut out, first, "ipAddress".clone(), optional_json(session.ip_address.clone()))
+    first = json_object_entry(mut out, first, "userAgent".clone(), optional_json(session.user_agent.clone()))
+    first = json_object_entry(mut out, first, "userId".clone(), json_quote(session.user_id.clone()))
+    out.push("}")
+    out
+}
+
 priv fn insert_session_in_tx(
     user_id: str,
     call: Call,
@@ -28,7 +45,12 @@ priv fn insert_session_in_tx(
     if user_id.trim().is_empty() {
         fail invalid_session()
     }
-    let session_id: str = new_id(call.request_policy.id_generation)?
+    let config: Config = call.config.clone()
+    let explicit_session_id: Option<str> = explicit_insert_id(config.clone(), "session".clone())?
+    let session_id: str = match explicit_session_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
     let token: str = new_session_token()?
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let configured_lifetime: u64 = call.request_policy.session_expires_in_seconds
@@ -63,7 +85,7 @@ priv fn insert_session_in_tx(
         },
     }
     let session: Session = Session {
-        id: session_id,
+        id: session_id.clone(),
         expires_at: expires_at,
         token: token,
         created_at: created_at.clone(),
@@ -72,20 +94,26 @@ priv fn insert_session_in_tx(
         user_agent: user_agent,
         user_id: user_id.clone(),
     }
-    let insert_result: Result<i64, sql.Error> = try {
-        Result.Ok(Session.insert(session.clone())?)
-    } catch {
-        err => Result.Err(err),
+    let core_json: str = session_core_json(
+        session.clone(),
+        explicit_session_id is Option.Some { .. },
+    )
+    let create_json: str = project_create_row(
+        core_json,
+        "session".clone(),
+        config.clone(),
+    )?
+    let inserted_id: str = execute_insert_id(
+        config.clone(),
+        "session".clone(),
+        create_json,
+        explicit_session_id,
+        .Session,
+    )?
+    Session {
+        id: inserted_id,
+        ..session.clone()
     }
-    match insert_result {
-        .Err(err) => fail storage_error_for(err, .Session),
-        .Ok(changes) => if changes != 1i64 {
-            fail storage_error()
-        } else {
-            ()
-        },
-    }
-    session
 }
 
 /// Issue and persist one remembered session row for `user_id` in its own
@@ -152,60 +180,137 @@ priv fn read_user_result(
     }
 }
 
-/// Exact lookup of one session row by its raw token. Returns `None` when no
-/// row matches; database failures map through the shared storage error ladder.
+/// Exact lookup of one session row by its raw token using the default
+/// configuration.
 pub fn find_session_by_token(token: str) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    find_session_by_token_with_config(Config.default(), token)?
+}
+
+pub fn find_session_by_token_with_config(
+    config: Config,
+    token: str,
+) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "session".clone())
+    let table: str = qualified_table(config.clone(), "session".clone())
+    let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
+        .Some(value) => value,
+        .None => "token".clone(),
+    }
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(token_col)} = ? LIMIT 1"
     let result: Result<Option<Session>, sql.Error> = try {
-        Result.Ok(sql.query_opt<Session>(
-            "SELECT \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\" FROM \"session\" WHERE \"token\" = ? LIMIT 1",
-            [sql.text(token.clone())],
-        )?)
+        Result.Ok(sql.query_opt<Session>(statement, [sql.text(token.clone())])?)
     } catch {
         err => Result.Err(err),
     }
     read_session_result(result)?
 }
 
-/// Exact lookup of one session row by its primary identifier. Used only by
-/// trusted direct context resolution.
+/// Exact lookup of one session row by its primary identifier using the
+/// default configuration. Used only by trusted direct context resolution.
 pub fn find_session_by_id(session_id: str) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    find_session_by_id_with_config(Config.default(), session_id)?
+}
+
+pub fn find_session_by_id_with_config(
+    config: Config,
+    session_id: str,
+) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "session".clone())
+    let table: str = qualified_table(config.clone(), "session".clone())
+    let id_col: str = match model_column(config.clone(), "session".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "id".clone(),
+        session_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
     let result: Result<Option<Session>, sql.Error> = try {
-        Result.Ok(sql.query_opt<Session>(
-            "SELECT \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\" FROM \"session\" WHERE \"id\" = ? LIMIT 1",
-            [sql.text(session_id.clone())],
-        )?)
+        Result.Ok(sql.query_opt<Session>(statement, [id_bind])?)
     } catch {
         err => Result.Err(err),
     }
     read_session_result(result)?
 }
 
-/// Exact lookup of one user row by its primary identifier for session
-/// projection. Returns `None` when the referenced user is absent.
+/// Exact lookup of one user row by its primary identifier using the default
+/// configuration. Returns `None` when the referenced user is absent.
 pub fn find_user_by_id(user_id: str) -> Option<User> needs { sql.Db } fails { AuthError } {
+    find_user_by_id_with_config(Config.default(), user_id)?
+}
+
+pub fn find_user_by_id_with_config(
+    config: Config,
+    user_id: str,
+) -> Option<User> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let id_col: str = match model_column(config.clone(), "user".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
     let result: Result<Option<User>, sql.Error> = try {
-        Result.Ok(sql.query_opt<User>(
-            "SELECT \"id\", \"name\", \"email\", \"emailVerified\", \"image\", \"createdAt\", \"updatedAt\" FROM \"user\" WHERE \"id\" = ? LIMIT 1",
-            [sql.text(user_id.clone())],
-        )?)
+        Result.Ok(sql.query_opt<User>(statement, [id_bind])?)
     } catch {
         err => Result.Err(err),
     }
     read_user_result(result)?
 }
 
-/// Guarded session refresh: update only a still-live row matching the token
-/// and return the updated row. Never upserts, so a row deleted concurrently
-/// (for example by logout) stays deleted. Returns `None` when no row matched.
+/// Guarded session refresh using the default configuration.
 pub fn refresh_session_by_token(
     token: str,
     new_expires_at: str,
     updated_at: str,
     now: str,
 ) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    refresh_session_by_token_with_config(
+        Config.default(),
+        token,
+        new_expires_at,
+        updated_at,
+        now,
+    )?
+}
+
+/// Guarded session refresh: update only a still-live row matching the token
+/// and return the updated row. Never upserts, so a row deleted concurrently
+/// (for example by logout) stays deleted. Returns `None` when no row matched.
+pub fn refresh_session_by_token_with_config(
+    config: Config,
+    token: str,
+    new_expires_at: str,
+    updated_at: str,
+    now: str,
+) -> Option<Session> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "session".clone())
+    let table: str = qualified_table(config.clone(), "session".clone())
+    let expires_col: str = match model_column(config.clone(), "session".clone(), "expiresAt".clone()) {
+        .Some(value) => value,
+        .None => "expiresAt".clone(),
+    }
+    let updated_col: str = match model_column(config.clone(), "session".clone(), "updatedAt".clone()) {
+        .Some(value) => value,
+        .None => "updatedAt".clone(),
+    }
+    let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
+        .Some(value) => value,
+        .None => "token".clone(),
+    }
+    let statement: str = "UPDATE ${table} SET ${quote_ident(expires_col)} = ?, ${quote_ident(updated_col)} = ? WHERE ${quote_ident(token_col)} = ? AND ${quote_ident(expires_col)} > CAST(? AS timestamptz) RETURNING ${columns}"
     let result: Result<Option<Session>, sql.Error> = try {
         Result.Ok(sql.returning_opt<Session>(
-            "UPDATE \"session\" SET \"expiresAt\" = ?, \"updatedAt\" = ? WHERE \"token\" = ? AND \"expiresAt\" > CAST(? AS timestamptz) RETURNING \"id\", \"expiresAt\", \"token\", \"createdAt\", \"updatedAt\", \"ipAddress\", \"userAgent\", \"userId\"",
+            statement,
             [
                 sql.text(new_expires_at.clone()),
                 sql.text(updated_at.clone()),
@@ -219,14 +324,25 @@ pub fn refresh_session_by_token(
     read_session_result(result)?
 }
 
+/// Delete one session row by its raw token using the default configuration.
+pub fn delete_session_by_token(token: str) -> () needs { sql.Db } fails { AuthError } {
+    delete_session_by_token_with_config(Config.default(), token)?
+}
+
 /// Delete one session row by its raw token. Repeated deletion is safe and
 /// affects zero rows; database failures map through the shared error ladder.
-pub fn delete_session_by_token(token: str) -> () needs { sql.Db } fails { AuthError } {
+pub fn delete_session_by_token_with_config(
+    config: Config,
+    token: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "session".clone())
+    let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
+        .Some(value) => value,
+        .None => "token".clone(),
+    }
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(token_col)} = ?"
     let result: Result<i64, sql.Error> = try {
-        Result.Ok(sql.exec(
-            "DELETE FROM \"session\" WHERE \"token\" = ?",
-            [sql.text(token.clone())],
-        )?)
+        Result.Ok(sql.exec(statement, [sql.text(token.clone())])?)
     } catch {
         err => Result.Err(err),
     }

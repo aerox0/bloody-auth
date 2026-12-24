@@ -164,6 +164,91 @@ pub fn EmailPassword.default() -> EmailPassword {
     }
 }
 
+
+/// Serializable configured identifier generator. `Deterministic` is the
+/// conformance fixture (per-model sequence); `Prefixed` combines a configured
+/// prefix with 32 secure random alphanumeric characters.
+@derive(Copy, Eq)
+pub enum ConfiguredIdKind {
+    Deterministic,
+    Prefixed,
+}
+
+@derive(Eq)
+pub struct ConfiguredIdGenerator {
+    pub kind: ConfiguredIdKind,
+    pub prefix: str,
+    pub start: u64,
+}
+
+/// Resolved storage field types across PostgreSQL and JSON projections.
+@derive(Copy, Eq)
+pub enum FieldType {
+    String,
+    Uuid,
+    Integer,
+    BigInt,
+    Boolean,
+    Date,
+    Json,
+    StringArray,
+    NumberArray,
+}
+
+/// Canonical-to-physical column rename for one core field.
+@derive(Eq)
+pub struct FieldMapping {
+    pub canonical: str,
+    pub column: str,
+}
+
+/// Configured additional field on a core model. Values are persisted in the
+/// physical column and projected according to `input` and `returned`.
+@derive(Eq)
+pub struct AdditionalField {
+    pub name: str,
+    pub column: str,
+    pub field_type: FieldType,
+    pub required: bool,
+    pub has_default: bool,
+    pub default_json: str,
+    pub input: bool,
+    pub returned: bool,
+    pub unique: bool,
+    pub index: bool,
+}
+
+/// Per-model physical table and field mapping overrides.
+@derive(Eq)
+pub struct ModelConfig {
+    pub model: str,
+    pub table: str,
+    pub fields: Vec<FieldMapping>,
+    pub additional_fields: Vec<AdditionalField>,
+}
+
+pub fn default_model_config(
+    model: str,
+    table: str,
+) -> ModelConfig {
+    ModelConfig {
+        model: model.clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+pub fn default_model_configs() -> Vec<ModelConfig> {
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    models.push(default_model_config("user", "user"))
+    models.push(default_model_config("session", "session"))
+    models.push(default_model_config("account", "account"))
+    models.push(default_model_config("verification", "verification"))
+    models.push(default_model_config("rateLimit", "rateLimit"))
+    models
+}
+
 /// Request-local copy of the browser policy and limit settings. It never
 /// carries keys, cookies or other secrets.
 @derive(Eq)
@@ -188,6 +273,7 @@ pub struct RequestPolicy {
     pub max_header_bytes: u64,
     pub schema_name: str,
     pub id_generation: IdGeneration,
+    pub id_generator: Option<ConfiguredIdGenerator>,
     pub session_expires_in_seconds: u64,
     pub allowed_media_types: Vec<str>,
 }
@@ -230,6 +316,7 @@ pub fn RequestPolicy.from_config(
         max_header_bytes: config.limits.max_header_bytes,
         schema_name: config.schema_name.clone(),
         id_generation: config.id_generation,
+        id_generator: config.id_generator.clone(),
         session_expires_in_seconds: config.durations.session_expires_in_seconds,
         allowed_media_types: allowed_media_types.clone(),
     }
@@ -247,6 +334,8 @@ pub struct Config {
     pub authority: Authority,
     pub schema_name: str,
     pub id_generation: IdGeneration,
+    pub id_generator: Option<ConfiguredIdGenerator>,
+    pub models: Vec<ModelConfig>,
     pub limits: Limits,
     pub durations: Durations,
     pub features: Features,
@@ -300,6 +389,8 @@ pub fn Config.default() -> Config {
         authority: Authority.postgres(),
         schema_name: DEFAULT_SCHEMA_NAME.clone(),
         id_generation: .Text,
+        id_generator: .None,
+        models: default_model_configs(),
         limits: Limits.default(),
         durations: Durations.default(),
         features: Features.default(),
@@ -367,13 +458,48 @@ priv fn unsupported_feature() -> AuthError {
     )
 }
 
-priv fn unsupported_configured_id_generation() -> AuthError {
+priv fn invalid_id_generation() -> AuthError {
     AuthError.new(
-        .Unsupported,
-        503u16,
-        "unsupported_id_generation",
-        "only text identifier generation is supported",
+        .InvalidInput,
+        400u16,
+        "invalid_config",
+        "invalid identifier generation configuration",
     )
+}
+
+priv fn valid_configured_prefix(prefix: str) -> bool {
+    if prefix.is_empty() || prefix.len > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        let b: u8 = prefix.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 && b != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_id_generation(config: Config) -> () fails { AuthError } {
+    match config.id_generation {
+        .Text | .Uuid | .Serial => {
+            if config.id_generator is Option.Some { .. } {
+                fail invalid_id_generation()
+            }
+        },
+        .Configured => match config.id_generator.clone() {
+            .Some(generator) => {
+                if !valid_configured_prefix(generator.prefix.clone()) {
+                    fail invalid_id_generation()
+                }
+            },
+            .None => fail invalid_id_generation(),
+        },
+    }
 }
 
 priv fn is_identifier(text: str) -> bool {
@@ -409,6 +535,56 @@ priv fn has_space_or_control(text: str) -> bool {
     false
 }
 
+priv fn valid_port_text(text: str) -> bool {
+    if text.is_empty() || text.len > 5u64 {
+        return false
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    value >= 1u64 && value <= 65535u64
+}
+
+priv fn valid_host_text(host: str) -> bool {
+    if host.is_empty() || host.len > 253u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let prev_dot: bool = false
+    let label_start: u64 = 0u64
+    while i < host.len {
+        let b: u8 = host.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if b == 46u8 {
+            if i == 0u64 || prev_dot {
+                return false
+            }
+            if i == label_start || host.byte(i - 1u64) == 45u8 {
+                return false
+            }
+            prev_dot = true
+            label_start = i + 1u64
+        } else if alpha || digit || b == 45u8 || b == 95u8 {
+            if i == label_start && b == 45u8 {
+                return false
+            }
+            prev_dot = false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    !prev_dot && host.byte(host.len - 1u64) != 45u8
+}
+
 priv fn valid_origin(origin: str) -> bool {
     let rest: str = ""
     if origin.starts_with("https://") {
@@ -429,7 +605,57 @@ priv fn valid_origin(origin: str) -> bool {
         }
         i += 1u64
     }
-    true
+    // Support bracketed IPv6 literals or host[:port].
+    if rest.byte(0u64) == 91u8 {
+        let close: Option<u64> = .None
+        let j: u64 = 1u64
+        while j < rest.len {
+            if rest.byte(j) == 93u8 {
+                close = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        let end: u64 = match close {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if end <= 1u64 {
+            return false
+        }
+        if end + 1u64 == rest.len {
+            return true
+        }
+        if rest.byte(end + 1u64) != 58u8 {
+            return false
+        }
+        return valid_port_text(rest[end + 2u64..rest.len].clone())
+    }
+    let colon: Option<u64> = .None
+    let count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < rest.len {
+        if rest.byte(k) == 58u8 {
+            colon = .Some(k)
+            count += 1u64
+        }
+        k += 1u64
+    }
+    if count > 1u64 {
+        return false
+    }
+    match colon {
+        .None => valid_host_text(rest),
+        .Some(at) => {
+            if at == 0u64 || at + 1u64 >= rest.len {
+                return false
+            }
+            if !valid_host_text(rest[0u64..at].clone()) {
+                return false
+            }
+            valid_port_text(rest[at + 1u64..rest.len].clone())
+        },
+    }
 }
 
 priv fn valid_base_path(path: str) -> bool {
@@ -569,8 +795,9 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     {
         fail unsupported_authority()
     }
-    if !(config.id_generation is IdGeneration.Text) {
-        fail unsupported_configured_id_generation()
+    validate_id_generation(config.clone())?
+    if !valid_model_configs(config.clone()) {
+        fail invalid_config()
     }
     validate_limits(config.limits)?
     validate_request_policy(config.clone())?
@@ -590,11 +817,11 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
         },
         ..Config.default()
     }
-    validate_config(base)?
+    validate_config(base.clone())?
     assert base.cookies.session_attributes.max_age == .Some(604800u64)
 
-    let shorter: Config = Config.with_session_expires_in(base, 3600u64)
-    validate_config(shorter)?
+    let shorter: Config = Config.with_session_expires_in(base.clone(), 3600u64)
+    validate_config(shorter.clone())?
     assert shorter.durations.session_expires_in_seconds == 3600u64
     assert shorter.cookies.session_attributes.max_age == .Some(3600u64)
 
@@ -640,27 +867,364 @@ test "config_maps_session_lifetime_and_requires_postgres_authority" {
     }
     assert cached_rejected
 
+    let verification: Config = Config {
+        features: Features {
+            email_verification: true,
+            ..base.features.clone()
+        },
+        ..base.clone()
+    }
+    let verification_rejected: bool = try {
+        validate_config(verification)?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert verification_rejected
+
     let uuid_config: Config = Config {
         id_generation: .Uuid,
         ..base.clone()
     }
-    let uuid_rejected: bool = try {
-        validate_config(uuid_config)?
-        false
-    } catch {
-        e => e.code == "unsupported_id_generation"
-    }
-    assert uuid_rejected
+    validate_config(uuid_config)?
 
     let serial_config: Config = Config {
         id_generation: .Serial,
         ..base.clone()
     }
-    let serial_rejected: bool = try {
-        validate_config(serial_config)?
+    validate_config(serial_config)?
+
+    let configured: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..base.clone()
+    }
+    validate_config(configured.clone())?
+
+    let missing_generator: Config = Config {
+        id_generation: .Configured,
+        id_generator: .None,
+        ..base.clone()
+    }
+    let missing_generator_rejected: bool = try {
+        validate_config(missing_generator)?
         false
     } catch {
-        e => e.code == "unsupported_id_generation"
+        e => e.code == "invalid_config"
     }
-    assert serial_rejected
+    assert missing_generator_rejected
+
+    let unexpected_generator: Config = Config {
+        id_generation: .Text,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Prefixed,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..base.clone()
+    }
+    let unexpected_generator_rejected: bool = try {
+        validate_config(unexpected_generator)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert unexpected_generator_rejected
+
+    let bad_prefix: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "bad prefix!".clone(),
+            start: 1u64,
+        }),
+        ..base.clone()
+    }
+    let bad_prefix_rejected: bool = try {
+        validate_config(bad_prefix)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_prefix_rejected
+
+    // Malformed origin, base path, schema, key ring, limits and cookie/key
+    // mismatch cases are rejected without including secret values.
+    let bad_origins: Vec<str> = [
+        "http://:3000".clone(),
+        "http://".clone(),
+        "ftp://example.test".clone(),
+        "http://example.test/path".clone(),
+        "http://example.test:99999".clone(),
+        "http://example.test:abc".clone(),
+        "http://bad host".clone(),
+        "http://-bad.example.test".clone(),
+    ]
+    for origin in bad_origins {
+        let candidate: Config = Config {
+            origin: origin.clone(),
+            ..base.clone()
+        }
+        let rejected: bool = try {
+            validate_config(candidate)?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+    let good_origins: Vec<str> = [
+        "http://127.0.0.1:4317".clone(),
+        "https://auth.example.test".clone(),
+        "http://localhost:3000".clone(),
+        "http://[::1]:3000".clone(),
+    ]
+    for origin in good_origins {
+        let candidate: Config = Config {
+            origin: origin.clone(),
+            ..base.clone()
+        }
+        validate_config(candidate)?
+    }
+
+    let bad_paths: Vec<str> = [
+        "api/auth".clone(),
+        "/api auth".clone(),
+        "/api/auth?x=1".clone(),
+        "/api/auth#frag".clone(),
+    ]
+    for path in bad_paths {
+        let candidate: Config = Config {
+            base_path: path.clone(),
+            ..base.clone()
+        }
+        let rejected: bool = try {
+            validate_config(candidate)?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    let bad_schemas: Vec<str> = [
+        "".clone(),
+        "bad-schema".clone(),
+        "1schema".clone(),
+        "schema.name".clone(),
+    ]
+    for schema in bad_schemas {
+        let candidate: Config = Config {
+            schema_name: schema.clone(),
+            ..base.clone()
+        }
+        let rejected: bool = try {
+            validate_config(candidate)?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    let duplicate_keys: Config = Config {
+        keys: KeyRing {
+            current: KeyEntry {
+                version: 0u64,
+                secret: secret.clone(),
+            },
+            previous: [
+                KeyEntry {
+                    version: 0u64,
+                    secret: "other-secret-0123456789abcdef".clone(),
+                },
+            ],
+        },
+        ..base.clone()
+    }
+    let duplicate_rejected: bool = try {
+        validate_config(duplicate_keys)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert duplicate_rejected
+
+    let empty_previous: Config = Config {
+        keys: KeyRing {
+            current: KeyEntry {
+                version: 0u64,
+                secret: secret.clone(),
+            },
+            previous: [
+                KeyEntry {
+                    version: 1u64,
+                    secret: "".clone(),
+                },
+            ],
+        },
+        ..base.clone()
+    }
+    let empty_previous_rejected: bool = try {
+        validate_config(empty_previous)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert empty_previous_rejected
+
+    let zero_body: Config = Config {
+        limits: Limits {
+            max_body_bytes: 0u64,
+            ..base.limits
+        },
+        ..base.clone()
+    }
+    let zero_body_rejected: bool = try {
+        validate_config(zero_body)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert zero_body_rejected
+
+    let zero_window: Config = Config {
+        limits: Limits {
+            rate_limit_window_seconds: 0u64,
+            ..base.limits
+        },
+        ..base.clone()
+    }
+    let zero_window_rejected: bool = try {
+        validate_config(zero_window)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert zero_window_rejected
+
+    let cookie_mismatch: Config = Config {
+        cookies: CookieSettings {
+            secret: "different-cookie-secret-0123456789".clone(),
+            ..base.cookies.clone()
+        },
+        ..base.clone()
+    }
+    let cookie_mismatch_rejected: bool = try {
+        validate_config(cookie_mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert cookie_mismatch_rejected
+
+    // Invalid model mappings are rejected at startup validation.
+    let bad_models: Vec<Vec<ModelConfig>> = [
+        Vec.new<ModelConfig>(),
+        [
+            default_model_config("user", "bad-table!".clone()),
+            default_model_config("session", "session"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        [
+            default_model_config("user", "shared".clone()),
+            default_model_config("session", "shared".clone()),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        [
+            ModelConfig {
+                fields: [FieldMapping {
+                    canonical: "notAField".clone(),
+                    column: "other".clone(),
+                }],
+                ..default_model_config("user", "user")
+            },
+            default_model_config("session", "session"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        [
+            ModelConfig {
+                fields: [
+                    FieldMapping {
+                        canonical: "name".clone(),
+                        column: "dup".clone(),
+                    },
+                    FieldMapping {
+                        canonical: "email".clone(),
+                        column: "dup".clone(),
+                    },
+                ],
+                ..default_model_config("user", "user")
+            },
+            default_model_config("session", "session"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        [
+            ModelConfig {
+                additional_fields: [AdditionalField {
+                    name: "email".clone(),
+                    column: "extra_email".clone(),
+                    field_type: .String,
+                    required: false,
+                    has_default: false,
+                    default_json: "".clone(),
+                    input: true,
+                    returned: true,
+                    unique: false,
+                    index: false,
+                }],
+                ..default_model_config("user", "user")
+            },
+            default_model_config("session", "session"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        [
+            ModelConfig {
+                additional_fields: [AdditionalField {
+                    name: "badDefault".clone(),
+                    column: "bad_default".clone(),
+                    field_type: .String,
+                    required: false,
+                    has_default: true,
+                    default_json: "{not-json".clone(),
+                    input: true,
+                    returned: true,
+                    unique: false,
+                    index: false,
+                }],
+                ..default_model_config("user", "user")
+            },
+            default_model_config("session", "session"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+    ]
+    for models in bad_models {
+        let candidate: Config = Config {
+            models: models.clone(),
+            ..base.clone()
+        }
+        let rejected: bool = try {
+            validate_config(candidate)?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
 }

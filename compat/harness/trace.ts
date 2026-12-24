@@ -436,14 +436,31 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "undefined";
 }
 
+function coreTableNames(profile: Profile): Array<{ model: string; table: string }> {
+  const options = profile.options as Record<string, unknown>;
+  return CORE_TABLES.map((model) => {
+    const raw = options[model];
+    if (
+      typeof raw === "object" &&
+      raw !== null &&
+      !Array.isArray(raw) &&
+      typeof (raw as Record<string, unknown>).modelName === "string" &&
+      ((raw as Record<string, unknown>).modelName as string).length > 0
+    ) {
+      return { model, table: (raw as Record<string, unknown>).modelName as string };
+    }
+    return { model, table: model };
+  });
+}
+
 async function snapshotDatabase(
   db: Pool,
-  schema: string,
+  profile: Profile,
 ): Promise<DatabaseSnapshot> {
   const tables: DatabaseTableSnapshot[] = [];
-  for (const table of CORE_TABLES) {
+  for (const { table } of coreTableNames(profile)) {
     const result = await db.query(
-      `SELECT * FROM ${quoteIdentifier(schema)}.${quoteIdentifier(table)}`,
+      `SELECT * FROM ${quoteIdentifier(profile.schema)}.${quoteIdentifier(table)}`,
     );
     const columns = result.fields.map((field) => field.name);
     const rows = result.rows
@@ -556,10 +573,7 @@ class Recorder implements PairRecorder {
     operation: string,
     request?: { method: string; path: string },
   ): Promise<StartedAction> {
-    const before = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const before = await snapshotDatabase(this.options.db, this.options.profile);
     const action: ActionTrace = {
       index: this.actions.length,
       actor,
@@ -583,10 +597,7 @@ class Recorder implements PairRecorder {
     response: Response,
   ): Promise<void> {
     const bodyText = await response.clone().text();
-    const after = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const after = await snapshotDatabase(this.options.db, this.options.profile);
     started.action.status = response.status;
     started.action.body = observeBodyText(bodyText);
     started.action.cookies = cookiesFromSetCookie(
@@ -601,10 +612,7 @@ class Recorder implements PairRecorder {
     started: StartedAction,
     error: unknown,
   ): Promise<void> {
-    const after = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const after = await snapshotDatabase(this.options.db, this.options.profile);
     started.action.database = diffSnapshots(started.before, after);
     started.action.error = this.redact(errorMessage(error));
     this.finishActive(started.action);
@@ -614,10 +622,7 @@ class Recorder implements PairRecorder {
     started: StartedAction,
     result: unknown,
   ): Promise<void> {
-    const after = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const after = await snapshotDatabase(this.options.db, this.options.profile);
     started.action.body = observeValue(result);
     started.action.database = diffSnapshots(started.before, after);
     started.action.error = null;
@@ -635,10 +640,7 @@ class Recorder implements PairRecorder {
     const started = this.pendingSdk.get(input.id);
     if (!started) throw new Error("Unknown SDK trace action");
     this.pendingSdk.delete(input.id);
-    const after = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const after = await snapshotDatabase(this.options.db, this.options.profile);
     const cookies = await browserCookies(this.options.page, this.options.origin);
     started.action.cookies = cookies;
     started.action.database = diffSnapshots(started.before, after);
@@ -889,10 +891,7 @@ class Recorder implements PairRecorder {
   }
 
   async snapshot(): Promise<Trace> {
-    const database = await snapshotDatabase(
-      this.options.db,
-      this.options.profile.schema,
-    );
+    const database = await snapshotDatabase(this.options.db, this.options.profile);
     const cookies = await browserCookies(this.options.page, this.options.origin);
     const trace: Trace = {
       actions: this.actions,

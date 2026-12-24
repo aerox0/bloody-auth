@@ -206,8 +206,203 @@ priv fn parse_id_generation(text: str) -> bloody_auth.IdGeneration fails { HostE
         .Uuid
     } else if text == "serial" {
         .Serial
+    } else if text == "configured" {
+        .Configured
     } else {
         fail invalid_config("unknown id_generation")
+    }
+}
+
+priv fn parse_field_type(text: str) -> bloody_auth.FieldType fails { HostError } {
+    if text == "string" {
+        .String
+    } else if text == "number" {
+        .Integer
+    } else if text == "boolean" {
+        .Boolean
+    } else if text == "date" {
+        .Date
+    } else if text == "json" {
+        .Json
+    } else if text == "string[]" {
+        .StringArray
+    } else if text == "number[]" {
+        .NumberArray
+    } else {
+        fail invalid_config("unknown additional field type")
+    }
+}
+
+priv fn parse_configured_id_generator(
+    auth: toml.Value,
+) -> Option<bloody_auth.ConfiguredIdGenerator> fails { HostError } {
+    match table_field(auth, "id_generator")? {
+        .None => Option.None,
+        .Some(table) => {
+            check_keys(table, [
+                "kind".clone(),
+                "prefix".clone(),
+                "start".clone(),
+            ], "auth.id_generator")?
+            let kind_text: str = required_str(table.clone(), "kind")?
+            let kind: bloody_auth.ConfiguredIdKind = if kind_text == "deterministic" {
+                .Deterministic
+            } else if kind_text == "prefixed" {
+                .Prefixed
+            } else {
+                fail invalid_config("unknown id_generator kind")
+            }
+            let prefix: str = required_str(table.clone(), "prefix")?
+            let start: u64 = opt_u64(table, "start", 1u64)?
+            Option.Some(bloody_auth.ConfiguredIdGenerator {
+                kind: kind,
+                prefix: prefix,
+                start: start,
+            })
+        },
+    }
+}
+
+priv fn parse_model_fields(value: toml.Value) -> Vec<bloody_auth.FieldMapping> fails { HostError } {
+    let out: Vec<bloody_auth.FieldMapping> = Vec.new<bloody_auth.FieldMapping>()
+    match value {
+        .Array { items } => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), [
+                            "canonical".clone(),
+                            "column".clone(),
+                        ], "auth.models.fields")?
+                        out.push(bloody_auth.FieldMapping {
+                            canonical: required_str(item.clone(), "canonical")?,
+                            column: required_str(item, "column")?,
+                        })
+                    },
+                    _ => fail invalid_config("auth.models.fields entries must be tables"),
+                }
+            }
+        },
+        _ => fail invalid_config("auth.models.fields must be an array of tables"),
+    }
+    out
+}
+
+priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.AdditionalField> fails { HostError } {
+    let out: Vec<bloody_auth.AdditionalField> = Vec.new<bloody_auth.AdditionalField>()
+    match value {
+        .Array { items } => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), [
+                            "name".clone(),
+                            "column".clone(),
+                            "type".clone(),
+                            "required".clone(),
+                            "input".clone(),
+                            "returned".clone(),
+                            "unique".clone(),
+                            "index".clone(),
+                            "bigint".clone(),
+                            "default_json".clone(),
+                        ], "auth.models.additional_fields")?
+                        let name: str = required_str(item.clone(), "name")?
+                        let column: str = opt_str(item.clone(), "column", name.clone())?
+                        let type_text: str = required_str(item.clone(), "type")?
+                        let field_type: bloody_auth.FieldType = parse_field_type(type_text)?
+                        let is_bigint: bool = opt_bool(item.clone(), "bigint", false)?
+                        let resolved_type: bloody_auth.FieldType =
+                            if is_bigint && (field_type is bloody_auth.FieldType.Integer) {
+                                .BigInt
+                            } else {
+                                field_type
+                            }
+                        let default_json: str = opt_str(item.clone(), "default_json", "".clone())?
+                        let has_default: bool = !default_json.is_empty()
+                        out.push(bloody_auth.AdditionalField {
+                            name: name,
+                            column: column,
+                            field_type: resolved_type,
+                            required: opt_bool(item.clone(), "required", false)?,
+                            has_default: has_default,
+                            default_json: default_json,
+                            input: opt_bool(item.clone(), "input", true)?,
+                            returned: opt_bool(item.clone(), "returned", true)?,
+                            unique: opt_bool(item.clone(), "unique", false)?,
+                            index: opt_bool(item.clone(), "index", false)?,
+                        })
+                    },
+                    _ => fail invalid_config("auth.models.additional_fields entries must be tables"),
+                }
+            }
+        },
+        _ => fail invalid_config("auth.models.additional_fields must be an array of tables"),
+    }
+    out
+}
+
+priv fn parse_models(auth: toml.Value) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
+    let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
+    match auth.get("models") {
+        .None => return models,
+        .Some(value) => match value {
+            .Array { items } => {
+                let seen: Vec<str> = Vec.new<str>()
+                for item in items {
+                    match item {
+                        .Table { .. } => {
+                            check_keys(item.clone(), [
+                                "model".clone(),
+                                "table".clone(),
+                                "fields".clone(),
+                                "additional_fields".clone(),
+                            ], "auth.models")?
+                            let model: str = required_str(item.clone(), "model")?
+                            if seen.contains(model.clone()) {
+                                fail invalid_config("duplicate model mapping")
+                            }
+                            seen.push(model.clone())
+                            let default_table: str = if model == "rateLimit" {
+                                "rateLimit".clone()
+                            } else {
+                                model.clone()
+                            }
+                            let table: str = opt_str(item.clone(), "table", default_table)?
+                            let fields: Vec<bloody_auth.FieldMapping> = match item.get("fields") {
+                                .None => Vec.new<bloody_auth.FieldMapping>(),
+                                .Some(fields_value) => parse_model_fields(fields_value)?,
+                            }
+                            let additional: Vec<bloody_auth.AdditionalField> = match item.get("additional_fields") {
+                                .None => Vec.new<bloody_auth.AdditionalField>(),
+                                .Some(additional_value) => parse_additional_fields(additional_value)?,
+                            }
+                            let parsed: bloody_auth.ModelConfig = bloody_auth.ModelConfig {
+                                model: model.clone(),
+                                table: table,
+                                fields: fields,
+                                additional_fields: additional,
+                            }
+                            let found: Option<u64> = .None
+                            let i: u64 = 0u64
+                            while i < models.len() {
+                                if models[i].model == model {
+                                    found = .Some(i)
+                                }
+                                i += 1u64
+                            }
+                            match found {
+                                .Some(index) => models[index] = parsed,
+                                .None => models.push(parsed),
+                            }
+                        },
+                        _ => fail invalid_config("auth.models entries must be tables"),
+                    }
+                }
+                models
+            },
+            _ => fail invalid_config("auth.models must be an array of tables"),
+        },
     }
 }
 
@@ -531,6 +726,8 @@ pub fn load_settings(
         "schema".clone(),
         "authority".clone(),
         "id_generation".clone(),
+        "id_generator".clone(),
+        "models".clone(),
         "session_expires_in".clone(),
         "session_update_age".clone(),
         "session_fresh_age".clone(),
@@ -573,6 +770,9 @@ pub fn load_settings(
     let schema_name: str = opt_str(auth, "schema", "public".clone())?
     let id_generation: bloody_auth.IdGeneration =
         parse_id_generation(opt_str(auth, "id_generation", "text".clone())?)?
+    let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
+        parse_configured_id_generator(auth.clone())?
+    let models: Vec<bloody_auth.ModelConfig> = parse_models(auth.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -683,6 +883,8 @@ pub fn load_settings(
         authority: authority,
         schema_name: schema_name,
         id_generation: id_generation,
+        id_generator: id_generator,
+        models: models,
         limits: limits,
         durations: durations,
         features: features,

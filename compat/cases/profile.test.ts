@@ -133,6 +133,142 @@ describe("scenario profiles", () => {
     expect(livePeers.size).toBe(0);
   });
 
+  it("maps configured generateId fixtures to reference callbacks", () => {
+    const base = defaultProfile;
+    const configured = {
+      ...base,
+      options: {
+        ...base.options,
+        advanced: {
+          database: {
+            generateId: { fixture: "deterministic", prefix: "cfg_", start: 1 },
+          },
+        },
+      },
+    } as unknown as Profile;
+    const reference = referenceProfile(configured);
+    const options = referenceAuthOptions(reference, { marker: "database" });
+    const advanced = options.advanced as {
+      database: { generateId: (input: { model?: string }) => string };
+    };
+    expect(typeof advanced.database.generateId).toBe("function");
+    expect(advanced.database.generateId({ model: "user" })).toBe("cfg_user-1");
+    expect(advanced.database.generateId({ model: "account" })).toBe("cfg_account-1");
+    expect(advanced.database.generateId({ model: "user" })).toBe("cfg_user-2");
+
+    const prefixed = {
+      ...base,
+      options: {
+        ...base.options,
+        advanced: {
+          database: {
+            generateId: { fixture: "prefixed", prefix: "prod_" },
+          },
+        },
+      },
+    } as unknown as Profile;
+    const prefixedOptions = referenceAuthOptions(referenceProfile(prefixed), {
+      marker: "database",
+    });
+    const prefixedFn = (
+      prefixedOptions.advanced as {
+        database: { generateId: (input: { model?: string }) => string };
+      }
+    ).database.generateId;
+    const generated = prefixedFn({ model: "user" });
+    expect(generated).toMatch(/^prod_[A-Za-z0-9]{32}$/);
+
+    const text = {
+      ...base,
+      options: {
+        ...base.options,
+        advanced: { database: { generateId: "text" } },
+      },
+    } as unknown as Profile;
+    const textOptions = referenceAuthOptions(referenceProfile(text), {
+      marker: "database",
+    });
+    expect(
+      (textOptions.advanced as { database: { generateId?: unknown } }).database
+        .generateId,
+    ).toBeUndefined();
+  });
+
+  it("rejects unsupported configured generateId fixtures", () => {
+    const withFixture = (generateId: unknown): Profile =>
+      ({
+        ...defaultProfile,
+        options: {
+          ...defaultProfile.options,
+          advanced: { database: { generateId } },
+        },
+      }) as unknown as Profile;
+    expect(() =>
+      referenceProfile(withFixture({ fixture: "unknown", prefix: "x_" })),
+    ).toThrow(/generateId|fixture/i);
+    expect(() =>
+      referenceProfile(withFixture({ fixture: "deterministic", prefix: "" })),
+    ).toThrow(/prefix/i);
+    expect(() =>
+      referenceProfile(withFixture({ fixture: "deterministic", prefix: "x_", start: -1 })),
+    ).toThrow(/start/i);
+    expect(() => referenceProfile(withFixture(false))).toThrow(
+      /generateId|fixture/i,
+    );
+    expect(() => referenceProfile(withFixture("bogus"))).toThrow(
+      /generateId/i,
+    );
+  });
+
+  it("serializes mapping options without functions", () => {
+    const mappingOptions = {
+      ...defaultProfile.options,
+      user: {
+        modelName: "app_user",
+        fields: { email: "email_address" },
+        additionalFields: {
+          internal: {
+            type: "string",
+            input: false,
+            returned: false,
+            defaultValue: "hidden",
+          },
+        },
+      },
+      session: {
+        cookieCache: { enabled: false },
+        additionalFields: {
+          sessionInternal: {
+            type: "string",
+            input: false,
+            returned: false,
+            defaultValue: "session-hidden",
+          },
+        },
+      },
+    };
+    const profile = {
+      ...defaultProfile,
+      options: mappingOptions,
+    } as unknown as Profile;
+    const reference = referenceProfile(profile);
+    expect(reference.options).toEqual(mappingOptions);
+    expect(() =>
+      referenceProfile({
+        ...profile,
+        options: {
+          ...mappingOptions,
+          user: {
+            ...mappingOptions.user,
+            additionalFields: {
+              bad: { type: "string", transform: { input: () => "x" } },
+            },
+          },
+        },
+      } as unknown as Profile),
+    ).toThrow(/function/i);
+  });
+
   it("overrides only the public origin for a run", () => {
     const original = defaultProfile;
     const origin = "http://127.0.0.1:54321";

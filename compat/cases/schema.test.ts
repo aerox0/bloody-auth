@@ -6,6 +6,31 @@ import { migrateReference } from "../harness/peer.js";
 import { ensureProbe } from "../harness/probes.js";
 import { defaultProfile } from "../profiles/default.js";
 
+type SchemaProbeFieldMapping = {
+  canonical: string;
+  column: string;
+};
+
+type SchemaProbeAdditionalField = {
+  name: string;
+  column: string;
+  fieldType: string;
+  required: boolean;
+  input: boolean;
+  returned: boolean;
+  unique: boolean;
+  index: boolean;
+  bigint: boolean;
+  defaultJson: string;
+};
+
+type SchemaProbeModel = {
+  model: string;
+  table: string;
+  fields: SchemaProbeFieldMapping[];
+  additionalFields: SchemaProbeAdditionalField[];
+};
+
 type SchemaProbeConfig = {
   origin: string;
   basePath: string;
@@ -14,7 +39,12 @@ type SchemaProbeConfig = {
   authority: "postgres" | "secondary" | "unknown";
   secondaryStore: string;
   schemaName: string;
-  idGeneration: "text" | "uuid" | "serial";
+  idGeneration: "text" | "uuid" | "serial" | "configured";
+  idGeneratorKind: string;
+  idGeneratorPrefix: string;
+  idGeneratorStart: number;
+  rateLimitStorage: "memory" | "database";
+  models: SchemaProbeModel[];
 };
 
 type SchemaProbeResult = {
@@ -44,6 +74,11 @@ function schemaConfig(
     secondaryStore: "",
     schemaName: defaultProfile.schema,
     idGeneration: "text",
+    idGeneratorKind: "",
+    idGeneratorPrefix: "",
+    idGeneratorStart: 1,
+    rateLimitStorage: "memory",
+    models: [],
     ...overrides,
   };
 }
@@ -93,7 +128,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     SELECT c.relname, c.relkind, c.relpersistence
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
     ORDER BY c.relkind, c.relname`);
   const columns = await pool.query(`
     SELECT c.relname, a.attnum, a.attname, a.atttypid, a.atttypmod,
@@ -101,7 +136,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-    WHERE n.nspname = 'public' AND a.attnum > 0 AND NOT a.attisdropped
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND a.attnum > 0 AND NOT a.attisdropped
     ORDER BY c.relname, a.attnum`);
   const defaults = await pool.query(`
     SELECT c.relname, a.attname,
@@ -110,7 +145,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     JOIN pg_catalog.pg_class c ON c.oid = d.adrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
-    WHERE n.nspname = 'public'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
     ORDER BY c.relname, a.attname`);
   const constraints = await pool.query(`
     SELECT c.relname, con.conname, con.contype::text AS contype,
@@ -121,7 +156,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     FROM pg_catalog.pg_constraint con
     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
     ORDER BY c.relname, con.conname`);
   const indexes = await pool.query(`
     SELECT t.relname AS table_name, i.relname AS index_name,
@@ -132,7 +167,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
     JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
     ORDER BY t.relname, i.relname`);
   const sequences = await pool.query(`
     SELECT c.relname AS sequence_name, s.seqtypid, s.seqstart,
@@ -140,7 +175,7 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
     FROM pg_catalog.pg_sequence s
     JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
     ORDER BY c.relname`);
   const namespaces = await pool.query(`
     SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname`);

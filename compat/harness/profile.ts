@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { BetterAuthOptions } from "better-auth";
 
 export type SyntheticKeys = {
@@ -193,7 +194,123 @@ function cloneOptions(options: unknown): ProfileOptions {
       }
     });
   }
-  return cloneSerializable(options, "options", new Set()) as ProfileOptions;
+  const cloned = cloneSerializable(options, "options", new Set()) as Record<
+    string,
+    unknown
+  >;
+  validateGenerateIdOption(cloned);
+  return cloned as ProfileOptions;
+}
+
+export type GenerateIdFixture =
+  | "text"
+  | "uuid"
+  | "serial"
+  | { fixture: "deterministic"; prefix: string; start?: number }
+  | { fixture: "prefixed"; prefix: string };
+
+export function validateGenerateIdOption(
+  options: Record<string, unknown>,
+): GenerateIdFixture | undefined {
+  const advanced = options.advanced;
+  if (advanced === undefined) return undefined;
+  if (!isPlainRecord(advanced)) {
+    throw new TypeError("Profile options.advanced must be a plain object");
+  }
+  const database = advanced.database;
+  if (database === undefined) return undefined;
+  if (!isPlainRecord(database)) {
+    throw new TypeError("Profile options.advanced.database must be a plain object");
+  }
+  const value = database.generateId;
+  if (value === undefined) return undefined;
+  if (typeof value === "string") {
+    if (value === "text" || value === "uuid" || value === "serial") {
+      return value;
+    }
+    throw new TypeError(
+      "Profile options.advanced.database.generateId must be text, uuid, serial, or a supported fixture",
+    );
+  }
+  if (!isPlainRecord(value)) {
+    throw new TypeError(
+      "Profile options.advanced.database.generateId must be a supported fixture",
+    );
+  }
+  const allowed = new Set(["fixture", "prefix", "start"]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(
+        `Unsupported generateId fixture field ${key} at options.advanced.database.generateId`,
+      );
+    }
+  }
+  if (value.fixture !== "deterministic" && value.fixture !== "prefixed") {
+    throw new TypeError(
+      "Unsupported generateId fixture at options.advanced.database.generateId",
+    );
+  }
+  if (typeof value.prefix !== "string" || value.prefix.length === 0) {
+    throw new TypeError(
+      "options.advanced.database.generateId.prefix must be a non-empty string",
+    );
+  }
+  if (value.start !== undefined) {
+    if (
+      value.fixture !== "deterministic" ||
+      typeof value.start !== "number" ||
+      !Number.isInteger(value.start) ||
+      value.start < 0
+    ) {
+      throw new TypeError(
+        "options.advanced.database.generateId.start must be a non-negative integer for deterministic fixtures",
+      );
+    }
+  }
+  if (value.fixture === "deterministic") {
+    return {
+      fixture: "deterministic",
+      prefix: value.prefix,
+      ...(value.start !== undefined ? { start: value.start } : {}),
+    };
+  }
+  return { fixture: "prefixed", prefix: value.prefix };
+}
+
+function base62(bytes: Uint8Array, length: number): string {
+  const alphabet =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let out = "";
+  let index = 0;
+  while (out.length < length) {
+    if (index >= bytes.length) {
+      throw new Error("Insufficient randomness for configured identifier");
+    }
+    const byte = bytes[index++]!;
+    if (byte < 248) {
+      out += alphabet[byte % 62];
+    }
+  }
+  return out;
+}
+
+function configuredIdFunction(
+  fixture: Exclude<GenerateIdFixture, "text" | "uuid" | "serial">,
+): (input: { model?: string | undefined; size?: number | undefined }) => string {
+  if (fixture.fixture === "prefixed") {
+    return () => {
+      const bytes = randomBytes(64);
+      return `${fixture.prefix}${base62(bytes, 32)}`;
+    };
+  }
+  const counters = new Map<string, number>();
+  const start = fixture.start ?? 1;
+  return ({ model }) => {
+    const key = typeof model === "string" && model.length > 0 ? model : "unknown";
+    const next = counters.get(key) ?? start;
+    counters.set(key, next + 1);
+    return `${fixture.prefix}${key}-${next}`;
+  };
 }
 
 function cloneEffects(effects: unknown): ProfileEffects {
@@ -343,8 +460,32 @@ export function referenceAuthOptions(
   const additional = Array.isArray(extraOrigins)
     ? (extraOrigins as string[])
     : [];
+  const generateId = validateGenerateIdOption(
+    options as Record<string, unknown>,
+  );
+  let resolvedOptions: Record<string, unknown> = { ...options };
+  if (generateId !== undefined) {
+    const advanced = isPlainRecord(options.advanced)
+      ? { ...options.advanced }
+      : {};
+    const advancedDatabase = isPlainRecord(advanced.database)
+      ? { ...advanced.database }
+      : {};
+    if (generateId === "text") {
+      delete advancedDatabase.generateId;
+    } else if (
+      generateId === "uuid" ||
+      generateId === "serial"
+    ) {
+      advancedDatabase.generateId = generateId;
+    } else {
+      advancedDatabase.generateId = configuredIdFunction(generateId);
+    }
+    advanced.database = advancedDatabase;
+    resolvedOptions = { ...resolvedOptions, advanced };
+  }
   return {
-    ...options,
+    ...resolvedOptions,
     baseURL: profile.origin,
     basePath: profile.basePath,
     secret: profile.keys.secret,

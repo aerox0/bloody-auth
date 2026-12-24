@@ -14,7 +14,11 @@ import {
   redactSecrets,
 } from "./peer-common.js";
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
-import type { Profile } from "./profile.js";
+import {
+  validateGenerateIdOption,
+  type GenerateIdFixture,
+  type Profile,
+} from "./profile.js";
 import { ensureBloodHosts } from "./probes.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -128,6 +132,9 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     "emailAndPassword",
     "emailVerification",
     "session",
+    "user",
+    "account",
+    "verification",
     "logger",
     "telemetry",
     "trustedOrigins",
@@ -166,7 +173,15 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     const rateLimit = requireRecord(options.rateLimit, "options.rateLimit");
     rejectUnknownKeys(
       rateLimit,
-      ["enabled", "storage", "window", "max", "customRules"],
+      [
+        "enabled",
+        "storage",
+        "window",
+        "max",
+        "customRules",
+        "modelName",
+        "fields",
+      ],
       "options.rateLimit",
     );
     if (rateLimit.enabled !== undefined) {
@@ -241,9 +256,17 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     const advanced = requireRecord(options.advanced, "options.advanced");
     rejectUnknownKeys(
       advanced,
-      ["ipAddress", "disableOriginCheck", "disableCSRFCheck"],
+      ["ipAddress", "disableOriginCheck", "disableCSRFCheck", "database"],
       "options.advanced",
     );
+    if (advanced.database !== undefined) {
+      const database = requireRecord(advanced.database, "options.advanced.database");
+      rejectUnknownKeys(
+        database,
+        ["generateId"],
+        "options.advanced.database",
+      );
+    }
     if (advanced.disableOriginCheck !== undefined) {
       if (typeof advanced.disableOriginCheck !== "boolean") {
         throw new Error("options.advanced.disableOriginCheck must be a boolean");
@@ -416,6 +439,9 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
       "deferSessionRefresh",
       "disableSessionRefresh",
       "cookieCache",
+      "modelName",
+      "fields",
+      "additionalFields",
     ],
     "options.session",
   );
@@ -469,6 +495,250 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
   return result;
 }
 
+const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
+  user: [
+    "name",
+    "email",
+    "emailVerified",
+    "image",
+    "createdAt",
+    "updatedAt",
+  ],
+  session: [
+    "expiresAt",
+    "token",
+    "createdAt",
+    "updatedAt",
+    "ipAddress",
+    "userAgent",
+    "userId",
+  ],
+  account: [
+    "accountId",
+    "providerId",
+    "userId",
+    "accessToken",
+    "refreshToken",
+    "idToken",
+    "accessTokenExpiresAt",
+    "refreshTokenExpiresAt",
+    "scope",
+    "password",
+    "createdAt",
+    "updatedAt",
+  ],
+  verification: [
+    "identifier",
+    "value",
+    "expiresAt",
+    "createdAt",
+    "updatedAt",
+  ],
+  rateLimit: ["key", "count", "lastRequest"],
+};
+
+type HostFieldMapping = { canonical: string; column: string };
+type HostAdditionalField = {
+  name: string;
+  column: string;
+  type: string;
+  required: boolean;
+  input: boolean;
+  returned: boolean;
+  unique: boolean;
+  index: boolean;
+  bigint: boolean;
+  defaultJson?: string;
+};
+type HostModelMapping = {
+  model: string;
+  table: string;
+  fields: HostFieldMapping[];
+  additionalFields: HostAdditionalField[];
+};
+
+function parseHostFieldMappings(
+  value: unknown,
+  model: string,
+  label: string,
+): HostFieldMapping[] {
+  const record = requireRecord(value, label);
+  const allowed = CORE_MODEL_FIELDS[model] ?? [];
+  const out: HostFieldMapping[] = [];
+  for (const [canonical, column] of Object.entries(record)) {
+    if (!allowed.includes(canonical)) {
+      throw new Error(`Blood host does not support ${label}.${canonical}`);
+    }
+    if (typeof column !== "string" || column.length === 0) {
+      throw new Error(`${label}.${canonical} must be a non-empty string`);
+    }
+    out.push({ canonical, column });
+  }
+  return out;
+}
+
+function parseHostAdditionalFields(
+  value: unknown,
+  label: string,
+): HostAdditionalField[] {
+  const record = requireRecord(value, label);
+  const out: HostAdditionalField[] = [];
+  for (const [name, rawSpec] of Object.entries(record)) {
+    if (name.length === 0) {
+      throw new Error(`${label} field names must be non-empty`);
+    }
+    const spec = requireRecord(rawSpec, `${label}.${name}`);
+    rejectUnknownKeys(
+      spec,
+      [
+        "type",
+        "required",
+        "defaultValue",
+        "input",
+        "returned",
+        "fieldName",
+        "index",
+        "unique",
+        "bigint",
+      ],
+      `${label}.${name}`,
+    );
+    const type = spec.type;
+    if (
+      type !== "string" &&
+      type !== "number" &&
+      type !== "boolean" &&
+      type !== "date" &&
+      type !== "json" &&
+      type !== "string[]" &&
+      type !== "number[]"
+    ) {
+      throw new Error(`${label}.${name}.type is not supported`);
+    }
+    const boolValue = (key: string, fallback: boolean): boolean => {
+      const entry = spec[key];
+      if (entry === undefined) return fallback;
+      if (typeof entry !== "boolean") {
+        throw new Error(`${label}.${name}.${key} must be a boolean`);
+      }
+      return entry;
+    };
+    const fieldName = spec.fieldName;
+    if (
+      fieldName !== undefined &&
+      (typeof fieldName !== "string" || fieldName.length === 0)
+    ) {
+      throw new Error(`${label}.${name}.fieldName must be a non-empty string`);
+    }
+    const bigint = boolValue("bigint", false);
+    if (bigint && type !== "number") {
+      throw new Error(`${label}.${name}.bigint requires type number`);
+    }
+    const field: HostAdditionalField = {
+      name,
+      column: (fieldName as string | undefined) ?? name,
+      type,
+      required: boolValue("required", false),
+      input: boolValue("input", true),
+      returned: boolValue("returned", true),
+      unique: boolValue("unique", false),
+      index: boolValue("index", false),
+      bigint,
+    };
+    if (Object.prototype.hasOwnProperty.call(spec, "defaultValue")) {
+      const defaultValue = spec.defaultValue;
+      const serialized = JSON.stringify(defaultValue);
+      if (serialized === undefined) {
+        throw new Error(`${label}.${name}.defaultValue is not serializable`);
+      }
+      field.defaultJson = serialized;
+    }
+    out.push(field);
+  }
+  return out;
+}
+
+function parseHostModelMapping(
+  model: string,
+  raw: unknown,
+  allowAdditional: boolean,
+): HostModelMapping | null {
+  const record = requireRecord(raw, `options.${model}`);
+  const allowedKeys = ["modelName", "fields", "additionalFields"];
+  const present = allowedKeys.filter((key) =>
+    Object.prototype.hasOwnProperty.call(record, key),
+  );
+  if (present.length === 0) return null;
+  if (!allowAdditional && record.additionalFields !== undefined) {
+    throw new Error(`Blood host does not support options.${model}.additionalFields`);
+  }
+  const modelName = record.modelName;
+  if (
+    modelName !== undefined &&
+    (typeof modelName !== "string" || modelName.length === 0)
+  ) {
+    throw new Error(`options.${model}.modelName must be a non-empty string`);
+  }
+  const table =
+    (modelName as string | undefined) ??
+    (model === "rateLimit" ? "rateLimit" : model);
+  const fields =
+    record.fields === undefined
+      ? []
+      : parseHostFieldMappings(record.fields, model, `options.${model}.fields`);
+  const additionalFields =
+    record.additionalFields === undefined
+      ? []
+      : parseHostAdditionalFields(
+          record.additionalFields,
+          `options.${model}.additionalFields`,
+        );
+  return { model, table, fields, additionalFields };
+}
+
+function hostModelMappings(profile: Profile): HostModelMapping[] {
+  const options = profile.options as Record<string, unknown>;
+  const mappings: HostModelMapping[] = [];
+  for (const model of ["user", "session", "account", "verification"]) {
+    const raw = options[model];
+    if (raw === undefined) continue;
+    const record = requireRecord(raw, `options.${model}`);
+    if (model !== "session") {
+      rejectUnknownKeys(
+        record,
+        ["modelName", "fields", "additionalFields"],
+        `options.${model}`,
+      );
+    }
+    const mapping = parseHostModelMapping(model, raw, true);
+    if (mapping) mappings.push(mapping);
+  }
+  if (options.rateLimit !== undefined) {
+    const mapping = parseHostModelMapping("rateLimit", options.rateLimit, false);
+    if (mapping) mappings.push(mapping);
+  }
+  return mappings;
+}
+
+function hostIdGeneration(profile: Profile): {
+  idGeneration: "text" | "uuid" | "serial" | "configured";
+  generator?: Exclude<GenerateIdFixture, "text" | "uuid" | "serial">;
+} {
+  const options = profile.options as Record<string, unknown>;
+  const fixture = validateGenerateIdOption(options);
+  if (fixture === undefined || fixture === "text") {
+    return { idGeneration: "text" };
+  }
+  if (fixture === "uuid" || fixture === "serial") {
+    return { idGeneration: fixture };
+  }
+  return { idGeneration: "configured", generator: fixture };
+}
+
+function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
@@ -489,6 +759,8 @@ function hostConfigToml(profile: Profile): string {
     throw new Error("Blood host does not support profile effects");
   }
   const policy = hostPolicyOptions(profile);
+  const mappings = hostModelMappings(profile);
+  const idOptions = hostIdGeneration(profile);
   const ruleLines: string[] = [];
   for (const rule of policy.rateLimitRules) {
     ruleLines.push(
@@ -521,7 +793,7 @@ function hostConfigToml(profile: Profile): string {
     `base_path = ${JSON.stringify(profile.basePath)}`,
     `schema = ${JSON.stringify(profile.schema)}`,
     'authority = "postgres"',
-    'id_generation = "text"',
+    `id_generation = ${tomlString(idOptions.idGeneration)}`,
     `session_expires_in = ${sessionOptions.expiresIn}`,
     `session_update_age = ${sessionOptions.updateAge}`,
     `session_fresh_age = ${sessionOptions.freshAge}`,
@@ -541,6 +813,43 @@ function hostConfigToml(profile: Profile): string {
     `disable_origin_check = ${policy.disableOriginCheck ? "true" : "false"}`,
     `disable_csrf_check = ${policy.disableCsrfCheck ? "true" : "false"}`,
     ...ruleLines,
+    ...(idOptions.generator
+      ? [
+          "",
+          "[auth.id_generator]",
+          `kind = ${tomlString(idOptions.generator.fixture)}`,
+          `prefix = ${tomlString(idOptions.generator.prefix)}`,
+          ...(idOptions.generator.fixture === "deterministic"
+            ? [`start = ${idOptions.generator.start ?? 1}`]
+            : []),
+        ]
+      : []),
+    ...mappings.flatMap((mapping) => [
+      "",
+      "[[auth.models]]",
+      `model = ${tomlString(mapping.model)}`,
+      `table = ${tomlString(mapping.table)}`,
+      ...mapping.fields.flatMap((field) => [
+        "[[auth.models.fields]]",
+        `canonical = ${tomlString(field.canonical)}`,
+        `column = ${tomlString(field.column)}`,
+      ]),
+      ...mapping.additionalFields.flatMap((field) => [
+        "[[auth.models.additional_fields]]",
+        `name = ${tomlString(field.name)}`,
+        `column = ${tomlString(field.column)}`,
+        `type = ${tomlString(field.type)}`,
+        `required = ${field.required ? "true" : "false"}`,
+        `input = ${field.input ? "true" : "false"}`,
+        `returned = ${field.returned ? "true" : "false"}`,
+        `unique = ${field.unique ? "true" : "false"}`,
+        `index = ${field.index ? "true" : "false"}`,
+        `bigint = ${field.bigint ? "true" : "false"}`,
+        ...(field.defaultJson !== undefined
+          ? [`default_json = ${tomlString(field.defaultJson)}`]
+          : []),
+      ]),
+    ]),
     "",
     "[auth.features]",
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,

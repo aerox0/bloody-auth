@@ -58,7 +58,36 @@ priv layer SessionTestDb(
                 let changes: i64 = if zero_changes { 0i64 } else { 1i64 }
                 sql.BatchOut.Exec { changes: changes }
             },
-            _ => fail sql.Error.Internal,
+            sql.BatchKind.Query => {
+                if s.contains("SELECT count(*)") {
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.int(0i64))
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(sql.Record { vals: vals })
+                    let cols: Vec<str> = Vec.new<str>()
+                    cols.push("count".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                if s.contains("INSERT INTO \"session\"") {
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text("42".clone()))
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(sql.Record { vals: vals })
+                    let cols: Vec<str> = Vec.new<str>()
+                    cols.push("id".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
         }
     }
 
@@ -252,6 +281,83 @@ test "session_id_generation_matches_configured_strategy" {
             e => e.code == "unsupported_id_generation"
         }
         assert serial_rejected
+    }
+
+    let base_call: Call = session_test_call(3600u64)
+    let uuid_config: Config = Config {
+        id_generation: .Uuid,
+        ..base_call.config.clone()
+    }
+    let uuid_call: Call = Call {
+        config: uuid_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            uuid_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session(
+            "11111111-1111-4111-8111-111111111111".clone(),
+            uuid_call.clone(),
+        )?
+        assert session.id == "42"
+        assert session.token.len() == 32u64
+        assert session.token != session.id
+        assert session_test_events_eq(
+            SessionWriteTrace.all(),
+            ["begin", "sql:session", "commit"],
+        )
+    }
+
+    let serial_config: Config = Config {
+        id_generation: .Serial,
+        ..base_call.config.clone()
+    }
+    let serial_call: Call = Call {
+        config: serial_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            serial_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session("1".clone(), serial_call.clone())?
+        assert session.id == "42"
+        assert session.token.len() == 32u64
+    }
+
+    let configured_config: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..base_call.config.clone()
+    }
+    let configured_call: Call = Call {
+        config: configured_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            configured_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session("1".clone(), configured_call.clone())?
+        assert session.id == "cfg_session-1"
+        assert session.token.len() == 32u64
     }
 }
 
