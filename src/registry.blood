@@ -194,7 +194,7 @@ pub fn Registry.new(base_path: str, move capabilities: Vec<Capability>) -> Regis
         capabilities: move capabilities,
         features: Vec.new<Feature>(),
         operations: Vec.new<Operation>(),
-        hook_order: canonical_hook_order(),
+        hook_order: Vec.new<HookPhase>(),
         schema_extensions: Vec.new<SchemaExtension>(),
         public_types: Vec.new<PublicType>(),
         validators: Vec.new<ValidatorSpec>(),
@@ -234,9 +234,24 @@ pub fn core_feature() -> Feature {
         handler: .Builtin,
         ..Operation.default("ok", .Get, "/ok")
     }
+    let ok_input: PublicType = PublicType {
+        name: "OkInput".clone(),
+        fields: Vec.new<PublicField>(),
+    }
+    let ok_output: PublicType = PublicType {
+        name: "OkOutput".clone(),
+        fields: [
+            PublicField {
+                name: "ok".clone(),
+                type_name: "bool".clone(),
+                optional: false,
+            },
+        ],
+    }
     Feature {
         name: "core".clone(),
         capabilities: [.Database],
+        public_types: [ok_input, ok_output],
         operations: [ok_op],
         ..Feature.new("core")
     }
@@ -344,6 +359,10 @@ priv fn server_only_route() -> AuthError {
     registry_error(.Unsupported, 400u16, "server_only_route", "trusted operations cannot be mounted publicly")
 }
 
+priv fn unknown_public_type() -> AuthError {
+    registry_error(.InvalidInput, 400u16, "unknown_public_type", "operation references an unknown public type")
+}
+
 priv fn invalid_hook_order() -> AuthError {
     registry_error(.InvalidInput, 400u16, "invalid_hook_order", "invalid hook order")
 }
@@ -419,6 +438,74 @@ priv fn valid_route_path(path: str) -> bool {
         i += 1u64
     }
     true
+}
+
+/// Canonical route path used by registration and dispatch: valid paths keep
+/// their leading slash and lose trailing slashes (except root); invalid paths
+/// are returned unchanged so later validation rejects them.
+pub fn canonical_route_path(path: str) -> str {
+    if path.is_empty() || !valid_route_path(path) {
+        return path.clone()
+    }
+    normalize_path(path)
+}
+
+priv fn canonicalize_limit(limit: LimitMetadata) -> LimitMetadata {
+    LimitMetadata {
+        path: canonical_route_path(limit.path.clone()),
+        ..limit.clone()
+    }
+}
+
+priv fn canonicalize_feature(feature: Feature) -> Feature {
+    let operations: Vec<Operation> = Vec.new<Operation>()
+    for op in feature.operations {
+        let limit: Option<LimitMetadata> = match op.limit {
+            .Some(l) => .Some(canonicalize_limit(l.clone())),
+            .None => .None,
+        }
+        operations.push(Operation {
+            path: canonical_route_path(op.path.clone()),
+            limit: limit,
+            ..op.clone()
+        })
+    }
+    let disabled_paths: Vec<DisabledPath> = Vec.new<DisabledPath>()
+    for d in feature.disabled_paths {
+        disabled_paths.push(DisabledPath {
+            method: d.method,
+            path: canonical_route_path(d.path.clone()),
+        })
+    }
+    let limits: Vec<LimitMetadata> = Vec.new<LimitMetadata>()
+    for l in feature.limits {
+        limits.push(canonicalize_limit(l.clone()))
+    }
+    Feature {
+        operations: operations,
+        disabled_paths: disabled_paths,
+        limits: limits,
+        ..feature.clone()
+    }
+}
+
+priv fn phase_in(phases: Vec<HookPhase>, phase: HookPhase) -> bool {
+    for p in phases {
+        if p == phase {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_hook_order(existing: Vec<HookPhase>, declared: Vec<HookPhase>) -> Vec<HookPhase> {
+    let out: Vec<HookPhase> = Vec.new<HookPhase>()
+    for phase in canonical_hook_order() {
+        if phase_in(existing.clone(), phase) || phase_in(declared.clone(), phase) {
+            out.push(phase)
+        }
+    }
+    out
 }
 
 priv fn valid_message(text: str) -> bool {
@@ -629,7 +716,7 @@ priv fn public_fields_equal(a: Vec<PublicField>, b: Vec<PublicField>) -> bool {
 priv fn validate_public_types(existing: Vec<PublicType>, feature: Feature) -> () fails { AuthError } {
     let seen: Vec<PublicType> = Vec.new<PublicType>()
     for t in feature.public_types {
-        if !valid_ident(t.name) || t.fields.len() == 0u64 {
+        if !valid_ident(t.name) {
             fail type_conflict()
         }
         let i: u64 = 0u64
@@ -777,6 +864,7 @@ priv fn feature_name_exists(features: Vec<Feature>, name: str) -> bool {
 /// validated before any registry field changes, so a rejected feature leaves
 /// the registry untouched.
 pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { AuthError } {
+    let feature: Feature = canonicalize_feature(feature)
     if !valid_name(feature.name) {
         fail invalid_feature()
     }
@@ -818,6 +906,14 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
         }
     }
 
+    let public_types: Vec<PublicType> = registry.public_types.clone()
+    for t in feature.public_types {
+        match public_type_by_name(public_types.clone(), t.name.clone()) {
+            .Some(_) => {},
+            .None => public_types.push(t.clone()),
+        }
+    }
+
     let operations: Vec<Operation> = registry.operations.clone()
     let limits: Vec<LimitMetadata> = registry.limits.clone()
     let validators: Vec<ValidatorSpec> = registry.validators.clone()
@@ -847,6 +943,11 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
         }
         if op.visibility is Visibility.Public && op.policy is Policy.Trusted {
             fail server_only_route()
+        }
+        if public_type_by_name(public_types.clone(), op.input_type.clone()) is .None
+            || public_type_by_name(public_types.clone(), op.output_type.clone()) is .None
+        {
+            fail unknown_public_type()
         }
         if op.visibility is Visibility.Public && !valid_route_path(op.path.clone()) {
             fail invalid_operation()
@@ -910,14 +1011,6 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
         disabled_paths.push(d.clone())
     }
 
-    let public_types: Vec<PublicType> = registry.public_types.clone()
-    for t in feature.public_types {
-        match public_type_by_name(public_types.clone(), t.name.clone()) {
-            .Some(_) => {},
-            .None => public_types.push(t.clone()),
-        }
-    }
-
     let schema_extensions: Vec<SchemaExtension> = registry.schema_extensions.clone()
     for ext in feature.schema_extensions {
         match schema_ext_in(schema_extensions.clone(), ext.table.clone()) {
@@ -940,9 +1033,14 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
         }
     }
 
+    let hook_order: Vec<HookPhase> = merge_hook_order(
+        registry.hook_order.clone(),
+        feature.hooks.clone(),
+    )
     let features: Vec<Feature> = registry.features.clone()
     features.push(feature.clone())
     registry.features = features
+    registry.hook_order = hook_order
     registry.operations = operations
     registry.validators = validators
     registry.errors = errors
@@ -953,9 +1051,19 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
 }
 
 pub fn Auth.limit_for(auth: Auth, method: http.Method, route_path: str) -> Option<LimitMetadata> {
+    let wanted: str = canonical_route_path(route_path)
     for limit in auth.registry.limits {
-        if limit.method == method && limit.path == route_path {
+        if limit.method == method && limit.path == wanted {
             return .Some(limit.clone())
+        }
+    }
+    .None
+}
+
+pub fn Auth.public_type(auth: Auth, name: str) -> Option<PublicType> {
+    for t in auth.registry.public_types {
+        if t.name == name {
+            return .Some(t.clone())
         }
     }
     .None
