@@ -82,9 +82,17 @@ pub struct Call {
     pub host: str,
     pub remote_addr: str,
     pub forwarded_for: Option<str>,
+    pub referer: Option<str>,
+    pub sec_fetch_site: Option<str>,
+    pub sec_fetch_mode: Option<str>,
+    pub sec_fetch_dest: Option<str>,
+    pub forwarded_proto: Option<str>,
+    pub body_len: u64,
     pub cookie: Option<str>,
     pub user_agent: Option<str>,
     pub content_type: Option<str>,
+    pub ip_header_values: Vec<Option<str>>,
+    pub request_policy: RequestPolicy,
     pub pending_headers: Vec<Header>,
 }
 
@@ -374,7 +382,14 @@ pub fn execute_operation(
 pub fn dispatch_handle(
     auth: Auth,
     req: http.Request,
-) -> http.Response needs { DispatchHooks, CustomOperations } {
+) -> http.Response needs {
+    DispatchHooks,
+    CustomOperations,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    RateLimitMemory,
+} {
     let method: http.Method = req.method()
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
     let full_path: str = normalize_path(raw_path)
@@ -387,23 +402,55 @@ pub fn dispatch_handle(
         }
     }
 
-    let op: Operation = match find_public_operation(auth, method, full_path.clone()) {
-        .Some(found) => found,
-        .None => {
-            let allow: str = allowed_methods(auth, full_path.clone())
-            if !allow.is_empty() {
-                return http.Response.status(405u16).with_header("Allow", allow)
+    let route_path: str = relative_path(
+        full_path.clone(),
+        auth.config.base_path.clone(),
+    )
+    let op_opt: Option<Operation> = find_public_operation(
+        auth,
+        method,
+        full_path.clone(),
+    )
+    let route_max_body: Option<u64> = .None
+    let route_rate_max: Option<u64> = .None
+    let route_rate_window: Option<u64> = .None
+    match op_opt {
+        .Some(found) => {
+            match found.limit {
+                .Some(limit) => {
+                    route_max_body = limit.max_body_bytes
+                    route_rate_max = limit.rate_limit_max_requests
+                    route_rate_window = limit.rate_limit_window_seconds
+                },
+                .None => {},
             }
-            return http.Response.status(404u16)
         },
+        .None => {},
     }
+    let allowed_types: Vec<str> = allowed_media_types_for_path(route_path.clone())
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        auth.config.clone(),
+        allowed_types,
+        route_max_body,
+        route_rate_max,
+        route_rate_window,
+    )
 
-    let input: str = std.bytes.to_str(req.body_bytes()) ?? ""
+    let body_bytes: [u8] = req.body_bytes()
+    let input: str = std.bytes.to_str(body_bytes) ?? ""
     let query: str = std.bytes.to_str(req.query()) ?? ""
+    let ip_header_values: Vec<Option<str>> = Vec.new<Option<str>>()
+    for header_name in auth.config.ip_address_headers {
+        ip_header_values.push(req.header(header_name.clone()))
+    }
+    let policy_value: Policy = match op_opt {
+        .Some(found) => found.policy,
+        .None => Policy.Public,
+    }
     let call: Call = Call {
         input: input,
         principal: .None,
-        policy: op.policy,
+        policy: policy_value,
         context: TrustedContext.untrusted(),
         origin: req.header("Origin"),
         method: method,
@@ -413,10 +460,47 @@ pub fn dispatch_handle(
         host: req.header("Host") ?? "",
         remote_addr: "",
         forwarded_for: req.header("X-Forwarded-For"),
+        referer: req.header("Referer"),
+        sec_fetch_site: req.header("Sec-Fetch-Site"),
+        sec_fetch_mode: req.header("Sec-Fetch-Mode"),
+        sec_fetch_dest: req.header("Sec-Fetch-Dest"),
+        forwarded_proto: req.header("X-Forwarded-Proto"),
+        body_len: body_bytes.len(),
         cookie: req.header("Cookie"),
         user_agent: req.header("User-Agent"),
         content_type: req.header("Content-Type"),
+        ip_header_values: ip_header_values,
+        request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
+    }
+    let resolved: Option<str> = resolve_ip(call)
+    match resolved {
+        .Some(address) => call.remote_addr = address,
+        .None => {},
+    }
+
+    let limit_outcome: Result<Option<u64>, AuthError> = try {
+        Result.Ok(consume_limit(call)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match limit_outcome {
+        .Ok(.Some(retry_after)) => {
+            return reply_to_response(rate_limit_reply(retry_after))
+        },
+        .Ok(.None) => (),
+        .Err(err) => return reply_to_response(error_reply(err)),
+    }
+
+    let op: Operation = match op_opt {
+        .Some(found) => found,
+        .None => {
+            let allow: str = allowed_methods(auth, full_path.clone())
+            if !allow.is_empty() {
+                return http.Response.status(405u16).with_header("Allow", allow)
+            }
+            return http.Response.status(404u16)
+        },
     }
 
     if has_hook(auth, .BeforeFeature) {
@@ -445,6 +529,8 @@ pub fn dispatch_handle(
     }
 
     let outcome: Result<Reply, AuthError> = try {
+        validate_body(call)?
+        validate_origin(call)?
         Result.Ok(execute_operation(auth, op, call)?)
     } catch {
         e => Result.Err(e),
@@ -491,6 +577,17 @@ pub fn dispatch_invoke(
         .None => fail unknown_operation(),
     }
     let full_path: str = join_path(auth.config.base_path.clone(), operation.path.clone())
+    let route_path: str = relative_path(
+        full_path.clone(),
+        auth.config.base_path.clone(),
+    )
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        auth.config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
     let call: Call = Call {
         input: input.clone(),
         principal: ctx.principal.clone(),
@@ -504,9 +601,17 @@ pub fn dispatch_invoke(
         host: "".clone(),
         remote_addr: "".clone(),
         forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
         cookie: .None,
         user_agent: .None,
         content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
     }
     execute_operation(auth, operation, call)?

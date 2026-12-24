@@ -1,0 +1,507 @@
+namespace bloody_auth
+
+priv fn origin_test_config() -> Config {
+    let secret: str = "synthetic-origin-secret-0123456789abcdef"
+    Config {
+        origin: "http://127.0.0.1:4317".clone(),
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        trusted_origins: ["https://trusted.example.test".clone()],
+        ..Config.default()
+    }
+}
+
+priv fn origin_test_call(
+    config: Config,
+    method: http.Method,
+    path: str,
+    origin: Option<str>,
+    referer: Option<str>,
+    cookie: Option<str>,
+    content_type: Option<str>,
+    input: str,
+    query: str,
+    host: str,
+    sec_site: Option<str>,
+    sec_mode: Option<str>,
+) -> Call {
+    let route_path: str = relative_path(path.clone(), config.base_path.clone())
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: input.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: origin.clone(),
+        method: method,
+        path: path.clone(),
+        base_path: config.base_path.clone(),
+        query: query.clone(),
+        host: host.clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: referer.clone(),
+        sec_fetch_site: sec_site.clone(),
+        sec_fetch_mode: sec_mode.clone(),
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: input.len,
+        cookie: cookie.clone(),
+        user_agent: .None,
+        content_type: content_type.clone(),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+    }
+}
+
+priv fn origin_error_code(call: Call) -> str {
+    try {
+        validate_origin(call)?
+        "".clone()
+    } catch {
+        e => e.code.clone()
+    }
+}
+
+priv fn origin_error_status(call: Call) -> u16 {
+    try {
+        validate_origin(call)?
+        0u16
+    } catch {
+        e => e.status
+    }
+}
+
+test "origin_pattern_matching_and_relative_callbacks" {
+    assert matches_origin_pattern(
+        "https://trusted.example.test".clone(),
+        "https://trusted.example.test".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "https://trusted.example.test/callback".clone(),
+        "https://trusted.example.test".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "https://trusted.example.test.malicious.test".clone(),
+        "https://trusted.example.test".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "http://sub-domain.trusted.example.test".clone(),
+        "https://trusted.example.test".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "https://api.example.test".clone(),
+        "https://*.example.test".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "http://api.example.test".clone(),
+        "https://*.example.test".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "http://192.168.1.20:8080".clone(),
+        "http://192.168.*.*:*".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "http://192.168.attacker.test:8080".clone(),
+        "http://192.168.*.*:*".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "https://10.0.0.5".clone(),
+        "10.*".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "https://10.attacker.test".clone(),
+        "10.*".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "/dashboard?x=1".clone(),
+        "https://trusted.example.test".clone(),
+        true,
+    )
+    assert !matches_origin_pattern(
+        "/dashboard".clone(),
+        "https://trusted.example.test".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "//evil.test/callback".clone(),
+        "https://trusted.example.test".clone(),
+        true,
+    )
+    assert !matches_origin_pattern(
+        "/%2f%2fevil.test".clone(),
+        "https://trusted.example.test".clone(),
+        true,
+    )
+    assert matches_origin_pattern(
+        "myapp://callback".clone(),
+        "myapp://callback".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "myapp://callback/extra".clone(),
+        "myapp://callback".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "myapp://callback.attacker.test".clone(),
+        "myapp://callback".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "exp://192.168.1.100:8081/--/".clone(),
+        "exp://192.168.*.*:*/**".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "exp://192.168.attacker.test:8081/--/".clone(),
+        "exp://192.168.*.*:*/**".clone(),
+        false,
+    )
+    assert matches_origin_pattern(
+        "myapp://host/cb/extra".clone(),
+        "myapp://host/cb".clone(),
+        false,
+    )
+    assert !matches_origin_pattern(
+        "myapp://host/cb/../evil".clone(),
+        "myapp://host/cb".clone(),
+        false,
+    )
+}
+
+test "origin_checks_unsafe_requests_and_skips_safe_methods" {
+    let config: Config = origin_test_config()
+
+    let safe: Call = origin_test_call(
+        config.clone(),
+        http.Method.Get,
+        "/api/auth/ok".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .Some("synthetic=1".clone()),
+        .None,
+        "".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(safe) == ""
+
+    let untrusted: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .Some("synthetic=1".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(untrusted) == "INVALID_ORIGIN"
+    assert origin_error_status(untrusted) == 403u16
+
+    let missing: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .Some("synthetic=1".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(missing) == "MISSING_OR_NULL_ORIGIN"
+
+    let trusted: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("https://trusted.example.test".clone()),
+        .None,
+        .Some("synthetic=1".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(trusted) == ""
+
+    let inferred: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("null".clone()),
+        .None,
+        .Some("synthetic=1".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .Some("same-origin".clone()),
+        .None,
+    )
+    assert origin_error_code(inferred) == ""
+
+    let cookieless_untrusted_non_form: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(cookieless_untrusted_non_form) == ""
+
+    let cross_site_form: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .Some("cross-site".clone()),
+        .Some("navigate".clone()),
+    )
+    assert origin_error_code(cross_site_form) == "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED"
+
+    let same_site_form: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("https://trusted.example.test".clone()),
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .Some("same-site".clone()),
+        .Some("navigate".clone()),
+    )
+    assert origin_error_code(same_site_form) == ""
+
+    let cross_site_form_untrusted_origin: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .Some("same-origin".clone()),
+        .Some("navigate".clone()),
+    )
+    assert origin_error_code(cross_site_form_untrusted_origin) == "INVALID_ORIGIN"
+
+    let cookieless_form_no_metadata: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/x-www-form-urlencoded".clone()),
+        "name=Ada".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(cookieless_form_no_metadata) == ""
+
+    let untrusted_referer_form: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .None,
+        .Some("https://evil.example.test/page".clone()),
+        .None,
+        .Some("application/x-www-form-urlencoded".clone()),
+        "name=Ada".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(untrusted_referer_form) == "INVALID_ORIGIN"
+}
+
+test "origin_checks_callback_urls_and_form_bodies" {
+    let config: Config = origin_test_config()
+
+    let bad_query_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "callbackURL=https%3A%2F%2Fevil.example.test".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(bad_query_callback) == "INVALID_CALLBACK_URL"
+    assert origin_error_status(bad_query_callback) == 403u16
+
+    let relative_query_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "callbackURL=%2Fdashboard%3Fx%3D1".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(relative_query_callback) == ""
+
+    let duplicate_query_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "callbackURL=%2Fone&callbackURL=%2Ftwo".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(duplicate_query_callback) == "BAD_REQUEST"
+    assert origin_error_status(duplicate_query_callback) == 400u16
+
+    let bad_body_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{\"callbackURL\":\"https://evil.example.test\"}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(bad_body_callback) == "INVALID_CALLBACK_URL"
+
+    let bad_redirect: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{\"redirectTo\":\"https://evil.example.test\"}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(bad_redirect) == "INVALID_REDIRECT_URL"
+
+    let non_string_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{\"callbackURL\":[\"x\"]}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(non_string_callback) == "BAD_REQUEST"
+    assert origin_error_status(non_string_callback) == 400u16
+
+    let form_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/x-www-form-urlencoded".clone()),
+        "name=Ada&callbackURL=%2Fwelcome".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(form_callback) == ""
+
+    let bad_form_callback: Call = origin_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/x-www-form-urlencoded".clone()),
+        "name=Ada&callbackURL=https%3A%2F%2Fevil.example.test".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    assert origin_error_code(bad_form_callback) == "INVALID_CALLBACK_URL"
+}

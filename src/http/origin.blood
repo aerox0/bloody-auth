@@ -1,0 +1,801 @@
+namespace bloody_auth
+
+@derive(Eq)
+priv enum FieldLookup {
+    Missing,
+    Text { value: str },
+    NonText,
+}
+
+@derive(Eq)
+priv struct CustomOrigin {
+    priv scheme: str,
+    priv authority: str,
+    priv path: str,
+}
+
+priv fn origin_ascii_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+priv fn origin_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return true
+        }
+        // UTF-8 encoded C1 controls U+0080..U+009F are also forbidden.
+        if b == 194u8 && i + 1u64 < text.len {
+            let next: u8 = text.byte(i + 1u64)
+            if next >= 128u8 && next <= 159u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn origin_contains(text: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find(text, needle)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn find_first_of(text: str, chars: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let j: u64 = 0u64
+        while j < chars.len {
+            if b == chars.byte(j) {
+                return .Some(i)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn origin_scheme(url: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        .Some(std.url.parse(url)?)
+    } catch {
+        _ => .None,
+    }
+    let value: std.url.Url = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let href: str = value.href()
+    match find_first_of(href.clone(), ":") {
+        .Some(at) => {
+            if at == 0u64 {
+                .None
+            } else {
+                .Some(origin_ascii_lower(href[0u64..at].clone()))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn origin_of_url(url: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        .Some(std.url.parse(url)?)
+    } catch {
+        _ => .None,
+    }
+    let value: std.url.Url = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let origin: str = value.origin()
+    if origin == "null" {
+        .None
+    } else {
+        .Some(origin)
+    }
+}
+
+priv fn host_of_url(url: str) -> Option<str> {
+    match origin_of_url(url.clone()) {
+        .Some(origin) => {
+            match find_first_of(origin.clone(), "://") {
+                .Some(at) => .Some(origin[at + 3u64..origin.len].clone()),
+                .None => .None,
+            }
+        },
+        .None => {
+            // Custom schemes report a null WHATWG origin; extract the authority directly.
+            let colon: Option<u64> = find_first_of(url.clone(), ":")
+            let at: u64 = match colon {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if at + 2u64 < url.len
+                && url.byte(at + 1u64) == 47u8
+                && url.byte(at + 2u64) == 47u8
+            {
+                let rest: str = url[at + 3u64..url.len].clone()
+                match find_first_of(rest.clone(), "/?#") {
+                    .Some(end) => {
+                        let authority: str = rest[0u64..end].clone()
+                        if authority.is_empty() {
+                            .None
+                        } else {
+                            .Some(origin_ascii_lower(authority))
+                        }
+                    },
+                    .None => {
+                        if rest.is_empty() {
+                            .None
+                        } else {
+                            .Some(origin_ascii_lower(rest))
+                        }
+                    },
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn valid_ipv4_host(text: str) -> bool {
+    let parts: Vec<str> = text.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len > 3u64 {
+            return false
+        }
+        if part.len > 1u64 && part.byte(0u64) == 48u8 {
+            return false
+        }
+        let value: u64 = 0u64
+        let i: u64 = 0u64
+        while i < part.len {
+            let b: u8 = part.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+            value = value * 10u64 + (b - 48u8).to_u64()
+            i += 1u64
+        }
+        if value > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_allowed_ipv4_host(pattern_authority: str, authority: str) -> bool {
+    let pattern_host: str = match find_first_of(pattern_authority.clone(), ":") {
+        .Some(at) => pattern_authority[0u64..at].clone(),
+        .None => pattern_authority.clone(),
+    }
+    let has_digit: bool = false
+    let looks_like_ip: bool = pattern_host.len > 0u64
+    let i: u64 = 0u64
+    while i < pattern_host.len && looks_like_ip {
+        let b: u8 = pattern_host.byte(i)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if digit {
+            has_digit = true
+        } else if b != 46u8 && b != 42u8 && b != 63u8 {
+            looks_like_ip = false
+        }
+        i += 1u64
+    }
+    if !looks_like_ip || !has_digit {
+        return true
+    }
+    let host: str = match find_first_of(authority.clone(), ":") {
+        .Some(at) => authority[0u64..at].clone(),
+        .None => authority.clone(),
+    }
+    valid_ipv4_host(host)
+}
+
+priv fn is_safe_relative_url(value: str) -> bool {
+    if !value.starts_with("/")
+        || value.starts_with("//")
+        || origin_contains(value.clone(), "\\")
+        || origin_has_control(value.clone())
+    {
+        return false
+    }
+    let path_end: u64 = match find_first_of(value.clone(), "?#") {
+        .Some(at) => at,
+        .None => value.len,
+    }
+    let path_lower: str = origin_ascii_lower(value[0u64..path_end].clone())
+    if origin_contains(path_lower.clone(), "%2f")
+        || origin_contains(path_lower, "%5c")
+    {
+        return false
+    }
+    let resolved: Option<std.url.Url> = try {
+        .Some(std.url.resolve("https://better-auth.invalid", value)?)
+    } catch {
+        _ => .None,
+    }
+    match resolved {
+        .Some(url) => url.origin() == "https://better-auth.invalid",
+        .None => false,
+    }
+}
+
+priv fn normalize_origin_path(path: str) -> str {
+    let decoded: str = ""
+    if origin_contains(path.clone(), "%") {
+        std.enc.push_percent_decode_lossy(mut decoded, path)
+    } else {
+        decoded = path.clone()
+    }
+    let parts: Vec<str> = decoded.split("/")
+    let segments: Vec<str> = Vec.new<str>()
+    for part in parts {
+        if part == ".." {
+            if segments.len() > 0u64 {
+                let _ = segments.pop() ?? ""
+            }
+        } else if part != "." && !part.is_empty() {
+            segments.push(part.clone())
+        }
+    }
+    if segments.len() == 0u64 {
+        "".clone()
+    } else {
+        let joined: str = std.text.join(segments, "/")
+        "/${joined}"
+    }
+}
+
+priv fn parse_custom_origin(value: str, wildcard_pattern: bool) -> Option<CustomOrigin> {
+    if origin_has_control(value.clone()) {
+        return .None
+    }
+    let colon: Option<u64> = find_first_of(value.clone(), ":")
+    let scheme_end: u64 = match colon {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    if scheme_end == 0u64 {
+        return .None
+    }
+    let scheme: str = origin_ascii_lower(value[0u64..scheme_end].clone())
+    let rest: str = value[scheme_end + 1u64..value.len].clone()
+    let authority: str = ""
+    if rest.starts_with("//") {
+        rest = rest[2u64..rest.len].clone()
+        let end_chars: str = if wildcard_pattern { "/#" } else { "/?#" }
+        match find_first_of(rest.clone(), end_chars) {
+            .Some(end) => {
+                authority = origin_ascii_lower(rest[0u64..end].clone())
+                rest = rest[end..rest.len].clone()
+            },
+            .None => {
+                authority = origin_ascii_lower(rest.clone())
+                rest = ""
+            },
+        }
+    }
+    let path_end: u64 = if wildcard_pattern {
+        match find_first_of(rest.clone(), "#") {
+            .Some(at) => at,
+            .None => rest.len,
+        }
+    } else {
+        match find_first_of(rest.clone(), "?#") {
+            .Some(at) => at,
+            .None => rest.len,
+        }
+    }
+    let path: str = normalize_origin_path(rest[0u64..path_end].clone())
+    .Some(CustomOrigin {
+        scheme: scheme,
+        authority: authority,
+        path: path,
+    })
+}
+
+/// Whether `url` matches a Better Auth trusted-origin pattern, including
+/// exact origins, host/protocol wildcards, safe relative paths and custom
+/// schemes.
+pub fn matches_origin_pattern(
+    url: str,
+    pattern: str,
+    allow_relative_paths: bool,
+) -> bool {
+    if url.starts_with("/") {
+        return allow_relative_paths && is_safe_relative_url(url)
+    }
+    let has_wildcard: bool = origin_contains(pattern.clone(), "*")
+        || origin_contains(pattern.clone(), "?")
+    if has_wildcard && !origin_contains(pattern.clone(), "://") {
+        let host: Option<str> = host_of_url(url)
+        let value: str = match host {
+            .Some(v) => v,
+            .None => return false,
+        }
+        return wildcard_match(pattern.clone(), value.clone())
+            && is_allowed_ipv4_host(pattern, value)
+    }
+    let scheme: Option<str> = origin_scheme(url.clone())
+    let http_like: bool = match scheme {
+        .Some(name) => name == "http" || name == "https",
+        .None => true,
+    }
+    if http_like {
+        let origin: Option<str> = origin_of_url(url)
+        if !has_wildcard {
+            return match origin {
+                .Some(value) => pattern == value,
+                .None => false,
+            }
+        }
+        let value: str = match origin {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if !wildcard_match(pattern.clone(), value.clone()) {
+            return false
+        }
+        let pattern_authority: str = match find_first_of(pattern.clone(), "://") {
+            .Some(at) => pattern[at + 3u64..pattern.len].clone(),
+            .None => pattern.clone(),
+        }
+        let origin_authority: str = match find_first_of(value.clone(), "://") {
+            .Some(at) => value[at + 3u64..value.len].clone(),
+            .None => value.clone(),
+        }
+        return is_allowed_ipv4_host(pattern_authority, origin_authority)
+    }
+    let parsed: Option<CustomOrigin> = parse_custom_origin(url, false)
+    let parsed_pattern: Option<CustomOrigin> =
+        parse_custom_origin(pattern.clone(), has_wildcard)
+    let actual: CustomOrigin = match parsed {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let expected: CustomOrigin = match parsed_pattern {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if actual.scheme != expected.scheme {
+        return false
+    }
+    if has_wildcard {
+        if origin_contains(actual.authority.clone(), "@") {
+            return false
+        }
+        if !expected.authority.is_empty() {
+            if !wildcard_match(expected.authority.clone(), actual.authority.clone()) {
+                return false
+            }
+            if !is_allowed_ipv4_host(
+                expected.authority.clone(),
+                actual.authority.clone(),
+            ) {
+                return false
+            }
+        }
+        if expected.path.is_empty() {
+            return true
+        }
+        let actual_path: str = if actual.path.is_empty() {
+            "/".clone()
+        } else {
+            actual.path.clone()
+        }
+        return wildcard_match(expected.path, actual_path)
+    }
+    if !expected.authority.is_empty()
+        && actual.authority != expected.authority
+    {
+        return false
+    }
+    if expected.path.is_empty() {
+        return true
+    }
+    let actual_path: str = if actual.path.is_empty() {
+        "/".clone()
+    } else {
+        actual.path.clone()
+    }
+    actual_path == expected.path
+        || (actual_path.starts_with(expected.path.clone())
+            && actual_path.len > expected.path.len
+            && actual_path.byte(expected.path.len) == 47u8)
+}
+
+fn is_trusted_origin(
+    call: Call,
+    url: str,
+    allow_relative_paths: bool,
+) -> bool {
+    if matches_origin_pattern(
+        url.clone(),
+        call.request_policy.origin.clone(),
+        allow_relative_paths,
+    ) {
+        return true
+    }
+    for pattern in call.request_policy.trusted_origins {
+        if matches_origin_pattern(url.clone(), pattern.clone(), allow_relative_paths) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn forbidden(code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, 403u16, code, message)
+}
+
+priv fn bad_request(code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, code, message)
+}
+
+priv fn decode_form_component(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn query_lookup(query: str, name: str) -> FieldLookup {
+    if query.is_empty() {
+        return .Missing
+    }
+    let parts: Vec<str> = query.split("&")
+    let count: u64 = 0u64
+    let value: str = ""
+    for part in parts {
+        if !part.is_empty() {
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key_raw: str = pair[0u64].clone()
+            let value_raw: str = if pair.len() > 1u64 {
+                pair[1u64].clone()
+            } else {
+                "".clone()
+            }
+            let key: str = decode_form_component(key_raw)
+            if key == name {
+                count += 1u64
+                value = decode_form_component(value_raw)
+            }
+        }
+    }
+    if count == 0u64 {
+        .Missing
+    } else if count > 1u64 {
+        .NonText
+    } else {
+        .Text { value: value }
+    }
+}
+
+priv fn origin_media_type(content_type: str) -> str {
+    let lower: str = origin_ascii_lower(content_type)
+    let parts: Vec<str> = lower.split(";")
+    if parts.len() == 0u64 {
+        return "".clone()
+    }
+    parts[0u64].trim().clone()
+}
+
+priv fn origin_is_json_media_type(media: str) -> bool {
+    if !media.starts_with("application/") {
+        return false
+    }
+    let rest: str = media[12u64..media.len].clone()
+    rest.starts_with("json") || rest.ends_with("+json")
+}
+
+priv fn json_lookup(value: std.json.Value, name: str) -> FieldLookup {
+    match value.get_view(name) {
+        .None => .Missing,
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            match owned {
+                .Null => .Missing,
+                .Bool { value: flag } => {
+                    if flag { .NonText } else { .Missing }
+                },
+                .Number { .. } => {
+                    let number: Option<f64> = owned.as_f64()
+                    match number {
+                        .Some(v) => {
+                            if v == 0.0 { .Missing } else { .NonText }
+                        },
+                        .None => .NonText,
+                    }
+                },
+                .Str { value: text } => .Text { value: text.clone() },
+                .List { .. } | .Object { .. } => .NonText,
+            }
+        },
+    }
+}
+
+priv fn body_lookup(call: Call, name: str) -> FieldLookup {
+    if call.body_len == 0u64 {
+        return .Missing
+    }
+    let raw_type: str = call.content_type ?? ""
+    let media: str = origin_media_type(raw_type)
+    if origin_is_json_media_type(media) {
+        let bytes: Vec<u8> = std.bytes.of_str(call.input.clone())
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.decode_bytes<std.json.Value>(bytes.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(value) => json_lookup(value, name),
+            .None => .Missing,
+        }
+    } else if media == "application/x-www-form-urlencoded" {
+        let parts: Vec<str> = call.input.split("&")
+        let found: bool = false
+        let value: str = ""
+        for part in parts {
+            if !part.is_empty() {
+                let pair: Vec<str> = part.splitn("=", 2u64)
+                let key_raw: str = pair[0u64].clone()
+                let value_raw: str = if pair.len() > 1u64 {
+                    pair[1u64].clone()
+                } else {
+                    "".clone()
+                }
+                let key: str = decode_form_component(key_raw)
+                if key == name {
+                    found = true
+                    value = decode_form_component(value_raw)
+                }
+            }
+        }
+        if found {
+            .Text { value: value }
+        } else {
+            .Missing
+        }
+    } else {
+        .Missing
+    }
+}
+
+priv fn body_or_query_lookup(call: Call, name: str) -> FieldLookup {
+    let body: FieldLookup = body_lookup(call, name.clone())
+    match body {
+        .NonText => .NonText,
+        .Text { value } => {
+            if value.is_empty() {
+                query_lookup(call.query.clone(), name)
+            } else {
+                .Text { value: value }
+            }
+        },
+        .Missing => query_lookup(call.query.clone(), name),
+    }
+}
+
+priv fn callback_code(label: str) -> str {
+    if label == "callbackURL" {
+        "INVALID_CALLBACK_URL".clone()
+    } else if label == "redirectURL" {
+        "INVALID_REDIRECT_URL".clone()
+    } else if label == "errorCallbackURL" {
+        "INVALID_ERROR_CALLBACK_URL".clone()
+    } else {
+        "INVALID_NEW_USER_CALLBACK_URL".clone()
+    }
+}
+
+priv fn callback_message(label: str) -> str {
+    if label == "callbackURL" {
+        "Invalid callbackURL".clone()
+    } else if label == "redirectURL" {
+        "Invalid redirectURL".clone()
+    } else if label == "errorCallbackURL" {
+        "Invalid errorCallbackURL".clone()
+    } else {
+        "Invalid newUserCallbackURL".clone()
+    }
+}
+
+priv fn validate_callback_url(
+    call: Call,
+    lookup: FieldLookup,
+    label: str,
+) -> () fails { AuthError } {
+    match lookup {
+        .Missing => (),
+        .NonText => fail bad_request(
+            "BAD_REQUEST".clone(),
+            "Invalid ${label}: expected a string",
+        ),
+        .Text { value } => {
+            if value.is_empty() {
+                return
+            }
+            if !is_trusted_origin(call, value.clone(), true) {
+                fail forbidden(callback_code(label.clone()), callback_message(label))
+            }
+        },
+    }
+}
+
+priv fn validate_origin_inner(
+    call: Call,
+    force_validate: bool,
+) -> () fails { AuthError } {
+    let policy: RequestPolicy = call.request_policy
+    if policy.disable_csrf_check || policy.disable_origin_check {
+        return
+    }
+    let use_cookies: bool = call.cookie is .Some { .. }
+    if !force_validate && !use_cookies {
+        return
+    }
+    let origin_header: str = ""
+    match call.origin {
+        .Some(value) => {
+            if !value.is_empty() {
+                origin_header = value.clone()
+            }
+        },
+        .None => {},
+    }
+    if origin_header.is_empty() {
+        match call.referer {
+            .Some(value) => origin_header = value.clone(),
+            .None => {},
+        }
+    }
+    let origin_is_null: bool = match call.origin {
+        .Some(value) => value == "null",
+        .None => false,
+    }
+    let same_origin_fetch: bool = match call.sec_fetch_site {
+        .Some(value) => value == "same-origin",
+        .None => false,
+    }
+    let can_infer: bool = origin_is_null && same_origin_fetch
+    let inferred: str = ""
+    if can_infer && !call.host.is_empty() {
+        let scheme: str = match call.forwarded_proto {
+            .Some(value) => {
+                if value == "https" { "https".clone() } else { "http".clone() }
+            },
+            .None => "http".clone(),
+        }
+        inferred = "${scheme}://${call.host}"
+    }
+    let origin_to_validate: str = if !inferred.is_empty() {
+        inferred
+    } else {
+        origin_header
+    }
+    if origin_to_validate.is_empty() || origin_to_validate == "null" {
+        fail forbidden(
+            "MISSING_OR_NULL_ORIGIN".clone(),
+            "Missing or null Origin".clone(),
+        )
+    }
+    if !is_trusted_origin(call, origin_to_validate, false) {
+        fail forbidden("INVALID_ORIGIN".clone(), "Invalid origin".clone())
+    }
+}
+
+priv fn is_form_csrf_path(path: str) -> bool {
+    path.starts_with("/sign-in")
+        || path.starts_with("/sign-up")
+        || path.starts_with("/email-otp")
+        || path.starts_with("/magic-link")
+        || path.starts_with("/anonymous")
+}
+
+priv fn validate_form_csrf(call: Call) -> () fails { AuthError } {
+    if !is_form_csrf_path(request_path(call)) {
+        return
+    }
+    let policy: RequestPolicy = call.request_policy
+    if policy.disable_csrf_check || policy.disable_origin_check {
+        return
+    }
+    if call.cookie is .Some { .. } {
+        validate_origin_inner(call, false)?
+        return
+    }
+    let site: str = call.sec_fetch_site ?? ""
+    let mode: str = call.sec_fetch_mode ?? ""
+    let dest: str = call.sec_fetch_dest ?? ""
+    let has_metadata: bool = !site.trim().is_empty()
+        || !mode.trim().is_empty()
+        || !dest.trim().is_empty()
+    if has_metadata {
+        if site == "cross-site" && mode == "navigate" {
+            fail forbidden(
+                "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED".clone(),
+                "Cross-site navigation login blocked. This request appears to be a CSRF attack.".clone(),
+            )
+        }
+        validate_origin_inner(call, true)?
+        return
+    }
+    let has_origin: bool = false
+    match call.origin {
+        .Some(value) => {
+            if !value.is_empty() {
+                has_origin = true
+            }
+        },
+        .None => {},
+    }
+    if !has_origin {
+        match call.referer {
+            .Some(value) => {
+                if !value.is_empty() {
+                    has_origin = true
+                }
+            },
+            .None => {},
+        }
+    }
+    if has_origin {
+        validate_origin_inner(call, true)?
+    }
+}
+
+/// Enforce the Better Auth origin, CSRF, Fetch Metadata and callback URL checks
+/// for unsafe methods. Safe methods (GET/OPTIONS/HEAD) skip browser origin checks.
+pub fn validate_origin(call: Call) -> () fails { AuthError } {
+    if call.method == http.Method.Get
+        || call.method == http.Method.Options
+        || call.method == http.Method.Head
+    {
+        return
+    }
+    validate_origin_inner(call, false)?
+    if call.request_policy.disable_origin_check {
+        return
+    }
+    validate_callback_url(
+        call,
+        body_or_query_lookup(call, "callbackURL".clone()),
+        "callbackURL",
+    )?
+    validate_callback_url(
+        call,
+        body_lookup(call, "redirectTo".clone()),
+        "redirectURL",
+    )?
+    validate_callback_url(
+        call,
+        body_lookup(call, "errorCallbackURL".clone()),
+        "errorCallbackURL",
+    )?
+    validate_callback_url(
+        call,
+        body_lookup(call, "newUserCallbackURL".clone()),
+        "newUserCallbackURL",
+    )?
+    validate_form_csrf(call)?
+}

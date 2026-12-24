@@ -46,6 +46,258 @@ type SpawnedProcess = {
   exitInfo(): Promise<ExitInfo>;
 };
 
+function requireRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value;
+}
+
+function rejectUnknownKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(value)) {
+    if (!allowedSet.has(key)) {
+      throw new Error(`Blood host does not support profile option ${label}.${key}`);
+    }
+  }
+}
+
+function stringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be a string array`);
+  }
+  return value.map((entry, index) => {
+    if (typeof entry !== "string" || entry.length === 0) {
+      throw new Error(`${label}[${index}] must be a non-empty string`);
+    }
+    return entry;
+  });
+}
+
+function positiveInteger(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value <= 0
+  ) {
+    throw new Error(`${label} must be a positive integer`);
+  }
+  return value;
+}
+
+type HostPolicyOptions = {
+  rateLimitEnabled: boolean;
+  rateLimitStorage: "memory" | "database";
+  rateLimitWindow: number;
+  rateLimitMax: number;
+  rateLimitRules: Array<{
+    pattern: string;
+    enabled: boolean;
+    windowSeconds: number;
+    maxRequests: number;
+  }>;
+  trustedOrigins: string[];
+  trustedProxies: string[];
+  ipAddressHeaders: string[];
+  ipv6Subnet: number;
+  disableIpTracking: boolean;
+  disableOriginCheck: boolean;
+  disableCsrfCheck: boolean;
+};
+
+function hostPolicyOptions(profile: Profile): HostPolicyOptions {
+  const options = profile.options as Record<string, unknown>;
+  const supported = [
+    "emailAndPassword",
+    "emailVerification",
+    "session",
+    "logger",
+    "telemetry",
+    "trustedOrigins",
+    "rateLimit",
+    "advanced",
+  ];
+  for (const key of Object.keys(options)) {
+    if (key === "plugins") continue;
+    if (!supported.includes(key)) {
+      throw new Error(`Blood host does not support profile option ${key}`);
+    }
+  }
+  const result: HostPolicyOptions = {
+    rateLimitEnabled: false,
+    rateLimitStorage: "memory",
+    rateLimitWindow: 10,
+    rateLimitMax: 100,
+    rateLimitRules: [],
+    trustedOrigins: [],
+    trustedProxies: [],
+    ipAddressHeaders: ["x-forwarded-for"],
+    ipv6Subnet: 64,
+    disableIpTracking: false,
+    disableOriginCheck: false,
+    disableCsrfCheck: false,
+  };
+
+  if (options.trustedOrigins !== undefined) {
+    result.trustedOrigins = stringArray(
+      options.trustedOrigins,
+      "options.trustedOrigins",
+    );
+  }
+
+  if (options.rateLimit !== undefined) {
+    const rateLimit = requireRecord(options.rateLimit, "options.rateLimit");
+    rejectUnknownKeys(
+      rateLimit,
+      ["enabled", "storage", "window", "max", "customRules"],
+      "options.rateLimit",
+    );
+    if (rateLimit.enabled !== undefined) {
+      if (typeof rateLimit.enabled !== "boolean") {
+        throw new Error("options.rateLimit.enabled must be a boolean");
+      }
+      result.rateLimitEnabled = rateLimit.enabled;
+    }
+    if (rateLimit.storage !== undefined) {
+      if (rateLimit.storage === "memory" || rateLimit.storage === "database") {
+        result.rateLimitStorage = rateLimit.storage;
+      } else {
+        throw new Error("options.rateLimit.storage must be memory or database");
+      }
+    }
+    if (rateLimit.window !== undefined) {
+      result.rateLimitWindow = positiveInteger(
+        rateLimit.window,
+        "options.rateLimit.window",
+      );
+    }
+    if (rateLimit.max !== undefined) {
+      result.rateLimitMax = positiveInteger(
+        rateLimit.max,
+        "options.rateLimit.max",
+      );
+    }
+    if (rateLimit.customRules !== undefined) {
+      const rules = requireRecord(
+        rateLimit.customRules,
+        "options.rateLimit.customRules",
+      );
+      for (const [pattern, rule] of Object.entries(rules)) {
+        if (pattern.length === 0) {
+          throw new Error("options.rateLimit.customRules keys must be non-empty");
+        }
+        if (rule === false) {
+          result.rateLimitRules.push({
+            pattern,
+            enabled: false,
+            windowSeconds: 0,
+            maxRequests: 0,
+          });
+          continue;
+        }
+        const ruleRecord = requireRecord(
+          rule,
+          `options.rateLimit.customRules[${pattern}]`,
+        );
+        rejectUnknownKeys(
+          ruleRecord,
+          ["window", "max"],
+          `options.rateLimit.customRules[${pattern}]`,
+        );
+        result.rateLimitRules.push({
+          pattern,
+          enabled: true,
+          windowSeconds: positiveInteger(
+            ruleRecord.window,
+            `options.rateLimit.customRules[${pattern}].window`,
+          ),
+          maxRequests: positiveInteger(
+            ruleRecord.max,
+            `options.rateLimit.customRules[${pattern}].max`,
+          ),
+        });
+      }
+    }
+  }
+
+  if (options.advanced !== undefined) {
+    const advanced = requireRecord(options.advanced, "options.advanced");
+    rejectUnknownKeys(
+      advanced,
+      ["ipAddress", "disableOriginCheck", "disableCSRFCheck"],
+      "options.advanced",
+    );
+    if (advanced.disableOriginCheck !== undefined) {
+      if (typeof advanced.disableOriginCheck !== "boolean") {
+        throw new Error("options.advanced.disableOriginCheck must be a boolean");
+      }
+      result.disableOriginCheck = advanced.disableOriginCheck;
+    }
+    if (advanced.disableCSRFCheck !== undefined) {
+      if (typeof advanced.disableCSRFCheck !== "boolean") {
+        throw new Error("options.advanced.disableCSRFCheck must be a boolean");
+      }
+      result.disableCsrfCheck = advanced.disableCSRFCheck;
+    }
+    if (advanced.ipAddress !== undefined) {
+      const ipAddress = requireRecord(
+        advanced.ipAddress,
+        "options.advanced.ipAddress",
+      );
+      rejectUnknownKeys(
+        ipAddress,
+        [
+          "trustedProxies",
+          "ipv6Subnet",
+          "ipAddressHeaders",
+          "disableIpTracking",
+        ],
+        "options.advanced.ipAddress",
+      );
+      if (ipAddress.trustedProxies !== undefined) {
+        result.trustedProxies = stringArray(
+          ipAddress.trustedProxies,
+          "options.advanced.ipAddress.trustedProxies",
+        );
+      }
+      if (ipAddress.ipAddressHeaders !== undefined) {
+        result.ipAddressHeaders = stringArray(
+          ipAddress.ipAddressHeaders,
+          "options.advanced.ipAddress.ipAddressHeaders",
+        );
+      }
+      if (ipAddress.ipv6Subnet !== undefined) {
+        if (
+          typeof ipAddress.ipv6Subnet !== "number" ||
+          !Number.isInteger(ipAddress.ipv6Subnet) ||
+          ipAddress.ipv6Subnet < 0 ||
+          ipAddress.ipv6Subnet > 128
+        ) {
+          throw new Error(
+            "options.advanced.ipAddress.ipv6Subnet must be an integer from 0 to 128",
+          );
+        }
+        result.ipv6Subnet = ipAddress.ipv6Subnet;
+      }
+      if (ipAddress.disableIpTracking !== undefined) {
+        if (typeof ipAddress.disableIpTracking !== "boolean") {
+          throw new Error(
+            "options.advanced.ipAddress.disableIpTracking must be a boolean",
+          );
+        }
+        result.disableIpTracking = ipAddress.disableIpTracking;
+      }
+    }
+  }
+
+  return result;
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailAndPassword =
     (profile.options.emailAndPassword as { enabled?: boolean } | undefined)
@@ -66,6 +318,18 @@ function hostConfigToml(profile: Profile): string {
     (effects?.deliveries?.length ?? 0) > 0
   ) {
     throw new Error("Blood host does not support profile effects");
+  }
+  const policy = hostPolicyOptions(profile);
+  const ruleLines: string[] = [];
+  for (const rule of policy.rateLimitRules) {
+    ruleLines.push(
+      "",
+      "[[auth.rate_limit_rules]]",
+      `pattern = ${JSON.stringify(rule.pattern)}`,
+      `enabled = ${rule.enabled ? "true" : "false"}`,
+      `window_seconds = ${rule.windowSeconds}`,
+      `max_requests = ${rule.maxRequests}`,
+    );
   }
   return [
     "[server]",
@@ -94,10 +358,18 @@ function hostConfigToml(profile: Profile): string {
     "session_fresh_age = 86400",
     "max_body_bytes = 1048576",
     "max_header_bytes = 8192",
-    "rate_limit_enabled = false",
-    'rate_limit_storage = "memory"',
-    "rate_limit_window_seconds = 10",
-    "rate_limit_max_requests = 100",
+    `rate_limit_enabled = ${policy.rateLimitEnabled ? "true" : "false"}`,
+    `rate_limit_storage = ${JSON.stringify(policy.rateLimitStorage)}`,
+    `rate_limit_window_seconds = ${policy.rateLimitWindow}`,
+    `rate_limit_max_requests = ${policy.rateLimitMax}`,
+    `trusted_origins = ${JSON.stringify(policy.trustedOrigins)}`,
+    `trusted_proxies = ${JSON.stringify(policy.trustedProxies)}`,
+    `ip_address_headers = ${JSON.stringify(policy.ipAddressHeaders)}`,
+    `ipv6_subnet = ${policy.ipv6Subnet}`,
+    `disable_ip_tracking = ${policy.disableIpTracking ? "true" : "false"}`,
+    `disable_origin_check = ${policy.disableOriginCheck ? "true" : "false"}`,
+    `disable_csrf_check = ${policy.disableCsrfCheck ? "true" : "false"}`,
+    ...ruleLines,
     "",
     "[auth.features]",
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,

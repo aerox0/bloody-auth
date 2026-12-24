@@ -122,6 +122,29 @@ priv fn opt_u64(
     }
 }
 
+priv fn opt_str_array(
+    table: toml.Value,
+    key: str,
+    fallback: Vec<str>,
+) -> Vec<str> fails { HostError } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(value) => match value {
+            .Array { items } => {
+                let out: Vec<str> = Vec.with_capacity<str>(items.len())
+                for item in items {
+                    match item {
+                        .Str { v } => out.push(v.clone()),
+                        _ => fail invalid_config("${key} must be an array of strings"),
+                    }
+                }
+                out
+            },
+            _ => fail invalid_config("${key} must be an array of strings"),
+        },
+    }
+}
+
 priv fn opt_bool(
     table: toml.Value,
     key: str,
@@ -349,6 +372,48 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
     }
 }
 
+priv fn parse_rate_limit_rules(
+    auth: toml.Value,
+) -> Vec<bloody_auth.RateLimitRule> fails { HostError } {
+    let rules: Vec<bloody_auth.RateLimitRule> = Vec.new<bloody_auth.RateLimitRule>()
+    match auth.get("rate_limit_rules") {
+        .None => {},
+        .Some(value) => match value {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Table { .. } => {
+                            check_keys(item.clone(), [
+                                "pattern".clone(),
+                                "enabled".clone(),
+                                "window_seconds".clone(),
+                                "max_requests".clone(),
+                            ], "auth.rate_limit_rules")?
+                            let pattern: str = required_str(item.clone(), "pattern")?
+                            let enabled: bool = opt_bool(item.clone(), "enabled", true)?
+                            let window_seconds: u64 =
+                                opt_u64(item.clone(), "window_seconds", 0u64)?
+                            let max_requests: u64 =
+                                opt_u64(item.clone(), "max_requests", 0u64)?
+                            rules.push(bloody_auth.RateLimitRule {
+                                pattern: pattern,
+                                enabled: enabled,
+                                window_seconds: window_seconds,
+                                max_requests: max_requests,
+                            })
+                        },
+                        _ => fail invalid_config(
+                            "auth.rate_limit_rules entries must be tables",
+                        ),
+                    }
+                }
+            },
+            _ => fail invalid_config("rate_limit_rules must be an array of tables"),
+        },
+    }
+    rules
+}
+
 priv fn reject_plugins(auth: toml.Value) -> () fails { HostError } {
     match auth.get("plugins") {
         .None => (),
@@ -436,6 +501,15 @@ pub fn load_settings(
         "rate_limit_storage".clone(),
         "rate_limit_window_seconds".clone(),
         "rate_limit_max_requests".clone(),
+        "rate_limit_rules".clone(),
+        "trusted_origins".clone(),
+        "trusted_proxies".clone(),
+        "ip_address_headers".clone(),
+        "ipv6_subnet".clone(),
+        "disable_ip_tracking".clone(),
+        "disable_origin_check".clone(),
+        "disable_csrf_check".clone(),
+        "ip_fallback".clone(),
         "plugins".clone(),
         "features".clone(),
     ], "auth")?
@@ -491,6 +565,45 @@ pub fn load_settings(
         )?,
     }
 
+    let trusted_origins: Vec<str> = opt_str_array(
+        auth.clone(),
+        "trusted_origins",
+        Vec.new<str>(),
+    )?
+    let trusted_proxies: Vec<str> = opt_str_array(
+        auth.clone(),
+        "trusted_proxies",
+        Vec.new<str>(),
+    )?
+    let ip_address_headers: Vec<str> = opt_str_array(
+        auth.clone(),
+        "ip_address_headers",
+        bloody_auth.default_ip_address_headers(),
+    )?
+    let ipv6_subnet: u64 = opt_u64(
+        auth.clone(),
+        "ipv6_subnet",
+        bloody_auth.DEFAULT_IPV6_SUBNET,
+    )?
+    let disable_ip_tracking: bool =
+        opt_bool(auth.clone(), "disable_ip_tracking", false)?
+    let disable_origin_check: bool =
+        opt_bool(auth.clone(), "disable_origin_check", false)?
+    let disable_csrf_check: bool =
+        opt_bool(auth.clone(), "disable_csrf_check", false)?
+    let ip_fallback_text: str = opt_str(
+        auth.clone(),
+        "ip_fallback",
+        bloody_auth.DEFAULT_IP_FALLBACK.clone(),
+    )?
+    let ip_fallback: Option<str> = if ip_fallback_text.is_empty() {
+        .None
+    } else {
+        .Some(ip_fallback_text)
+    }
+    let rate_limit_rules: Vec<bloody_auth.RateLimitRule> =
+        parse_rate_limit_rules(auth.clone())?
+
     let defaults_durations: bloody_auth.Durations = bloody_auth.Durations.default()
     let session_expires_in: u64 = opt_u64(
         auth,
@@ -526,6 +639,15 @@ pub fn load_settings(
         limits: limits,
         durations: durations,
         features: features,
+        trusted_origins: trusted_origins,
+        trusted_proxies: trusted_proxies,
+        ip_address_headers: ip_address_headers,
+        ipv6_subnet: ipv6_subnet,
+        disable_ip_tracking: disable_ip_tracking,
+        disable_origin_check: disable_origin_check,
+        disable_csrf_check: disable_csrf_check,
+        ip_fallback: ip_fallback,
+        rate_limit_rules: rate_limit_rules,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

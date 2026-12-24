@@ -1,0 +1,378 @@
+namespace bloody_auth
+
+priv fn limits_test_config() -> Config {
+    let secret: str = "synthetic-limits-secret-0123456789abcdef"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn limits_test_call(
+    config: Config,
+    method: http.Method,
+    path: str,
+    content_type: Option<str>,
+    input: str,
+    query: str,
+    remote_addr: str,
+) -> Call {
+    let route_path: str = relative_path(path.clone(), config.base_path.clone())
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: input.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: method,
+        path: path.clone(),
+        base_path: config.base_path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: remote_addr.clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: input.len,
+        cookie: .None,
+        user_agent: .None,
+        content_type: content_type.clone(),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+    }
+}
+
+priv fn limits_error_code(call: Call) -> str {
+    try {
+        validate_body(call)?
+        "".clone()
+    } catch {
+        e => e.code.clone()
+    }
+}
+
+priv fn limits_error_status(call: Call) -> u16 {
+    try {
+        validate_body(call)?
+        0u16
+    } catch {
+        e => e.status
+    }
+}
+
+test "ip_normalization_and_proxy_chains" {
+    assert normalize_ip("192.0.2.1".clone(), 64u64) == "192.0.2.1"
+    assert normalize_ip("::ffff:192.0.2.1".clone(), 64u64) == "192.0.2.1"
+    assert normalize_ip("::FFFF:c000:0201".clone(), 64u64) == "192.0.2.1"
+    assert normalize_ip("2001:DB8::1".clone(), 64u64)
+        == "2001:0db8:0000:0000:0000:0000:0000:0000"
+    assert normalize_ip(
+        "2001:db8:abcd:1234:1111:2222:3333:4444".clone(),
+        64u64,
+    ) == "2001:0db8:abcd:1234:0000:0000:0000:0000"
+    assert normalize_ip("::1".clone(), 128u64)
+        == "0000:0000:0000:0000:0000:0000:0000:0001"
+    assert normalize_ip("fe80::1".clone(), 128u64)
+        == "fe80:0000:0000:0000:0000:0000:0000:0001"
+
+    let no_proxies: Vec<str> = Vec.new<str>()
+    assert get_ip_from_header("203.0.113.10".clone(), no_proxies.clone(), 64u64)
+        == .Some("203.0.113.10".clone())
+    assert get_ip_from_header(
+        "203.0.113.10, 10.0.0.5".clone(),
+        no_proxies.clone(),
+        64u64,
+    ).is_none()
+    assert get_ip_from_header(
+        "203.0.113.10, not-an-ip".clone(),
+        no_proxies.clone(),
+        64u64,
+    ).is_none()
+
+    let proxies: Vec<str> = Vec.new<str>()
+    proxies.push("10.0.0.0/8".clone())
+    assert get_ip_from_header(
+        "203.0.113.20, 198.51.100.10, 10.0.0.5".clone(),
+        proxies.clone(),
+        64u64,
+    ) == .Some("198.51.100.10".clone())
+    assert get_ip_from_header(
+        "203.0.113.21, 198.51.100.10, 10.0.0.5".clone(),
+        proxies.clone(),
+        64u64,
+    ) == .Some("198.51.100.10".clone())
+    assert get_ip_from_header(
+        "203.0.113.20, not-an-ip, 10.0.0.5".clone(),
+        proxies.clone(),
+        64u64,
+    ).is_none()
+    assert get_ip_from_header(
+        "10.0.0.5, 10.0.0.6".clone(),
+        proxies.clone(),
+        64u64,
+    ).is_none()
+    // Malformed trusted-proxy entries are dropped, not treated as trust-all.
+    let malformed: Vec<str> = Vec.new<str>()
+    malformed.push("10.0.0.0/8x".clone())
+    assert get_ip_from_header(
+        "203.0.113.20, 198.51.100.10".clone(),
+        malformed,
+        64u64,
+    ).is_none()
+}
+
+test "limit_keys_rules_and_paths" {
+    let base: Config = limits_test_config()
+    let config: Config = Config {
+        limits: Limits {
+            rate_limit_enabled: true,
+            rate_limit_window_seconds: 100u64,
+            rate_limit_max_requests: 100u64,
+            ..base.limits
+        },
+        rate_limit_rules: [
+            RateLimitRule.new("/ok".clone(), 7u64, 2u64),
+            RateLimitRule {
+                pattern: "/sign-in/*".clone(),
+                enabled: false,
+                window_seconds: 0u64,
+                max_requests: 0u64,
+            },
+        ],
+        ..base.clone()
+    }
+    let ok_call: Call = limits_test_call(
+        config.clone(),
+        http.Method.Get,
+        "/api/auth/ok".clone(),
+        .None,
+        "".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    assert request_path(ok_call) == "/ok"
+    assert create_rate_limit_key(resolve_ip(ok_call), request_path(ok_call))
+        == "203.0.113.10|/ok"
+    assert create_rate_limit_key(.None, "/ok".clone()) == "no-trusted-ip|/ok"
+    let ok_rule: Option<(u64, u64)> = resolve_rate_limit_rule(ok_call)
+    assert ok_rule is .Some(rule) && rule.0 == 7u64 && rule.1 == 2u64
+
+    let sign_in: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-in/email".clone(),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    // The explicit disabled custom rule overrides the built-in special rule.
+    assert resolve_rate_limit_rule(sign_in).is_none()
+
+    let sign_up: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    let sign_up_rule: Option<(u64, u64)> = resolve_rate_limit_rule(sign_up)
+    assert sign_up_rule is .Some(rule) && rule.0 == 10u64 && rule.1 == 3u64
+
+    let reset: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/request-password-reset".clone(),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    let reset_rule: Option<(u64, u64)> = resolve_rate_limit_rule(reset)
+    assert reset_rule is .Some(rule) && rule.0 == 60u64 && rule.1 == 3u64
+
+    let trailing: Call = limits_test_call(
+        config.clone(),
+        http.Method.Get,
+        "/api/auth/ok/".clone(),
+        .None,
+        "".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    assert request_path(trailing) == "/ok"
+
+    let root_call: Call = limits_test_call(
+        Config {
+            base_path: "/".clone(),
+            ..config.clone()
+        },
+        http.Method.Get,
+        "/ok".clone(),
+        .None,
+        "".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    assert request_path(root_call) == "/ok"
+}
+
+test "validate_body_enforces_caps_media_types_and_json" {
+    let base: Config = limits_test_config()
+    let config: Config = Config {
+        limits: Limits {
+            max_body_bytes: 16u64,
+            ..base.limits
+        },
+        ..base.clone()
+    }
+
+    let bodyless: Call = limits_test_call(
+        config.clone(),
+        http.Method.Get,
+        "/api/auth/ok".clone(),
+        .None,
+        "".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(bodyless) == ""
+
+    let json: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("application/json; charset=utf-8".clone()),
+        "{}".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(json) == ""
+
+    let missing_type: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .None,
+        "{}".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(missing_type) == "UNSUPPORTED_MEDIA_TYPE"
+    assert limits_error_status(missing_type) == 415u16
+
+    let wrong_type: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("text/plain".clone()),
+        "{}".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(wrong_type) == "UNSUPPORTED_MEDIA_TYPE"
+    assert limits_error_status(wrong_type) == 415u16
+
+    let invalid_json: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("application/json".clone()),
+        "{bad".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(invalid_json) == "BAD_REQUEST"
+    assert limits_error_status(invalid_json) == 400u16
+
+    let too_large: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/ok".clone(),
+        .Some("application/json".clone()),
+        "{\"value\":\"1234567890\"}".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(too_large) == "PAYLOAD_TOO_LARGE"
+    assert limits_error_status(too_large) == 413u16
+
+    let form: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("application/x-www-form-urlencoded".clone()),
+        "name=Ada".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(form) == ""
+
+    let form_json: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(form_json) == ""
+
+    let form_wrong_type: Call = limits_test_call(
+        config.clone(),
+        http.Method.Post,
+        "/api/auth/sign-up/email".clone(),
+        .Some("text/plain".clone()),
+        "name=Ada".clone(),
+        "".clone(),
+        "".clone(),
+    )
+    assert limits_error_code(form_wrong_type) == "UNSUPPORTED_MEDIA_TYPE"
+}
+
+test "memory_limits_enforce_rolling_window_per_key" {
+    provide { RateLimitMemory.Default } {
+        let key: str = "203.0.113.10|/ok"
+        assert RateLimitMemory.consume(key.clone(), 10u64, 2u64, 1000i64).is_none()
+        assert RateLimitMemory.consume(key.clone(), 10u64, 2u64, 1000i64).is_none()
+        let limited: Option<u64> =
+            RateLimitMemory.consume(key.clone(), 10u64, 2u64, 1000i64)
+        assert limited == .Some(10u64)
+
+        let partial: Option<u64> =
+            RateLimitMemory.consume(key.clone(), 10u64, 2u64, 4000i64)
+        assert partial == .Some(7u64)
+
+        // Exact window boundary resets to one.
+        assert RateLimitMemory.consume(key.clone(), 10u64, 2u64, 11000i64).is_none()
+        assert RateLimitMemory.consume(key.clone(), 10u64, 2u64, 11000i64).is_none()
+        assert RateLimitMemory.consume(key.clone(), 10u64, 2u64, 11000i64)
+            is .Some(_)
+
+        // A different key has an independent budget.
+        assert RateLimitMemory.consume(
+            "203.0.113.11|/ok".clone(),
+            10u64,
+            2u64,
+            11000i64,
+        ).is_none()
+    }
+}

@@ -10,6 +10,8 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576u64
 pub const DEFAULT_MAX_HEADER_BYTES: u64 = 8192u64
 pub const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: u64 = 10u64
 pub const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u64 = 100u64
+pub const DEFAULT_IPV6_SUBNET: u64 = 64u64
+pub const DEFAULT_IP_FALLBACK: str = "127.0.0.1"
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -84,6 +86,35 @@ pub enum RateLimitStorage {
     Database,
 }
 
+/// One static rate-limit override. Patterns are relative to the configured
+/// base path; a pattern containing `*` or `?` is matched as a wildcard.
+@derive(Eq)
+pub struct RateLimitRule {
+    pub pattern: str,
+    pub enabled: bool,
+    pub window_seconds: u64,
+    pub max_requests: u64,
+}
+
+pub fn RateLimitRule.new(
+    pattern: str,
+    window_seconds: u64,
+    max_requests: u64,
+) -> RateLimitRule {
+    RateLimitRule {
+        pattern: pattern.clone(),
+        enabled: true,
+        window_seconds: window_seconds,
+        max_requests: max_requests,
+    }
+}
+
+pub fn default_ip_address_headers() -> Vec<str> {
+    let headers: Vec<str> = Vec.new<str>()
+    headers.push("x-forwarded-for".clone())
+    headers
+}
+
 /// Request bounds and shared rate-limit settings.
 @derive(Copy, Eq)
 pub struct Limits {
@@ -111,6 +142,75 @@ pub struct Features {
     pub session_cache: bool,
 }
 
+/// Request-local copy of the browser policy and limit settings. It never
+/// carries keys, cookies or other secrets.
+@derive(Eq)
+pub struct RequestPolicy {
+    pub origin: str,
+    pub trusted_origins: Vec<str>,
+    pub trusted_proxies: Vec<str>,
+    pub ip_address_headers: Vec<str>,
+    pub ipv6_subnet: u64,
+    pub disable_ip_tracking: bool,
+    pub disable_origin_check: bool,
+    pub disable_csrf_check: bool,
+    pub ip_fallback: Option<str>,
+    pub rate_limit_enabled: bool,
+    pub rate_limit_storage: RateLimitStorage,
+    pub rate_limit_window_seconds: u64,
+    pub rate_limit_max_requests: u64,
+    pub rate_limit_rules: Vec<RateLimitRule>,
+    pub route_rate_limit_max: Option<u64>,
+    pub route_rate_limit_window: Option<u64>,
+    pub max_body_bytes: u64,
+    pub max_header_bytes: u64,
+    pub schema_name: str,
+    pub id_generation: IdGeneration,
+    pub allowed_media_types: Vec<str>,
+}
+
+pub fn RequestPolicy.from_config(
+    config: Config,
+    allowed_media_types: Vec<str>,
+    route_max_body_bytes: Option<u64>,
+    route_rate_limit_max: Option<u64>,
+    route_rate_limit_window: Option<u64>,
+) -> RequestPolicy {
+    let max_body: u64 = match route_max_body_bytes {
+        .Some(limit) => {
+            if limit < config.limits.max_body_bytes {
+                limit
+            } else {
+                config.limits.max_body_bytes
+            }
+        },
+        .None => config.limits.max_body_bytes,
+    }
+    RequestPolicy {
+        origin: config.origin.clone(),
+        trusted_origins: config.trusted_origins.clone(),
+        trusted_proxies: config.trusted_proxies.clone(),
+        ip_address_headers: config.ip_address_headers.clone(),
+        ipv6_subnet: config.ipv6_subnet,
+        disable_ip_tracking: config.disable_ip_tracking,
+        disable_origin_check: config.disable_origin_check,
+        disable_csrf_check: config.disable_csrf_check,
+        ip_fallback: config.ip_fallback.clone(),
+        rate_limit_enabled: config.limits.rate_limit_enabled,
+        rate_limit_storage: config.limits.rate_limit_storage,
+        rate_limit_window_seconds: config.limits.rate_limit_window_seconds,
+        rate_limit_max_requests: config.limits.rate_limit_max_requests,
+        rate_limit_rules: config.rate_limit_rules.clone(),
+        route_rate_limit_max: route_rate_limit_max,
+        route_rate_limit_window: route_rate_limit_window,
+        max_body_bytes: max_body,
+        max_header_bytes: config.limits.max_header_bytes,
+        schema_name: config.schema_name.clone(),
+        id_generation: config.id_generation,
+        allowed_media_types: allowed_media_types.clone(),
+    }
+}
+
 /// Matched deployment configuration. `cookies` must use the current key as
 /// its signing secret and carry the configured session lifetime in
 /// `session_attributes.max_age` so remembered sessions stay persistent.
@@ -126,6 +226,15 @@ pub struct Config {
     pub limits: Limits,
     pub durations: Durations,
     pub features: Features,
+    pub trusted_origins: Vec<str>,
+    pub trusted_proxies: Vec<str>,
+    pub ip_address_headers: Vec<str>,
+    pub ipv6_subnet: u64,
+    pub disable_ip_tracking: bool,
+    pub disable_origin_check: bool,
+    pub disable_csrf_check: bool,
+    pub ip_fallback: Option<str>,
+    pub rate_limit_rules: Vec<RateLimitRule>,
 }
 
 pub fn Limits.default() -> Limits {
@@ -167,6 +276,15 @@ pub fn Config.default() -> Config {
         limits: Limits.default(),
         durations: Durations.default(),
         features: Features.default(),
+        trusted_origins: Vec.new<str>(),
+        trusted_proxies: Vec.new<str>(),
+        ip_address_headers: default_ip_address_headers(),
+        ipv6_subnet: DEFAULT_IPV6_SUBNET,
+        disable_ip_tracking: false,
+        disable_origin_check: false,
+        disable_csrf_check: false,
+        ip_fallback: .Some(DEFAULT_IP_FALLBACK.clone()),
+        rate_limit_rules: Vec.new<RateLimitRule>(),
     }
 }
 
@@ -315,6 +433,69 @@ priv fn validate_limits(limits: Limits) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_pattern_list(patterns: Vec<str>) -> bool {
+    for pattern in patterns {
+        if pattern.is_empty() || has_space_or_control(pattern.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_ip_header_names(headers: Vec<str>) -> bool {
+    if headers.len() == 0u64 {
+        return false
+    }
+    for name in headers {
+        if name.is_empty() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < name.len {
+            let b: u8 = name.byte(i)
+            let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            let digit: bool = b >= 48u8 && b <= 57u8
+            if !alpha && !digit && b != 45u8 && b != 95u8 {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn validate_request_policy(config: Config) -> () fails { AuthError } {
+    if !valid_pattern_list(config.trusted_origins.clone())
+        || !valid_pattern_list(config.trusted_proxies.clone())
+    {
+        fail invalid_config()
+    }
+    if !valid_ip_header_names(config.ip_address_headers.clone()) {
+        fail invalid_config()
+    }
+    if config.ipv6_subnet > 128u64 {
+        fail invalid_config()
+    }
+    match config.ip_fallback {
+        .Some(address) => {
+            if address.is_empty() || has_space_or_control(address.clone()) {
+                fail invalid_config()
+            }
+        },
+        .None => {},
+    }
+    for rule in config.rate_limit_rules {
+        if rule.pattern.is_empty() || has_space_or_control(rule.pattern.clone()) {
+            fail invalid_config()
+        }
+        if rule.enabled
+            && (rule.window_seconds == 0u64 || rule.max_requests == 0u64)
+        {
+            fail invalid_config()
+        }
+    }
+}
+
 priv fn validate_durations(config: Config) -> () fails { AuthError } {
     let durations: Durations = config.durations
     if durations.session_expires_in_seconds == 0u64 {
@@ -350,6 +531,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
         fail unsupported_authority()
     }
     validate_limits(config.limits)?
+    validate_request_policy(config.clone())?
     validate_durations(config)?
     if config.features.email_verification || config.features.session_cache {
         fail unsupported_feature()
