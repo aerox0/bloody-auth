@@ -13,9 +13,35 @@ priv struct TableNameRow {
 }
 
 @derive(std.Json)
-priv struct IpcError {
+pub struct IpcError {
     pub name: str,
     pub message: str,
+}
+
+/// Probe-only extension point for allowlisted direct test operations. The
+/// production server provides `ProbeDirect.None`; the probe package supplies
+/// its own implementation and effect hooks.
+pub service ProbeDirect {
+    fn execute(
+        auth: bloody_auth.Auth,
+        settings: Settings,
+        operation: str,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, IpcError>;
+}
+
+pub layer ProbeDirect.None: ProbeDirect {
+    fn execute(
+        _auth: bloody_auth.Auth,
+        _settings: Settings,
+        _operation: str,
+        _input: std.json.Value,
+    ) -> Result<std.json.Value, IpcError> {
+        Result.Err(IpcError {
+            name: "Error".clone(),
+            message: "unknown direct operation".clone(),
+        })
+    }
 }
 
 @derive(std.Json)
@@ -350,7 +376,10 @@ priv fn execute_direct(
     settings: Settings,
     operation: str,
     input: std.json.Value,
-) -> Result<std.json.Value, IpcError> needs { sql.Db } {
+) -> Result<std.json.Value, IpcError> needs { sql.Db, ProbeDirect } {
+    if operation.starts_with("identity.") {
+        return ProbeDirect.execute(auth, settings, operation, input)
+    }
     if operation == "fixture.tables" {
         let names: Vec<str> = try {
             fixture_tables(settings.config.schema_name.clone())?
@@ -432,7 +461,7 @@ priv fn ipc_handle_line(
     auth: bloody_auth.Auth,
     settings: Settings,
     text: str,
-) -> IpcStep needs { std.sys.Stdio, sql.Db } {
+) -> IpcStep needs { std.sys.Stdio, sql.Db, ProbeDirect } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
         return IpcStep.Continue
@@ -495,7 +524,7 @@ priv fn ipc_loop(
     auth: bloody_auth.Auth,
     settings: Settings,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Stdio, std.sys.Poll, sql.Db } {
+) -> bool needs { std.sys.Stdio, std.sys.Poll, sql.Db, ProbeDirect } {
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
@@ -619,6 +648,7 @@ priv fn run_ipc_context(
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Stdio,
+    ProbeDirect,
 } {
     let pool_result: Result<sql.pg.PoolConfig, HostError> = pool_config_for(ctx.settings)
     let pool_cfg: sql.pg.PoolConfig = match pool_result {
@@ -659,6 +689,7 @@ priv fn run_ipc_shared(
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Stdio,
+    ProbeDirect,
 } {
     std.sync.Shared.with_mutex<IpcContext, bool>(
         ipc_shared,
@@ -678,6 +709,7 @@ pub fn run_sidecar(path: str) -> u8 needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Stdio,
+    ProbeDirect,
 } {
     let prepared: Result<IpcContext, HostError> = prepare_ipc(path)
     let ctx: IpcContext = match prepared {
@@ -739,6 +771,7 @@ priv fn serve_bound(
     std.sys.TlsRoots,
     std.tasks.Tasks,
     sql.Db,
+    ProbeDirect,
 } fails { HostError } {
     let ipc_prepared: Result<IpcContext, HostError> = prepare_ipc(path)
     let ipc_context: IpcContext = match ipc_prepared {
@@ -914,6 +947,7 @@ priv fn host_http(path: str, ipc: bool) -> Result<(), HostError> needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    ProbeDirect,
 } {
     let settings_result: Result<Settings, HostError> = try {
         Result.Ok(load_settings(path)?)
@@ -967,7 +1001,10 @@ pub fn run_standalone(path: str) -> u8 needs {
     std.sys.TlsRoots,
     std.tasks.Tasks,
 } {
-    match host_http(path, false) {
+    let outcome: Result<(), HostError> = provide { ProbeDirect.None } {
+        host_http(path, false)
+    }
+    match outcome {
         .Ok(()) => 0u8,
         .Err(err) => {
             std.sys.Stdio.eprintln("bloody_auth_server: ${err.code}")
@@ -988,6 +1025,7 @@ pub fn run_embedded(path: str) -> u8 needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    ProbeDirect,
 } {
     match host_http(path, true) {
         .Ok(()) => 0u8,

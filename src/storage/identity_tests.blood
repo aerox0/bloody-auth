@@ -1,0 +1,341 @@
+namespace bloody_auth
+
+priv service IdentityWriteTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv fn writes_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn writes_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+        xs.clone()
+    })
+}
+
+priv fn writes_test_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Test double covering the transaction lifecycle, SQL failures, and identity
+/// hooks. Mode 0 succeeds, mode 1 fails the credential insert, mode 2 fails
+/// the session insert, and mode 3 fails the first credential insert once.
+priv layer TestIdentityStore(
+    mode: u64,
+    veto: bool,
+): sql.Db, IdentityHooks, IdentityWriteTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let fail_once: std.sync.Shared<std.sync.Mutex<bool>> =
+        std.sync.Shared.new_mutex<bool>(true)
+
+    fn record(name: str) {
+        writes_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        writes_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        writes_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        writes_trace_push(statements, s.clone())
+        if s.contains("\"user\"") {
+            writes_trace_push(events, "sql:user".clone())
+        } else if s.contains("\"account\"") {
+            writes_trace_push(events, "sql:account".clone())
+        } else if s.contains("\"session\"") {
+            writes_trace_push(events, "sql:session".clone())
+        } else {
+            writes_trace_push(events, "sql:other".clone())
+        }
+        if mode == 1u64 && s.contains("\"account\"") {
+            fail sql.Error.UniqueViolation
+        }
+        if mode == 2u64 && s.contains("\"session\"") {
+            fail sql.Error.ForeignKeyViolation
+        }
+        if mode == 3u64 && s.contains("\"account\"") {
+            let should_fail: bool = std.sync.Shared.with_mutex<bool, bool>(
+                fail_once,
+                |mut flag: bool| -> bool {
+                    if flag {
+                        flag = false
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            if should_fail {
+                fail sql.Error.UniqueViolation
+            }
+        }
+        match kind {
+            sql.BatchKind.Exec => sql.BatchOut.Exec { changes: 1i64 },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        writes_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        writes_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        writes_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn before_commit(_user: User) -> IdentityHookDecision {
+        writes_trace_push(events, "before_commit".clone())
+        if veto { .Veto } else { .Continue }
+    }
+
+    fn after_create(effect: IdentityEffect) -> () {
+        writes_trace_push(events, "after_create".clone())
+        writes_trace_push(events, effect.hook.clone())
+    }
+}
+
+priv layer WritesTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn writes_test_user(id: str, email: str) -> User {
+    User {
+        id: id.clone(),
+        name: "Synthetic Writes".clone(),
+        email: email.clone(),
+        email_verified: false,
+        image: .None,
+        created_at: "2026-01-01T00:00:00Z".clone(),
+        updated_at: "2026-01-01T00:00:00Z".clone(),
+    }
+}
+
+priv fn writes_test_config() -> Config {
+    let secret: str = "synthetic-writes-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn writes_test_call() -> Call {
+    let config: Config = writes_test_config()
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: Policy.Trusted,
+        context: TrustedContext.library(),
+        origin: .None,
+        method: http.Method.Post,
+        path: "/internal/identity".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "198.51.100.7".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: .None,
+        user_agent: .Some("synthetic-writes-agent".clone()),
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+    }
+}
+
+test "identity_rolls_back_account_failure_without_effect" {
+    let user: User = writes_test_user("user-1", "user1@example.test")
+    provide { TestIdentityStore(1u64, false), WritesTestRandom } {
+        let failed: bool = try {
+            let _ = create_identity(user.clone(), "synthetic-encoded-record")?
+            false
+        } catch {
+            e => e.code == "identity_conflict"
+        }
+        assert failed
+        assert writes_test_events_eq(
+            IdentityWriteTrace.all(),
+            ["begin", "sql:user", "sql:account", "rollback"],
+        )
+        assert IdentityWriteTrace.sqls().len() == 2u64
+    }
+}
+
+test "identity_veto_rolls_back_staged_rows_without_effect" {
+    let user: User = writes_test_user("user-2", "user2@example.test")
+    provide { TestIdentityStore(0u64, true), WritesTestRandom } {
+        let rejected: bool = try {
+            let _ = create_identity(user.clone(), "synthetic-encoded-record")?
+            false
+        } catch {
+            e => e.code == "FAILED_TO_CREATE_USER"
+        }
+        assert rejected
+        assert writes_test_events_eq(
+            IdentityWriteTrace.all(),
+            ["begin", "sql:user", "sql:account", "before_commit", "rollback"],
+        )
+    }
+}
+
+test "identity_session_unit_rolls_back_on_failure_and_veto" {
+    let user: User = writes_test_user("user-3", "user3@example.test")
+    let call: Call = writes_test_call()
+    provide { TestIdentityStore(2u64, false), WritesTestRandom, std.sys.Clock.Fixed } {
+        let failed: bool = try {
+            let _ = create_identity_with_session(
+                user.clone(),
+                "synthetic-encoded-record",
+                call.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "invalid_reference"
+        }
+        assert failed
+        assert writes_test_events_eq(
+            IdentityWriteTrace.all(),
+            [
+                "begin",
+                "sql:user",
+                "sql:account",
+                "sql:session",
+                "rollback",
+            ],
+        )
+    }
+    provide { TestIdentityStore(0u64, true), WritesTestRandom, std.sys.Clock.Fixed } {
+        let rejected: bool = try {
+            let _ = create_identity_with_session(
+                user.clone(),
+                "synthetic-encoded-record",
+                call.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "FAILED_TO_CREATE_USER"
+        }
+        assert rejected
+        assert writes_test_events_eq(
+            IdentityWriteTrace.all(),
+            [
+                "begin",
+                "sql:user",
+                "sql:account",
+                "sql:session",
+                "before_commit",
+                "rollback",
+            ],
+        )
+    }
+}
+
+test "identity_emits_effect_once_after_commit_and_never_on_failed_retry" {
+    let user: User = writes_test_user("user-4", "user4@example.test")
+    provide { TestIdentityStore(3u64, false), WritesTestRandom } {
+        let first_failed: bool = try {
+            let _ = create_identity(user.clone(), "synthetic-encoded-record")?
+            false
+        } catch {
+            e => e.code == "identity_conflict"
+        }
+        assert first_failed
+        let after_failure: Vec<str> = IdentityWriteTrace.all()
+        assert writes_test_events_eq(
+            after_failure,
+            ["begin", "sql:user", "sql:account", "rollback"],
+        )
+
+        let created: User = create_identity(user.clone(), "synthetic-encoded-record")?
+        assert created.id == "user-4"
+        let events: Vec<str> = IdentityWriteTrace.all()
+        assert events.len() == 11u64
+        assert events[4u64] == "begin"
+        assert events[5u64] == "sql:user"
+        assert events[6u64] == "sql:account"
+        assert events[7u64] == "before_commit"
+        assert events[8u64] == "commit"
+        assert events[9u64] == "after_create"
+        assert events[10u64] == "user.create.after"
+    }
+}
+
+test "identity_rejects_invalid_input_before_any_database_call" {
+    let user: User = writes_test_user("", "invalid@example.test")
+    provide { TestIdentityStore(0u64, false), WritesTestRandom } {
+        let rejected: bool = try {
+            let _ = create_identity(user.clone(), "synthetic-encoded-record")?
+            false
+        } catch {
+            e => e.code == "invalid_identity"
+        }
+        assert rejected
+        assert IdentityWriteTrace.all().len() == 0u64
+        assert IdentityWriteTrace.sqls().len() == 0u64
+    }
+}

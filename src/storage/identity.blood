@@ -1,0 +1,416 @@
+namespace bloody_auth
+
+/// A user together with its credential account row. The account carries the
+/// encoded credential record and must stay inside the library; callers project
+/// only public user fields and safe account metadata.
+@derive(Eq)
+pub struct Identity {
+    pub user: User,
+    pub account: Account,
+}
+
+/// Decision returned by the pre-commit identity hook. A veto aborts the
+/// transaction and rolls back every staged identity and session row.
+@derive(Copy, Eq)
+pub enum IdentityHookDecision {
+    Continue,
+    Veto,
+}
+
+/// After-create effect queued by a committed identity transaction.
+@derive(Eq)
+pub struct IdentityEffect {
+    pub hook: str,
+    pub user: User,
+}
+
+/// Host-provided lifecycle extension point for identity writes. Services are
+/// used instead of stored closures so hosts and the probe can supply their own
+/// behavior while the default layer stays a no-op.
+pub service IdentityHooks {
+    /// Runs inside the write transaction after identity/session rows are
+    /// staged and before commit. Returning `Veto` rolls the transaction back.
+    fn before_commit(user: User) -> IdentityHookDecision;
+    /// Runs once after the transaction has committed. A rolled-back or vetoed
+    /// attempt never calls this method.
+    fn after_create(effect: IdentityEffect) -> ();
+}
+
+/// Default no-op hooks used by hosts without custom lifecycle behavior.
+pub layer IdentityHooks.None: IdentityHooks {
+    fn before_commit(_user: User) -> IdentityHookDecision { .Continue }
+    fn after_create(_effect: IdentityEffect) -> () {}
+}
+
+const TEXT_ID_LENGTH: u64 = 32u64
+const TEXT_ID_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+priv fn invalid_identity() -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "invalid_identity", "invalid identity input")
+}
+
+priv fn invalid_reference() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_reference",
+        "referenced record does not exist",
+    )
+}
+
+priv fn identity_conflict() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        422u16,
+        "identity_conflict",
+        "identity already exists",
+    )
+}
+
+priv fn identity_vetoed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "FAILED_TO_CREATE_USER",
+        "Failed to create user",
+    )
+}
+
+priv fn random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "random_unavailable",
+        "secure randomness is unavailable",
+    )
+}
+
+priv fn unsupported_id_generation() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        503u16,
+        "unsupported_id_generation",
+        "explicit identifiers require text or UUID generation",
+    )
+}
+
+priv fn storage_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "storage_unavailable",
+        "database operation failed",
+    )
+}
+
+priv fn storage_error() -> AuthError {
+    AuthError.new(.Internal, 500u16, "storage_error", "database operation failed")
+}
+
+priv fn map_storage_error(err: sql.Error) -> AuthError {
+    match err {
+        sql.Error.UniqueViolation => identity_conflict(),
+        sql.Error.ForeignKeyViolation => invalid_reference(),
+        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => invalid_identity(),
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.Transaction
+            | sql.Error.Internal => storage_unavailable(),
+        sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.MigrationMismatch { .. } => storage_error(),
+    }
+}
+
+/// Generate a uniform alphanumeric text identifier from secure random bytes.
+/// Bytes >= 248 are rejected so every character in the 62-symbol alphabet is
+/// equally likely. Matches Better Auth's 32-character text identifier shape.
+pub fn new_text_id() -> str needs { std.sys.Random } fails { AuthError } {
+    let out: str = ""
+    while out.len() < TEXT_ID_LENGTH {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => fail random_unavailable(),
+        }
+        if chunk.len() == 0u64 {
+            fail random_unavailable()
+        }
+        for b in chunk {
+            if out.len() >= TEXT_ID_LENGTH {
+                break
+            }
+            if b.to_u64() < 248u64 {
+                let idx: u64 = b.to_u64() % 62u64
+                std.text.push_byte(mut out, TEXT_ID_ALPHABET.byte(idx))
+            }
+        }
+    }
+    out
+}
+
+/// Secure session token in Better Auth's default 32-character alphanumeric
+/// shape. Never logged or returned in probe results.
+pub fn new_session_token() -> str needs { std.sys.Random } fails { AuthError } {
+    new_text_id()?
+}
+
+priv fn new_uuid_id() -> str needs { std.sys.Random } fails { AuthError } {
+    let id: std.Uuid = try {
+        std.Uuid.v4()?
+    } catch {
+        _ => fail random_unavailable(),
+    }
+    id.text()
+}
+
+/// Generate an identifier according to the configured strategy. The first
+/// fixture uses text IDs; UUID v4 is supported, while serial identity columns
+/// require database-assigned values and are explicitly refused for inserts
+/// that must know the identifier before writing.
+pub fn new_id(generation: IdGeneration) -> str needs { std.sys.Random } fails { AuthError } {
+    match generation {
+        .Text => new_text_id()?,
+        .Uuid => new_uuid_id()?,
+        .Serial => fail unsupported_id_generation(),
+    }
+}
+
+priv fn validate_identity_input(user: User, encoded: str) -> () fails { AuthError } {
+    if user.id.trim().is_empty()
+        || user.name.trim().is_empty()
+        || user.email.trim().is_empty()
+        || user.created_at.trim().is_empty()
+        || user.updated_at.trim().is_empty()
+        || encoded.trim().is_empty()
+    {
+        fail invalid_identity()
+    }
+}
+
+priv fn credential_account(account_id: str, user: User, encoded: str) -> Account {
+    Account {
+        id: account_id.clone(),
+        account_id: user.id.clone(),
+        provider_id: "credential".clone(),
+        user_id: user.id.clone(),
+        access_token: .None,
+        refresh_token: .None,
+        id_token: .None,
+        access_token_expires_at: .None,
+        refresh_token_expires_at: .None,
+        scope: .None,
+        password: .Some(encoded.clone()),
+        created_at: user.created_at.clone(),
+        updated_at: user.updated_at.clone(),
+    }
+}
+
+priv fn insert_identity_rows(
+    user: User,
+    account: Account,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let user_changes: i64 = User.insert(user)?
+    if user_changes != 1i64 {
+        fail sql.Error.Internal
+    }
+    let account_changes: i64 = Account.insert(account)?
+    if account_changes != 1i64 {
+        fail sql.Error.Internal
+    }
+}
+
+/// Persist one user row and its credential account row in a single
+/// transaction. The caller supplies the already-normalized email and the
+/// already-encoded credential record; this function does not normalize or
+/// rehash either value. Unknown application columns are untouched because only
+/// the typed columns are inserted. A hook veto inside the transaction or any
+/// database failure rolls back both rows; the after-create effect is emitted
+/// exactly once only after commit.
+pub fn create_identity(
+    user: User,
+    encoded: str,
+) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
+    validate_identity_input(user.clone(), encoded.clone())?
+    let account_id: str = new_text_id()?
+    let account: Account = credential_account(account_id, user.clone(), encoded.clone())
+    let attempt: Result<User, AuthError> = try {
+        let created: User = sql.tx(|mut tx: sql.Tx| -> User {
+            let write_result: Result<(), sql.Error> = try {
+                provide { sql.InTx(tx.id()) } {
+                    insert_identity_rows(user.clone(), account.clone())?
+                    Result.Ok(())
+                }
+            } catch {
+                err => Result.Err(err),
+            }
+            match write_result {
+                .Err(err) => fail map_storage_error(err),
+                .Ok(()) => (),
+            }
+            match IdentityHooks.before_commit(user.clone()) {
+                .Veto => fail identity_vetoed(),
+                .Continue => (),
+            }
+            user.clone()
+        })?
+        Result.Ok(created)
+    } catch {
+        sql.Error.UniqueViolation => Result.Err(identity_conflict()),
+        sql.Error.ForeignKeyViolation => Result.Err(invalid_reference()),
+        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => Result.Err(invalid_identity()),
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.Transaction
+            | sql.Error.Internal => Result.Err(storage_unavailable()),
+        sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.MigrationMismatch { .. } => Result.Err(storage_error()),
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+    }
+    let created: User = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    // Queue after-commit effects per committed attempt. Rolled-back attempts
+    // never reach this point, so retrying a failed attempt cannot replay them.
+    let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
+    queued.push(IdentityEffect {
+        hook: "user.create.after".clone(),
+        user: created.clone(),
+    })
+    for effect in queued {
+        IdentityHooks.after_create(effect)
+    }
+    created
+}
+
+/// Persist a user, credential account and initial session in one transaction.
+/// The session insert is a nested operation routed through `sql.InTx`; any
+/// failure or hook veto rolls back all three rows and emits no effect.
+pub fn create_identity_with_session(
+    user: User,
+    encoded: str,
+    call: Call,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    validate_identity_input(user.clone(), encoded.clone())?
+    let account_id: str = new_text_id()?
+    let account: Account = credential_account(account_id, user.clone(), encoded.clone())
+    let attempt: Result<(User, Session), AuthError> = try {
+        let created: (User, Session) = sql.tx(|mut tx: sql.Tx| -> (User, Session) {
+            let staged: Result<Session, AuthError> = try {
+                provide { sql.InTx(tx.id()) } {
+                    let identity_result: Result<(), sql.Error> = try {
+                        insert_identity_rows(user.clone(), account.clone())?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match identity_result {
+                        .Err(err) => fail map_storage_error(err),
+                        .Ok(()) => (),
+                    }
+                    let session: Session = insert_session_in_tx(user.id.clone(), call.clone())?
+                    Result.Ok(session)
+                }
+            } catch {
+                AuthError { cause, status, code, message } => Result.Err(AuthError {
+                    cause: cause,
+                    status: status,
+                    code: code,
+                    message: message,
+                }),
+            }
+            let session: Session = match staged {
+                .Ok(value) => value,
+                .Err(err) => fail err,
+            }
+            match IdentityHooks.before_commit(user.clone()) {
+                .Veto => fail identity_vetoed(),
+                .Continue => (),
+            }
+            (user.clone(), session)
+        })?
+        Result.Ok(created)
+    } catch {
+        sql.Error.UniqueViolation => Result.Err(identity_conflict()),
+        sql.Error.ForeignKeyViolation => Result.Err(invalid_reference()),
+        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => Result.Err(invalid_identity()),
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.Transaction
+            | sql.Error.Internal => Result.Err(storage_unavailable()),
+        sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.MigrationMismatch { .. } => Result.Err(storage_error()),
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+    }
+    let created: (User, Session) = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
+    queued.push(IdentityEffect {
+        hook: "user.create.after".clone(),
+        user: created.0.clone(),
+    })
+    for effect in queued {
+        IdentityHooks.after_create(effect)
+    }
+    created
+}
+
+/// Exact lookup of a user and its credential account by the caller-normalized
+/// email. This performs no trimming or case folding and never mutates the
+/// stored email; uniqueness and normalization remain the caller's and the
+/// database's responsibility.
+pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { AuthError } {
+    let user_result: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.query_opt<User>(
+            "SELECT \"id\", \"name\", \"email\", \"emailVerified\", \"image\", \"createdAt\", \"updatedAt\" FROM \"user\" WHERE \"email\" = ? LIMIT 1",
+            [sql.text(email.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .None,
+        .Err(err) => fail map_storage_error(err),
+    }
+    let account_result: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Account>(
+            "SELECT \"id\", \"accountId\", \"providerId\", \"userId\", \"accessToken\", \"refreshToken\", \"idToken\", \"accessTokenExpiresAt\", \"refreshTokenExpiresAt\", \"scope\", \"password\", \"createdAt\", \"updatedAt\" FROM \"account\" WHERE \"userId\" = ? AND \"providerId\" = ? ORDER BY \"createdAt\" ASC, \"id\" ASC LIMIT 1",
+            [sql.text(user.id.clone()), sql.text("credential".clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match account_result {
+        .Ok(.Some(account)) => Option.Some(Identity {
+            user: user,
+            account: account,
+        }),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail map_storage_error(err),
+    }
+}

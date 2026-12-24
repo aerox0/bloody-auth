@@ -1,0 +1,118 @@
+namespace bloody_auth
+
+priv fn invalid_session() -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "invalid_session", "invalid session input")
+}
+
+/// Build and insert one session row using the current transaction scope.
+/// Timestamps are UTC RFC 3339 instants from `std.sys.Clock`, the lifetime
+/// comes from the matched `RequestPolicy` (which copies
+/// `Config.durations.session_expires_in_seconds`), and the token/id are
+/// generated from secure randomness according to the configured ID strategy.
+/// No cookie headers are issued here; cookie wiring happens after commit.
+priv fn insert_session_in_tx(
+    user_id: str,
+    call: Call,
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_session()
+    }
+    let session_id: str = new_id(call.request_policy.id_generation)?
+    let token: str = new_session_token()?
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let configured_lifetime: u64 = call.request_policy.session_expires_in_seconds
+    let lifetime: u64 = if configured_lifetime == 0u64 {
+        DEFAULT_SESSION_EXPIRES_IN_SECONDS
+    } else {
+        configured_lifetime
+    }
+    if lifetime > (std.i64.MAX.to_u64() / 1_000_000_000u64) {
+        fail invalid_session()
+    }
+    let expires_ts: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(lifetime.to_i64()))?
+    } catch {
+        _ => fail invalid_session(),
+    }
+    let created_at: str = std.time.format_rfc3339(now_ts)
+    let expires_at: str = std.time.format_rfc3339(expires_ts)
+    let ip_address: Option<str> = if call.remote_addr.trim().is_empty() {
+        .None
+    } else {
+        .Some(call.remote_addr.clone())
+    }
+    let user_agent: Option<str> = match call.user_agent {
+        .None => .None,
+        .Some(value) => if value.trim().is_empty() {
+            .None
+        } else {
+            .Some(value.clone())
+        },
+    }
+    let session: Session = Session {
+        id: session_id,
+        expires_at: expires_at,
+        token: token,
+        created_at: created_at.clone(),
+        updated_at: created_at,
+        ip_address: ip_address,
+        user_agent: user_agent,
+        user_id: user_id.clone(),
+    }
+    let insert_result: Result<i64, sql.Error> = try {
+        Result.Ok(Session.insert(session.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match insert_result {
+        .Err(err) => fail map_storage_error(err),
+        .Ok(changes) => if changes != 1i64 {
+            fail storage_error()
+        } else {
+            ()
+        },
+    }
+    session
+}
+
+/// Issue and persist one session row for `user_id` in its own transaction. A
+/// foreign-key failure for an unknown user rolls back cleanly and returns a
+/// safe `AuthError`; no partial row or cookie is emitted.
+pub fn issue_session(
+    user_id: str,
+    call: Call,
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_session()
+    }
+    let attempt: Result<Session, AuthError> = try {
+        let created: Session = sql.tx(|mut tx: sql.Tx| -> Session {
+            provide { sql.InTx(tx.id()) } {
+                insert_session_in_tx(user_id.clone(), call.clone())?
+            }
+        })?
+        Result.Ok(created)
+    } catch {
+        sql.Error.UniqueViolation => Result.Err(identity_conflict()),
+        sql.Error.ForeignKeyViolation => Result.Err(invalid_reference()),
+        sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => Result.Err(invalid_session()),
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.Transaction
+            | sql.Error.Internal => Result.Err(storage_unavailable()),
+        sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.MigrationMismatch { .. } => Result.Err(storage_error()),
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+    }
+    match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}

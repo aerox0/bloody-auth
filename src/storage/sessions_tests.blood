@@ -1,0 +1,193 @@
+namespace bloody_auth
+
+priv service SessionWriteTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+}
+
+priv fn session_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv layer SessionTestDb(mode: u64): sql.Db, SessionWriteTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        session_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(events, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        if s.contains("\"session\"") {
+            session_trace_push(events, "sql:session".clone())
+        } else {
+            session_trace_push(events, "sql:other".clone())
+        }
+        if mode == 1u64 && s.contains("\"session\"") {
+            fail sql.Error.ForeignKeyViolation
+        }
+        match kind {
+            sql.BatchKind.Exec => sql.BatchOut.Exec { changes: 1i64 },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        session_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        session_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        session_trace_push(events, "rollback".clone())
+        ()
+    }
+}
+
+priv layer SessionTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn session_test_call(lifetime_seconds: u64) -> Call {
+    let secret: str = "synthetic-session-unit-secret-0123456789"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let config: Config = Config.with_session_expires_in(base, lifetime_seconds)
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: Policy.Trusted,
+        context: TrustedContext.library(),
+        origin: .None,
+        method: http.Method.Post,
+        path: "/internal/session".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "198.51.100.7".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: .None,
+        user_agent: .Some("synthetic-session-agent".clone()),
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+    }
+}
+
+priv fn session_test_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "session_issuance_uses_configured_lifetime_and_secure_tokens" {
+    let call: Call = session_test_call(3600u64)
+    provide { SessionTestDb(0u64), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session("user-1".clone(), call.clone())?
+        assert session.id.len() == 32u64
+        assert session.token.len() == 32u64
+        assert session.id != session.token
+        assert session.user_id == "user-1"
+        assert session.created_at == "1970-01-01T00:00:00Z"
+        assert session.updated_at == "1970-01-01T00:00:00Z"
+        assert session.expires_at == "1970-01-01T01:00:00Z"
+        assert session.ip_address == .Some("198.51.100.7".clone())
+        assert session.user_agent == .Some("synthetic-session-agent".clone())
+        assert session_test_events_eq(
+            SessionWriteTrace.all(),
+            ["begin", "sql:session", "commit"],
+        )
+    }
+}
+
+test "session_issuance_rolls_back_unknown_user" {
+    let call: Call = session_test_call(604800u64)
+    provide { SessionTestDb(1u64), SessionTestRandom, std.sys.Clock.Fixed } {
+        let failed: bool = try {
+            let _ = issue_session("user-missing".clone(), call.clone())?
+            false
+        } catch {
+            e => e.code == "invalid_reference"
+        }
+        assert failed
+        assert session_test_events_eq(
+            SessionWriteTrace.all(),
+            ["begin", "sql:session", "rollback"],
+        )
+    }
+}
+
+test "session_id_generation_matches_configured_strategy" {
+    provide { SessionTestRandom } {
+        let text_id: str = new_id(.Text)?
+        assert text_id.len() == 32u64
+        let uuid_id: str = new_id(.Uuid)?
+        assert uuid_id.len() == 36u64
+        assert uuid_id.byte(8u64) == 45u8
+        let serial_rejected: bool = try {
+            let _ = new_id(.Serial)?
+            false
+        } catch {
+            e => e.code == "unsupported_id_generation"
+        }
+        assert serial_rejected
+    }
+}
