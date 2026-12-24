@@ -1,0 +1,772 @@
+namespace bloody_auth
+
+priv service SigninTestTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv service SigninTestBudgetTrace {
+    fn acquisitions() -> u64;
+}
+
+priv fn signin_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn signin_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+        xs.clone()
+    })
+}
+
+priv fn signin_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn signin_user_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("name".clone())
+    cols.push("email".clone())
+    cols.push("emailVerified".clone())
+    cols.push("image".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols
+}
+
+priv fn signin_account_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push("id".clone())
+    cols.push("accountId".clone())
+    cols.push("providerId".clone())
+    cols.push("userId".clone())
+    cols.push("accessToken".clone())
+    cols.push("refreshToken".clone())
+    cols.push("idToken".clone())
+    cols.push("accessTokenExpiresAt".clone())
+    cols.push("refreshTokenExpiresAt".clone())
+    cols.push("scope".clone())
+    cols.push("password".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    cols
+}
+
+/// Test double for sign-in storage. `user_present` controls the user lookup,
+/// `account_present` the credential account lookup, `account_id_matches`
+/// whether the credential account points at the same user id, and
+/// `password_present` whether the account has a credential record.
+/// `session_fail` makes the session insert fail with a foreign-key error.
+priv layer SigninTestStore(
+    user_present: bool,
+    account_present: bool,
+    account_id_matches: bool,
+    password_present: bool,
+    encoded: str,
+    session_fail: bool,
+    email_verified: bool,
+): sql.Db, SigninTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        signin_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        signin_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        signin_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        signin_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Query => {
+                if s.contains("\"user\"") {
+                    signin_trace_push(events, "sql:user_query".clone())
+                    let cols: Vec<str> = signin_user_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if user_present {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("signin-user-id".clone()))
+                        vals.push(sql.text("Signin User".clone()))
+                        vals.push(sql.text("signin@example.test".clone()))
+                        vals.push(sql.bool(email_verified))
+                        vals.push(sql.null())
+                        vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+                        vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else if s.contains("\"account\"") {
+                    signin_trace_push(events, "sql:account_query".clone())
+                    let cols: Vec<str> = signin_account_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if user_present && account_present {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("signin-account-id".clone()))
+                        let account_user_id: str = if account_id_matches {
+                            "signin-user-id".clone()
+                        } else {
+                            "other-user-id".clone()
+                        }
+                        vals.push(sql.text(account_user_id))
+                        vals.push(sql.text("credential".clone()))
+                        vals.push(sql.text("signin-user-id".clone()))
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        if password_present {
+                            vals.push(sql.text(encoded.clone()))
+                        } else {
+                            vals.push(sql.null())
+                        }
+                        vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+                        vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Exec => {
+                if s.contains("\"session\"") {
+                    signin_trace_push(events, "sql:session".clone())
+                    if session_fail {
+                        fail sql.Error.ForeignKeyViolation
+                    }
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        signin_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        signin_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        signin_trace_push(events, "rollback".clone())
+        ()
+    }
+}
+
+priv layer SigninTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv layer SigninTestBudget: PasswordKdfBudget, SigninTestBudgetTrace {
+    let permits: std.sync.Semaphore =
+        std.sync.Semaphore.new(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn acquire(bytes: u64) {
+        if bytes > 0u64 {
+            let _ = count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.sync.Semaphore.acquire(permits, bytes)
+        }
+    }
+
+    fn release(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.release(permits, bytes)
+        }
+    }
+
+    fn limit() -> u64 {
+        DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES
+    }
+
+    fn acquisitions() -> u64 {
+        count.load(std.sync.Ordering.Acquire)
+    }
+}
+
+priv fn signin_test_config() -> Config {
+    let secret: str = "synthetic-signin-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn signin_test_call(
+    config: Config,
+    body: str,
+    content_type: Option<str>,
+    cookie: Option<str>,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/sign-in/email".clone()),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: body.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/email".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: body.len,
+        cookie: cookie.clone(),
+        user_agent: .Some("synthetic-signin-agent".clone()),
+        content_type: content_type.clone(),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn signin_test_text(reply: Reply) -> str {
+    std.bytes.to_str(reply.body.view_of()) ?? ""
+}
+
+priv fn signin_test_cookies(reply: Reply) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case("Set-Cookie") {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn signin_test_json_body(email: str, password: str) -> str {
+    "{\"email\":\"${email}\",\"password\":\"${password}\"}"
+}
+
+priv fn signin_test_hash(password: str) -> str needs {
+    std.sys.Random,
+    PasswordKdfBudget,
+} {
+    try {
+        hash_password(password)?
+    } catch {
+        _ => "".clone()
+    }
+}
+
+test "signin_validation_and_feature_gates" {
+    let config: Config = signin_test_config()
+    let password: str = "SyntheticPass1".clone()
+
+    provide {
+        SigninTestStore(false, false, false, false, "".clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let invalid_json: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert invalid_json.status == 400u16
+        assert signin_test_text(invalid_json).contains("\"code\":\"BAD_REQUEST\"")
+
+        let wrong_media: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), password.clone()),
+            .Some("text/plain".clone()),
+            .None,
+        ))
+        assert wrong_media.status == 415u16
+        assert signin_test_text(wrong_media).contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"")
+
+        let invalid_email: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("not-an-email".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert invalid_email.status == 400u16
+        assert signin_test_text(invalid_email).contains("\"code\":\"INVALID_EMAIL\"")
+
+        let missing_email: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"password\":\"${password}\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert missing_email.status == 400u16
+        assert signin_test_text(missing_email).contains(
+            "[body.email] Invalid input: expected string, received undefined",
+        )
+
+        let missing_password: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"email\":\"signin@example.test\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert missing_password.status == 400u16
+        assert signin_test_text(missing_password).contains(
+            "[body.password] Invalid input: expected string, received undefined",
+        )
+
+        let wrong_remember: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"email\":\"signin@example.test\",\"password\":\"${password}\",\"rememberMe\":\"false\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert wrong_remember.status == 400u16
+        assert signin_test_text(wrong_remember).contains(
+            "[body.rememberMe] Invalid input: expected boolean, received string",
+        )
+
+        let array_root: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "[]".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert array_root.status == 400u16
+        assert signin_test_text(array_root).contains(
+            "[body] Invalid input: expected object, received array",
+        )
+
+        let missing_body: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "".clone(),
+            .None,
+            .None,
+        ))
+        assert missing_body.status == 400u16
+        assert signin_test_text(missing_body).contains(
+            "[body] Invalid input: expected object, received undefined",
+        )
+
+        let long_password: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body(
+                "signin@example.test".clone(),
+                "a".repeat(129u64),
+            ),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert long_password.status == 400u16
+        assert signin_test_text(long_password).contains("\"code\":\"PASSWORD_TOO_LONG\"")
+
+        let disabled_config: Config = Config {
+            features: Features {
+                email_and_password: false,
+                ..config.features.clone()
+            },
+            ..config.clone()
+        }
+        let disabled: Reply = sign_in_email(signin_test_call(
+            disabled_config,
+            signin_test_json_body("signin@example.test".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert disabled.status == 400u16
+        assert signin_test_text(disabled).contains("\"code\":\"EMAIL_PASSWORD_DISABLED\"")
+        assert signin_test_cookies(disabled).len() == 0u64
+
+        assert SigninTestTrace.sqls().len() == 0u64
+    }
+}
+
+test "signin_unknown_and_wrong_credentials_hash_and_reject" {
+    let config: Config = signin_test_config()
+    let correct_password: str = "CorrectPass1".clone()
+    let encoded: str = {
+        provide {
+            SigninTestRandom,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            signin_test_hash(correct_password.clone())
+        }
+    }
+    assert encoded.len > 0u64
+
+    // Unknown account still pays one KDF derivation for timing parity.
+    provide {
+        SigninTestStore(false, false, false, false, "".clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("missing@example.test".clone(), correct_password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        assert signin_test_text(reply).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+        assert signin_test_text(reply).contains("\"message\":\"Invalid email or password\"")
+        assert signin_test_cookies(reply).len() == 0u64
+        assert SigninTestBudgetTrace.acquisitions() == 1u64
+        assert signin_events_eq(SigninTestTrace.all(), ["sql:user_query"])
+    }
+
+    // Credential account with a mismatched accountId pays one KDF derivation.
+    provide {
+        SigninTestStore(true, true, false, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), correct_password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        assert signin_test_text(reply).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+        assert signin_test_cookies(reply).len() == 0u64
+        assert SigninTestBudgetTrace.acquisitions() == 1u64
+        assert !SigninTestTrace.all().contains("sql:session")
+    }
+
+    // Account without a stored password also hashes and rejects generically.
+    provide {
+        SigninTestStore(true, true, true, false, "".clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), correct_password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        assert signin_test_text(reply).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+        assert signin_test_cookies(reply).len() == 0u64
+        assert SigninTestBudgetTrace.acquisitions() == 1u64
+        assert !SigninTestTrace.all().contains("sql:session")
+    }
+
+    // Empty stored credential is treated as absent and hashes for timing parity.
+    provide {
+        SigninTestStore(true, true, true, true, "".clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), correct_password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        assert signin_test_text(reply).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+        assert signin_test_cookies(reply).len() == 0u64
+        assert SigninTestBudgetTrace.acquisitions() == 1u64
+        assert !SigninTestTrace.all().contains("sql:session")
+    }
+
+    // Wrong password verifies through one KDF derivation and rejects generically.
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), "WrongPass1".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        assert signin_test_text(reply).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+        assert signin_test_cookies(reply).len() == 0u64
+        assert SigninTestBudgetTrace.acquisitions() == 1u64
+        assert !SigninTestTrace.all().contains("sql:session")
+    }
+}
+
+test "signin_nfkc_success_cookies_and_callback" {
+    let base: Config = signin_test_config()
+    let config: Config = Config {
+        limits: Limits {
+            max_body_bytes: 1024u64,
+            ..base.limits.clone()
+        },
+        ..base.clone()
+    }
+    let password: str = "Ａbc12345".clone()
+    let encoded: str = {
+        provide {
+            SigninTestRandom,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            signin_test_hash(password.clone())
+        }
+    }
+    assert encoded.len > 0u64
+
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("SIGNIN@example.test".clone(), "Abc12345".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        let text: str = signin_test_text(reply.clone())
+        assert text.contains("\"redirect\":false")
+        assert !text.contains("\"url\"")
+        let out: SignInEmailOutput = std.json.decode<SignInEmailOutput>(text)?
+        assert out.redirect == false
+        assert out.url is .None
+        assert out.user.id == "signin-user-id"
+        assert out.user.email == "signin@example.test"
+        assert out.user.created_at == "2026-01-01T00:00:00.000Z"
+        assert out.user.updated_at == "2026-01-01T00:00:00.000Z"
+        assert out.token.len == 32u64
+        let cookies: Vec<Header> = signin_test_cookies(reply)
+        assert cookies.len() == 1u64
+        assert cookies[0u64].value.starts_with("better-auth.session_token=")
+        assert cookies[0u64].value.contains("; Max-Age=604800")
+        assert !cookies[0u64].value.contains("dont_remember")
+        assert signin_events_eq(
+            SigninTestTrace.all(),
+            [
+                "sql:user_query",
+                "sql:account_query",
+                "begin",
+                "sql:session",
+                "commit",
+            ],
+        )
+    }
+
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let session_only: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"email\":\"signin@example.test\",\"password\":\"Abc12345\",\"rememberMe\":false}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert session_only.status == 200u16
+        let cookies: Vec<Header> = signin_test_cookies(session_only)
+        assert cookies.len() == 2u64
+        assert cookies[0u64].value.starts_with("better-auth.session_token=")
+        assert !cookies[0u64].value.contains("Max-Age=")
+        assert cookies[1u64].value.starts_with("better-auth.dont_remember=")
+        assert !cookies[1u64].value.contains("Max-Age=")
+        let marker_pair: str = cookies[1u64].value.split(";")[0u64].clone()
+
+        let cleared: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"email\":\"signin@example.test\",\"password\":\"Abc12345\",\"rememberMe\":true}".clone(),
+            .Some("application/json".clone()),
+            .Some(marker_pair),
+        ))
+        assert cleared.status == 200u16
+        let cleared_cookies: Vec<Header> = signin_test_cookies(cleared)
+        assert cleared_cookies.len() == 2u64
+        assert cleared_cookies[0u64].value.contains("; Max-Age=604800")
+        assert cleared_cookies[1u64].value.starts_with("better-auth.dont_remember=;")
+        assert cleared_cookies[1u64].value.contains("; Max-Age=0")
+    }
+
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let redirect_reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            "{\"email\":\"signin@example.test\",\"password\":\"Abc12345\",\"callbackURL\":\"/welcome\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert redirect_reply.status == 200u16
+        assert redirect_reply.header("Location") == .Some("/welcome".clone())
+        let text: str = signin_test_text(redirect_reply.clone())
+        assert text.contains("\"redirect\":true")
+        assert text.contains("\"url\":\"/welcome\"")
+        let out: SignInEmailOutput = std.json.decode<SignInEmailOutput>(text)?
+        assert out.url is .Some(value) && value == "/welcome"
+        assert signin_test_cookies(redirect_reply).len() == 1u64
+    }
+}
+
+test "signin_maps_session_failure_and_verification_gate" {
+    let base: Config = signin_test_config()
+    let password: str = "CorrectPass1".clone()
+    let encoded: str = {
+        provide {
+            SigninTestRandom,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            signin_test_hash(password.clone())
+        }
+    }
+    assert encoded.len > 0u64
+
+    // Session insert failure maps to the upstream 401 error, never storage codes.
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), true, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            base.clone(),
+            signin_test_json_body("signin@example.test".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 401u16
+        let text: str = signin_test_text(reply.clone())
+        assert text.contains("\"code\":\"FAILED_TO_CREATE_SESSION\"")
+        assert text.contains("\"message\":\"Failed to create session\"")
+        assert !text.contains("storage_")
+        assert !text.contains("invalid_reference")
+        assert !text.contains("session_conflict")
+        assert signin_test_cookies(reply).len() == 0u64
+        let events: Vec<str> = SigninTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+        assert !events.contains("commit")
+    }
+
+    // Unverified accounts are gated after a correct password, not before.
+    let require_config: Config = Config {
+        email_password: EmailPassword {
+            require_email_verification: true,
+            ..base.email_password.clone()
+        },
+        ..base.clone()
+    }
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let wrong: Reply = sign_in_email(signin_test_call(
+            require_config.clone(),
+            signin_test_json_body("signin@example.test".clone(), "WrongPass1".clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert wrong.status == 401u16
+        assert signin_test_text(wrong).contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"")
+
+        let blocked: Reply = sign_in_email(signin_test_call(
+            require_config.clone(),
+            signin_test_json_body("signin@example.test".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert blocked.status == 403u16
+        assert signin_test_text(blocked.clone()).contains("\"code\":\"EMAIL_NOT_VERIFIED\"")
+        assert signin_test_cookies(blocked).len() == 0u64
+        assert !SigninTestTrace.all().contains("sql:session")
+    }
+
+    provide {
+        SigninTestStore(true, true, true, true, encoded.clone(), false, true),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let allowed: Reply = sign_in_email(signin_test_call(
+            require_config,
+            signin_test_json_body("signin@example.test".clone(), password),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert allowed.status == 200u16
+        assert signin_test_cookies(allowed).len() == 1u64
+    }
+}

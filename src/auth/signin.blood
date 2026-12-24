@@ -1,0 +1,260 @@
+namespace bloody_auth
+
+/// Public sign-in response shape used for typed decoding. The wire response
+/// omits `url` when no callbackURL was supplied, matching upstream
+/// `JSON.stringify` dropping an undefined property.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SignInEmailOutput {
+    pub redirect: bool,
+    pub token: str,
+    pub url: Option<str>,
+    pub user: SignUpUser,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+priv struct SignInEmailNoRedirectOutput {
+    pub redirect: bool,
+    pub token: str,
+    pub user: SignUpUser,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+priv struct SignInEmailRedirectOutput {
+    pub redirect: bool,
+    pub token: str,
+    pub url: str,
+    pub user: SignUpUser,
+}
+
+@derive(Eq)
+priv struct SignInFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub email: BodyField,
+    pub password: BodyField,
+    pub callback_url: BodyField,
+    pub remember_me: BodyField,
+}
+
+priv fn signin_fields(body: ParsedBody) -> SignInFields {
+    SignInFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        email: body.field("email".clone()),
+        password: body.field("password".clone()),
+        callback_url: body.field("callbackURL".clone()),
+        remember_me: body.field("rememberMe".clone()),
+    }
+}
+
+/// Mirrors the Better Auth sign-in body schema: plain object root, required
+/// string email/password, optional string callbackURL, optional boolean
+/// rememberMe. Email grammar and password length limits are checked by the
+/// endpoint after schema validation, matching upstream order.
+priv fn validate_signin_fields(fields: SignInFields) -> Option<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    check_required_string(mut errors, "email".clone(), fields.email.clone())
+    check_required_string(mut errors, "password".clone(), fields.password.clone())
+    check_optional_string(
+        mut errors,
+        "callbackURL".clone(),
+        fields.callback_url.clone(),
+    )
+    match fields.remember_me.clone() {
+        .Missing | .Boolean { .. } => (),
+        other => push_expected_error(
+            mut errors,
+            "rememberMe".clone(),
+            "boolean".clone(),
+            other,
+        ),
+    }
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+priv fn invalid_credentials() -> Reply {
+    credential_error(401u16, "INVALID_EMAIL_OR_PASSWORD", "Invalid email or password")
+}
+
+priv fn hash_for_timing(password: str) -> Result<(), Reply> needs {
+    std.sys.Random,
+    PasswordKdfBudget,
+} {
+    match try_hash_password(password) {
+        .Ok(_) => Result.Ok(()),
+        .Err(_) => Result.Err(Reply.empty(500u16)),
+    }
+}
+
+/// Sign in with email and password, mirroring Better Auth's
+/// `POST /sign-in/email`: validate JSON or form-urlencoded input, reject
+/// invalid email syntax and over-long passwords, normalize email with ASCII
+/// lowercase, perform a timing-parity hash for unknown accounts or missing
+/// credentials, verify the stored credential with NFKC normalization, gate
+/// unverified accounts, issue a session, and emit cookies only after success.
+pub fn sign_in_email(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+} {
+    let fields: SignInFields = match parse_credential_body(call.clone()) {
+        .Ok(body) => signin_fields(body),
+        .Err(reply) => return reply,
+    }
+    match validate_signin_fields(fields.clone()) {
+        .Some(message) => {
+            return credential_error(400u16, "VALIDATION_ERROR", message)
+        },
+        .None => (),
+    }
+
+    let config: Config = call.config.clone()
+    if !config.features.email_and_password {
+        return credential_error(
+            400u16,
+            "EMAIL_PASSWORD_DISABLED",
+            "Email and password is not enabled",
+        )
+    }
+
+    let email: str = field_text(fields.email.clone())
+    let password: str = field_text(fields.password.clone())
+    let remember: bool = match optional_field_bool(fields.remember_me.clone()) {
+        .Some(false) => false,
+        _ => true,
+    }
+    let callback_url: Option<str> = optional_field_text(fields.callback_url.clone())
+
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL", "Invalid email")
+    }
+    if utf16_length(password.clone()) > effective_max_password(config.email_password) {
+        return credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
+    }
+
+    let normalized_email: str = credential_ascii_lower(email.clone())
+    let existing: Option<Identity> = match try_find_identity(normalized_email) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    }
+    let identity: Identity = match existing {
+        .Some(value) => value,
+        .None => {
+            match hash_for_timing(password.clone()) {
+                .Ok(_) => (),
+                .Err(reply) => return reply,
+            }
+            return invalid_credentials()
+        },
+    }
+
+    let credential_record: Option<str> =
+        if identity.account.provider_id == "credential"
+            && identity.account.account_id == identity.user.id
+        {
+            identity.account.password.clone()
+        } else {
+            Option.None
+        }
+    let encoded: str = match credential_record {
+        .Some(value) => value,
+        .None => {
+            match hash_for_timing(password.clone()) {
+                .Ok(_) => (),
+                .Err(reply) => return reply,
+            }
+            return invalid_credentials()
+        },
+    }
+    if encoded.is_empty() {
+        match hash_for_timing(password.clone()) {
+            .Ok(_) => (),
+            .Err(reply) => return reply,
+        }
+        return invalid_credentials()
+    }
+
+    let verified: Result<bool, AuthError> = try {
+        Result.Ok(verify_password(password.clone(), encoded.clone())?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let password_matches: bool = match verified {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    }
+    if !password_matches {
+        return invalid_credentials()
+    }
+
+    if config.email_password.require_email_verification && !identity.user.email_verified {
+        return credential_error(403u16, "EMAIL_NOT_VERIFIED", "Email not verified")
+    }
+
+    let session: Session = match try_issue_session(identity.user.id.clone(), call.clone()) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return credential_error(
+                401u16,
+                "FAILED_TO_CREATE_SESSION",
+                "Failed to create session",
+            )
+        },
+    }
+
+    let had_marker: bool =
+        request_has_dont_remember(call.clone(), config.cookies.clone())
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        remember,
+        had_marker,
+    )
+    let redirect: bool = match callback_url.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+    let user: SignUpUser = public_user_json_from_user(identity.user.clone())
+    let out: Reply = match callback_url.clone() {
+        .Some(value) => Reply.json(
+            200u16,
+            SignInEmailRedirectOutput {
+                redirect: redirect,
+                token: session.token.clone(),
+                url: value,
+                user: user,
+            },
+        ),
+        .None => Reply.json(
+            200u16,
+            SignInEmailNoRedirectOutput {
+                redirect: false,
+                token: session.token.clone(),
+                user: user,
+            },
+        ),
+    }
+    for h in headers {
+        out = out.with_added_header(h.name.clone(), h.value.clone())
+    }
+    match callback_url {
+        .Some(value) => if redirect {
+            out = out.with_added_header("Location", value)
+        },
+        .None => {},
+    }
+    out
+}

@@ -21,23 +21,6 @@ pub struct SignUpEmailOutput {
     pub user: SignUpUser,
 }
 
-@derive(std.Json, Eq)
-priv struct SignUpErrorBody {
-    pub message: str,
-    pub code: str,
-}
-
-@derive(Eq)
-priv enum BodyField {
-    Missing,
-    Text { value: str },
-    Boolean { value: bool },
-    Null,
-    Number,
-    Array,
-    Object,
-}
-
 @derive(Eq)
 priv struct SignUpFields {
     pub is_object: bool,
@@ -50,227 +33,17 @@ priv struct SignUpFields {
     pub remember_me: BodyField,
 }
 
-priv fn signup_error(status: u16, code: str, message: str) -> Reply {
-    Reply.json(
-        status,
-        SignUpErrorBody {
-            message: message.clone(),
-            code: code.clone(),
-        },
-    )
-}
-
-priv fn missing_fields(is_object: bool, root_kind: str) -> SignUpFields {
+priv fn signup_fields(body: ParsedBody) -> SignUpFields {
     SignUpFields {
-        is_object: is_object,
-        root_kind: root_kind.clone(),
-        name: .Missing,
-        email: .Missing,
-        password: .Missing,
-        image: .Missing,
-        callback_url: .Missing,
-        remember_me: .Missing,
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        name: body.field("name".clone()),
+        email: body.field("email".clone()),
+        password: body.field("password".clone()),
+        image: body.field("image".clone()),
+        callback_url: body.field("callbackURL".clone()),
+        remember_me: body.field("rememberMe".clone()),
     }
-}
-
-priv fn body_field_from_json(value: std.json.Value) -> BodyField {
-    match value {
-        .Null => .Null,
-        .Bool { value } => .Boolean { value: value },
-        .Number { .. } => .Number,
-        .Str { value } => .Text { value: value.clone() },
-        .List { .. } => .Array,
-        .Object { .. } => .Object,
-    }
-}
-
-priv fn field_kind(field: BodyField) -> str {
-    match field {
-        .Missing => "undefined".clone(),
-        .Text { .. } => "string".clone(),
-        .Boolean { .. } => "boolean".clone(),
-        .Null => "null".clone(),
-        .Number => "number".clone(),
-        .Array => "array".clone(),
-        .Object => "object".clone(),
-    }
-}
-
-priv fn signup_decode_form(raw: str) -> str {
-    let out: str = ""
-    std.enc.push_percent_decode_form_lossy(mut out, raw)
-    out
-}
-
-priv fn extract_json_fields(root: std.json.Value) -> SignUpFields {
-    match root {
-        .Object { keys, values } => {
-            let fields: SignUpFields = missing_fields(true, "object".clone())
-            let i: u64 = 0u64
-            while i < keys.len() && i < values.len() {
-                let key: str = keys[i].clone()
-                if key == "name" {
-                    fields.name = body_field_from_json(values[i].clone())
-                } else if key == "email" {
-                    fields.email = body_field_from_json(values[i].clone())
-                } else if key == "password" {
-                    fields.password = body_field_from_json(values[i].clone())
-                } else if key == "image" {
-                    fields.image = body_field_from_json(values[i].clone())
-                } else if key == "callbackURL" {
-                    fields.callback_url = body_field_from_json(values[i].clone())
-                } else if key == "rememberMe" {
-                    fields.remember_me = body_field_from_json(values[i].clone())
-                }
-                i += 1u64
-            }
-            fields
-        },
-        other => {
-            let kind: str = field_kind(body_field_from_json(other))
-            missing_fields(false, kind)
-        },
-    }
-}
-
-priv fn extract_form_fields(body: str) -> SignUpFields {
-    let fields: SignUpFields = missing_fields(true, "object".clone())
-    let parts: Vec<str> = body.split("&")
-    for part in parts {
-        if !part.is_empty() {
-            let pair: Vec<str> = part.splitn("=", 2u64)
-            let key_raw: str = pair[0u64].clone()
-            let key: str = signup_decode_form(key_raw)
-            let value_raw: str = if pair.len() > 1u64 {
-                pair[1u64].clone()
-            } else {
-                "".clone()
-            }
-            let value: str = signup_decode_form(value_raw)
-            if key == "name" {
-                fields.name = .Text { value: value.clone() }
-            } else if key == "email" {
-                fields.email = .Text { value: value.clone() }
-            } else if key == "password" {
-                fields.password = .Text { value: value.clone() }
-            } else if key == "image" {
-                fields.image = .Text { value: value.clone() }
-            } else if key == "callbackURL" {
-                fields.callback_url = .Text { value: value.clone() }
-            } else if key == "rememberMe" {
-                fields.remember_me = .Text { value: value.clone() }
-            }
-        }
-    }
-    fields
-}
-
-priv fn signup_ascii_lower(text: str) -> str {
-    let out: str = ""
-    let i: u64 = 0u64
-    while i < text.len {
-        let b: u8 = text.byte(i)
-        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        std.text.push_byte(mut out, lower)
-        i += 1u64
-    }
-    out
-}
-
-priv fn signup_media_type(content_type: str) -> str {
-    let lower: str = signup_ascii_lower(content_type)
-    let parts: Vec<str> = lower.split(";")
-    if parts.len() == 0u64 {
-        return "".clone()
-    }
-    parts[0u64].trim().clone()
-}
-
-priv fn parse_signup_body(call: Call) -> Result<SignUpFields, Reply> {
-    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
-    if !has_body {
-        return Result.Ok(missing_fields(false, "undefined".clone()))
-    }
-    let raw_type: str = call.content_type ?? ""
-    let media: str = signup_media_type(raw_type.clone())
-    if media == "application/json" {
-        let parsed: Option<std.json.Value> = try {
-            Option.Some(std.json.Value.parse(call.input.clone())?)
-        } catch {
-            _ => Option.None,
-        }
-        match parsed {
-            .Some(root) => Result.Ok(extract_json_fields(root)),
-            .None => Result.Err(signup_error(
-                400u16,
-                "BAD_REQUEST",
-                "Invalid JSON in request body",
-            )),
-        }
-    } else if media == "application/x-www-form-urlencoded" {
-        Result.Ok(extract_form_fields(call.input.clone()))
-    } else {
-        let allowed: str = "application/x-www-form-urlencoded, application/json"
-        if raw_type.trim().is_empty() {
-            Result.Err(signup_error(
-                415u16,
-                "UNSUPPORTED_MEDIA_TYPE",
-                "Content-Type is required. Allowed types: ${allowed}",
-            ))
-        } else {
-            Result.Err(signup_error(
-                415u16,
-                "UNSUPPORTED_MEDIA_TYPE",
-                "Content-Type \"${raw_type}\" is not allowed. Allowed types: ${allowed}",
-            ))
-        }
-    }
-}
-
-priv fn push_expected_error(
-    mut errors: Vec<str>,
-    name: str,
-    expected: str,
-    field: BodyField,
-) {
-    errors.push(
-        "[body.${name}] Invalid input: expected ${expected}, received ${field_kind(field)}",
-    )
-}
-
-priv fn check_required_string(
-    mut errors: Vec<str>,
-    name: str,
-    field: BodyField,
-) {
-    match field {
-        .Text { .. } => (),
-        other => push_expected_error(mut errors, name, "string", other),
-    }
-}
-
-priv fn check_optional_string(
-    mut errors: Vec<str>,
-    name: str,
-    field: BodyField,
-) {
-    match field {
-        .Missing | .Text { .. } => (),
-        other => push_expected_error(mut errors, name, "string", other),
-    }
-}
-
-priv fn join_signup_errors(errors: Vec<str>) -> str {
-    let out: str = ""
-    let i: u64 = 0u64
-    while i < errors.len() {
-        if i > 0u64 {
-            out.push("; ")
-        }
-        out.push(errors[i].clone())
-        i += 1u64
-    }
-    out
 }
 
 /// Mirrors the Better Auth sign-up body schema: object + record root, required
@@ -283,247 +56,44 @@ priv fn validate_signup_fields(fields: SignUpFields) -> Option<str> {
         let kind: str = fields.root_kind.clone()
         errors.push("[body] Invalid input: expected object, received ${kind}")
         errors.push("[body] Invalid input: expected record, received ${kind}")
-        return .Some(join_signup_errors(errors))
+        return .Some(join_errors(errors))
     }
-    check_required_string(mut errors, "name", fields.name.clone())
+    check_required_string(mut errors, "name".clone(), fields.name.clone())
     match fields.email.clone() {
-        .Text { value } => if !valid_signup_email(value) {
-            errors.push("[body.email] Invalid email address")
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.email] Invalid email address".clone())
         },
-        other => push_expected_error(mut errors, "email", "string", other),
+        other => push_expected_error(mut errors, "email".clone(), "string".clone(), other),
     }
     match fields.password.clone() {
         .Text { value } => if utf16_length(value) == 0u64 {
             errors.push(
-                "[body.password] Too small: expected string to have >=1 characters",
+                "[body.password] Too small: expected string to have >=1 characters".clone(),
             )
         },
-        other => push_expected_error(mut errors, "password", "string", other),
+        other => push_expected_error(mut errors, "password".clone(), "string".clone(), other),
     }
-    check_optional_string(mut errors, "image", fields.image.clone())
-    check_optional_string(mut errors, "callbackURL", fields.callback_url.clone())
+    check_optional_string(mut errors, "image".clone(), fields.image.clone())
+    check_optional_string(mut errors, "callbackURL".clone(), fields.callback_url.clone())
     match fields.remember_me.clone() {
         .Missing | .Boolean { .. } => (),
-        other => push_expected_error(mut errors, "rememberMe", "boolean", other),
+        other => push_expected_error(mut errors, "rememberMe".clone(), "boolean".clone(), other),
     }
     if errors.len() > 0u64 {
-        .Some(join_signup_errors(errors))
+        .Some(join_errors(errors))
     } else {
         .None
     }
 }
 
-priv fn field_text(field: BodyField) -> str {
-    match field {
-        .Text { value } => value.clone(),
-        _ => "".clone(),
-    }
-}
-
-priv fn optional_field_text(field: BodyField) -> Option<str> {
-    match field {
-        .Text { value } => Option.Some(value.clone()),
-        _ => Option.None,
-    }
-}
-
-priv fn optional_field_bool(field: BodyField) -> Option<bool> {
-    match field {
-        .Boolean { value } => Option.Some(value),
-        _ => Option.None,
-    }
-}
-
-/// Better Auth zod email validation:
-/// `^(?:[A-Za-z0-9_'+\-]+\.)*[A-Za-z0-9_'+\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z]{2,}$`
-priv fn valid_signup_email(email: str) -> bool {
-    if email.is_empty() {
-        return false
-    }
-    let at: u64 = 0u64
-    let at_count: u64 = 0u64
-    let i: u64 = 0u64
-    while i < email.len {
-        if email.byte(i) == 64u8 {
-            at_count += 1u64
-            at = i
-        }
-        i += 1u64
-    }
-    if at_count != 1u64 || at == 0u64 || at + 1u64 >= email.len {
-        return false
-    }
-    let j: u64 = 0u64
-    let prev_dot: bool = false
-    while j < at {
-        let b: u8 = email.byte(j)
-        if b == 46u8 {
-            if j == 0u64 || j + 1u64 == at || prev_dot {
-                return false
-            }
-            prev_dot = true
-        } else if is_email_local_byte(b) {
-            prev_dot = false
-        } else {
-            return false
-        }
-        j += 1u64
-    }
-    if !is_email_local_final_byte(email.byte(at - 1u64)) {
-        return false
-    }
-    let domain_start: u64 = at + 1u64
-    let label_start: u64 = domain_start
-    let labels: u64 = 0u64
-    let k: u64 = domain_start
-    while k <= email.len {
-        if k == email.len || email.byte(k) == 46u8 {
-            let label_len: u64 = k - label_start
-            if label_len == 0u64 {
-                return false
-            }
-            labels += 1u64
-            if k == email.len {
-                if label_len < 2u64 {
-                    return false
-                }
-                let t: u64 = label_start
-                while t < k {
-                    if !is_email_alpha(email.byte(t)) {
-                        return false
-                    }
-                    t += 1u64
-                }
-            } else {
-                if !is_email_alnum(email.byte(label_start)) {
-                    return false
-                }
-                let t: u64 = label_start + 1u64
-                while t < k {
-                    let b: u8 = email.byte(t)
-                    if !is_email_alnum(b) && b != 45u8 {
-                        return false
-                    }
-                    t += 1u64
-                }
-            }
-            label_start = k + 1u64
-        }
-        k += 1u64
-    }
-    labels >= 2u64
-}
-
-priv fn is_email_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-priv fn is_email_alnum(b: u8) -> bool {
-    is_email_alpha(b) || (b >= 48u8 && b <= 57u8)
-}
-
-priv fn is_email_local_byte(b: u8) -> bool {
-    is_email_alnum(b) || b == 95u8 || b == 39u8 || b == 43u8 || b == 45u8
-}
-
-priv fn is_email_local_final_byte(b: u8) -> bool {
-    is_email_alnum(b) || b == 95u8 || b == 43u8 || b == 45u8
-}
-
-/// JavaScript `string.length`: UTF-16 code units, with astral scalar values
-/// counting as two units.
-priv fn utf16_length(text: str) -> u64 {
-    let units: u64 = 0u64
-    let i: u64 = 0u64
-    while i < text.len {
-        let b: u8 = text.byte(i)
-        if b < 128u8 {
-            i += 1u64
-            units += 1u64
-        } else if b >= 194u8 && b <= 223u8 && i + 1u64 < text.len {
-            i += 2u64
-            units += 1u64
-        } else if b >= 224u8 && b <= 239u8 && i + 2u64 < text.len {
-            i += 3u64
-            units += 1u64
-        } else if b >= 240u8 && b <= 244u8 && i + 3u64 < text.len {
-            i += 4u64
-            units += 2u64
-        } else {
-            i += 1u64
-            units += 1u64
-        }
-    }
-    units
-}
-
-/// Format a timestamp like JavaScript's `Date.toISOString()`: always UTC with
-/// exactly three fractional millisecond digits and a trailing `Z`.
-priv fn format_iso_millis(ts: std.time.Timestamp) -> str {
-    let raw: str = std.time.format_rfc3339(ts)
-    if raw.len == 0u64 || raw.byte(raw.len - 1u64) != 90u8 {
-        return raw
-    }
-    let z: u64 = raw.len - 1u64
-    let dot: Option<u64> = .None
-    let i: u64 = 0u64
-    while i < z {
-        if raw.byte(i) == 46u8 {
-            dot = .Some(i)
-        }
-        i += 1u64
-    }
-    match dot {
-        .None => {
-            let out: str = raw[0u64..z].clone()
-            out.push(".000Z")
-            out
-        },
-        .Some(at) => {
-            let frac_len: u64 = z - (at + 1u64)
-            if frac_len >= 3u64 {
-                let out: str = raw[0u64..at + 4u64].clone()
-                out.push("Z")
-                out
-            } else {
-                let out: str = raw[0u64..z].clone()
-                let pad: u64 = 3u64 - frac_len
-                let p: u64 = 0u64
-                while p < pad {
-                    out.push("0")
-                    p += 1u64
-                }
-                out.push("Z")
-                out
-            }
-        },
-    }
-}
-
-priv fn effective_min_password(config: EmailPassword) -> u64 {
-    if config.min_password_length == 0u64 {
-        8u64
-    } else {
-        config.min_password_length
-    }
-}
-
-priv fn effective_max_password(config: EmailPassword) -> u64 {
-    if config.max_password_length == 0u64 {
-        128u64
-    } else {
-        config.max_password_length
-    }
-}
-
-priv fn signup_user_from_user(user: User) -> SignUpUser {
+pub fn public_user_json_from_user(user: User) -> SignUpUser {
     SignUpUser {
         name: user.name.clone(),
         email: user.email.clone(),
         email_verified: user.email_verified,
         image: user.image.clone(),
-        created_at: user.created_at.clone(),
-        updated_at: user.updated_at.clone(),
+        created_at: normalize_iso_millis(user.created_at.clone()),
+        updated_at: normalize_iso_millis(user.updated_at.clone()),
         id: user.id.clone(),
     }
 }
@@ -543,26 +113,6 @@ priv fn synthetic_signup_user(
         created_at: now.clone(),
         updated_at: now.clone(),
         id: id.clone(),
-    }
-}
-
-priv fn try_hash_signup_password(
-    password: str,
-) -> Result<str, AuthError> needs { std.sys.Random, PasswordKdfBudget } {
-    try {
-        Result.Ok(hash_password(password)?)
-    } catch {
-        err => Result.Err(err)
-    }
-}
-
-priv fn try_find_signup_identity(
-    email: str,
-) -> Result<Option<Identity>, AuthError> needs { sql.Db } {
-    try {
-        Result.Ok(find_identity(email)?)
-    } catch {
-        err => Result.Err(err)
     }
 }
 
@@ -594,21 +144,9 @@ priv fn synthetic_signup_id(
     }
 }
 
-priv fn request_has_dont_remember(call: Call, settings: CookieSettings) -> bool {
-    match call.cookie {
-        .None => false,
-        .Some(wire) => {
-            let name: str = "${settings.secure_prefix}${settings.dont_remember_name}"
-            match cookie_value(wire, name) {
-                .Some(raw) => has_dont_remember_marker(raw, settings.secret.clone()),
-                .None => false,
-            }
-        },
-    }
-}
 
 priv fn failed_create_user() -> Reply {
-    signup_error(422u16, "FAILED_TO_CREATE_USER", "Failed to create user")
+    credential_error(422u16, "FAILED_TO_CREATE_USER", "Failed to create user")
 }
 
 /// Register a user with email and password, mirroring Better Auth's
@@ -625,19 +163,19 @@ pub fn sign_up_email(call: Call) -> Reply needs {
 } {
     let config: Config = call.config.clone()
     if !config.features.email_and_password || config.email_password.disable_sign_up {
-        return signup_error(
+        return credential_error(
             400u16,
             "EMAIL_PASSWORD_SIGN_UP_DISABLED",
             "Email and password sign up is not enabled",
         )
     }
-    let fields: SignUpFields = match parse_signup_body(call.clone()) {
-        .Ok(value) => value,
+    let fields: SignUpFields = match parse_credential_body(call.clone()) {
+        .Ok(body) => signup_fields(body),
         .Err(reply) => return reply,
     }
     match validate_signup_fields(fields.clone()) {
         .Some(message) => {
-            return signup_error(400u16, "VALIDATION_ERROR", message)
+            return credential_error(400u16, "VALIDATION_ERROR", message)
         },
         .None => (),
     }
@@ -647,18 +185,18 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     let image: Option<str> = optional_field_text(fields.image.clone())
     let remember_me: Option<bool> = optional_field_bool(fields.remember_me.clone())
 
-    if !valid_signup_email(email.clone()) {
-        return signup_error(400u16, "INVALID_EMAIL", "Invalid email")
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL", "Invalid email")
     }
     if password.is_empty() {
-        return signup_error(400u16, "INVALID_PASSWORD", "Invalid password")
+        return credential_error(400u16, "INVALID_PASSWORD", "Invalid password")
     }
     let password_units: u64 = utf16_length(password.clone())
     if password_units < effective_min_password(config.email_password) {
-        return signup_error(400u16, "PASSWORD_TOO_SHORT", "Password too short")
+        return credential_error(400u16, "PASSWORD_TOO_SHORT", "Password too short")
     }
     if password_units > effective_max_password(config.email_password) {
-        return signup_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
+        return credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
     }
 
     let generic_duplicate: bool =
@@ -666,9 +204,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         || !config.email_password.auto_sign_in
     let skip_auto_sign_in: bool =
         !config.email_password.auto_sign_in || generic_duplicate
-    let normalized_email: str = signup_ascii_lower(email.clone())
+    let normalized_email: str = credential_ascii_lower(email.clone())
 
-    let existing: Option<Identity> = match try_find_signup_identity(
+    let existing: Option<Identity> = match try_find_identity(
         normalized_email.clone(),
     ) {
         .Ok(value) => value,
@@ -677,7 +215,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     match existing {
         .Some(_) => {
             if generic_duplicate {
-                match try_hash_signup_password(password.clone()) {
+                match try_hash_password(password.clone()) {
                     .Ok(_) => (),
                     .Err(_) => return Reply.empty(500u16),
                 }
@@ -698,7 +236,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
                     SignUpEmailOutput { token: .None, user: user },
                 )
             }
-            return signup_error(
+            return credential_error(
                 422u16,
                 "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
                 "User already exists. Use another email.",
@@ -707,7 +245,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         .None => (),
     }
 
-    let encoded: str = match try_hash_signup_password(password.clone()) {
+    let encoded: str = match try_hash_password(password.clone()) {
         .Ok(value) => value,
         .Err(_) => return Reply.empty(500u16),
     }
@@ -740,7 +278,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
             200u16,
             SignUpEmailOutput {
                 token: .None,
-                user: signup_user_from_user(created_user),
+                user: public_user_json_from_user(created_user),
             },
         )
     }
@@ -776,7 +314,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         200u16,
         SignUpEmailOutput {
             token: .Some(created_pair.1.token.clone()),
-            user: signup_user_from_user(created_pair.0),
+            user: public_user_json_from_user(created_pair.0),
         },
     )
     let out: Reply = reply
