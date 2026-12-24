@@ -1,0 +1,210 @@
+namespace bloody_auth_probe
+
+@derive(std.Show)
+priv struct SchemaFailure {
+    msg: str,
+}
+
+@derive(std.Json)
+priv struct SchemaRequest {
+    name: str,
+    operation: str,
+    databaseUrl: str,
+    origin: str,
+    basePath: str,
+    secret: str,
+    sessionExpiresIn: u64,
+    authority: str,
+    secondaryStore: str,
+    schemaName: str,
+    idGeneration: str,
+}
+
+@derive(std.Json)
+pub struct SchemaProbeResult {
+    pub operation: str,
+    pub accepted: bool,
+    pub drift: Vec<str>,
+    pub details: Vec<str>,
+    pub checkedTables: Vec<str>,
+    pub errorCode: str,
+}
+
+priv fn empty_result(operation: str) -> SchemaProbeResult {
+    SchemaProbeResult {
+        operation: operation.clone(),
+        accepted: false,
+        drift: Vec.new<str>(),
+        details: Vec.new<str>(),
+        checkedTables: Vec.new<str>(),
+        errorCode: "",
+    }
+}
+
+priv fn parse_authority(
+    authority: str,
+    secondary_store: str,
+) -> bloody_auth.Authority fails { SchemaFailure } {
+    if authority == "postgres" {
+        bloody_auth.Authority.postgres()
+    } else if authority == "secondary" {
+        bloody_auth.Authority.secondary(secondary_store.clone())
+    } else if authority == "unknown" {
+        bloody_auth.Authority.unknown()
+    } else {
+        fail SchemaFailure { msg: "unknown authority kind" }
+    }
+}
+
+priv fn parse_id_generation(text: str) -> bloody_auth.IdGeneration fails { SchemaFailure } {
+    if text == "text" {
+        .Text
+    } else if text == "uuid" {
+        .Uuid
+    } else if text == "serial" {
+        .Serial
+    } else {
+        fail SchemaFailure { msg: "unknown id generation" }
+    }
+}
+
+priv fn build_config(request: SchemaRequest) -> bloody_auth.Config fails { SchemaFailure } {
+    let authority: bloody_auth.Authority =
+        parse_authority(request.authority.clone(), request.secondaryStore.clone())?
+    let id_generation: bloody_auth.IdGeneration =
+        parse_id_generation(request.idGeneration.clone())?
+    let cookies: bloody_auth.CookieSettings = bloody_auth.CookieSettings {
+        secret: request.secret.clone(),
+        ..bloody_auth.CookieSettings.default()
+    }
+    let config: bloody_auth.Config = bloody_auth.Config {
+        origin: request.origin.clone(),
+        base_path: request.basePath.clone(),
+        keys: bloody_auth.KeyRing.single(request.secret.clone()),
+        cookies: cookies,
+        authority: authority,
+        schema_name: request.schemaName.clone(),
+        id_generation: id_generation,
+        ..bloody_auth.Config.default()
+    }
+    bloody_auth.Config.with_session_expires_in(config, request.sessionExpiresIn)
+}
+
+priv fn check_against_database(
+    config: bloody_auth.Config,
+) -> SchemaProbeResult needs { sql.Db } {
+    let result: SchemaProbeResult = empty_result("schema.check")
+    let expected: bloody_auth.Schema = try {
+        bloody_auth.schema(config)?
+    } catch {
+        e => {
+            result.accepted = false
+            result.errorCode = e.code.clone()
+            return result
+        },
+    }
+    for table in expected.tables {
+        result.checkedTables.push(table.name.clone())
+    }
+    let report: bloody_auth.SchemaReport = try {
+        bloody_auth.inspect_schema(expected)?
+    } catch {
+        e => {
+            result.accepted = false
+            result.errorCode = e.code.clone()
+            return result
+        },
+    }
+    result.accepted = report.accepted
+    for item in report.drift {
+        result.drift.push(item.clone())
+    }
+    for item in report.details {
+        result.details.push(item.clone())
+    }
+    if report.accepted {
+        try {
+            bloody_auth.check_schema(expected)?
+            result.errorCode = "".clone()
+        } catch {
+            e => {
+                result.accepted = false
+                result.errorCode = e.code.clone()
+            },
+        }
+    } else {
+        let rejected: bool = try {
+            bloody_auth.check_schema(expected)?
+            false
+        } catch {
+            e => e.code == "schema_mismatch"
+        }
+        if !rejected {
+            result.accepted = false
+            result.errorCode = "schema_check_inconsistent".clone()
+        } else {
+            result.errorCode = "schema_mismatch".clone()
+        }
+    }
+    result
+}
+
+priv fn run_schema(
+    request: SchemaRequest,
+) -> SchemaProbeResult needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { SchemaFailure } {
+    if request.operation != "schema.check" {
+        fail SchemaFailure { msg: "unknown probe operation" }
+    }
+    let config: bloody_auth.Config = build_config(request.clone())?
+    let pool: sql.pg.Pool = try {
+        sql.pg.Pool.open_url(request.databaseUrl.clone())?
+    } catch {
+        _ => fail SchemaFailure { msg: "failed to open schema probe database pool" },
+    }
+    defer sql.pg.Pool.close(pool)
+    provide { sql.pg.Pooled(pool) } {
+        check_against_database(config)
+    }
+}
+
+pub fn schema() -> u8 needs { std.sys.Host } fails { SchemaFailure, std.sys.IoError } {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.TlsRoots.Test,
+    } {
+        let input: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = std.sys.Stdio.read_in(mut input)?
+            if n == 0u64 {
+                break
+            }
+        }
+        let text: str = try {
+            std.bytes.to_str(input.view_of())?
+        } catch {
+            _ => fail SchemaFailure { msg: "stdin is not UTF-8" },
+        }
+        let request: SchemaRequest = try {
+            std.json.decode<SchemaRequest>(text)?
+        } catch {
+            _ => fail SchemaFailure { msg: "invalid schema probe request JSON" },
+        }
+        let result: SchemaProbeResult = run_schema(request)?
+        let encoded: str = std.json.encode(result)
+        let output: str = "${encoded}\n"
+        std.sys.Stdio.write_out(output)?
+    }
+    0u8
+}

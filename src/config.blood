@@ -1,0 +1,418 @@
+namespace bloody_auth
+
+pub const DEFAULT_ORIGIN: str = "http://127.0.0.1"
+pub const DEFAULT_BASE_PATH: str = "/api/auth"
+pub const DEFAULT_SCHEMA_NAME: str = "public"
+pub const DEFAULT_SESSION_EXPIRES_IN_SECONDS: u64 = 604800u64
+pub const DEFAULT_SESSION_UPDATE_AGE_SECONDS: u64 = 86400u64
+pub const DEFAULT_SESSION_FRESH_AGE_SECONDS: u64 = 86400u64
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576u64
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 8192u64
+pub const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: u64 = 10u64
+pub const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u64 = 100u64
+
+/// Explicit authority for durable authentication state. Only PostgreSQL is
+/// supported by the first fixture; secondary stores and unknown authorities
+/// are rejected before serving traffic.
+@derive(Copy, Eq)
+pub enum AuthorityKind {
+    Postgres,
+    SecondaryStore,
+    Unknown,
+}
+
+@derive(Eq)
+pub struct Authority {
+    pub kind: AuthorityKind,
+    pub secondary_store: Option<str>,
+}
+
+pub fn Authority.postgres() -> Authority {
+    Authority {
+        kind: .Postgres,
+        secondary_store: .None,
+    }
+}
+
+pub fn Authority.secondary(store: str) -> Authority {
+    Authority {
+        kind: .SecondaryStore,
+        secondary_store: .Some(store.clone()),
+    }
+}
+
+pub fn Authority.unknown() -> Authority {
+    Authority {
+        kind: .Unknown,
+        secondary_store: .None,
+    }
+}
+
+/// One secret version in the key ring. New artifacts use `current`; previous
+/// entries remain readable during rotation.
+@derive(Eq)
+pub struct KeyEntry {
+    pub version: u64,
+    pub secret: str,
+}
+
+/// Ordered key ring matching Better Auth's versioned secrets: the current
+/// entry first, followed by retained previous versions.
+@derive(Eq)
+pub struct KeyRing {
+    pub current: KeyEntry,
+    pub previous: Vec<KeyEntry>,
+}
+
+pub fn KeyRing.single(secret: str) -> KeyRing {
+    KeyRing {
+        current: KeyEntry {
+            version: 0u64,
+            secret: secret.clone(),
+        },
+        previous: Vec.new<KeyEntry>(),
+    }
+}
+
+pub fn KeyRing.empty() -> KeyRing {
+    KeyRing.single("")
+}
+
+@derive(Copy, Eq)
+pub enum RateLimitStorage {
+    Memory,
+    Database,
+}
+
+/// Request bounds and shared rate-limit settings.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_body_bytes: u64,
+    pub max_header_bytes: u64,
+    pub rate_limit_enabled: bool,
+    pub rate_limit_storage: RateLimitStorage,
+    pub rate_limit_window_seconds: u64,
+    pub rate_limit_max_requests: u64,
+}
+
+/// Session lifetime options in seconds.
+@derive(Copy, Eq)
+pub struct Durations {
+    pub session_expires_in_seconds: u64,
+    pub session_update_age_seconds: u64,
+    pub session_fresh_age_seconds: u64,
+}
+
+/// Enabled first-party features. Unsupported modes are rejected at startup.
+@derive(Copy, Eq)
+pub struct Features {
+    pub email_and_password: bool,
+    pub email_verification: bool,
+    pub session_cache: bool,
+}
+
+/// Matched deployment configuration. `cookies` must use the current key as
+/// its signing secret and carry the configured session lifetime in
+/// `session_attributes.max_age` so remembered sessions stay persistent.
+@derive(Eq)
+pub struct Config {
+    pub origin: str,
+    pub base_path: str,
+    pub keys: KeyRing,
+    pub cookies: CookieSettings,
+    pub authority: Authority,
+    pub schema_name: str,
+    pub id_generation: IdGeneration,
+    pub limits: Limits,
+    pub durations: Durations,
+    pub features: Features,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+        rate_limit_enabled: false,
+        rate_limit_storage: .Memory,
+        rate_limit_window_seconds: DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
+        rate_limit_max_requests: DEFAULT_RATE_LIMIT_MAX_REQUESTS,
+    }
+}
+
+pub fn Durations.default() -> Durations {
+    Durations {
+        session_expires_in_seconds: DEFAULT_SESSION_EXPIRES_IN_SECONDS,
+        session_update_age_seconds: DEFAULT_SESSION_UPDATE_AGE_SECONDS,
+        session_fresh_age_seconds: DEFAULT_SESSION_FRESH_AGE_SECONDS,
+    }
+}
+
+pub fn Features.default() -> Features {
+    Features {
+        email_and_password: true,
+        email_verification: false,
+        session_cache: false,
+    }
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        origin: DEFAULT_ORIGIN.clone(),
+        base_path: DEFAULT_BASE_PATH.clone(),
+        keys: KeyRing.empty(),
+        cookies: CookieSettings.default(),
+        authority: Authority.postgres(),
+        schema_name: DEFAULT_SCHEMA_NAME.clone(),
+        id_generation: .Text,
+        limits: Limits.default(),
+        durations: Durations.default(),
+        features: Features.default(),
+    }
+}
+
+/// Apply one configured session lifetime to both the session policy and the
+/// remembered session cookie lifetime.
+pub fn Config.with_session_expires_in(config: Config, seconds: u64) -> Config {
+    let durations: Durations = Durations {
+        session_expires_in_seconds: seconds,
+        ..config.durations.clone()
+    }
+    let session_attributes: CookieAttributes = CookieAttributes {
+        max_age: .Some(seconds),
+        ..config.cookies.session_attributes.clone()
+    }
+    let cookies: CookieSettings = CookieSettings {
+        session_attributes: session_attributes,
+        ..config.cookies.clone()
+    }
+    Config {
+        durations: durations,
+        cookies: cookies,
+        ..config.clone()
+    }
+}
+
+priv fn invalid_config() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_config",
+        "invalid configuration",
+    )
+}
+
+priv fn unsupported_authority() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        503u16,
+        "unsupported_authority",
+        "only explicit PostgreSQL authority is supported",
+    )
+}
+
+priv fn unsupported_feature() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        503u16,
+        "unsupported_feature",
+        "requested feature is not supported",
+    )
+}
+
+priv fn is_identifier(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !alpha && b != 95u8 {
+                return false
+            }
+        } else if !alpha && !digit && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_space_or_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn valid_origin(origin: str) -> bool {
+    let rest: str = ""
+    if origin.starts_with("https://") {
+        rest = origin[8u64..origin.len].clone()
+    } else if origin.starts_with("http://") {
+        rest = origin[7u64..origin.len].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || has_space_or_control(rest) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < rest.len {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_base_path(path: str) -> bool {
+    if !path.starts_with("/") || has_space_or_control(path) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b == 63u8 || b == 35u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_key_ring(keys: KeyRing) -> () fails { AuthError } {
+    if keys.current.secret.is_empty() {
+        fail invalid_config()
+    }
+    let seen: Vec<u64> = Vec.new<u64>()
+    seen.push(keys.current.version)
+    for entry in keys.previous {
+        if entry.secret.is_empty() || seen.contains(entry.version) {
+            fail invalid_config()
+        }
+        seen.push(entry.version)
+    }
+}
+
+priv fn validate_limits(limits: Limits) -> () fails { AuthError } {
+    if limits.max_body_bytes == 0u64 || limits.max_header_bytes == 0u64 {
+        fail invalid_config()
+    }
+    if limits.rate_limit_window_seconds == 0u64
+        || limits.rate_limit_max_requests == 0u64
+    {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_durations(config: Config) -> () fails { AuthError } {
+    let durations: Durations = config.durations
+    if durations.session_expires_in_seconds == 0u64 {
+        fail invalid_config()
+    }
+    match config.cookies.session_attributes.max_age {
+        .Some(age) => {
+            if age != durations.session_expires_in_seconds {
+                fail invalid_config()
+            }
+        },
+        .None => fail invalid_config(),
+    }
+}
+
+/// Validate a matched deployment configuration before any request is served.
+/// Error codes and messages never include configured secrets or origins.
+pub fn validate_config(config: Config) -> () fails { AuthError } {
+    if !valid_origin(config.origin) || !valid_base_path(config.base_path) {
+        fail invalid_config()
+    }
+    if !is_identifier(config.schema_name) {
+        fail invalid_config()
+    }
+    validate_key_ring(config.keys)?
+    validate_settings(config.cookies)?
+    if config.cookies.secret != config.keys.current.secret {
+        fail invalid_config()
+    }
+    if !(config.authority.kind is AuthorityKind.Postgres)
+        || config.authority.secondary_store is Option.Some { .. }
+    {
+        fail unsupported_authority()
+    }
+    validate_limits(config.limits)?
+    validate_durations(config)?
+    if config.features.email_verification || config.features.session_cache {
+        fail unsupported_feature()
+    }
+}
+
+test "config_maps_session_lifetime_and_requires_postgres_authority" {
+    let secret: str = "synthetic-config-secret-0123456789abcdef"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    validate_config(base)?
+    assert base.cookies.session_attributes.max_age == .Some(604800u64)
+
+    let shorter: Config = Config.with_session_expires_in(base, 3600u64)
+    validate_config(shorter)?
+    assert shorter.durations.session_expires_in_seconds == 3600u64
+    assert shorter.cookies.session_attributes.max_age == .Some(3600u64)
+
+    let mismatched: Config = Config {
+        durations: Durations {
+            session_expires_in_seconds: 3600u64,
+            ..shorter.durations.clone()
+        },
+        ..base.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatched)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let secondary: Config = Config {
+        authority: Authority.secondary("redis"),
+        ..base.clone()
+    }
+    let secondary_rejected: bool = try {
+        validate_config(secondary)?
+        false
+    } catch {
+        e => e.code == "unsupported_authority"
+    }
+    assert secondary_rejected
+
+    let cached: Config = Config {
+        features: Features {
+            session_cache: true,
+            ..base.features.clone()
+        },
+        ..base.clone()
+    }
+    let cached_rejected: bool = try {
+        validate_config(cached)?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert cached_rejected
+}

@@ -20,7 +20,7 @@ const BUILD_TIMEOUT_MS = 120_000;
 const LOCK_TIMEOUT_MS = 180_000;
 const STALE_LOCK_MS = 600_000;
 
-export type ProbeName = "transport" | "formats";
+export type ProbeName = "transport" | "formats" | "schema";
 
 type ProbeDefinition = {
   entry: string;
@@ -35,6 +35,10 @@ const PROBES: Record<ProbeName, ProbeDefinition> = {
   formats: {
     entry: "bloody_auth_probe.formats",
     output: ".blood/formats",
+  },
+  schema: {
+    entry: "bloody_auth_probe.schema",
+    output: ".blood/schema",
   },
 };
 
@@ -60,7 +64,7 @@ function delay(ms: number): Promise<void> {
 }
 
 function isProbeName(value: string): value is ProbeName {
-  return value === "transport" || value === "formats";
+  return value === "transport" || value === "formats" || value === "schema";
 }
 
 async function collectSourceFiles(root: string, path: string): Promise<string[]> {
@@ -316,7 +320,8 @@ export async function ensureProbe(
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {
   const transport = await ensureProbe("transport");
   const formats = await ensureProbe("formats");
-  return { transport, formats };
+  const schema = await ensureProbe("schema");
+  return { transport, formats, schema };
 }
 
 const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
