@@ -590,3 +590,108 @@ test "signout_typed_facade_uses_explicit_cookie" {
         assert SignoutTestTrace.events().len() == 0u64
     }
 }
+
+priv layer SignoutMappedTestDb: sql.Db, SignoutTestTrace {
+    let event_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let deleted_tokens: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn events() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(event_log, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+
+    fn tokens() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(
+            deleted_tokens,
+            |mut xs: Vec<str>| -> Vec<str> { xs.clone() },
+        )
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            sql.BatchKind.Exec => {
+                if s == "DELETE FROM \"auth_alt\".\"app_session\" WHERE \"session_token\" = ?" {
+                    let token: str = if params.len() > 0u64 {
+                        signout_val_text(params[0u64].clone())
+                    } else {
+                        "".clone()
+                    }
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        event_log,
+                        |mut xs: Vec<str>| { xs.push("delete:mapped_session".clone()) },
+                    )
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        deleted_tokens,
+                        |mut xs: Vec<str>| { xs.push(token.clone()) },
+                    )
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    std.sync.Shared.with_mutex<Vec<str>, ()>(
+                        event_log,
+                        |mut xs: Vec<str>| { xs.push("sql:other".clone()) },
+                    )
+                    fail sql.Error.Internal
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "signout_uses_configured_renamed_session_table_and_token_column" {
+    let base: Config = signout_test_config()
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "session" {
+            models[i] = ModelConfig {
+                model: "session".clone(),
+                table: "app_session".clone(),
+                fields: [
+                    FieldMapping { canonical: "token".clone(), column: "session_token".clone() },
+                ],
+                additional_fields: Vec.new<AdditionalField>(),
+            }
+        }
+        i += 1u64
+    }
+    let config: Config = Config {
+        schema_name: "auth_alt".clone(),
+        models: models,
+        ..base
+    }
+    let token: str = "synthetic-mapped-signout-token".clone()
+    let wire: str = sign_cookie(token.clone(), config.cookies.secret.clone())
+    let header: str = "better-auth.session_token=${wire}"
+    let call: Call = signout_test_call(
+        config.clone(),
+        "{}".clone(),
+        .Some("application/json".clone()),
+        .Some(header),
+    )
+    provide { SignoutMappedTestDb } {
+        let reply: Reply = sign_out(call)
+        assert reply.status == 200u16
+        assert signout_test_text(reply) == "{\"success\":true}"
+        assert signout_events_eq(SignoutTestTrace.events(), ["delete:mapped_session"])
+        let deleted: Vec<str> = SignoutTestTrace.tokens()
+        assert deleted.len() == 1u64
+        assert deleted[0u64] == token
+    }
+}

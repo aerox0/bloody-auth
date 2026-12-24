@@ -482,6 +482,86 @@ async function runMappingScenario(
     expectedIdForModel(idMode, "session", secondSessionRow[names.session.id]);
   }
 
+  // Remove the first session row (lowest configured suffix) and create a
+  // third session; configured deterministic IDs must derive from the max
+  // remaining suffix and never reuse an existing id.
+  await s.db.query(
+    `DELETE FROM ${sessionTable} WHERE ${quoteIdent(names.session.token)} = $1`,
+    [signupBody.token],
+  );
+  const deletedFirst = await s.db.query(
+    `SELECT ${quoteIdent(names.session.token)} AS token_value
+       FROM ${sessionTable}
+      WHERE ${quoteIdent(names.session.token)} = $1`,
+    [signupBody.token],
+  );
+  expect(deletedFirst.rows).toHaveLength(0);
+
+  const thirdResponse = await postJson(
+    s.a,
+    s.profile.origin,
+    "/sign-in/email",
+    {
+      email: fixture.user.email,
+      password: fixture.user.password,
+    },
+  );
+  const thirdText = await thirdResponse.text();
+  expect(thirdResponse.status, thirdText).toBe(200);
+  const thirdBody = JSON.parse(thirdText) as {
+    token: string;
+    user: Record<string, unknown>;
+  };
+  expect(thirdBody.token).toMatch(TEXT_ID);
+  expect(thirdBody.token).not.toBe(signupBody.token);
+  expect(thirdBody.token).not.toBe(signinBody.token);
+  expect(thirdBody.user.id).toBe(signupUser.id);
+  expect(thirdBody.user.publicNote).toBe("hello-note");
+  const thirdSessionRows = await s.db.query(
+    `SELECT * FROM ${sessionTable} WHERE ${quoteIdent(names.session.token)} = $1`,
+    [thirdBody.token],
+  );
+  expect(thirdSessionRows.rows).toHaveLength(1);
+  const thirdSessionRow = thirdSessionRows.rows[0]!;
+  if (idMode === "configured") {
+    expect(String(thirdSessionRow[names.session.id])).toBe("cfg_session-3");
+  } else {
+    expectedIdForModel(idMode, "session", thirdSessionRow[names.session.id]);
+  }
+  expect(String(thirdSessionRow[names.session.userId])).toBe(signupUser.id);
+  expect(thirdSessionRow[names.session.internal]).toBe("session-hidden");
+
+  // Sign out under the mapped session table/token column deletes the current
+  // session row and invalidates the shared cookie jar.
+  const signoutResponse = await s.a.request("/sign-out", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: s.profile.origin,
+    },
+    body: "{}",
+  });
+  const signoutText = await signoutResponse.text();
+  expect(signoutResponse.status, signoutText).toBe(200);
+  expect(JSON.parse(signoutText)).toEqual({ success: true });
+  const afterSignoutThird = await s.db.query(
+    `SELECT ${quoteIdent(names.session.token)} AS token_value
+       FROM ${sessionTable}
+      WHERE ${quoteIdent(names.session.token)} = $1`,
+    [thirdBody.token],
+  );
+  expect(afterSignoutThird.rows).toHaveLength(0);
+  const afterSignoutSecond = await s.db.query(
+    `SELECT ${quoteIdent(names.session.token)} AS token_value
+       FROM ${sessionTable}
+      WHERE ${quoteIdent(names.session.token)} = $1`,
+    [signinBody.token],
+  );
+  expect(afterSignoutSecond.rows).toHaveLength(1);
+  const afterSignoutSession = await s.b.get("/get-session");
+  expect(afterSignoutSession.status).toBe(200);
+  expect(await afterSignoutSession.json()).toBeNull();
+
   const notes = await s.db.query(
     `SELECT "id", "note" FROM ${notesTable} ORDER BY "id"`,
   );
@@ -1092,6 +1172,88 @@ it(
             expect(String(row.limit_key).length).toBeGreaterThan(0);
             expect(Number(row.hit_count)).toBeGreaterThanOrEqual(1);
           }
+        } finally {
+          await peer.close();
+          await pool.end();
+        }
+      });
+    }
+  },
+);
+
+it(
+  "mappings configured insert with empty user id generates and persists ids",
+  { timeout: 180_000 },
+  async () => {
+    for (const mode of ["embedded", "standalone"] as const) {
+      const profile = mappingProfile("configured", "renamed");
+      const names = physicalNames("renamed");
+      await withDatabase(async (url) => {
+        await migrateReference(profile, url);
+        const pool = new Pool({ connectionString: url, max: 1 });
+        pool.on("error", () => {});
+        const peer = await startBlood(mode, profile, url);
+        try {
+          const created = (await peer.direct("identity.create", {
+            user: {
+              id: "",
+              name: "Configured Empty",
+              email: "configured-empty@example.test",
+              emailVerified: false,
+              image: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+            encoded: "synthetic-encoded-record",
+            session: true,
+            call: {},
+          })) as {
+            userId: string;
+            accountRowId: string;
+            accountId: string;
+            accountUserId: string;
+            sessionIssued: boolean;
+            sessionId: string;
+            sessionUserId: string;
+          };
+          expect(created.userId).toBe("cfg_user-1");
+          expect(created.accountId).toBe(created.userId);
+          expect(created.accountUserId).toBe(created.userId);
+          expect(created.accountRowId).toBe("cfg_account-1");
+          expect(created.sessionIssued).toBe(true);
+          expect(created.sessionId).toBe("cfg_session-1");
+          expect(created.sessionUserId).toBe(created.userId);
+
+          const userTable = qualified(names.schema, names.user.table);
+          const accountTable = qualified(names.schema, names.account.table);
+          const sessionTable = qualified(names.schema, names.session.table);
+          const userRows = await pool.query(
+            `SELECT * FROM ${userTable} WHERE ${quoteIdent(names.user.email)} = $1`,
+            ["configured-empty@example.test"],
+          );
+          expect(userRows.rows).toHaveLength(1);
+          expect(userRows.rows[0]![names.user.id]).toBe("cfg_user-1");
+          expect(userRows.rows[0]![names.user.name]).toBe("Configured Empty");
+          expect(userRows.rows[0]![names.user.internal]).toBe(
+            "internal-default",
+          );
+          const accountRows = await pool.query(
+            `SELECT * FROM ${accountTable} WHERE ${quoteIdent(names.account.accountId)} = $1`,
+            ["cfg_user-1"],
+          );
+          expect(accountRows.rows).toHaveLength(1);
+          expect(accountRows.rows[0]![names.account.id]).toBe("cfg_account-1");
+          expect(accountRows.rows[0]![names.account.userId]).toBe("cfg_user-1");
+          expect(accountRows.rows[0]![names.account.meta]).toBe("cred-meta");
+          const sessionRows = await pool.query(
+            `SELECT * FROM ${sessionTable} WHERE ${quoteIdent(names.session.id)} = $1`,
+            ["cfg_session-1"],
+          );
+          expect(sessionRows.rows).toHaveLength(1);
+          expect(sessionRows.rows[0]![names.session.userId]).toBe("cfg_user-1");
+          expect(sessionRows.rows[0]![names.session.internal]).toBe(
+            "session-hidden",
+          );
         } finally {
           await peer.close();
           await pool.end();

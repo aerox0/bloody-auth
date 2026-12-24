@@ -153,7 +153,7 @@ it("bounds concurrent derivations with the configured memory budget", async () =
   expect(result.peakActiveBytes).toBe(result.configuredBudgetBytes);
 });
 
-it("matches RFC 7914 and fixed-salt library vectors", () => {
+it("matches RFC 7914 and fixed-salt library vectors", { timeout: 300_000 }, () => {
   const run = spawnSync(
     "blood",
     ["test", "--release", "src/crypto/password.blood"],

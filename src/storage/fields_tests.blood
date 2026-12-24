@@ -397,3 +397,71 @@ test "fields_project_supported_additional_field_types" {
     assert insert_sql.contains("\"meta_json\"")
     assert params.len() == 11u64
 }
+
+priv layer FieldsConfiguredIdDb(ids: Vec<str>): sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            sql.BatchKind.Query => {
+                let cols: Vec<str> = Vec.new<str>()
+                cols.push("id".clone())
+                let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                for id in ids {
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text(id.clone()))
+                    items.push(sql.Record { vals: vals })
+                }
+                sql.BatchOut.Rows {
+                    rows: sql.Rows { columns: cols, items: items },
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "fields_configured_deterministic_id_uses_max_existing_suffix" {
+    let config: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..fields_test_config(.Configured)
+    }
+    provide { FieldsConfiguredIdDb(Vec.new<str>()), std.sys.Random.Fixed } {
+        assert max_configured_id_suffix(config.clone(), "session".clone(), "cfg_".clone())? is .None
+        let fresh: str = configured_id(config.clone(), "session".clone())?
+        assert fresh == "cfg_session-1"
+    }
+    provide {
+        FieldsConfiguredIdDb([
+            "cfg_session-1".clone(),
+            "cfg_session-2".clone(),
+            "cfg_account-9".clone(),
+            "other-id".clone(),
+        ]),
+        std.sys.Random.Fixed,
+    } {
+        let suffix: Option<u64> =
+            max_configured_id_suffix(config.clone(), "session".clone(), "cfg_".clone())?
+        assert suffix is .Some(2u64)
+        let next: str = configured_id(config.clone(), "session".clone())?
+        assert next == "cfg_session-3"
+        let account_next: str = configured_id(config.clone(), "account".clone())?
+        assert account_next == "cfg_account-10"
+    }
+}
