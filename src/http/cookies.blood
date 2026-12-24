@@ -1,0 +1,506 @@
+namespace bloody_auth
+
+/// Better Auth `better-call@1.4.6` cookie prefixes and defaults.
+pub const SECURE_COOKIE_PREFIX: str = "__Secure-"
+pub const HOST_COOKIE_PREFIX: str = "__Host-"
+pub const DEFAULT_COOKIE_PREFIX: str = "better-auth"
+pub const DEFAULT_SESSION_COOKIE_NAME: str = "better-auth.session_token"
+pub const DEFAULT_DONT_REMEMBER_COOKIE_NAME: str = "better-auth.dont_remember"
+pub const DEFAULT_SESSION_MAX_AGE: u64 = 604800u64
+pub const MAX_COOKIE_MAX_AGE: u64 = 34560000u64
+
+/// One HTTP response header. Cookie headers use `name: "Set-Cookie"` and a
+/// serialized cookie in `value`.
+@derive(Eq)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Copy, Eq)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// Cookie attributes matching `better-call@1.4.6` `CookieOptions` after
+/// `createCookie` overrides. `path: None` or `domain: None` omit the attribute.
+@derive(Eq)
+pub struct CookieAttributes {
+    pub path: Option<str>,
+    pub domain: Option<str>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+    pub partitioned: bool,
+    pub max_age: Option<u64>,
+}
+
+/// Session cookie configuration for one matched deployment.
+///
+/// `name` and `dont_remember_name` are the configured cookie names before
+/// `secure_prefix` (`""`, `"__Secure-"` or `"__Host-"`) is applied. Attribute
+/// overrides are kept separately for the session token and the
+/// `dont_remember` marker so each cookie is issued and expired with its own
+/// original path/domain/security attributes. `secret` signs both cookies.
+@derive(Eq)
+pub struct CookieSettings {
+    pub name: str,
+    pub dont_remember_name: str,
+    pub secure_prefix: str,
+    pub secret: str,
+    pub session_attributes: CookieAttributes,
+    pub dont_remember_attributes: CookieAttributes,
+}
+
+pub fn CookieAttributes.default() -> CookieAttributes {
+    CookieAttributes {
+        path: .Some("/"),
+        domain: .None,
+        secure: false,
+        http_only: true,
+        same_site: .Lax,
+        partitioned: false,
+        max_age: .None,
+    }
+}
+
+pub fn CookieSettings.default() -> CookieSettings {
+    CookieSettings {
+        name: DEFAULT_SESSION_COOKIE_NAME.clone(),
+        dont_remember_name: DEFAULT_DONT_REMEMBER_COOKIE_NAME.clone(),
+        secure_prefix: "",
+        secret: "",
+        session_attributes: CookieAttributes {
+            max_age: .Some(DEFAULT_SESSION_MAX_AGE),
+            ..CookieAttributes.default()
+        },
+        dont_remember_attributes: CookieAttributes.default(),
+    }
+}
+
+priv fn invalid_cookie_settings() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_cookie_settings",
+        "invalid cookie settings",
+    )
+}
+
+priv fn valid_secure_prefix(prefix: str) -> bool {
+    prefix.is_empty()
+        || prefix == SECURE_COOKIE_PREFIX
+        || prefix == HOST_COOKIE_PREFIX
+}
+
+priv fn has_header_control_or_delimiter(text: str, reject_equals: bool) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 || b == 59u8 {
+            return true
+        }
+        if reject_equals && (b == 61u8 || b == 44u8 || b == 32u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_attributes(attributes: CookieAttributes) -> () fails { AuthError } {
+    if attributes.max_age is .Some(age) {
+        if age > MAX_COOKIE_MAX_AGE {
+            fail invalid_cookie_settings()
+        }
+    }
+    if attributes.path is .Some(path) {
+        if has_header_control_or_delimiter(path, false) {
+            fail invalid_cookie_settings()
+        }
+    }
+    if attributes.domain is .Some(domain) {
+        if has_header_control_or_delimiter(domain, false) {
+            fail invalid_cookie_settings()
+        }
+    }
+}
+
+/// Validate a `CookieSettings` before serving traffic. Names, prefix, secret
+/// and lifetimes are checked; failure messages never include configured values.
+pub fn validate_settings(settings: CookieSettings) -> () fails { AuthError } {
+    if settings.name.is_empty() || settings.dont_remember_name.is_empty() {
+        fail invalid_cookie_settings()
+    }
+    if !valid_secure_prefix(settings.secure_prefix) {
+        fail invalid_cookie_settings()
+    }
+    if settings.secret.is_empty() {
+        fail invalid_cookie_settings()
+    }
+    if has_header_control_or_delimiter(settings.name, true)
+        || has_header_control_or_delimiter(settings.dont_remember_name, true)
+    {
+        fail invalid_cookie_settings()
+    }
+    validate_attributes(settings.session_attributes)?
+    validate_attributes(settings.dont_remember_attributes)?
+}
+
+priv fn starts_with_ascii_ignore_case(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        let a: u8 = text.byte(i)
+        let b: u8 = prefix.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn same_site_text(same_site: SameSite) -> str {
+    match same_site {
+        .Strict => "Strict",
+        .Lax => "Lax",
+        .None => "None",
+    }
+}
+
+/// Serialize one cookie into a `Set-Cookie` header following
+/// `better-call@1.4.6` attribute order and `__Secure-`/`__Host-` resolution.
+/// `Max-Age` comes from `attributes.max_age`.
+pub fn serialize_cookie_header(
+    settings: CookieSettings,
+    raw_name: str,
+    value: str,
+    attributes: CookieAttributes,
+) -> Header fails { AuthError } {
+    serialize_cookie_header_with_max_age(
+        settings,
+        raw_name,
+        value,
+        attributes,
+        attributes.max_age,
+    )?
+}
+
+priv fn serialize_cookie_header_with_max_age(
+    settings: CookieSettings,
+    raw_name: str,
+    value: str,
+    attributes: CookieAttributes,
+    max_age: Option<u64>,
+) -> Header fails { AuthError } {
+    if raw_name.is_empty() || has_header_control_or_delimiter(raw_name, true) {
+        fail invalid_cookie_settings()
+    }
+    if !valid_secure_prefix(settings.secure_prefix) {
+        fail invalid_cookie_settings()
+    }
+    if has_header_control_or_delimiter(value, false) {
+        fail invalid_cookie_settings()
+    }
+    validate_attributes(attributes)?
+    let resolved_name: str = "${settings.secure_prefix}${raw_name}"
+    let secure: bool = attributes.secure
+    let path: Option<str> = attributes.path.clone()
+    let domain: Option<str> = attributes.domain.clone()
+    if starts_with_ascii_ignore_case(resolved_name, HOST_COOKIE_PREFIX) {
+        secure = true
+        path = .Some("/")
+        domain = .None
+    } else if starts_with_ascii_ignore_case(resolved_name, SECURE_COOKIE_PREFIX) {
+        secure = true
+    }
+    if attributes.partitioned || attributes.same_site is SameSite.None {
+        secure = true
+    }
+
+    let text: str = "${resolved_name}=${value}"
+    if max_age is .Some(age) {
+        if age > MAX_COOKIE_MAX_AGE {
+            fail invalid_cookie_settings()
+        }
+        std.text.push(mut text, "; Max-Age=")
+        std.text.push_u64(mut text, age)
+    }
+    match domain {
+        .Some(domain_value) => {
+            if !domain_value.is_empty() {
+                std.text.push(mut text, "; Domain=")
+                std.text.push(mut text, domain_value)
+            }
+        },
+        .None => {},
+    }
+    match path {
+        .Some(path_value) => {
+            if !path_value.is_empty() {
+                std.text.push(mut text, "; Path=")
+                std.text.push(mut text, path_value)
+            }
+        },
+        .None => {},
+    }
+    if attributes.http_only {
+        std.text.push(mut text, "; HttpOnly")
+    }
+    if secure {
+        std.text.push(mut text, "; Secure")
+    }
+    match attributes.same_site {
+        .Strict => std.text.push(mut text, "; SameSite=Strict"),
+        .Lax => std.text.push(mut text, "; SameSite=Lax"),
+        .None => std.text.push(mut text, "; SameSite=None"),
+    }
+    if attributes.partitioned {
+        std.text.push(mut text, "; Partitioned")
+    }
+    Header {
+        name: "Set-Cookie",
+        value: text,
+    }
+}
+
+priv fn is_uri_component_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+        || b == 33u8
+        || b == 39u8
+        || b == 40u8
+        || b == 41u8
+        || b == 42u8
+        || b == 126u8
+}
+
+/// JavaScript `encodeURIComponent` keeps `A-Z a-z 0-9 - _ . ! ~ * ' ( )`;
+/// `std.enc.PercentSet.Component` differs on `!'()*`, so encode explicitly.
+priv fn push_uri_component_encoded(mut out: str, text: str) {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 128u8 && is_uri_component_unreserved(b) {
+            std.text.push_byte(mut out, b & 127u8)
+        } else {
+            let value: u64 = b.to_u64()
+            std.text.push_byte(mut out, 37u8)
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(value >> 4u64) & 127u8)
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(value & 15u64) & 127u8)
+        }
+        i += 1u64
+    }
+}
+
+/// Sign a cookie value exactly like `better-call@1.4.6` `signCookieValue`:
+/// HMAC-SHA-256 with the secret, padded standard Base64 signature, joined
+/// with `.`, then URI-component percent-encoded once.
+pub fn sign_cookie(value: str, secret: str) -> str {
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let message: Vec<u8> = std.bytes.of_str(value)
+    defer std.crypto.Wipe.wipe_in_place(mut message)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    let signature: str = std.enc.base64_str(mac, std.enc.Base64.Standard)
+    let decoded: str = "${value}.${signature}"
+    let encoded: str = ""
+    push_uri_component_encoded(mut encoded, decoded)
+    encoded
+}
+
+/// Read a signed cookie wire value, percent-decoding once, splitting at the
+/// last `.`, requiring a 44-character padded Base64 signature and comparing
+/// the expected signature with `std.crypto.ct_eq`. Returns `None` for any
+/// malformed, ambiguous, tampered or wrongly keyed value.
+pub fn read_signed(wire: str, secret: str) -> Option<str> {
+    if wire.is_empty() {
+        return .None
+    }
+    let encoded_bytes: Vec<u8> = std.bytes.of_str(wire)
+    let decoded_bytes: Vec<u8> = try {
+        std.enc.percent_decode_bytes(encoded_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let decoded: str = try {
+        std.bytes.to_str(decoded_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let dot: u64 = try {
+        decoded.rfind(".")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    if dot < 1u64 {
+        return .None
+    }
+    let value: str = decoded[0u64..dot].clone()
+    let signature: str = decoded[dot + 1u64..decoded.len()].clone()
+    if signature.len() != 44u64 || !signature.ends_with("=") {
+        return .None
+    }
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let message: Vec<u8> = std.bytes.of_str(value)
+    defer std.crypto.Wipe.wipe_in_place(mut message)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    let expected: str = std.enc.base64_str(mac, std.enc.Base64.Standard)
+    let expected_bytes: Vec<u8> = std.bytes.of_str(expected)
+    let signature_bytes: Vec<u8> = std.bytes.of_str(signature)
+    if !std.crypto.ct_eq(expected_bytes.view_of(), signature_bytes.view_of()) {
+        return .None
+    }
+    .Some(value)
+}
+
+/// Whether a `dont_remember` cookie value is a valid non-empty signed marker,
+/// matching Better Auth's truthy `getSignedCookie` check.
+pub fn has_dont_remember_marker(wire: str, secret: str) -> bool {
+    match read_signed(wire, secret) {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+}
+
+/// Issue the signed session cookie and manage the `dont_remember` marker.
+///
+/// `remember: true` issues a persistent session cookie (`Max-Age` from
+/// `session_attributes.max_age`) and clears the marker only when
+/// `had_dont_remember_marker` reports that a prior valid marker was present.
+/// `remember: false` issues a session-only session cookie and sets the signed
+/// `"true"` marker using `dont_remember_attributes`. Invalid settings fail
+/// closed by returning no headers.
+pub fn session_headers_with_marker(
+    token: str,
+    settings: CookieSettings,
+    remember: bool,
+    had_dont_remember_marker: bool,
+) -> Vec<Header> {
+    try {
+        session_headers_with_marker_checked(
+            token,
+            settings,
+            remember,
+            had_dont_remember_marker,
+        )?
+    } catch {
+        AuthError { .. } => Vec.new<Header>(),
+    }
+}
+
+pub fn session_headers_with_marker_checked(
+    token: str,
+    settings: CookieSettings,
+    remember: bool,
+    had_dont_remember_marker: bool,
+) -> Vec<Header> fails { AuthError } {
+    validate_settings(settings)?
+    if token.is_empty() || has_header_control_or_delimiter(token, false) {
+        fail invalid_cookie_settings()
+    }
+    let headers: Vec<Header> = Vec.new<Header>()
+    let token_wire: str = sign_cookie(token, settings.secret)
+    let token_max_age: Option<u64> = if remember {
+        settings.session_attributes.max_age
+    } else {
+        .None
+    }
+    let token_header: Header = serialize_cookie_header_with_max_age(
+        settings,
+        settings.name,
+        token_wire,
+        settings.session_attributes,
+        token_max_age,
+    )?
+    headers.push(token_header)
+    if !remember {
+        let marker_wire: str = sign_cookie("true", settings.secret)
+        let marker_header: Header = serialize_cookie_header_with_max_age(
+            settings,
+            settings.dont_remember_name,
+            marker_wire,
+            settings.dont_remember_attributes,
+            settings.dont_remember_attributes.max_age,
+        )?
+        headers.push(marker_header)
+    } else if had_dont_remember_marker {
+        let marker_header: Header = serialize_cookie_header_with_max_age(
+            settings,
+            settings.dont_remember_name,
+            "",
+            settings.dont_remember_attributes,
+            .Some(0u64),
+        )?
+        headers.push(marker_header)
+    }
+    headers
+}
+
+/// Issue session headers without prior marker state. Equivalent to
+/// `session_headers_with_marker(..., false)`; use `session_headers_with_marker`
+/// when a prior `dont_remember` cookie may need clearing on a remembered login.
+pub fn session_headers(
+    token: str,
+    settings: CookieSettings,
+    remember: bool,
+) -> Vec<Header> {
+    try {
+        session_headers_checked(token, settings, remember)?
+    } catch {
+        AuthError { .. } => Vec.new<Header>(),
+    }
+}
+
+pub fn session_headers_checked(
+    token: str,
+    settings: CookieSettings,
+    remember: bool,
+) -> Vec<Header> fails { AuthError } {
+    session_headers_with_marker_checked(token, settings, remember, false)?
+}
+
+/// Expire the session cookie and `dont_remember` marker with `Max-Age=0`,
+/// preserving each cookie's original path, domain, prefix and security
+/// attributes. Invalid settings fail closed by returning no headers.
+pub fn expire_headers(settings: CookieSettings) -> Vec<Header> {
+    try {
+        expire_headers_checked(settings)?
+    } catch {
+        AuthError { .. } => Vec.new<Header>(),
+    }
+}
+
+pub fn expire_headers_checked(settings: CookieSettings) -> Vec<Header> fails { AuthError } {
+    validate_settings(settings)?
+    let headers: Vec<Header> = Vec.new<Header>()
+    let session_header: Header = serialize_cookie_header_with_max_age(
+        settings,
+        settings.name,
+        "",
+        settings.session_attributes,
+        .Some(0u64),
+    )?
+    headers.push(session_header)
+    let marker_header: Header = serialize_cookie_header_with_max_age(
+        settings,
+        settings.dont_remember_name,
+        "",
+        settings.dont_remember_attributes,
+        .Some(0u64),
+    )?
+    headers.push(marker_header)
+    headers
+}

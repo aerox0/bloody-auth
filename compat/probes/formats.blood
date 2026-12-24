@@ -16,6 +16,14 @@ priv struct FormatCase {
 }
 
 @derive(std.Json)
+pub struct CookieHeaderResult {
+    pub headerName: str,
+    pub name: str,
+    pub attributes: str,
+    pub hasValue: bool,
+}
+
+@derive(std.Json)
 pub struct FormatsResult {
     pub name: str,
     pub family: str,
@@ -38,6 +46,7 @@ pub struct FormatsResult {
     pub configuredBudgetBytes: u64,
     pub derivationMemoryBytes: u64,
     pub errorCode: str,
+    pub headers: Vec<CookieHeaderResult>,
 }
 
 priv fn base_result(name: str, family: str) -> FormatsResult {
@@ -63,6 +72,7 @@ priv fn base_result(name: str, family: str) -> FormatsResult {
         configuredBudgetBytes: 0u64,
         derivationMemoryBytes: 0u64,
         errorCode: "",
+        headers: Vec.new<CookieHeaderResult>(),
     }
 }
 
@@ -129,6 +139,59 @@ priv fn field_u64(obj: std.json.Value, key: str) -> u64 fails { FormatsFailure }
     match value.as_u64() {
         .Some(n) => n,
         .None => fail FormatsFailure { msg: "JSON field ${key} is not a u64" },
+    }
+}
+
+priv fn opt_str(
+    obj: std.json.Value,
+    key: str,
+    fallback: Option<str>,
+) -> Option<str> fails { FormatsFailure } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            match value {
+                .Null => .None,
+                .Str { value } => .Some(value),
+                _ => fail FormatsFailure { msg: "JSON field ${key} is not a string or null" },
+            }
+        },
+    }
+}
+
+priv fn opt_bool(obj: std.json.Value, key: str, fallback: bool) -> bool fails { FormatsFailure } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            match value {
+                .Null => fallback,
+                .Bool { value } => value,
+                _ => fail FormatsFailure { msg: "JSON field ${key} is not a bool" },
+            }
+        },
+    }
+}
+
+priv fn opt_u64(
+    obj: std.json.Value,
+    key: str,
+    fallback: Option<u64>,
+) -> Option<u64> fails { FormatsFailure } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            match value {
+                .Null => .None,
+                .Number { .. } => match value.as_u64() {
+                    .Some(n) => .Some(n),
+                    .None => fail FormatsFailure { msg: "JSON field ${key} is not a u64" },
+                },
+                _ => fail FormatsFailure { msg: "JSON field ${key} is not a u64 or null" },
+            }
+        },
     }
 }
 
@@ -495,6 +558,241 @@ priv fn probe_password_concurrency(
     result
 }
 
+priv fn parse_same_site(text: str) -> bloody_auth.SameSite fails { FormatsFailure } {
+    if text == "strict" {
+        .Strict
+    } else if text == "lax" {
+        .Lax
+    } else if text == "none" {
+        .None
+    } else {
+        fail FormatsFailure { msg: "invalid cookie sameSite value" }
+    }
+}
+
+priv fn parse_cookie_attributes(
+    obj: std.json.Value,
+    defaults: bloody_auth.CookieAttributes,
+) -> bloody_auth.CookieAttributes fails { FormatsFailure } {
+    let path: Option<str> = opt_str(obj, "path", defaults.path)?
+    let domain: Option<str> = opt_str(obj, "domain", defaults.domain)?
+    let secure: bool = opt_bool(obj, "secure", defaults.secure)?
+    let http_only: bool = opt_bool(obj, "httpOnly", defaults.http_only)?
+    let same_site_name: Option<str> = opt_str(obj, "sameSite", .None)?
+    let same_site_text: str = match same_site_name {
+        .Some(value) => value,
+        .None => "lax".clone(),
+    }
+    let partitioned: bool = opt_bool(obj, "partitioned", defaults.partitioned)?
+    let max_age: Option<u64> = opt_u64(obj, "maxAge", defaults.max_age)?
+    bloody_auth.CookieAttributes {
+        path: path,
+        domain: domain,
+        secure: secure,
+        http_only: http_only,
+        same_site: parse_same_site(same_site_text)?,
+        partitioned: partitioned,
+        max_age: max_age,
+    }
+}
+
+priv fn parse_cookie_settings(obj: std.json.Value) -> bloody_auth.CookieSettings fails { FormatsFailure } {
+    let secret: str = field_str(obj, "secret")?
+    let name: str = field_str(obj, "name")?
+    let dont_remember_name: str = field_str(obj, "dontRememberName")?
+    let prefix_value: Option<str> = opt_str(obj, "securePrefix", .None)?
+    let secure_prefix: str = match prefix_value {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let session_obj: std.json.Value = field_value(obj, "sessionAttributes")?
+    let session_attributes: bloody_auth.CookieAttributes =
+        parse_cookie_attributes(session_obj, bloody_auth.CookieAttributes.default())?
+    let dont_obj: std.json.Value = field_value(obj, "dontRememberAttributes")?
+    let dont_remember_attributes: bloody_auth.CookieAttributes =
+        parse_cookie_attributes(dont_obj, bloody_auth.CookieAttributes.default())?
+    bloody_auth.CookieSettings {
+        name: name,
+        dont_remember_name: dont_remember_name,
+        secure_prefix: secure_prefix,
+        secret: secret,
+        session_attributes: session_attributes,
+        dont_remember_attributes: dont_remember_attributes,
+    }
+}
+
+priv fn describe_cookie_header(header: bloody_auth.Header) -> CookieHeaderResult fails { FormatsFailure } {
+    let value: str = header.value
+    let semi: u64 = try {
+        value.find(";")?
+    } catch {
+        _ => value.len(),
+    }
+    let pair: str = value[0u64..semi].clone()
+    let eq: u64 = try {
+        pair.find("=")?
+    } catch {
+        _ => fail FormatsFailure { msg: "serialized cookie header lacks value separator" },
+    }
+    let cookie_name: str = pair[0u64..eq].clone()
+    let cookie_value: str = pair[eq + 1u64..pair.len()].clone()
+    let attributes: str = if semi < value.len() {
+        value[semi + 1u64..value.len()].trim().clone()
+    } else {
+        "".clone()
+    }
+    CookieHeaderResult {
+        headerName: header.name.clone(),
+        name: cookie_name,
+        attributes: attributes,
+        hasValue: !cookie_value.is_empty(),
+    }
+}
+
+priv fn cookie_header_value(header: bloody_auth.Header) -> Option<str> {
+    let semi: u64 = try {
+        header.value.find(";")?
+    } catch {
+        _ => header.value.len(),
+    }
+    let pair: str = header.value[0u64..semi].clone()
+    let eq: u64 = try {
+        pair.find("=")?
+    } catch {
+        _ => return .None,
+    }
+    .Some(pair[eq + 1u64..pair.len()].clone())
+}
+
+priv fn verify_session_headers(
+    headers: Vec<bloody_auth.Header>,
+    token: str,
+    secret: str,
+    expect_marker_set: bool,
+    expect_marker_expired: bool,
+) -> bool {
+    if headers.is_empty() || headers.len() > 2u64 {
+        return false
+    }
+    let first_ok: bool = match cookie_header_value(headers[0u64]) {
+        .Some(wire) => match bloody_auth.read_signed(wire, secret) {
+            .Some(value) => value == token,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !first_ok {
+        return false
+    }
+    if headers.len() == 1u64 {
+        return !expect_marker_set && !expect_marker_expired
+    }
+    let second: bloody_auth.Header = headers[1u64]
+    match cookie_header_value(second) {
+        .Some(wire) => {
+            if expect_marker_set {
+                match bloody_auth.read_signed(wire, secret) {
+                    .Some(value) => value == "true",
+                    .None => false,
+                }
+            } else if expect_marker_expired {
+                wire.is_empty() && second.value.contains("Max-Age=0")
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn probe_cookie_sign(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let value: str = field_str(case.parameters, "value")?
+    let secret: str = field_str(case.parameters, "secret")?
+    let expected_wire: str = field_str(case.parameters, "expectedWire")?
+    let result: FormatsResult = operation_result(case.name.clone(), "cookie.sign")
+    let wire: str = bloody_auth.sign_cookie(value, secret)
+    result.status = "ok"
+    result.structureMatched = wire.contains(".")
+    result.matched = ct_str_eq(wire, expected_wire)
+    result
+}
+
+priv fn probe_cookie_read(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let wire: str = field_str(case.parameters, "wire")?
+    let secret: str = field_str(case.parameters, "secret")?
+    let expected: str = field_str(case.parameters, "expectedValue")?
+    let result: FormatsResult = operation_result(case.name.clone(), "cookie.read")
+    match bloody_auth.read_signed(wire, secret) {
+        .Some(value) => {
+            result.status = "ok"
+            result.verified = true
+            result.matched = ct_str_eq(value, expected)
+            result.structureMatched = true
+        },
+        .None => {
+            result.status = "ok"
+            result.verified = false
+            result.matched = false
+            result.rejected = true
+        },
+    }
+    result
+}
+
+priv fn probe_cookie_session(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let token: str = field_str(case.parameters, "token")?
+    let settings_obj: std.json.Value = field_value(case.parameters, "settings")?
+    let settings: bloody_auth.CookieSettings = parse_cookie_settings(settings_obj)?
+    let remember: bool = opt_bool(case.parameters, "remember", true)?
+    let had_marker: bool = opt_bool(case.parameters, "hadMarker", false)?
+    let plain: bool = opt_bool(case.parameters, "plain", false)?
+    let result: FormatsResult = operation_result(case.name.clone(), "cookie.session")
+    let headers: Vec<bloody_auth.Header> = if plain {
+        bloody_auth.session_headers(token, settings, remember)
+    } else {
+        bloody_auth.session_headers_with_marker(token, settings, remember, had_marker)
+    }
+    let expect_marker_set: bool = !remember
+    let expect_marker_expired: bool = remember && !plain && had_marker
+    result.verified = verify_session_headers(
+        headers,
+        token,
+        settings.secret,
+        expect_marker_set,
+        expect_marker_expired,
+    )
+    result.matched = result.verified
+    result.structureMatched = result.verified
+    for header in headers {
+        result.headers.push(describe_cookie_header(header)?)
+    }
+    result.status = "ok"
+    result
+}
+
+priv fn probe_cookie_expire(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let settings_obj: std.json.Value = field_value(case.parameters, "settings")?
+    let settings: bloody_auth.CookieSettings = parse_cookie_settings(settings_obj)?
+    let result: FormatsResult = operation_result(case.name.clone(), "cookie.expire")
+    let headers: Vec<bloody_auth.Header> = bloody_auth.expire_headers(settings)
+    let all_expired: bool = headers.len() == 2u64
+    for header in headers {
+        let expired: bool = match cookie_header_value(header) {
+            .Some(wire) => wire.is_empty() && header.value.contains("Max-Age=0"),
+            .None => false,
+        }
+        if !expired {
+            all_expired = false
+        }
+        result.headers.push(describe_cookie_header(header)?)
+    }
+    result.status = "ok"
+    result.verified = all_expired
+    result.matched = all_expired
+    result.structureMatched = all_expired
+    result
+}
+
 priv fn dispatch_operation(
     case: FormatCase,
 ) -> FormatsResult needs { std.sys.Random, std.tasks.Tasks } fails { FormatsFailure } {
@@ -505,6 +803,14 @@ priv fn dispatch_operation(
         probe_password_verify(case)?
     } else if operation == "password.concurrency" {
         probe_password_concurrency(case)?
+    } else if operation == "cookie.sign" {
+        probe_cookie_sign(case)?
+    } else if operation == "cookie.read" {
+        probe_cookie_read(case)?
+    } else if operation == "cookie.session" {
+        probe_cookie_session(case)?
+    } else if operation == "cookie.expire" {
+        probe_cookie_expire(case)?
     } else {
         fail FormatsFailure { msg: "unknown probe operation ${operation}" }
     }
