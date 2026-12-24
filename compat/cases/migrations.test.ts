@@ -772,6 +772,126 @@ it(
 );
 
 it(
+  "migrations optional unique static-default field matches upstream on populated mapped tables",
+  { timeout: 300000 },
+  async () => {
+    const tool = await ensureSchemaTool();
+    const baseProfile = mappingProfile("text", "renamed");
+    const profile = withUserAdditionalField(baseProfile, "optUnique", {
+      type: "string",
+      required: false,
+      defaultValue: "shared-default",
+      fieldName: "opt_unique",
+      unique: true,
+    });
+    const insertRows = async (pool: Pool): Promise<void> => {
+      await pool.query(
+        `INSERT INTO "auth_alt"."app_user"
+           ("id", "full_name", "email_address", "email_verified", "created_at", "updated_at")
+         VALUES
+           ('opt-user-1', 'Optional One', 'opt1@example.test', false, now(), now()),
+           ('opt-user-2', 'Optional Two', 'opt2@example.test', false, now(), now())`,
+      );
+    };
+    let upstreamSnapshot: unknown;
+    await withDatabase(async (url) => {
+      await migrateReference(baseProfile, url);
+      const pool = new Pool({ connectionString: url, max: 1 });
+      pool.on("error", () => {});
+      try {
+        await insertRows(pool);
+        await migrateReference(profile, url);
+        const rows = await pool.query(
+          `SELECT "opt_unique" FROM "auth_alt"."app_user" ORDER BY "id"`,
+        );
+        expect(rows.rows).toEqual([
+          { opt_unique: null },
+          { opt_unique: null },
+        ]);
+        upstreamSnapshot = await catalogSnapshot(pool);
+      } finally {
+        await pool.end();
+      }
+    });
+
+    await withDatabase(async (url) => {
+      await migrateReference(baseProfile, url);
+      const pool = new Pool({ connectionString: url, max: 1 });
+      pool.on("error", () => {});
+      try {
+        await insertRows(pool);
+        await withConfigFile(profile, async (configPath) => {
+          const before = await catalogSnapshot(pool);
+          const preview = runTool(
+            tool,
+            ["preview", configPath],
+            toolEnv(url, profile),
+          );
+          expect(preview.status, preview.stderr).toBe(0);
+          expect(preview.stderr).toBe("");
+          expect(preview.stdout).toContain('ADD COLUMN "opt_unique" text');
+          expect(preview.stdout).toContain(
+            'CREATE UNIQUE INDEX "app_user_opt_unique_uidx"',
+          );
+          expect(preview.stdout).not.toContain("DEFAULT");
+          expectRedacted(
+            preview.stdout + preview.stderr,
+            url,
+            profile.keys.secret,
+          );
+          expect(await catalogSnapshot(pool)).toEqual(before);
+
+          const apply = runTool(
+            tool,
+            ["apply", configPath],
+            toolEnv(url, profile),
+          );
+          expect(apply.status, apply.stderr).toBe(0);
+          expect(apply.stderr).toBe("");
+          expectRedacted(
+            apply.stdout + apply.stderr,
+            url,
+            profile.keys.secret,
+          );
+          const rows = await pool.query(
+            `SELECT "opt_unique" FROM "auth_alt"."app_user" ORDER BY "id"`,
+          );
+          expect(rows.rows).toEqual([
+            { opt_unique: null },
+            { opt_unique: null },
+          ]);
+          const check = runTool(
+            tool,
+            ["check", configPath],
+            toolEnv(url, profile),
+          );
+          expect(check.status, check.stderr).toBe(0);
+          const afterApply = await catalogSnapshot(pool);
+          expect(afterApply).toEqual(upstreamSnapshot);
+
+          const secondPreview = runTool(
+            tool,
+            ["preview", configPath],
+            toolEnv(url, profile),
+          );
+          expect(secondPreview.status, secondPreview.stderr).toBe(0);
+          expect(secondPreview.stdout.trim()).toBe("");
+          const secondApply = runTool(
+            tool,
+            ["apply", configPath],
+            toolEnv(url, profile),
+          );
+          expect(secondApply.status, secondApply.stderr).toBe(0);
+          expect(await catalogSnapshot(pool)).toEqual(afterApply);
+        });
+      } finally {
+        await pool.end();
+      }
+    });
+  },
+);
+
+it(
   "migrations rejects incompatible drift and rolls back injected DDL failures",
   { timeout: 600_000 },
   async () => {

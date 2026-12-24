@@ -287,7 +287,15 @@ priv fn sql_string_literal(text: str) -> str {
 }
 
 priv fn additional_default_sql(field: ResolvedField) -> str {
-    if field.core || !field.has_default || field.default_now || field.default_json.is_empty() {
+    // Match upstream hasStaticColumnDefault: nullable unique fields are
+    // excluded so existing rows stay NULL instead of sharing a backfill value
+    // that would make a unique index fail or mutate the row.
+    if field.core
+        || !field.has_default
+        || field.default_now
+        || field.default_json.is_empty()
+        || (field.unique && field.nullable)
+    {
         return "".clone()
     }
     let parsed: Option<std.json.Value> = try {
@@ -1313,4 +1321,75 @@ test "schema_builds_renamed_models_additional_fields_and_id_types" {
     let configured_user: TableSpec = configured_tables[2u64].clone()
     assert configured_user.columns[0u64].data_type == "text"
     assert !configured_user.columns[0u64].has_default
+}
+
+test "schema_optional_unique_default_has_no_additive_backfill" {
+    let secret: str = "synthetic-schema-secret-0123456789abcdef"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "user".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "optUnique".clone(),
+                        column: "opt_unique".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"shared-default\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: true,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "backfill".clone(),
+                        column: "backfill_value".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"fill\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    let config: Config = Config {
+        models: models,
+        ..base
+    }
+    let tables: Vec<TableSpec> = expected_tables(config)
+    let user: TableSpec = tables[2u64].clone()
+    let found_optional_unique: bool = false
+    let found_non_unique: bool = false
+    for column in user.columns {
+        if column.name == "opt_unique" {
+            found_optional_unique = true
+            assert column.nullable
+            assert column.add_default_sql.is_empty()
+        }
+        if column.name == "backfill_value" {
+            found_non_unique = true
+            assert column.add_default_sql == "'fill'"
+        }
+    }
+    assert found_optional_unique
+    assert found_non_unique
 }
