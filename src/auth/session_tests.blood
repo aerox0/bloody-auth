@@ -1045,3 +1045,115 @@ test "shared_session_token_cookie_helper_parses_configured_cookie" {
     let missing_call: Call = auth_session_test_call(config.clone(), .Get, .None, "".clone())
     assert session_token_from_cookie(missing_call, settings) is .None
 }
+
+test "session_get_typed_facade_null_deferred_and_cookie" {
+    let base: std.time.Timestamp = auth_session_test_ts("2026-01-01T00:00:00Z".clone())
+    let not_due_expires: str =
+        auth_session_test_iso(auth_session_test_add(base, 3600i64))
+    let due_expires: str =
+        auth_session_test_iso(auth_session_test_add(base, 3300i64))
+    let created: str = auth_session_test_iso(auth_session_test_add(base, -10i64))
+    let config: Config = auth_session_test_config(3600u64, 300u64, 60u64, false, false)
+    let auth: Auth = configure(config.clone())?
+    let cookie: str = auth_session_test_cookie(
+        config.clone(),
+        "synthetic-session-token".clone(),
+    )
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        AuthSessionTestDb(false, true, not_due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let anonymous: Option<GetSessionOutput> =
+            api_get_session(auth, TrustedContext.library(), GetSessionInput {})?
+        assert anonymous is .None
+    }
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        AuthSessionTestDb(true, true, not_due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let ctx: TrustedContext =
+            TrustedContext.with_cookie(TrustedContext.library(), cookie.clone())
+        let current: Option<GetSessionOutput> =
+            api_get_session(auth, ctx, GetSessionInput {})?
+        assert current is .Some(out)
+            && out.session.id == "session-id-1"
+            && out.session.user_id == "user-id-1"
+            && out.user.id == "user-id-1"
+            && out.user.email == "session@example.test"
+            && out.needs_refresh is .None
+    }
+
+    let deferred: Config = auth_session_test_config(3600u64, 300u64, 60u64, true, false)
+    let deferred_auth: Auth = configure(deferred.clone())?
+    let deferred_cookie: str = auth_session_test_cookie(
+        deferred.clone(),
+        "synthetic-session-token".clone(),
+    )
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        AuthSessionTestDb(true, true, due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let ctx: TrustedContext = TrustedContext.with_cookie(
+            TrustedContext.library(),
+            deferred_cookie.clone(),
+        )
+        let due: Option<GetSessionOutput> =
+            api_get_session(deferred_auth, ctx, GetSessionInput {})?
+        assert due is .Some(out)
+            && out.needs_refresh is .Some(true)
+            && out.session.id == "session-id-1"
+    }
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        AuthSessionTestDb(true, true, not_due_expires.clone(), created.clone(), 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let ctx: TrustedContext = TrustedContext.with_cookie(
+            TrustedContext.library(),
+            deferred_cookie.clone(),
+        )
+        let fresh: Option<GetSessionOutput> =
+            api_get_session(deferred_auth, ctx, GetSessionInput {})?
+        assert fresh is .Some(out)
+            && out.needs_refresh is .Some(false)
+            && out.session.id == "session-id-1"
+    }
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        AuthSessionTestDb(false, true, not_due_expires, created, 0u64, 0u64),
+        AuthSessionTestClock(base.ns),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let rejected: bool = try {
+            let _ = api_get_session(
+                auth,
+                TrustedContext.untrusted(),
+                GetSessionInput {},
+            )?
+            false
+        } catch {
+            e => e.code == "untrusted_context"
+        }
+        assert rejected
+    }
+}

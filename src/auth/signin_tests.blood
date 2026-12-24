@@ -152,7 +152,9 @@ priv layer SigninTestStore(
                     signin_trace_push(events, "sql:account_query".clone())
                     let cols: Vec<str> = signin_account_columns()
                     let items: Vec<sql.Record> = Vec.new<sql.Record>()
-                    if user_present && account_present {
+                    let filtered_match: bool =
+                        !s.contains("\"accountId\" = ?") || account_id_matches
+                    if user_present && account_present && filtered_match {
                         let vals: Vec<sql.Val> = Vec.new<sql.Val>()
                         vals.push(sql.text("signin-account-id".clone()))
                         let account_user_id: str = if account_id_matches {
@@ -797,5 +799,269 @@ test "signin_maps_session_failure_and_verification_gate" {
         ))
         assert allowed.status == 200u16
         assert signin_test_cookies(allowed).len() == 1u64
+    }
+}
+
+priv fn signin_mismatch_user_row() -> sql.Record {
+    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+    vals.push(sql.text("signin-user-id".clone()))
+    vals.push(sql.text("Signin User".clone()))
+    vals.push(sql.text("signin@example.test".clone()))
+    vals.push(sql.bool(false))
+    vals.push(sql.null())
+    vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+    vals.push(sql.text("2026-01-01 00:00:00.000+00".clone()))
+    sql.Record { vals: vals }
+}
+
+priv fn signin_mismatch_account_row(
+    id: str,
+    account_id: str,
+    password: str,
+    created_at: str,
+) -> sql.Record {
+    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+    vals.push(sql.text(id))
+    vals.push(sql.text(account_id))
+    vals.push(sql.text("credential".clone()))
+    vals.push(sql.text("signin-user-id".clone()))
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.text(password))
+    vals.push(sql.text(created_at.clone()))
+    vals.push(sql.text(created_at))
+    sql.Record { vals: vals }
+}
+
+/// Sign-in storage double with a mismatched credential row (earlier createdAt)
+/// and a matching row (`accountId == user.id`). Unfiltered account lookups
+/// return the mismatched row, so selection requires the accountId predicate.
+priv layer SigninMismatchTestStore(encoded: str): sql.Db, SigninTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        signin_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        signin_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        signin_trace_all(statements)
+    }
+
+    fn session_expiry() -> str {
+        "".clone()
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        signin_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Query => {
+                if s.contains("\"user\"") {
+                    signin_trace_push(events, "sql:user_query".clone())
+                    let cols: Vec<str> = signin_user_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(signin_mismatch_user_row())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else if s.contains("\"account\"") {
+                    signin_trace_push(events, "sql:account_query".clone())
+                    let cols: Vec<str> = signin_account_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if s.contains("\"accountId\" = ?") {
+                        items.push(signin_mismatch_account_row(
+                            "acct-matching".clone(),
+                            "signin-user-id".clone(),
+                            encoded.clone(),
+                            "2026-01-01T00:00:00.000+00".clone(),
+                        ))
+                    } else {
+                        items.push(signin_mismatch_account_row(
+                            "acct-mismatched".clone(),
+                            "wrong-account-id".clone(),
+                            "wrong-encoded".clone(),
+                            "2025-12-31T00:00:00.000+00".clone(),
+                        ))
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Exec => {
+                if s.contains("\"session\"") {
+                    signin_trace_push(events, "sql:session".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        signin_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        signin_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        signin_trace_push(events, "rollback".clone())
+        ()
+    }
+}
+
+test "signin_selects_matching_account_id_among_credential_rows" {
+    let config: Config = signin_test_config()
+    let password: str = "CorrectPass1".clone()
+    let encoded: str = {
+        provide {
+            SigninTestRandom,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            signin_test_hash(password.clone())
+        }
+    }
+    assert encoded.len > 0u64
+    provide {
+        SigninMismatchTestStore(encoded),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let reply: Reply = sign_in_email(signin_test_call(
+            config.clone(),
+            signin_test_json_body("signin@example.test".clone(), password),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        let text: str = signin_test_text(reply.clone())
+        let out: SignInEmailOutput = std.json.decode<SignInEmailOutput>(text)?
+        assert out.user.id == "signin-user-id"
+        assert out.token.len == 32u64
+        let sqls: Vec<str> = SigninTestTrace.sqls()
+        let account_sql: str = ""
+        for s in sqls {
+            if s.contains("\"account\"") {
+                account_sql = s.clone()
+            }
+        }
+        assert account_sql.contains("\"accountId\" = ?")
+        assert SigninTestTrace.all().contains("sql:session")
+    }
+}
+
+test "signin_typed_facade_and_direct_invoke" {
+    let config: Config = signin_test_config()
+    let auth: Auth = configure(config)?
+    let password: str = "CorrectPass1".clone()
+    let encoded: str = {
+        provide {
+            SigninTestRandom,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        } {
+            signin_test_hash(password.clone())
+        }
+    }
+    let input: SignInEmailInput = SignInEmailInput {
+        email: "Signin@Example.Test".clone(),
+        password: password.clone(),
+        callback_url: .None,
+        remember_me: .None,
+    }
+    assert std.json.encode(input.clone())
+        == "{\"email\":\"Signin@Example.Test\",\"password\":\"CorrectPass1\"}"
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let out: SignInEmailOutput =
+            api_signin_email(auth, TrustedContext.library(), input.clone())?
+        assert out.redirect == false
+        assert out.url is .None
+        assert out.token.len == 32u64
+        assert out.user.id == "signin-user-id"
+    }
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let direct: Reply = invoke(
+            auth,
+            TrustedContext.library(),
+            "signin.email",
+            std.json.encode(input.clone()),
+        )?
+        assert direct.status == 200u16
+
+        let empty_json: Reply = invoke(
+            auth,
+            TrustedContext.library(),
+            "signin.email",
+            "{}".clone(),
+        )?
+        assert empty_json.status == 400u16
+        let empty_text: str = std.bytes.to_str(empty_json.body.view_of()) ?? ""
+        assert empty_text.contains("\"code\":\"VALIDATION_ERROR\"")
+    }
+
+    provide {
+        CustomOperations.None,
+        IdentityHooks.None,
+        SigninTestStore(true, true, true, true, encoded.clone(), false, false),
+        SigninTestRandom,
+        std.sys.Clock.Fixed,
+        SigninTestBudget,
+    } {
+        let rejected: bool = try {
+            let _ = api_signin_email(
+                auth,
+                TrustedContext.untrusted(),
+                input.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "untrusted_context"
+        }
+        assert rejected
+        assert SigninTestTrace.all().len() == 0u64
     }
 }

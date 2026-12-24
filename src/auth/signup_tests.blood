@@ -71,11 +71,13 @@ priv fn signup_account_columns() -> Vec<str> {
 /// Test double for sign-up storage. Modes: 0 succeeds, 1 fails user insert
 /// with a unique violation, 2 fails session insert with a unique violation,
 /// 3 vetoes before commit, 4 fails user insert with a transport/internal error.
-/// `existing` makes the email lookup return a stored user and credential
-/// account. No process-local lock or identity state is stored here.
+/// `existing_user` makes the email lookup return a stored user row and
+/// `existing_account` adds a credential account row for that user. No
+/// process-local lock or identity state is stored here.
 priv layer SignupTestStore(
     mode: u64,
-    existing: bool,
+    existing_user: bool,
+    existing_account: bool,
 ): sql.Db, IdentityHooks, SignupTestTrace {
     let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
@@ -125,7 +127,7 @@ priv layer SignupTestStore(
                     signup_trace_push(events, "sql:user_query".clone())
                     let cols: Vec<str> = signup_user_columns()
                     let items: Vec<sql.Record> = Vec.new<sql.Record>()
-                    if existing {
+                    if existing_user {
                         let vals: Vec<sql.Val> = Vec.new<sql.Val>()
                         vals.push(sql.text("existing-user-id".clone()))
                         vals.push(sql.text("Existing User".clone()))
@@ -143,7 +145,7 @@ priv layer SignupTestStore(
                     signup_trace_push(events, "sql:account_query".clone())
                     let cols: Vec<str> = signup_account_columns()
                     let items: Vec<sql.Record> = Vec.new<sql.Record>()
-                    if existing {
+                    if existing_user && existing_account {
                         let vals: Vec<sql.Val> = Vec.new<sql.Val>()
                         vals.push(sql.text("existing-account-id".clone()))
                         vals.push(sql.text("existing-user-id".clone()))
@@ -319,7 +321,7 @@ test "signup_validation_and_feature_gates" {
     let password: str = "synthetic-pass-1".clone()
 
     provide {
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -455,7 +457,7 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     )
 
     provide {
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -494,7 +496,7 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     }
 
     provide {
-        SignupTestStore(0u64, true),
+        SignupTestStore(0u64, true, true),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -518,7 +520,67 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
         assert out.user.name == "Synthetic"
         assert out.user.id != "existing-user-id"
         assert out.user.id.len == 32u64
-        assert signup_events_eq(SignupTestTrace.all(), ["sql:user_query", "sql:account_query"])
+        assert signup_events_eq(SignupTestTrace.all(), ["sql:user_query"])
+    }
+
+    // Existing user row without a credential account stays opaque in generic
+    // duplicate mode: synthetic 200 user, null token and no writes.
+    provide {
+        SignupTestStore(0u64, true, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let user_only_body: str = signup_test_json_body(
+            "USER.ONLY@example.test".clone(),
+            "Synthetic".clone(),
+            "synthetic-pass-1".clone(),
+        )
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            user_only_body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 200u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let out: SignUpEmailOutput = std.json.decode<SignUpEmailOutput>(signup_test_text(reply))?
+        assert out.token is .None
+        assert out.user.email == "user.only@example.test"
+        assert out.user.name == "Synthetic"
+        assert out.user.id != "existing-user-id"
+        assert out.user.id.len == 32u64
+        assert signup_events_eq(SignupTestTrace.all(), ["sql:user_query"])
+    }
+
+    // Non-generic duplicate detection also uses the user row alone, so an
+    // existing social-only user returns the duplicate code instead of a
+    // create failure that would leak account existence.
+    provide {
+        SignupTestStore(0u64, true, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let duplicate_body: str = signup_test_json_body(
+            "USER.ONLY@example.test".clone(),
+            "Synthetic".clone(),
+            "synthetic-pass-1".clone(),
+        )
+        let reply: Reply = sign_up_email(signup_test_call(
+            base.clone(),
+            duplicate_body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 422u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let text: str = signup_test_text(reply)
+        assert text.contains("\"code\":\"USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL\"")
+        assert text.contains("\"message\":\"User already exists. Use another email.\"")
+        assert !text.contains("FAILED_TO_CREATE_USER")
+        assert !text.contains("credential")
+        assert signup_events_eq(SignupTestTrace.all(), ["sql:user_query"])
     }
 
     let require_config: Config = Config {
@@ -530,7 +592,7 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
         ..base.clone()
     }
     provide {
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -570,7 +632,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     )
 
     provide {
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -600,7 +662,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -637,7 +699,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
-        SignupTestStore(1u64, false),
+        SignupTestStore(1u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -661,7 +723,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
-        SignupTestStore(2u64, false),
+        SignupTestStore(2u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -680,7 +742,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
-        SignupTestStore(3u64, false),
+        SignupTestStore(3u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -700,7 +762,7 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
-        SignupTestStore(4u64, false),
+        SignupTestStore(4u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
@@ -764,7 +826,7 @@ test "signup_mounted_route_policy_and_empty_name" {
     provide {
         DispatchHooks.None,
         CustomOperations.None,
-        SignupTestStore(0u64, false),
+        SignupTestStore(0u64, false, false),
         std.sys.Clock.Fixed,
         SignupTestRandom,
         RateLimitMemory.Default,
@@ -820,5 +882,82 @@ test "signup_mounted_route_policy_and_empty_name" {
         let oversized_text: str = std.bytes.to_str(oversized.body.as_bytes()) ?? ""
         assert oversized_text.contains("\"code\":\"PAYLOAD_TOO_LARGE\"")
         assert oversized.header("Set-Cookie").is_none()
+    }
+}
+
+test "signup_typed_facade_and_direct_invoke" {
+    let config: Config = signup_test_config()
+    let auth: Auth = configure(config)?
+    let input: SignUpEmailInput = SignUpEmailInput {
+        name: "Facade".clone(),
+        email: "Facade@Example.Test".clone(),
+        password: "synthetic-pass-1".clone(),
+        image: .None,
+        callback_url: .None,
+        remember_me: .None,
+    }
+    assert std.json.encode(input.clone())
+        == "{\"name\":\"Facade\",\"email\":\"Facade@Example.Test\",\"password\":\"synthetic-pass-1\"}"
+
+    provide {
+        CustomOperations.None,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let out: SignUpEmailOutput =
+            api_signup_email(auth, TrustedContext.library(), input.clone())?
+        assert out.token is .Some(_)
+        assert out.user.email == "facade@example.test"
+        assert out.user.name == "Facade"
+        assert out.user.id.len == 32u64
+    }
+
+    provide {
+        CustomOperations.None,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let direct: Reply = invoke(
+            auth,
+            TrustedContext.library(),
+            "signup.email",
+            std.json.encode(input.clone()),
+        )?
+        assert direct.status == 200u16
+
+        let empty_json: Reply = invoke(
+            auth,
+            TrustedContext.library(),
+            "signup.email",
+            "{}".clone(),
+        )?
+        assert empty_json.status == 400u16
+        let empty_text: str = std.bytes.to_str(empty_json.body.view_of()) ?? ""
+        assert empty_text.contains("\"code\":\"VALIDATION_ERROR\"")
+    }
+
+    provide {
+        CustomOperations.None,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let rejected: bool = try {
+            let _ = api_signup_email(
+                auth,
+                TrustedContext.untrusted(),
+                input.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "untrusted_context"
+        }
+        assert rejected
+        assert SignupTestTrace.all().len() == 0u64
     }
 }

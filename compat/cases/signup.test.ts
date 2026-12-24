@@ -211,7 +211,7 @@ function expectSuccessBody(
   expect(Object.keys(body).sort()).toEqual(["token", "user"]);
   expect(typeof body.token).toBe("string");
   expect(String(body.token)).toMatch(/^[A-Za-z0-9]{32}$/);
-  expect(JSON.stringify(body)).not.toContain("password");
+  expect(JSON.stringify(body).includes("password")).toBe(false);
   const user = body.user as Record<string, unknown>;
   assertPublicUser(user, expectedEmail, expectedName);
   return { token: String(body.token), user };
@@ -634,6 +634,34 @@ scenario("matches validation and duplicate responses", async (s) => {
   });
 });
 
+scenario("matches existing user rows without credential accounts", async (s) => {
+  const fixture = s.profile.fixture();
+  const password = fixture.user.password;
+  const email = "user-only@example.test";
+  await s.db.query(
+    `INSERT INTO "user" ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
+     VALUES ($1, $2, $3, false, NULL, now(), now())`,
+    ["user-only-existing-id", "Existing Social", email],
+  );
+  const before = await rowCounts(s.db);
+  expect([before.users, before.accounts, before.sessions]).toEqual([1, 0, 0]);
+
+  for (const side of [s.a, s.b]) {
+    expectErrorBody(
+      await jsonSignup(side, s.profile, {
+        name: "Duplicate",
+        email: "USER-ONLY@example.test",
+        password,
+      }),
+      422,
+      "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+      "User already exists. Use another email.",
+    );
+  }
+  const after = await rowCounts(s.db);
+  expect([after.users, after.accounts, after.sessions]).toEqual([1, 0, 0]);
+});
+
 scenario("enforces signup origin and media policy", async (s) => {
   const fixture = s.profile.fixture();
   const password = fixture.user.password;
@@ -889,6 +917,39 @@ it(
       expect((second.body as { token: unknown }).token).toBeNull();
       counts = await rowCounts(s.db);
       expect([counts.users, counts.accounts, counts.sessions]).toEqual([2, 2, 0]);
+
+      const userOnlyEmail = "user.only@example.test";
+      await s.db.query(
+        `INSERT INTO "user" ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, false, NULL, now(), now())`,
+        ["user-only-existing-id", "Existing Social", userOnlyEmail],
+      );
+      counts = await rowCounts(s.db);
+      expect([counts.users, counts.accounts, counts.sessions]).toEqual([3, 2, 0]);
+      for (const side of [s.a, s.b]) {
+        const duplicateUserOnly = await jsonSignup(side, s.profile, {
+          name: "Synthetic",
+          email: userOnlyEmail,
+          password,
+        });
+        expect(duplicateUserOnly.status).toBe(200);
+        expect(duplicateUserOnly.cookies).toEqual([]);
+        const duplicateUserOnlyBody = duplicateUserOnly.body as {
+          token: unknown;
+          user: Record<string, unknown>;
+        };
+        expect(duplicateUserOnlyBody.token).toBeNull();
+        assertPublicUser(
+          duplicateUserOnlyBody.user,
+          userOnlyEmail,
+          "Synthetic",
+        );
+        expect(duplicateUserOnlyBody.user.id === "user-only-existing-id").toBe(
+          false,
+        );
+      }
+      counts = await rowCounts(s.db);
+      expect([counts.users, counts.accounts, counts.sessions]).toEqual([3, 2, 0]);
     });
   },
 );

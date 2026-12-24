@@ -317,7 +317,7 @@ async function runIdentityWriteScenario(mode: BloodHostMode): Promise<void> {
         userId: fixtureId,
       });
       expect(accountRow.id).toBe(created.accountRowId);
-      expect(accountRow.password).toBe(encoded);
+      expect(accountRow.password === encoded).toBe(true);
 
       const sessionRow = (
         await pool.query<{
@@ -391,6 +391,26 @@ async function runIdentityWriteScenario(mode: BloodHostMode): Promise<void> {
       ).rows[0]!;
       expect(storedEmail.email).toBe(email);
 
+      // A mismatched credential row with an earlier createdAt must be ignored;
+      // the lookup selects the row whose accountId matches the user id.
+      const extraAccountId = `extra-account-${suffix}`;
+      await pool.query(
+        `INSERT INTO "account" ("id", "accountId", "providerId", "userId", "password", "createdAt", "updatedAt")
+         VALUES ($1, $2, 'credential', $3, $4, now() - interval '1 day', now() - interval '1 day')`,
+        [extraAccountId, `wrong-account-${suffix}`, fixtureId, encoded],
+      );
+      const foundWithMismatch = (await peer.direct("identity.find", {
+        email,
+      })) as IdentityFindResult;
+      expect(foundWithMismatch).toMatchObject({
+        found: true,
+        userId: fixtureId,
+        accountId: fixtureId,
+        accountUserId: fixtureId,
+        accountRowId: created.accountRowId,
+      });
+      expect(foundWithMismatch.accountRowId === extraAccountId).toBe(false);
+
       // Issue a second session directly for the committed user using the
       // configured lifetime and secure token, then reject an unknown user.
       const issued = (await peer.direct("identity.session", {
@@ -429,7 +449,7 @@ async function runIdentityWriteScenario(mode: BloodHostMode): Promise<void> {
         )
       ).rows[0]!;
       expect(secondSession.token).toMatch(/^[A-Za-z0-9]{32}$/);
-      expect(secondSession.token).not.toBe(sessionRow.token);
+      expect(secondSession.token === sessionRow.token).toBe(false);
       expect(
         secondSession.expiresAt.getTime() - secondSession.createdAt.getTime(),
       ).toBe(604800 * 1000);

@@ -247,7 +247,7 @@ function expectLoginSuccess(
   }
   expect(typeof body.token).toBe("string");
   expect(/^[A-Za-z0-9]{32}$/.test(String(body.token))).toBe(true);
-  expect(JSON.stringify(body)).not.toContain("password");
+  expect(JSON.stringify(body).includes("password")).toBe(false);
   const user = body.user as Record<string, unknown>;
   assertPublicUser(user, expectedEmail, expectedName);
   if (options.expectedId !== undefined) {
@@ -353,6 +353,43 @@ scenario("either credential writer", async (s) => {
 
   const counts = await rowCounts(s.db);
   expect([counts.users, counts.accounts, counts.sessions]).toEqual([2, 2, 2]);
+});
+
+scenario("ignores mismatched credential account rows", async (s) => {
+  const email = "mismatch@example.test";
+  const password = "SyntheticPass1";
+  const registered = await jsonSignup(s.profile.origin, s.a, {
+    name: "Mismatch",
+    email,
+    password,
+  });
+  expect(registered.status).toBe(200);
+  expect(registered.cookies).toEqual([]);
+  const userId = String(
+    (registered.body as { user: { id: unknown } }).user.id,
+  );
+
+  await s.db.query(
+    `INSERT INTO "account" ("id", "accountId", "providerId", "userId", "password", "createdAt", "updatedAt")
+     SELECT $2, $3, 'credential', "userId", "password", "createdAt" - interval '1 day', "updatedAt" - interval '1 day'
+     FROM "account" WHERE "userId" = $1 AND "providerId" = 'credential' LIMIT 1`,
+    [userId, "wrong-credential-row", "wrong-account-id"],
+  );
+
+  for (const side of [s.a, s.b]) {
+    const login = await jsonSignin(s.profile.origin, side, {
+      email,
+      password,
+    });
+    expectLoginSuccess(login, email, "Mismatch", {
+      redirect: false,
+      expectedId: userId,
+    });
+    expect(login.cookies).toHaveLength(1);
+  }
+
+  const counts = await rowCounts(s.db);
+  expect([counts.users, counts.accounts, counts.sessions]).toEqual([1, 2, 2]);
 });
 
 scenario("matches validation and rejection responses", async (s) => {

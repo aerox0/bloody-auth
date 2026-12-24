@@ -77,10 +77,12 @@ function startupToml(overrides: {
   schema?: string;
   plugins?: string[];
   maxHeaderBytes?: number;
+  idGeneration?: string;
 }): string {
   const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
   const secretsEnv = overrides.secretsEnv ?? "BETTER_AUTH_SECRETS";
   const schema = overrides.schema ?? "public";
+  const idGeneration = overrides.idGeneration ?? "text";
   const pluginLines =
     overrides.plugins && overrides.plugins.length > 0
       ? [
@@ -110,7 +112,7 @@ function startupToml(overrides: {
     'base_path = "/api/auth"',
     `schema = ${JSON.stringify(schema)}`,
     'authority = "postgres"',
-    'id_generation = "text"',
+    `id_generation = ${JSON.stringify(idGeneration)}`,
     "session_expires_in = 604800",
     "max_body_bytes = 1048576",
     `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
@@ -269,6 +271,26 @@ describe("host startup validation", () => {
         expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
         expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+      }
+    },
+  );
+
+  it(
+    "rejects unsupported uuid and serial id generation before serving",
+    { timeout: 120_000 },
+    async () => {
+      for (const idGeneration of ["uuid", "serial"]) {
+        const result = await runStartup(
+          startupToml({ idGeneration }),
+          startupEnv(),
+        );
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr.includes("unsupported_id_generation")).toBe(true);
+        expect(result.stderr.includes(SYNTHETIC_SECRET)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_DB_URL)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
       }
     },
   );
