@@ -1054,25 +1054,55 @@ async function runReferenceUserDirect(
   }
   let methodName: string;
   let args: Record<string, unknown>;
+  const directBody = Object.prototype.hasOwnProperty.call(input, "body")
+    ? input.body
+    : {};
+  const parseAdditionalJson = (): Record<string, unknown> => {
+    if (typeof input.additionalJson !== "string") return {};
+    const parsed = JSON.parse(input.additionalJson) as unknown;
+    if (!isRecord(parsed)) {
+      throw new Error("additionalJson must be an object");
+    }
+    return parsed;
+  };
   if (operation === "user.direct.update") {
     methodName = "updateUser";
     args = {
-      body: isRecord(input.body) ? input.body : {},
+      body: directBody,
       headers,
     };
   } else if (operation === "user.direct.updateSession") {
     methodName = "updateSession";
     args = {
-      body: isRecord(input.body) ? input.body : {},
+      body: directBody,
       headers,
     };
   } else if (operation === "user.direct.delete") {
     methodName = "deleteUser";
     args = {
-      body: isRecord(input.body) ? input.body : {},
+      body: directBody,
       headers,
     };
   } else if (operation === "user.direct.deleteCallback") {
+    methodName = "deleteUserCallback";
+    args = {
+      query: isRecord(input.query) ? input.query : {},
+      headers,
+    };
+  } else if (operation === "user.facade.update") {
+    const body: Record<string, unknown> = {};
+    if (typeof input.name === "string") body.name = input.name;
+    if (typeof input.image === "string") body.image = input.image;
+    if (input.clearImage === true) body.image = null;
+    if (typeof input.additionalJson === "string") {
+      Object.assign(body, parseAdditionalJson());
+    }
+    methodName = "updateUser";
+    args = { body, headers };
+  } else if (operation === "user.facade.updateSession") {
+    methodName = "updateSession";
+    args = { body: parseAdditionalJson(), headers };
+  } else if (operation === "user.facade.deleteCallback") {
     methodName = "deleteUserCallback";
     args = {
       query: isRecord(input.query) ? input.query : {},
@@ -1085,10 +1115,37 @@ async function runReferenceUserDirect(
   if (typeof method !== "function") {
     throw new Error(`Unknown direct operation: ${methodName}`);
   }
+  const includeHeaders = input.returnHeaders === true;
+  if (includeHeaders) args.returnHeaders = true;
+  const referenceSetCookiePairs = (value: unknown): Array<[string, string]> => {
+    if (!(value instanceof Headers)) return [];
+    const pairs: Array<[string, string]> = [];
+    const getSetCookie = (value as Headers & { getSetCookie?: () => string[] })
+      .getSetCookie;
+    if (typeof getSetCookie === "function") {
+      for (const cookie of getSetCookie.call(value)) {
+        pairs.push(["set-cookie", cookie]);
+      }
+    } else {
+      const combined = value.get("set-cookie");
+      if (combined) pairs.push(["set-cookie", combined]);
+    }
+    return pairs;
+  };
   try {
-    const value = await (
+    const raw = await (
       method as (input: Record<string, unknown>) => Promise<unknown>
     ).call(authApi, args);
+    if (includeHeaders && isRecord(raw) && "response" in raw) {
+      const responseValue =
+        raw.response === undefined ? null : raw.response;
+      return {
+        ok: true,
+        value: responseValue,
+        headers: referenceSetCookiePairs(raw.headers),
+      };
+    }
+    const value = raw;
     return { ok: true, value: value === undefined ? null : value };
   } catch (error) {
     if (!isRecord(error)) throw error;
@@ -2402,7 +2459,10 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "user.direct.update" ||
             message.operation === "user.direct.updateSession" ||
             message.operation === "user.direct.delete" ||
-            message.operation === "user.direct.deleteCallback"
+            message.operation === "user.direct.deleteCallback" ||
+            message.operation === "user.facade.update" ||
+            message.operation === "user.facade.updateSession" ||
+            message.operation === "user.facade.deleteCallback"
           ) {
             value = await runReferenceUserDirect(
               authApi,

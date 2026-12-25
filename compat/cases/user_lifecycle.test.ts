@@ -1,4 +1,7 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
@@ -9,6 +12,7 @@ import {
   type DeliverySink,
 } from "../harness/delivery-sink.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
+import { ensureBloodHosts } from "../harness/probes.js";
 import type { Profile } from "../harness/profile.js";
 import { record, type Trace } from "../harness/trace.js";
 import {
@@ -23,11 +27,13 @@ import {
   USER_LIFECYCLE_VETO_CREATE_VALUE,
   userLifecycleAfterFailProfile,
   userLifecycleCacheOffProfile,
+  userLifecycleChunkedProfile,
   userLifecycleConfiguredExpiryProfile,
   userLifecycleDisabledProfile,
   userLifecycleFailureProfile,
   userLifecycleImmediateProfile,
   userLifecycleMappedProfile,
+  userLifecycleNoFreshProfile,
   userLifecycleProfile,
   userLifecycleUuidProfile,
   userLifecycleVetoCreateProfile,
@@ -111,8 +117,8 @@ type Sent = {
 };
 
 type DirectResult =
-  | { ok: true; value: unknown }
-  | { ok: true; redirect: true; location: string }
+  | { ok: true; value: unknown; headers?: Array<[string, string]> }
+  | { ok: true; redirect: true; location: string; headers?: Array<[string, string]> }
   | { ok: false; status: number; code: string; message: string };
 
 type Physical = {
@@ -598,6 +604,30 @@ function expectNoSecrets(text: string, secrets: Array<string | null | undefined>
   }
 }
 
+function runProcess(
+  binary: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(binary, [...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", (error) => {
+      resolveRun({ code: null, stdout, stderr: `${stderr}\n${error.message}` });
+    });
+    child.once("exit", (code) => {
+      resolveRun({ code, stdout, stderr });
+    });
+  });
+}
+
 scenario("user_lifecycle", async (s) => {
   const profile = s.profile;
   const origin = profile.origin;
@@ -712,6 +742,54 @@ scenario("user_lifecycle", async (s) => {
     expect(hidden.body).toEqual({
       message: "internal is not allowed to be set",
       code: "FIELD_NOT_ALLOWED",
+    });
+    const hiddenArray = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { internal: [] },
+      { cookie },
+    );
+    expect(hiddenArray.status).toBe(400);
+    expect(hiddenArray.body).toEqual({
+      message: "internal is not allowed to be set",
+      code: "FIELD_NOT_ALLOWED",
+    });
+    const hiddenObject = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { internal: {} },
+      { cookie },
+    );
+    expect(hiddenObject.status).toBe(400);
+    expect(hiddenObject.body).toEqual({
+      message: "internal is not allowed to be set",
+      code: "FIELD_NOT_ALLOWED",
+    });
+    const emailArray = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { email: [], name: "Should Not Apply" },
+      { cookie },
+    );
+    expect(emailArray.status).toBe(400);
+    expect(emailArray.body).toEqual({
+      message: "Email can not be updated",
+      code: "EMAIL_CAN_NOT_BE_UPDATED",
+    });
+    const emailObject = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { email: {}, name: "Should Not Apply" },
+      { cookie },
+    );
+    expect(emailObject.status).toBe(400);
+    expect(emailObject.body).toEqual({
+      message: "Email can not be updated",
+      code: "EMAIL_CAN_NOT_BE_UPDATED",
     });
     const hiddenFalsy = await jsonPost(
       s.a,
@@ -1101,6 +1179,173 @@ scenario("user_lifecycle", async (s) => {
       message: "Unauthorized",
       code: "UNAUTHORIZED",
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Session resolution precedes handler-level validation (matching upstream
+  // zod -> sessionMiddleware -> handler), and middleware Set-Cookie headers
+  // (cache/refresh/cleanup) are attached to handler 400 replies.
+  // -------------------------------------------------------------------------
+  {
+    const unauthArray = await rawPost(
+      s.a,
+      origin,
+      "/update-user",
+      "[]",
+      "application/json",
+    );
+    expect(unauthArray.status).toBe(400);
+    expect(unauthArray.body).toEqual({
+      message: "[body] Invalid input: expected record, received array",
+      code: "VALIDATION_ERROR",
+    });
+    expect(unauthArray.cookies).toEqual([]);
+    const unauthSessionArray = await rawPost(
+      s.b,
+      origin,
+      "/update-session",
+      "[]",
+      "application/json",
+    );
+    expect(unauthSessionArray.status).toBe(400);
+    expect(unauthSessionArray.body).toEqual({
+      message: "[body] Invalid input: expected record, received array",
+      code: "VALIDATION_ERROR",
+    });
+    expect(unauthSessionArray.cookies).toEqual([]);
+
+    for (const payload of [
+      {},
+      { email: uniqueEmail("precedence") },
+      { internal: "hidden" },
+    ]) {
+      const response = await jsonPost(
+        s.a,
+        origin,
+        "/update-user",
+        payload,
+      );
+      expect(response.status, JSON.stringify(payload)).toBe(401);
+      expect(response.body).toEqual({
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+      expect(response.cookies).toEqual([]);
+    }
+    for (const payload of [{}, { theme: "dark" }]) {
+      const response = await jsonPost(
+        s.b,
+        origin,
+        "/update-session",
+        payload,
+      );
+      expect(response.status, JSON.stringify(payload)).toBe(401);
+      expect(response.body).toEqual({
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+      expect(response.cookies).toEqual([]);
+    }
+
+    // Valid signed token whose backing row was revoked: 401 with expired
+    // cleanup cookies even when the handler body would be a 400.
+    const revokedEmail = uniqueEmail("precedence-revoked");
+    const revokedUser = await signUp(s, s.a, revokedEmail, password);
+    const p = physicalFor(profile);
+    const revokedToken = cookieNamed(revokedUser.cookie, "session_token")
+      .split("=")[1]!
+      .split(".")[0]!;
+    await s.db.query(
+      `DELETE FROM ${qt(p.schema, p.session.table)} WHERE ${qi(p.session.token)} = $1`,
+      [revokedToken],
+    );
+    const revokedPrecedence = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { email: uniqueEmail("precedence-other") },
+      { cookie: withoutCookie(revokedUser.cookie, "session_data") },
+    );
+    expect(revokedPrecedence.status).toBe(401);
+    expect(revokedPrecedence.body).toEqual({
+      message: "Unauthorized",
+      code: "UNAUTHORIZED",
+    });
+    expect(revokedPrecedence.cookies.length).toBeGreaterThan(0);
+    expect(
+      revokedPrecedence.cookies.every((cookie) => /max-age=0/i.test(cookie)),
+    ).toBe(true);
+
+    // Authenticated token-only cookie (no session_data): middleware reads DB
+    // and emits a session_data cache header, which handler 400s must retain.
+    const authEmail = uniqueEmail("precedence-auth");
+    const authUser = await signUp(s, s.b, authEmail, password);
+    const tokenOnly = withoutCookie(authUser.cookie, "session_data");
+    const emailReject = await jsonPost(
+      s.b,
+      origin,
+      "/update-user",
+      { email: uniqueEmail("precedence-other") },
+      { cookie: tokenOnly },
+    );
+    expect(emailReject.status).toBe(400);
+    expect(emailReject.body).toEqual({
+      message: "Email can not be updated",
+      code: "EMAIL_CAN_NOT_BE_UPDATED",
+    });
+    expect(
+      cookieNames(emailReject.cookies).some((name) =>
+        name.includes("session_data"),
+      ),
+    ).toBe(true);
+
+    const noFields = await jsonPost(
+      s.b,
+      origin,
+      "/update-user",
+      {},
+      { cookie: tokenOnly },
+    );
+    expect(noFields.status).toBe(400);
+    expect(noFields.body).toEqual({ message: "No fields to update" });
+    expect(
+      cookieNames(noFields.cookies).some((name) =>
+        name.includes("session_data"),
+      ),
+    ).toBe(true);
+
+    const hidden = await jsonPost(
+      s.b,
+      origin,
+      "/update-user",
+      { internal: "forged" },
+      { cookie: tokenOnly },
+    );
+    expect(hidden.status).toBe(400);
+    expect(hidden.body).toEqual({
+      message: "internal is not allowed to be set",
+      code: "FIELD_NOT_ALLOWED",
+    });
+    expect(
+      cookieNames(hidden.cookies).some((name) =>
+        name.includes("session_data"),
+      ),
+    ).toBe(true);
+
+    const sessionNoFields = await jsonPost(
+      s.a,
+      origin,
+      "/update-session",
+      {},
+      { cookie: tokenOnly },
+    );
+    expect(sessionNoFields.status).toBe(400);
+    expect(sessionNoFields.body).toEqual({ message: "No fields to update" });
+    expect(
+      cookieNames(sessionNoFields.cookies).some((name) =>
+        name.includes("session_data"),
+      ),
+    ).toBe(true);
   }
 
   // -------------------------------------------------------------------------
@@ -1607,6 +1852,322 @@ scenario("user_lifecycle", async (s) => {
     });
     expect(await physicalUser(s, profile, directEmail)).toBeUndefined();
 
+    // Direct validation precedence mirrors upstream: record-body validation
+    // happens before session middleware, while email/additional/no-fields
+    // checks happen after session resolution.
+    const directArray = await directUser(s.b, "user.direct.update", {
+      body: [],
+    });
+    expect(directArray).toEqual({
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "[body] Invalid input: expected record, received array",
+    });
+    for (const body of [
+      {},
+      { email: uniqueEmail("direct-precedence") },
+      { internal: "hidden" },
+    ]) {
+      const noSession = await directUser(s.b, "user.direct.update", { body });
+      expect(noSession, JSON.stringify(body)).toEqual({
+        ok: false,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "Unauthorized",
+      });
+    }
+    const sessionNoSession = await directUser(
+      s.b,
+      "user.direct.updateSession",
+      { body: { theme: "dark" } },
+    );
+    expect(sessionNoSession).toEqual({
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Unauthorized",
+    });
+    const directEmailReject = await directUser(s.a, "user.direct.update", {
+      body: { email: uniqueEmail("direct-precedence-other") },
+      cookie: user.cookie,
+    });
+    expect(directEmailReject).toEqual({
+      ok: false,
+      status: 400,
+      code: "EMAIL_CAN_NOT_BE_UPDATED",
+      message: "Email can not be updated",
+    });
+    const directInvalidCookie = await directUser(s.a, "user.direct.update", {
+      body: { email: uniqueEmail("direct-precedence-other") },
+      cookie: "better-auth.session_token=invalid.signature",
+    });
+    expect(directInvalidCookie).toEqual({
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Unauthorized",
+    });
+
+    // Direct cookie-cache semantics: missing user row falls back for
+    // updateUser (200) and fails closed for updateSession (401
+    // FAILED_TO_GET_SESSION).
+    const missingEmail = uniqueEmail("direct-missing");
+    const missingUser = await signUp(s, s.a, missingEmail, password, {
+      publicNote: "direct-cache",
+    });
+    const missingMaterialized = await send(
+      s.a,
+      "/get-session",
+      {},
+      missingUser.cookie,
+    );
+    const missingCookie = mergeCookieHeader(
+      missingUser.cookie,
+      missingMaterialized.cookies,
+    );
+    const p = physicalFor(profile);
+    await s.db.query(
+      `DELETE FROM ${qt(p.schema, p.user.table)} WHERE ${qi(p.user.id)} = $1`,
+      [missingUser.userId],
+    );
+    const directFallback = await directUser(s.a, "user.direct.update", {
+      body: { name: "Direct Cached", publicNote: "direct-cache-2" },
+      cookie: missingCookie,
+      returnHeaders: true,
+    });
+    expect(directFallback.ok).toBe(true);
+    if (directFallback.ok && "value" in directFallback) {
+      expect(directFallback.value).toEqual({ status: true });
+    }
+    if (directFallback.ok) {
+      const names = (directFallback.headers ?? [])
+        .filter(([name]) => name === "set-cookie")
+        .map(([, value]) => (value.split(";")[0] ?? "").split("=")[0]);
+      expect(names).toContain("better-auth.session_token");
+      expect(names).toContain("better-auth.session_data");
+    }
+    const directMissingSession = await directUser(
+      s.b,
+      "user.direct.updateSession",
+      { body: { theme: "missing" }, cookie: missingCookie },
+    );
+    expect(directMissingSession).toEqual({
+      ok: false,
+      status: 401,
+      code: "FAILED_TO_GET_SESSION",
+      message: "Failed to get session",
+    });
+
+    // Direct due-session refresh emits replacement cookies and extends expiry.
+    const dueEmail = uniqueEmail("direct-due");
+    const dueUser = await signUp(s, s.a, dueEmail, password);
+    const dueToken = cookieNamed(dueUser.cookie, "session_token")
+      .split("=")[1]!
+      .split(".")[0]!;
+    const dueExpires = new Date(Date.now() + 100_000).toISOString();
+    await s.db.query(
+      `UPDATE ${qt(p.schema, p.session.table)} SET ${qi(p.session.expiresAt)} = $1 WHERE ${qi(p.session.token)} = $2`,
+      [dueExpires, dueToken],
+    );
+    const dueCookie = withoutCookie(dueUser.cookie, "session_data");
+    const directDue = await directUser(s.a, "user.direct.update", {
+      body: { name: "Direct Due" },
+      cookie: dueCookie,
+      returnHeaders: true,
+    });
+    expect(directDue.ok).toBe(true);
+    if (directDue.ok && "value" in directDue) {
+      expect(directDue.value).toEqual({ status: true });
+    }
+    if (directDue.ok) {
+      const names = (directDue.headers ?? [])
+        .filter(([name]) => name === "set-cookie")
+        .map(([, value]) => (value.split(";")[0] ?? "").split("=")[0]);
+      expect(names).toContain("better-auth.session_token");
+      expect(names).toContain("better-auth.session_data");
+    }
+    const refreshedSession = await physicalSession(s, profile, dueToken);
+    expect(timestampMs(refreshedSession?.[p.session.expiresAt])).toBeGreaterThan(
+      Date.parse(dueExpires),
+    );
+    expect(
+      (await send(s.b, "/get-session?disableCookieCache=true", {}, dueCookie))
+        .body.user.name,
+    ).toBe("Direct Due");
+
+    // Direct dont_remember replacement keeps session-only cookies and marker.
+    const rememberEmail = uniqueEmail("direct-remember");
+    const rememberSignup = await jsonPost(
+      s.b,
+      origin,
+      "/sign-up/email",
+      {
+        name: "Direct Remember",
+        email: rememberEmail,
+        password,
+        rememberMe: false,
+      },
+    );
+    expect(rememberSignup.status).toBe(200);
+    const rememberCookie = cookieHeaderFrom(rememberSignup.cookies);
+    const directRemember = await directUser(s.b, "user.direct.update", {
+      body: { name: "Direct Remember Updated" },
+      cookie: rememberCookie,
+      returnHeaders: true,
+    });
+    expect(directRemember.ok).toBe(true);
+    if (directRemember.ok) {
+      const setCookies = (directRemember.headers ?? [])
+        .filter(([name]) => name === "set-cookie")
+        .map(([, value]) => value);
+      const tokenCookie = setCookies.find((cookie) =>
+        cookie.startsWith("better-auth.session_token="),
+      );
+      expect(tokenCookie).toBeDefined();
+      expect(tokenCookie!.toLowerCase()).not.toContain("max-age=");
+      const markerCookie = setCookies.find((cookie) =>
+        cookie.startsWith("better-auth.dont_remember="),
+      );
+      expect(markerCookie).toBeDefined();
+      const dataCookie = setCookies.find((cookie) =>
+        cookie.startsWith("better-auth.session_data"),
+      );
+      expect(dataCookie).toBeDefined();
+      expect(dataCookie!.toLowerCase()).not.toContain("max-age=");
+    }
+
+    // Direct revoked cache: updateSession/deleteUser fail closed while
+    // updateUser uses the cached session (matching upstream middleware).
+    const revokedDirectEmail = uniqueEmail("direct-revoked");
+    const revokedDirectUser = await signUp(
+      s,
+      s.a,
+      revokedDirectEmail,
+      password,
+    );
+    const revokedMaterialized = await send(
+      s.a,
+      "/get-session",
+      {},
+      revokedDirectUser.cookie,
+    );
+    const revokedCachedCookie = mergeCookieHeader(
+      revokedDirectUser.cookie,
+      revokedMaterialized.cookies,
+    );
+    const revokedDirectToken = cookieNamed(
+      revokedCachedCookie,
+      "session_token",
+    )
+      .split("=")[1]!
+      .split(".")[0]!;
+    await s.db.query(
+      `DELETE FROM ${qt(p.schema, p.session.table)} WHERE ${qi(p.session.token)} = $1`,
+      [revokedDirectToken],
+    );
+    const revokedUpdateSession = await directUser(
+      s.a,
+      "user.direct.updateSession",
+      { body: { theme: "revoked" }, cookie: revokedCachedCookie },
+    );
+    expect(revokedUpdateSession).toEqual({
+      ok: false,
+      status: 401,
+      code: "FAILED_TO_GET_SESSION",
+      message: "Failed to get session",
+    });
+    const revokedDelete = await directUser(s.a, "user.direct.delete", {
+      body: {},
+      cookie: revokedCachedCookie,
+    });
+    expect(revokedDelete).toEqual({
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Unauthorized",
+    });
+    const revokedUpdateUser = await directUser(s.b, "user.direct.update", {
+      body: { name: "Revoked Cache User" },
+      cookie: revokedCachedCookie,
+    });
+    expect(revokedUpdateUser).toEqual({
+      ok: true,
+      value: { status: true },
+    });
+
+    // Typed façades: clearImage, additionalJson and callback redirect.
+    const facadeEmail = uniqueEmail("direct-facade");
+    const facadeUser = await signUp(s, s.a, facadeEmail, password, {
+      publicNote: "facade-note",
+      image: "https://example.test/facade.png",
+    });
+    const facadeUpdate = await directUser(s.a, "user.facade.update", {
+      name: "Facade Name",
+      clearImage: true,
+      additionalJson: JSON.stringify({ publicNote: "facade-note-2" }),
+      cookie: facadeUser.cookie,
+    });
+    expect(facadeUpdate).toEqual({ ok: true, value: { status: true } });
+    const facadeRead = await send(
+      s.b,
+      "/get-session?disableCookieCache=true",
+      {},
+      facadeUser.cookie,
+    );
+    expect(facadeRead.body.user).toMatchObject({
+      name: "Facade Name",
+      image: null,
+      publicNote: "facade-note-2",
+    });
+    const facadeSession = await directUser(
+      s.b,
+      "user.facade.updateSession",
+      {
+        additionalJson: JSON.stringify({ theme: "facade-dark" }),
+        cookie: facadeUser.cookie,
+      },
+    );
+    expect(facadeSession.ok).toBe(true);
+    if (facadeSession.ok && "value" in facadeSession) {
+      expect((facadeSession.value as any).session).toBeDefined();
+      expect(typeof (facadeSession.value as any).session.token).toBe("string");
+    }
+    const facadeSessionRead = await send(
+      s.a,
+      "/get-session?disableCookieCache=true",
+      {},
+      facadeUser.cookie,
+    );
+    expect(facadeSessionRead.body.session.theme).toBe("facade-dark");
+    clearReceipts();
+    expect(
+      (
+        await jsonPost(
+          s.a,
+          origin,
+          "/delete-user",
+          {},
+          { cookie: facadeUser.cookie },
+        )
+      ).status,
+    ).toBe(200);
+    const facadeToken = tokenFromReceipt(receiptsFor(facadeEmail)[0]);
+    const facadeCallback = await directUser(
+      s.a,
+      "user.facade.deleteCallback",
+      {
+        query: { token: facadeToken, callbackURL: "/facade-done?x=1" },
+        cookie: facadeUser.cookie,
+      },
+    );
+    expect(facadeCallback).toEqual({
+      ok: true,
+      redirect: true,
+      location: "/facade-done?x=1",
+    });
+    expect(await physicalUser(s, profile, facadeEmail)).toBeUndefined();
+
     const unauth = await directUser(s.b, "user.direct.update", {
       body: { name: "No Session" },
     });
@@ -1646,12 +2207,11 @@ it("user lifecycle configured delete token expiry", { timeout: 600_000 }, async 
       `UPDATE ${qt(p.schema, p.verification.table)} SET ${qi(p.verification.expiresAt)} = $1 WHERE ${qi(p.verification.identifier)} = $2`,
       [new Date(Date.now() - 60_000).toISOString(), `delete-account-${token}`],
     );
-    const expired = await jsonPost(
+    const expired = await send(
       s.a,
-      origin,
-      "/delete-user",
-      { token },
-      { cookie: user.cookie },
+      `/delete-user/callback?token=${token}`,
+      {},
+      user.cookie,
     );
     expect(expired.status).toBe(404);
     expect(expired.body).toEqual({
@@ -1660,6 +2220,18 @@ it("user lifecycle configured delete token expiry", { timeout: 600_000 }, async 
     });
     expect(await physicalUser(s, s.profile, email)).toBeDefined();
     expect(await verificationRowsFor(s, s.profile, "delete-account-")).toHaveLength(0);
+    const expiredPost = await jsonPost(
+      s.a,
+      origin,
+      "/delete-user",
+      { token },
+      { cookie: user.cookie },
+    );
+    expect(expiredPost.status).toBe(404);
+    expect(expiredPost.body).toEqual({
+      message: "Invalid token",
+      code: "INVALID_TOKEN",
+    });
     const retry = await jsonPost(
       s.a,
       origin,
@@ -2371,6 +2943,95 @@ it("user lifecycle concurrent token deletion one winner", { timeout: 600_000 }, 
   });
 });
 
+// freshAge = 0 skips the deletion freshness check.
+it("user lifecycle freshAge zero deletes stale sessions", { timeout: 600_000 }, async () => {
+  await runPair(userLifecycleNoFreshProfile, async (s) => {
+    const email = uniqueEmail("no-fresh");
+    const user = await signUp(s, s.a, email, "NoFresh-Pass-123");
+    const p = physicalFor(s.profile);
+    const token = cookieNamed(user.cookie, "session_token")
+      .split("=")[1]!
+      .split(".")[0]!;
+    await s.db.query(
+      `UPDATE ${qt(p.schema, p.session.table)} SET ${qi(p.session.createdAt)} = $1 WHERE ${qi(p.session.token)} = $2`,
+      [new Date(Date.now() - 120_000).toISOString(), token],
+    );
+    const deleted = await jsonPost(
+      s.a,
+      s.profile.origin,
+      "/delete-user",
+      {},
+      { cookie: user.cookie },
+    );
+    expect(deleted.status, deleted.text).toBe(200);
+    expect(deleted.body).toEqual({
+      success: true,
+      message: "User deleted",
+    });
+    expect(await physicalUser(s, s.profile, email)).toBeUndefined();
+  });
+});
+
+// Chunked session_data/account_data cookies are all expired on deletion.
+it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }, async () => {
+  await runPair(userLifecycleChunkedProfile, async (s) => {
+    const email = uniqueEmail("chunked");
+    const bigNote = "n".repeat(5000);
+    const user = await signUp(s, s.a, email, "Chunked-Pass-123", {
+      publicNote: bigNote,
+    });
+    const sessionChunks = cookieNames(user.cookies).filter(
+      (name) =>
+        name.startsWith("better-auth.session_data.") &&
+        cookieHeaderFrom(user.cookies).includes(`${name}=`),
+    );
+    expect(sessionChunks.length).toBeGreaterThanOrEqual(2);
+
+    const accountSet = (await s.a.direct("accountCookie.set", {
+      data: {
+        id: "synthetic-chunk-account",
+        accountId: "synthetic-chunk-account-id",
+        providerId: "github",
+        userId: user.userId,
+        payload: "z".repeat(5000),
+      },
+    })) as { headers: string[] };
+    expect(accountSet.headers.length).toBeGreaterThanOrEqual(2);
+    const accountChunks = accountSet.headers
+      .map((header) => (header.split(";")[0] ?? "").trim())
+      .filter((pair) => {
+        const equals = pair.indexOf("=");
+        return equals > 0 && pair.slice(equals + 1).length > 0;
+      });
+    const accountChunkNames = accountChunks.map(
+      (pair) => pair.slice(0, pair.indexOf("=")),
+    );
+    expect(accountChunkNames.some((name) => name.startsWith("better-auth.account_data."))).toBe(true);
+    const combinedCookie = `${cookieHeaderFrom(user.cookies)}; ${accountChunks.join("; ")}`;
+
+    const deleted = await jsonPost(
+      s.a,
+      s.profile.origin,
+      "/delete-user",
+      {},
+      { cookie: combinedCookie },
+    );
+    expect(deleted.status, deleted.text).toBe(200);
+    expect(deleted.body).toEqual({
+      success: true,
+      message: "User deleted",
+    });
+    expectExpiredSessionCookies(deleted.cookies);
+    for (const chunkName of sessionChunks) {
+      expectExpiredCookie(deleted.cookies, chunkName);
+    }
+    for (const chunkName of accountChunkNames) {
+      expectExpiredCookie(deleted.cookies, chunkName);
+    }
+    expect(await physicalUser(s, s.profile, email)).toBeUndefined();
+  });
+});
+
 // Profile/TOML mapping validation and rejections.
 describe("user lifecycle profile validation", () => {
   it("maps delete settings, hooks, delivery and templates into TOML", () => {
@@ -2465,4 +3126,92 @@ describe("user lifecycle profile validation", () => {
       } as unknown as Profile),
     ).toThrow(/delivery/i);
   });
+
+  it(
+    "rejects invalid user_delete and verification_hooks TOML at startup without leaking secrets",
+    { timeout: 120_000 },
+    async () => {
+      const hosts = await ensureBloodHosts();
+      const directory = await mkdtemp("/tmp/opencode/user-lifecycle-startup-");
+      const secret = randomBytes(24).toString("hex");
+      const dbPassword = "synthetic-lifecycle-startup-password";
+      const base = renderBloodHostConfig(userLifecycleProfile);
+      const verifyHookBlock = (body: string): string =>
+        base.replace(
+          "[auth.verification]\n",
+          `[auth.verification_hooks]\n${body}\n\n[auth.verification]\n`,
+        );
+      const cases = [
+        {
+          label: "unknown-user-delete-key",
+          toml: base.replace(
+            "delete_token_expires_in = 86400",
+            "delete_token_expires_in = 86400\nunknown_key = true",
+          ),
+          code: "unknown_config_key",
+        },
+        {
+          label: "missing-delete-template",
+          toml: base.replace(
+            `template = ${JSON.stringify(USER_LIFECYCLE_DELETE_TEMPLATE)}`,
+            'template = "missing.template"',
+          ),
+          code: "invalid_config",
+        },
+        {
+          label: "empty-delete-hook-veto",
+          toml: base.replace(
+            'name = "user.delete.before"',
+            'name = "user.delete.before"\nveto_value = ""',
+          ),
+          code: "invalid_config",
+        },
+        {
+          label: "unknown-verification-hooks-key",
+          toml: verifyHookBlock("unknown_key = []"),
+          code: "unknown_config_key",
+        },
+        {
+          label: "empty-verification-hook-veto",
+          toml: verifyHookBlock(
+            '[[auth.verification_hooks.create_before]]\nname = "verification.create.before"\nveto_value = ""',
+          ),
+          code: "invalid_config",
+        },
+        {
+          label: "malformed-verification-hooks-entry",
+          toml: verifyHookBlock(
+            '[[auth.verification_hooks.delete_after]]\nname = "verification.delete.after"\nveto_value = 5',
+          ),
+          code: "invalid_config",
+        },
+      ];
+      try {
+        for (const entry of cases) {
+          const configPath = join(directory, `${entry.label}.toml`);
+          await writeFile(configPath, entry.toml, {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+          const env: NodeJS.ProcessEnv = {
+            ...process.env,
+            BETTER_AUTH_URL: "http://127.0.0.1:4317",
+            BETTER_AUTH_SECRET: secret,
+            DATABASE_URL: `postgresql://postgres:${dbPassword}@127.0.0.1:1/synthetic`,
+          };
+          delete env.BETTER_AUTH_SECRETS;
+          for (const binary of [hosts.probe, hosts.server]) {
+            const result = await runProcess(binary, ["serve", configPath], env);
+            expect(result.code, `${entry.label} ${binary}`).toBe(1);
+            expect(result.stderr).toContain(entry.code);
+            expect(result.stderr).not.toContain(secret);
+            expect(result.stderr).not.toContain(dbPassword);
+            expect(result.stderr).not.toContain("missing.template");
+          }
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -203,7 +203,6 @@ function lifecycleProfileFor(input: {
   base?: Profile;
   deleteEnabled?: boolean;
   deleteTokenExpiresIn?: number;
-  sendDeleteVerification?: boolean;
   cookieCache?: boolean;
   delivery?: ProfileDeliveryConfig;
   hooks?: ProfileEffects["hooks"];
@@ -259,7 +258,6 @@ function lifecycleProfileFor(input: {
 /// additional fields and explicit origin checks.
 export const userLifecycleProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle",
-  sendDeleteVerification: true,
   delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
   hooks: userLifecycleHooks(),
   deliveries: [deleteDeliveryFixture()],
@@ -270,7 +268,6 @@ export const userLifecycleConfiguredExpiryProfile: Profile =
   lifecycleProfileFor({
     id: "user-lifecycle-expiry",
     deleteTokenExpiresIn: 120,
-    sendDeleteVerification: true,
     delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
     hooks: userLifecycleHooks(),
     deliveries: [deleteDeliveryFixture()],
@@ -280,7 +277,6 @@ export const userLifecycleConfiguredExpiryProfile: Profile =
 /// hooks, used for password/freshness/cascade/rollback coverage.
 export const userLifecycleImmediateProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-immediate",
-  sendDeleteVerification: false,
   hooks: userLifecycleHooks(),
 });
 
@@ -288,24 +284,36 @@ export const userLifecycleImmediateProfile: Profile = lifecycleProfileFor({
 export const userLifecycleDisabledProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-disabled",
   deleteEnabled: false,
-  sendDeleteVerification: false,
 });
 
 /// Cookie cache disabled variant.
 export const userLifecycleCacheOffProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-cache-off",
   cookieCache: false,
-  sendDeleteVerification: true,
   delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
   hooks: userLifecycleHooks(),
   deliveries: [deleteDeliveryFixture()],
+});
+
+/// freshAge = 0 variant: deletion skips the freshness check.
+export const userLifecycleNoFreshProfile: Profile = lifecycleProfileFor({
+  id: "user-lifecycle-no-fresh",
+  extraSession: { freshAge: 0 },
+});
+
+/// Large additional fields + account_data cookie to force chunked cache cookies
+/// whose chunk expiry is asserted on deletion.
+export const userLifecycleChunkedProfile: Profile = lifecycleProfileFor({
+  id: "user-lifecycle-chunked",
+  extraOptions: {
+    account: { storeAccountCookie: true },
+  },
 });
 
 /// beforeDelete veto fixture keyed on the user's email address.
 export const USER_LIFECYCLE_BEFORE_VETO_EMAIL = "delete-veto@example.test";
 export const userLifecycleVetoProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-veto",
-  sendDeleteVerification: false,
   hooks: userLifecycleHooks({
     beforeVetoValue: USER_LIFECYCLE_BEFORE_VETO_EMAIL,
   }),
@@ -316,7 +324,6 @@ export const USER_LIFECYCLE_AFTER_FAIL_EMAIL =
   "delete-after-fail@example.test";
 export const userLifecycleAfterFailProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-after-fail",
-  sendDeleteVerification: false,
   hooks: userLifecycleHooks({
     afterVetoValue: USER_LIFECYCLE_AFTER_FAIL_EMAIL,
   }),
@@ -326,7 +333,6 @@ export const userLifecycleAfterFailProfile: Profile = lifecycleProfileFor({
 /// keeps the saved token and emits no delivery effect.
 export const userLifecycleFailureProfile: Profile = lifecycleProfileFor({
   id: "user-lifecycle-failure",
-  sendDeleteVerification: true,
   delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_FAILURE_ENV),
   hooks: userLifecycleHooks(),
   deliveries: [deleteDeliveryFixture()],
@@ -339,7 +345,6 @@ export const userLifecycleMappedProfile: Profile = (() => {
   return lifecycleProfileFor({
     id: "user-lifecycle-mapped",
     base,
-    sendDeleteVerification: true,
     delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
     hooks: userLifecycleHooks(),
     deliveries: [deleteDeliveryFixture()],
@@ -352,7 +357,6 @@ export const userLifecycleUuidProfile: Profile = (() => {
   return lifecycleProfileFor({
     id: "user-lifecycle-uuid",
     base,
-    sendDeleteVerification: true,
     delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
     hooks: userLifecycleHooks(),
     deliveries: [deleteDeliveryFixture()],
@@ -366,7 +370,6 @@ export const userLifecycleVetoCreateProfile: Profile = (() => {
   return lifecycleProfileFor({
     id: "user-lifecycle-veto-create",
     base,
-    sendDeleteVerification: true,
     delivery: userLifecycleDeliveryConfig(USER_LIFECYCLE_ENV),
     hooks: userLifecycleHooks({ includeVerificationVeto: true }),
     deliveries: [deleteDeliveryFixture()],

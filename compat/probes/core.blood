@@ -247,6 +247,9 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "user.direct.updateSession"
         || operation == "user.direct.delete"
         || operation == "user.direct.deleteCallback"
+        || operation == "user.facade.update"
+        || operation == "user.facade.updateSession"
+        || operation == "user.facade.deleteCallback"
 }
 
 @derive(std.Json)
@@ -1718,12 +1721,52 @@ priv fn reset_direct_probe(
     }
 }
 
+priv fn user_probe_headers_json(headers: Vec<bloody_auth.Header>) -> str {
+    let out: str = "["
+    let first: bool = true
+    for header in headers {
+        if !header.name.eq_ignore_ascii_case("set-cookie") {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("[")
+        out.push(bloody_auth.json_quote("set-cookie".clone()))
+        out.push(",")
+        out.push(bloody_auth.json_quote(header.value.clone()))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn user_probe_ok_value_with_headers(
+    value_json: str,
+    headers: Vec<bloody_auth.Header>,
+    include_headers: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    if !include_headers {
+        return email_probe_ok_value(value_json)
+    }
+    let text: str = "{\"ok\":true,\"value\":${value_json},\"headers\":${user_probe_headers_json(headers)}}"
+    email_probe_parse_json(text)
+}
+
 priv fn user_probe_reply_envelope(
     reply: bloody_auth.Reply,
+    include_headers: bool,
 ) -> Result<std.json.Value, bloody_auth_server.IpcError> {
     if reply.status >= 300u16 && reply.status < 400u16 {
         match reply.header("Location".clone()) {
-            .Some(location) => return email_probe_ok_redirect(location),
+            .Some(location) => {
+                if include_headers {
+                    let text: str = "{\"ok\":true,\"redirect\":true,\"location\":${bloody_auth.json_quote(location)},\"headers\":${user_probe_headers_json(reply.headers.clone())}}"
+                    return email_probe_parse_json(text)
+                }
+                return email_probe_ok_redirect(location)
+            },
             .None => (),
         }
     }
@@ -1772,7 +1815,7 @@ priv fn user_probe_reply_envelope(
         ))
     }
     let trimmed: str = text.trim().clone()
-    email_probe_ok_value(trimmed)
+    user_probe_ok_value_with_headers(trimmed, reply.headers.clone(), include_headers)
 }
 
 priv fn user_direct_probe(
@@ -1791,16 +1834,77 @@ priv fn user_direct_probe(
     bloody_auth.CacheSigner,
     bloody_auth.EmailServices,
 } {
-    let resolved_ctx: bloody_auth.TrustedContext =
-        email_probe_context(auth.clone(), input.clone(), true)?
-    let ctx: bloody_auth.TrustedContext = match resolved_ctx.principal {
-        .Some(_) => resolved_ctx,
-        .None => bloody_auth.TrustedContext.library_as(
-            bloody_auth.Principal.new("".clone(), "".clone()),
-        ),
+    let include_headers: bool =
+        identity_bool_or(input.clone(), "returnHeaders", false)?
+    let cookie_opt: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let nonempty_cookie: Option<str> = match cookie_opt {
+        .Some(wire) => if wire.is_empty() {
+            Option.None
+        } else {
+            Option.Some(wire)
+        },
+        .None => Option.None,
     };
-    if operation == "user.direct.deleteCallback" {
-        let query_value: std.json.Value = match identity_field_value(input, "query".clone()) {
+    let ctx: bloody_auth.TrustedContext = match nonempty_cookie {
+        .Some(wire) => bloody_auth.TrustedContext.library().with_cookie(wire),
+        .None => {
+            let user_id: Option<str> = identity_optional_str(input.clone(), "userId".clone())?
+            let session_id: Option<str> = identity_optional_str(input, "sessionId".clone())?
+            match user_id {
+                .Some(uid) => match session_id {
+                    .Some(sid) => bloody_auth.TrustedContext.library_as(
+                        bloody_auth.Principal.new(uid, sid),
+                    ),
+                    .None => bloody_auth.TrustedContext.library_as(
+                        bloody_auth.Principal.new("".clone(), "".clone()),
+                    ),
+                },
+                .None => bloody_auth.TrustedContext.library_as(
+                    bloody_auth.Principal.new("".clone(), "".clone()),
+                ),
+            }
+        },
+    };
+    if operation == "user.direct.deleteCallback"
+        || operation == "user.facade.deleteCallback"
+    {
+        if operation == "user.facade.deleteCallback" {
+            let query_value: std.json.Value = match identity_field_value(input.clone(), "query".clone()) {
+                .Some(value) => value,
+                .None => std.json.Value.Object {
+                    keys: std.buf.new<str>(),
+                    values: std.buf.new<std.json.Value>(),
+                },
+            };
+            let token: str = match identity_field_value(query_value.clone(), "token".clone()) {
+                .Some(.Str { value }) => value,
+                _ => "".clone(),
+            };
+            let callback_url: Option<str> = identity_optional_str(query_value, "callbackURL".clone())?
+            let outcome: Result<bloody_auth.DeleteUserCallbackOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_delete_user_callback(
+                    auth,
+                    ctx,
+                    bloody_auth.DeleteUserCallbackInput {
+                        token: token,
+                        callback_url: callback_url,
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => match value.redirect {
+                    .Some(true) => match value.url {
+                        .Some(location) => email_probe_ok_redirect(location),
+                        .None => email_probe_ok_value(std.json.encode(value)),
+                    },
+                    _ => email_probe_ok_value(std.json.encode(value)),
+                },
+                .Err(err) => email_probe_error(err),
+            }
+        }
+        let query_value: std.json.Value = match identity_field_value(input.clone(), "query".clone()) {
             .Some(value) => value,
             .None => std.json.Value.Object {
                 keys: std.buf.new<str>(),
@@ -1819,7 +1923,53 @@ priv fn user_direct_probe(
             err => Result.Err(err)
         };
         return match outcome {
-            .Ok(reply) => user_probe_reply_envelope(reply),
+            .Ok(reply) => user_probe_reply_envelope(reply, include_headers),
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    if operation == "user.facade.update" {
+        let name: Option<str> = identity_optional_str(input.clone(), "name".clone())?
+        let image: Option<str> = identity_optional_str(input.clone(), "image".clone())?
+        let clear_image: Option<bool> = if identity_bool_or(input.clone(), "clearImage", false)? {
+            Option.Some(true)
+        } else {
+            Option.None
+        };
+        let additional_json: Option<str> = identity_optional_str(input.clone(), "additionalJson".clone())?
+        let outcome: Result<bloody_auth.UpdateUserOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_update_user(
+                auth,
+                ctx,
+                bloody_auth.UpdateUserInput {
+                    name: name,
+                    image: image,
+                    clear_image: clear_image,
+                    additional_json: additional_json,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(value) => email_probe_ok_value(std.json.encode(value)),
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    if operation == "user.facade.updateSession" {
+        let additional_json: Option<str> = identity_optional_str(input.clone(), "additionalJson".clone())?
+        let outcome: Result<bloody_auth.UpdateSessionOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_update_session(
+                auth,
+                ctx,
+                bloody_auth.UpdateSessionInput {
+                    additional_json: additional_json,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(value) => email_probe_ok_value(std.json.encode(value)),
             .Err(err) => email_probe_error(err),
         }
     }
@@ -1844,7 +1994,7 @@ priv fn user_direct_probe(
         err => Result.Err(err)
     };
     match outcome {
-        .Ok(reply) => user_probe_reply_envelope(reply),
+        .Ok(reply) => user_probe_reply_envelope(reply, include_headers),
         .Err(err) => email_probe_error(err),
     }
 }
@@ -1872,6 +2022,9 @@ pub fn core_probe_execute(
         || operation == "user.direct.updateSession"
         || operation == "user.direct.delete"
         || operation == "user.direct.deleteCallback"
+        || operation == "user.facade.update"
+        || operation == "user.facade.updateSession"
+        || operation == "user.facade.deleteCallback"
     {
         return user_direct_probe(auth, operation, input)
     }
