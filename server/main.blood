@@ -202,6 +202,91 @@ pub layer OAuthContextBridge(
     }
 }
 
+/// Typed organization hooks and invitation email bridge. Production hosts
+/// (`ipc == false`) emit no probe-only hook fixtures and deliver invitations
+/// through the configured Delivery service; probe hosts emit IPC effects and
+/// apply configured veto fixtures.
+priv layer OrganizationServicesBridge(
+    ipc: bool,
+    hooks: Vec<bloody_auth.OrganizationHookEffect>,
+): bloody_auth.OrganizationServices needs {
+    bloody_auth.Delivery,
+    bloody_auth.EmailEvents,
+} {
+    fn before_hook(
+        kind: str,
+        payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> bloody_auth.OrganizationHookDecision {
+        if !ipc {
+            return .Continue
+        }
+        for effect in hooks.clone() {
+            if effect.kind == kind {
+                match effect.veto_value.clone() {
+                    .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                        payload_json.clone(),
+                        value,
+                    ) {
+                        return .Veto
+                    },
+                    .None => (),
+                }
+                bloody_auth.EmailEvents.emit(
+                    bloody_auth.organization_hook_effect_line(
+                        kind.clone(),
+                        effect.name.clone(),
+                        payload_json.clone(),
+                    ),
+                )
+            }
+        }
+        .Continue
+    }
+
+    fn after_hook(
+        kind: str,
+        payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        if !ipc {
+            return
+        }
+        for effect in hooks.clone() {
+            if effect.kind == kind {
+                match effect.veto_value.clone() {
+                    .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                        payload_json.clone(),
+                        value,
+                    ) {
+                        fail bloody_auth.org_auth_error(
+                            400u16,
+                            "ORGANIZATION_HOOK_FAILED".clone(),
+                            "Organization hook failed".clone(),
+                        )
+                    },
+                    .None => (),
+                }
+                bloody_auth.EmailEvents.emit(
+                    bloody_auth.organization_hook_effect_line(
+                        kind.clone(),
+                        effect.name.clone(),
+                        payload_json.clone(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn send_invitation(
+        request: bloody_auth.OrganizationInvitationEmail,
+    ) -> () fails { bloody_auth.AuthError } {
+        bloody_auth.organization_send_invitation_configured(request)?
+    }
+}
+
 @derive(std.Json)
 priv struct IpcResult {
     pub kind: str,
@@ -241,6 +326,7 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -515,18 +601,36 @@ priv fn fixture_tables(
     config: bloody_auth.Config,
 ) -> Vec<str> needs { sql.Db } fails { DirectFailure } {
     let rows: Vec<TableNameRow> = try {
+        let names: Vec<str> = Vec.new<str>()
+        names.push("account".clone())
+        names.push("session".clone())
+        names.push("user".clone())
+        names.push("verification".clone())
         if config.features.two_factor {
-            let mapped: str = config.two_factor.table.clone()
-            sql.query_as<TableNameRow>(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN ('account', 'session', 'user', 'verification', 'twoFactor', ?) ORDER BY table_name",
-                [sql.text(schema_name.clone()), sql.text(mapped)],
-            )?
-        } else {
-            sql.query_as<TableNameRow>(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN ('account', 'session', 'user', 'verification') ORDER BY table_name",
-                [sql.text(schema_name.clone())],
-            )?
+            names.push(config.two_factor.table.clone())
         }
+        if config.features.organization {
+            for model in ["organization".clone(), "member".clone(), "invitation".clone()] {
+                match bloody_auth.resolved_model(config.clone(), model.clone()) {
+                    .Some(value) => names.push(value.table.clone()),
+                    .None => names.push(model.clone()),
+                }
+            }
+        }
+        let placeholders: str = ""
+        let params: Vec<sql.Val> = Vec.new<sql.Val>()
+        params.push(sql.text(schema_name.clone()))
+        let i: u64 = 0u64
+        while i < names.len() {
+            if i > 0u64 {
+                placeholders.push(", ")
+            }
+            placeholders.push("?")
+            params.push(sql.text(names[i].clone()))
+            i += 1u64
+        }
+        let statement: str = "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN (${placeholders}) ORDER BY table_name"
+        sql.query_as<TableNameRow>(statement, params.view_of())?
     } catch {
         _ => fail DirectFailure { msg: "fixture.tables query failed" },
     }
@@ -583,6 +687,7 @@ priv fn execute_direct(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     if operation.starts_with("identity.")
         || operation.starts_with("mapping.")
@@ -652,6 +757,9 @@ priv fn execute_direct(
         || operation == "linked.facade.refreshToken"
         || operation.starts_with("twoFactor.facade.")
         || operation.starts_with("twoFactor.direct.")
+        || operation.starts_with("organization.facade.")
+        || operation.starts_with("organization.direct.")
+        || operation == "access.authorize"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
@@ -753,6 +861,7 @@ priv fn ipc_handle_line(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
@@ -830,6 +939,7 @@ priv fn ipc_loop(
     bloody_auth.CacheSigner,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     bloody_auth.EmailServices,
 } {
     let poll: std.sys.Poller = try {
@@ -979,7 +1089,7 @@ priv fn run_ipc_context(
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
             bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
         } {
             let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
@@ -1064,7 +1174,7 @@ pub fn run_sidecar(path: str) -> u8 needs {
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
             bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
         } {
             check_schema_host(ctx.settings.config.clone())?
             print_ready(0u16, 0u16, false)?
@@ -1285,6 +1395,7 @@ priv fn serve_bound(
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     EmailEventsBridge,
                     bloody_auth.EmailServices.Configured,
+                    OrganizationServicesBridge(ipc, auth.config.organization.hooks.clone()),
                     bloody_auth.OAuthProviderService.Default,
                     OAuthContextBridge(oauth_runtime.server_context_json.clone()),
                     http.DnsLookup,

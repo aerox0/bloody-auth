@@ -19,6 +19,8 @@ import {
   parseOAuthConfig,
   parseOneTapConfig,
   parseTwoFactorConfig,
+  parseOrganizationConfig,
+  validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
   type ProfileOAuthProvider,
   type ProfileOneTapConfig,
@@ -735,6 +737,17 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "failedVerificationCount",
     "lockedUntil",
   ],
+  organization: ["name", "slug", "logo", "createdAt", "metadata"],
+  member: ["organizationId", "userId", "role", "createdAt"],
+  invitation: [
+    "organizationId",
+    "email",
+    "role",
+    "status",
+    "expiresAt",
+    "createdAt",
+    "inviterId",
+  ],
 };
 
 type HostFieldMapping = { canonical: string; column: string };
@@ -1032,6 +1045,69 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         table: profile.twoFactor?.twoFactorTable ?? "twoFactor",
         fields,
         additionalFields: [],
+      });
+    }
+  }
+  const organizationSchema = profile.organization?.schema;
+  const activeOrgColumn =
+    organizationSchema?.session?.fields?.activeOrganizationId;
+  if (activeOrgColumn !== undefined) {
+    let sessionMapping = mappings.find((mapping) => mapping.model === "session");
+    if (!sessionMapping) {
+      sessionMapping = {
+        model: "session",
+        table: "session",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(sessionMapping);
+    }
+    if (
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "activeOrganizationId",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "activeOrganizationId",
+        column: activeOrgColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  for (const model of ["organization", "member", "invitation"] as const) {
+    const modelSchema = organizationSchema?.[model];
+    if (!modelSchema) continue;
+    const fields =
+      modelSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            modelSchema.fields,
+            model,
+            `organization.schema.${model}.fields`,
+          );
+    const additionalFields =
+      modelSchema.additionalFields === undefined
+        ? []
+        : parseHostAdditionalFields(
+            modelSchema.additionalFields,
+            `organization.schema.${model}.additionalFields`,
+          );
+    if (
+      modelSchema.modelName !== undefined ||
+      fields.length > 0 ||
+      additionalFields.length > 0
+    ) {
+      mappings.push({
+        model,
+        table: modelSchema.modelName ?? model,
+        fields,
+        additionalFields,
       });
     }
   }
@@ -2284,6 +2360,10 @@ function hostConfigToml(
     profile.twoFactor !== undefined
       ? parseTwoFactorConfig(profile.twoFactor)
       : undefined;
+  const organizationConfig =
+    profile.organization !== undefined
+      ? parseOrganizationConfig(profile.organization)
+      : undefined;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2313,6 +2393,10 @@ function hostConfigToml(
   validateProfileDeliveryConsistency({
     delivery,
     effects: profile.effects,
+  });
+  validateOrganizationDeliveryConsistency({
+    organization: organizationConfig,
+    delivery,
   });
   if (twoFactorConfig?.otp?.sendOTP) {
     const send = twoFactorConfig.otp.sendOTP;
@@ -2616,6 +2700,7 @@ function hostConfigToml(
     `email_verification = ${emailVerification.enabled ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
     `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
+    `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -2974,6 +3059,79 @@ function hostConfigToml(
                     ]
                   : []),
               ]
+            : []),
+        ]
+      : []),
+    ...(organizationConfig !== undefined
+      ? [
+          "",
+          "[auth.organization]",
+          "enabled = true",
+          `allow_user_to_create_organization = ${(organizationConfig.allowUserToCreateOrganization ?? true) ? "true" : "false"}`,
+          ...(organizationConfig.organizationLimit !== undefined
+            ? [`organization_limit = ${organizationConfig.organizationLimit}`]
+            : []),
+          `creator_role = ${tomlString(organizationConfig.creatorRole ?? "owner")}`,
+          ...(organizationConfig.membershipLimit !== undefined
+            ? [`membership_limit = ${organizationConfig.membershipLimit}`]
+            : []),
+          ...(organizationConfig.invitationExpiresIn !== undefined
+            ? [`invitation_expires_in = ${organizationConfig.invitationExpiresIn}`]
+            : []),
+          ...(organizationConfig.invitationLimit !== undefined
+            ? [`invitation_limit = ${organizationConfig.invitationLimit}`]
+            : []),
+          `cancel_pending_invitations_on_reinvite = ${organizationConfig.cancelPendingInvitationsOnReInvite ? "true" : "false"}`,
+          ...(organizationConfig.requireEmailVerificationOnInvitation !== undefined
+            ? [`require_email_verification_on_invitation = ${organizationConfig.requireEmailVerificationOnInvitation ? "true" : "false"}`]
+            : []),
+          `disable_organization_deletion = ${organizationConfig.disableOrganizationDeletion ? "true" : "false"}`,
+          `send_invitation_email = ${organizationConfig.invitationEmail !== undefined ? "true" : "false"}`,
+          ...(organizationConfig.invitationEmail !== undefined
+            ? [
+                `invitation_template = ${tomlString(organizationConfig.invitationEmail.template)}`,
+                `invitation_effects = ${JSON.stringify(
+                  includeProbeFixtures &&
+                    organizationConfig.invitationEmail.effect !== undefined
+                    ? [organizationConfig.invitationEmail.effect]
+                    : [],
+                )}`,
+              ]
+            : [`invitation_template = ""`, `invitation_effects = []`]),
+          ...(organizationConfig.statements !== undefined
+            ? Object.entries(organizationConfig.statements).flatMap(
+                ([resource, actions]) => [
+                  "",
+                  "[[auth.organization.statements]]",
+                  `resource = ${tomlString(resource)}`,
+                  `actions = ${JSON.stringify(actions)}`,
+                ],
+              )
+            : []),
+          ...(organizationConfig.roles !== undefined
+            ? Object.entries(organizationConfig.roles).flatMap(
+                ([roleName, roleStatements]) =>
+                  Object.entries(roleStatements).flatMap(
+                    ([resource, actions]) => [
+                      "",
+                      "[[auth.organization.role_statements]]",
+                      `role = ${tomlString(roleName)}`,
+                      `resource = ${tomlString(resource)}`,
+                      `actions = ${JSON.stringify(actions)}`,
+                    ],
+                  ),
+              )
+            : []),
+          ...(includeProbeFixtures && organizationConfig.hooks !== undefined
+            ? organizationConfig.hooks.flatMap((hook) => [
+                "",
+                "[[auth.organization.hooks]]",
+                `kind = ${tomlString(hook.hook.slice("organization.".length))}`,
+                `name = ${tomlString(hook.name)}`,
+                ...(hook.vetoValue !== undefined
+                  ? [`veto_value = ${tomlString(hook.vetoValue)}`]
+                  : []),
+              ])
             : []),
         ]
       : []),

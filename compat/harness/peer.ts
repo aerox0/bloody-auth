@@ -13,6 +13,7 @@ import {
   type Profile,
   type ProfileDeliveryFixture,
   type ProfileTwoFactorConfig,
+  type ProfileOrganizationConfig,
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
@@ -205,6 +206,242 @@ function referenceTwoFactorPluginOptions(
   return options;
 }
 
+type ReferenceOrganizationFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceOrganizationFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceOrganizationFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/organization");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    organization?: ReferenceOrganizationFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.organization ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.organization === "function"
+      ? (loaded.default.organization as ReferenceOrganizationFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference organization plugin is unavailable");
+  }
+  return factory;
+}
+
+async function loadReferenceAccessModule(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<{
+  createAccessControl: (statements: Record<string, string[]>) => {
+    newRole: (statements: Record<string, string[]>) => unknown;
+    statements: Record<string, string[]>;
+  };
+}> {
+  const entry = cloneRequire.resolve("better-auth/plugins/access");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    createAccessControl?: (statements: Record<string, string[]>) => {
+      newRole: (statements: Record<string, string[]>) => unknown;
+      statements: Record<string, string[]>;
+    };
+    default?: unknown;
+  };
+  const factory =
+    loaded.createAccessControl ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.createAccessControl === "function"
+      ? (loaded.default.createAccessControl as (statements: Record<string, string[]>) => {
+          newRole: (statements: Record<string, string[]>) => unknown;
+          statements: Record<string, string[]>;
+        })
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference access control module is unavailable");
+  }
+  return { createAccessControl: factory };
+}
+
+const ORGANIZATION_DEFAULT_STATEMENTS: Record<string, string[]> = {
+  organization: ["update", "delete"],
+  member: ["create", "update", "delete"],
+  invitation: ["create", "cancel"],
+  team: ["create", "update", "delete"],
+  ac: ["create", "read", "update", "delete"],
+};
+
+function organizationDataContains(value: unknown, needle: string): boolean {
+  if (typeof value === "string") return value === needle;
+  if (Array.isArray(value)) {
+    return value.some((entry) => organizationDataContains(entry, needle));
+  }
+  if (isRecord(value)) {
+    return Object.values(value).some((entry) =>
+      organizationDataContains(entry, needle),
+    );
+  }
+  return false;
+}
+
+function organizationHookError(kind: string): Error {
+  const after = kind.startsWith("after");
+  const failure = new Error(
+    after ? "Organization hook failed" : "Organization hook vetoed",
+  );
+  failure.name = "APIError";
+  return Object.assign(failure, {
+    status: "BAD_REQUEST",
+    statusCode: 400,
+    body: {
+      message: after ? "Organization hook failed" : "Organization hook vetoed",
+      code: after ? "ORGANIZATION_HOOK_FAILED" : "ORGANIZATION_HOOK_VETOED",
+    },
+    headers: {},
+  });
+}
+
+async function referenceOrganizationPluginOptions(
+  config: ProfileOrganizationConfig,
+  cloneRequire: ReturnType<typeof createRequire>,
+  profile?: ReferenceProfile,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Promise<Record<string, unknown>> {
+  const options: Record<string, unknown> = {};
+  if (config.allowUserToCreateOrganization !== undefined) {
+    options.allowUserToCreateOrganization = config.allowUserToCreateOrganization;
+  }
+  if (config.organizationLimit !== undefined) {
+    options.organizationLimit = config.organizationLimit;
+  }
+  if (config.creatorRole !== undefined) options.creatorRole = config.creatorRole;
+  if (config.membershipLimit !== undefined) {
+    options.membershipLimit = config.membershipLimit;
+  }
+  if (config.invitationExpiresIn !== undefined) {
+    options.invitationExpiresIn = config.invitationExpiresIn;
+  }
+  if (config.invitationLimit !== undefined) {
+    options.invitationLimit = config.invitationLimit;
+  }
+  if (config.cancelPendingInvitationsOnReInvite !== undefined) {
+    options.cancelPendingInvitationsOnReInvite =
+      config.cancelPendingInvitationsOnReInvite;
+  }
+  if (config.requireEmailVerificationOnInvitation !== undefined) {
+    options.requireEmailVerificationOnInvitation =
+      config.requireEmailVerificationOnInvitation;
+  }
+  if (config.disableOrganizationDeletion !== undefined) {
+    options.disableOrganizationDeletion = config.disableOrganizationDeletion;
+  }
+  if (config.schema !== undefined) options.schema = config.schema;
+  if (config.statements !== undefined || config.roles !== undefined) {
+    const access = await loadReferenceAccessModule(cloneRequire);
+    const statements = config.statements ?? ORGANIZATION_DEFAULT_STATEMENTS;
+    const ac = access.createAccessControl(statements);
+    options.ac = ac;
+    if (config.roles !== undefined) {
+      const roles: Record<string, unknown> = {};
+      for (const [name, roleStatements] of Object.entries(config.roles)) {
+        roles[name] = ac.newRole(roleStatements);
+      }
+      options.roles = roles;
+    }
+  }
+  if (config.hooks !== undefined && config.hooks.length > 0) {
+    const hooks: Record<string, unknown> = {};
+    const byKind = new Map<string, typeof config.hooks>();
+    for (const fixture of config.hooks) {
+      const kind = fixture.hook.slice("organization.".length);
+      const list = byKind.get(kind) ?? [];
+      list.push(fixture);
+      byKind.set(kind, list);
+    }
+    for (const [kind, fixtures] of byKind) {
+      hooks[kind] = async (data: unknown) => {
+        for (const fixture of fixtures) {
+          if (
+            fixture.vetoValue !== undefined &&
+            organizationDataContains(data, fixture.vetoValue)
+          ) {
+            throw organizationHookError(kind);
+          }
+          if (emitEffect !== undefined) {
+            emitEffect({
+              kind: "hook",
+              name: fixture.name,
+              data,
+            });
+          }
+        }
+      };
+    }
+    options.organizationHooks = hooks;
+  }
+  if (config.invitationEmail !== undefined && profile !== undefined) {
+    const invitationEmail = config.invitationEmail;
+    options.sendInvitationEmail = async (data: unknown) => {
+      if (!isRecord(data) || typeof data.email !== "string") {
+        throw new Error("Invalid organization invitation payload");
+      }
+      const organization = isRecord(data.organization) ? data.organization : {};
+      const inviter = isRecord(data.inviter) ? data.inviter : {};
+      const inviterUser = isRecord(inviter.user) ? inviter.user : {};
+      const invitationId = typeof data.id === "string" ? data.id : "";
+      const role = typeof data.role === "string" ? data.role : "";
+      const organizationId =
+        typeof organization.id === "string" ? organization.id : "";
+      const organizationName =
+        typeof organization.name === "string" ? organization.name : "";
+      const organizationSlug =
+        typeof organization.slug === "string" ? organization.slug : "";
+      const inviterName =
+        typeof inviterUser.name === "string" ? inviterUser.name : "";
+      const inviterEmail =
+        typeof inviterUser.email === "string" ? inviterUser.email : "";
+      if (profile.delivery !== undefined) {
+        await deliverProfileMessage(
+          profile,
+          {
+            channel: "email",
+            recipient: data.email,
+            template: invitationEmail.template,
+            variables: {
+              name: data.email,
+              email: data.email,
+              role,
+              invitationId,
+              organizationId,
+              organizationName,
+              organizationSlug,
+              inviterName,
+              inviterEmail,
+              link: "https://example.test/invitation",
+              url: "https://example.test/invitation",
+            },
+          },
+          process.env,
+        );
+      }
+      if (invitationEmail.effect !== undefined && emitEffect !== undefined) {
+        emitEffect({
+          kind: "delivery",
+          name: invitationEmail.effect,
+          channel: "email",
+          target: data.email,
+          url: "",
+          data: {
+            template: invitationEmail.template,
+            invitationId,
+            role,
+            organizationId,
+          },
+        });
+      }
+    };
+  }
+  return options;
+}
+
 export async function migrateReference(
   profile: Profile,
   url: string,
@@ -241,6 +478,21 @@ export async function migrateReference(
         options.plugins = [
           ...existingPlugins,
           factory(referenceTwoFactorPluginOptions(config.twoFactor)),
+        ];
+      }
+      if (config.organization !== undefined) {
+        const factory = await loadReferenceOrganizationFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(
+            await referenceOrganizationPluginOptions(
+              config.organization,
+              cloneRequire,
+            ),
+          ),
         ];
       }
       await getMigrations(options).then((migrations) =>
@@ -2510,6 +2762,150 @@ async function installReferenceFixtureProvider(
 }
 
 
+async function runReferenceOrganizationDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("organization.facade.");
+  const suffix = isFacade
+    ? operation.slice("organization.facade.".length)
+    : operation.startsWith("organization.direct.")
+      ? operation.slice("organization.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    create: "createOrganization",
+    update: "updateOrganization",
+    delete: "deleteOrganization",
+    setActive: "setActiveOrganization",
+    getOrganization: "getOrganization",
+    getFullOrganization: "getFullOrganization",
+    list: "listOrganizations",
+    invite: "createInvitation",
+    cancelInvitation: "cancelInvitation",
+    acceptInvitation: "acceptInvitation",
+    getInvitation: "getInvitation",
+    rejectInvitation: "rejectInvitation",
+    listInvitations: "listInvitations",
+    getActiveMember: "getActiveMember",
+    checkSlug: "checkOrganizationSlug",
+    addMember: "addMember",
+    removeMember: "removeMember",
+    updateMemberRole: "updateMemberRole",
+    leave: "leaveOrganization",
+    listUserInvitations: "listUserInvitations",
+    listMembers: "listMembers",
+    getActiveMemberRole: "getActiveMemberRole",
+    hasPermission: "hasPermission",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown organization direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const hasHeaders = headers.has("cookie");
+  const getMethods = new Set([
+    "getOrganization",
+    "getFullOrganization",
+    "listOrganizations",
+    "getInvitation",
+    "listInvitations",
+    "listUserInvitations",
+    "getActiveMember",
+    "listMembers",
+    "getActiveMemberRole",
+  ]);
+  const body = isRecord(input.body) ? input.body : {};
+  const query = isRecord(input.query) ? input.query : {};
+  const args: Record<string, unknown> = getMethods.has(methodName)
+    ? { query }
+    : { body };
+  if (hasHeaders) args.headers = headers;
+  try {
+    const raw = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    const rendered = raw === undefined ? null : raw;
+    return isFacade
+      ? { ok: true, status: 200, value: rendered }
+      : { ok: true, status: 200, value: rendered, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
+async function runReferenceAccessDirect(
+  cloneRequire: ReturnType<typeof createRequire>,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const access = await loadReferenceAccessModule(cloneRequire);
+  const toStatementMap = (value: unknown): Record<string, string[]> => {
+    if (isRecord(value)) {
+      const out: Record<string, string[]> = {};
+      for (const [resource, actions] of Object.entries(value)) {
+        if (Array.isArray(actions)) {
+          out[resource] = actions.map((action) => String(action));
+        }
+      }
+      return out;
+    }
+    if (Array.isArray(value)) {
+      const out: Record<string, string[]> = {};
+      for (const entry of value) {
+        if (!isRecord(entry) || typeof entry.resource !== "string") continue;
+        const actions = Array.isArray(entry.actions)
+          ? entry.actions.map((action) => String(action))
+          : [];
+        out[entry.resource] = actions;
+      }
+      return out;
+    }
+    return {};
+  };
+  const statements = toStatementMap(input.statements);
+  const roleInput = isRecord(input.role) && Array.isArray(input.role.statements)
+    ? input.role.statements
+    : input.role ?? input.statements;
+  const roleStatements = toStatementMap(roleInput);
+  const ac = access.createAccessControl(
+    Object.keys(statements).length > 0 ? statements : ORGANIZATION_DEFAULT_STATEMENTS,
+  );
+  const role = ac.newRole(roleStatements) as {
+    authorize: (request: unknown, connector?: string) => unknown;
+  };
+  const request = isRecord(input.request)
+    ? input.request
+    : isRecord(input.permissions)
+      ? input.permissions
+      : {};
+  const connector = typeof input.connector === "string" ? input.connector : undefined;
+  return role.authorize(request, connector);
+}
+
 function referenceRegistryInventory(
   authApi: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -3610,6 +4006,25 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const organizationConfig = workerConfig.profile.organization;
+          if (organizationConfig) {
+            const organizationFactory =
+              await loadReferenceOrganizationFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              organizationFactory(
+                await referenceOrganizationPluginOptions(
+                  organizationConfig,
+                  cloneRequire,
+                  workerConfig.profile,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
           const auth = betterAuth(options);
           authApi = auth.api;
           const authContext = await auth.$context;
@@ -3715,6 +4130,13 @@ async function runReferenceWorker(): Promise<void> {
               tableNames.add("twoFactor");
               if (activeProfile.twoFactor.twoFactorTable) {
                 tableNames.add(activeProfile.twoFactor.twoFactorTable);
+              }
+            }
+            if (activeProfile?.organization !== undefined) {
+              for (const model of ["organization", "member", "invitation"] as const) {
+                tableNames.add(
+                  activeProfile.organization.schema?.[model]?.modelName ?? model,
+                );
               }
             }
             const result = await pool.query(
@@ -3942,6 +4364,30 @@ async function runReferenceWorker(): Promise<void> {
             value = await runReferenceTwoFactorDirect(
               authApi,
               message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("organization.facade.") ||
+              message.operation.startsWith("organization.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceOrganizationDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (message.operation === "access.authorize") {
+            const cloneRequire = createRequire(
+              resolve(
+                await pinnedCloneRoot(),
+                "packages/better-auth/package.json",
+              ),
+            );
+            value = await runReferenceAccessDirect(
+              cloneRequire,
               message.input,
             );
           } else if (

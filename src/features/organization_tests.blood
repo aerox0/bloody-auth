@@ -1,0 +1,1813 @@
+namespace bloody_auth
+
+priv fn org_test_secret() -> str {
+    "synthetic-organization-test-secret-0123456789".clone()
+}
+
+priv fn org_test_config() -> Config {
+    let secret: str = org_test_secret()
+    let base: Config = Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            organization: true,
+            ..Features.default()
+        },
+        organization: OrganizationSettings {
+            enabled: true,
+            ..OrganizationSettings.default()
+        },
+        ..Config.default()
+    }
+    apply_organization_models(base)
+}
+
+priv fn org_test_disabled_config() -> Config {
+    let secret: str = org_test_secret()
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn org_test_call(config: Config, input: str) -> Call {
+    let route_path: str = relative_path(
+        "/api/auth/organization/has-permission".clone(),
+        config.base_path.clone(),
+    )
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: input.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: "/api/auth/organization/has-permission".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: input.len,
+        cookie: .None,
+        user_agent: .None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv layer OrgTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv layer OrgTestHookServices: OrganizationServices {
+    fn before_hook(
+        _kind: str,
+        payload_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> OrganizationHookDecision {
+        if effect_name == "org-veto-hook" {
+            match veto_value {
+                .Some(value) => if organization_payload_matches_veto(payload_json.clone(), value) {
+                    return .Veto
+                },
+                .None => (),
+            }
+        }
+        .Continue
+    }
+
+    fn after_hook(
+        _kind: str,
+        _payload_json: str,
+        effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {
+        if effect_name == "org-after-fail" {
+            fail org_auth_error(500u16, "AFTER_HOOK_FAILED".clone(), "after hook failed".clone())
+        }
+    }
+
+    fn send_invitation(_request: OrganizationInvitationEmail) -> () fails { AuthError } {
+        fail org_auth_error(503u16, "DELIVERY_UNAVAILABLE".clone(), "delivery unavailable".clone())
+    }
+}
+
+priv service OrgTestLog {
+    fn record_message(entry: str);
+    fn record_effect(line: str);
+    fn messages() -> Vec<str>;
+    fn effects() -> Vec<str>;
+}
+
+priv layer OrgTestLogMem: OrgTestLog {
+    let messages_store: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let effects_store: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record_message(entry: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(messages_store, |mut xs: Vec<str>| {
+            xs.push(entry.clone())
+        })
+    }
+
+    fn record_effect(line: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(effects_store, |mut xs: Vec<str>| {
+            xs.push(line.clone())
+        })
+    }
+
+    fn messages() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(messages_store, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+
+    fn effects() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(effects_store, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+}
+
+priv layer OrgTestDelivery: Delivery needs { OrgTestLog } {
+    fn deliver(message: Message) -> () fails { AuthError } {
+        OrgTestLog.record_message(
+            "${message.recipient}|${message.template}|${message.variables.len()}",
+        )
+    }
+}
+
+priv layer OrgTestEvents: EmailEvents needs { OrgTestLog } {
+    fn emit(line: str) {
+        OrgTestLog.record_effect(line)
+    }
+}
+
+priv fn org_test_delivery_settings() -> DeliverySettings {
+    let templates: Vec<DeliveryTemplate> = Vec.new<DeliveryTemplate>()
+    templates.push(DeliveryTemplate {
+        name: "email.organization_invitation".clone(),
+        channel: "email".clone(),
+        body: "Join {{organizationName}} as {{role}}: {{url:link}}".clone(),
+        link: "https://example.test/invitation".clone(),
+    })
+    DeliverySettings {
+        email: Option.Some(DeliveryProviderSettings {
+            url_env: "ORG_TEST_DELIVERY_URL".clone(),
+            token_env: "ORG_TEST_DELIVERY_TOKEN".clone(),
+            timeout_ms: 1000u64,
+            max_response_bytes: 4096u64,
+        }),
+        sms: Option.None,
+        templates: templates,
+        effects: Vec.new<DeliveryEffectFixture>(),
+        allow_private_ips: false,
+        trust_roots_env: "".clone(),
+    }
+}
+
+test "organization_access_roles_connectors_and_denials" {
+    let config: Config = org_test_config()
+    validate_config(config.clone())?
+
+    assert access_default_statements().len() == 5u64
+    assert access_default_role_definitions().len() == 3u64
+    let owner: AccessRole = match access_role_for_name(config.clone(), "owner".clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            AccessRole { statements: Vec.new<AccessStatement>() }
+        },
+    };
+    let admin: AccessRole = match access_role_for_name(config.clone(), "admin".clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            AccessRole { statements: Vec.new<AccessStatement>() }
+        },
+    };
+    let member: AccessRole = match access_role_for_name(config.clone(), "member".clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            AccessRole { statements: Vec.new<AccessStatement>() }
+        },
+    };
+    assert access_role_for_name(config.clone(), "ghost".clone()) is Option.None
+    assert access_role_statements_json(owner.clone()).contains("\"organization\"")
+    assert access_role_statements_json(owner.clone()).contains("\"delete\"")
+
+    // Default owner/admin/member statement boundaries.
+    let owner_all: AccessAuthorizeResult = access_authorize_role(
+        owner.clone(),
+        "{\"organization\":[\"update\",\"delete\"],\"member\":[\"create\",\"update\",\"delete\"]}".clone(),
+        Option.None,
+    )
+    assert owner_all.success
+    assert owner_all.error is Option.None
+    assert access_authorize_result_json(owner_all) == "{\"success\":true}"
+
+    let admin_delete: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":[\"delete\"]}".clone(),
+        Option.None,
+    )
+    assert !admin_delete.success
+    match admin_delete.error {
+        .Some(message) => {
+            assert message.contains("unauthorized to access resource")
+            assert message.contains("organization")
+        },
+        .None => assert false,
+    }
+    let admin_delete_json: str = access_authorize_result_json(admin_delete)
+    assert admin_delete_json.contains("\"success\":false")
+    assert admin_delete_json.contains("\"error\":")
+
+    let admin_or: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":[\"delete\"],\"member\":[\"create\"]}".clone(),
+        Option.Some("OR".clone()),
+    )
+    assert admin_or.success
+    let admin_and: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":[\"delete\"],\"member\":[\"create\"]}".clone(),
+        Option.None,
+    )
+    assert !admin_and.success
+
+    // Unknown resources and empty requests/actions deny under both connectors.
+    let unknown_and: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"ghost\":[\"read\"]}".clone(),
+        Option.None,
+    )
+    assert !unknown_and.success
+    match unknown_and.error {
+        .Some(message) => assert message.contains("not allowed to access resource: ghost"),
+        .None => assert false,
+    }
+    let unknown_or: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"ghost\":[\"read\"]}".clone(),
+        Option.Some("OR".clone()),
+    )
+    assert !unknown_or.success
+    match unknown_or.error {
+        .Some(message) => assert message == "Not authorized",
+        .None => assert false,
+    }
+    let empty_request: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{}".clone(),
+        Option.None,
+    )
+    assert !empty_request.success
+    let empty_actions: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":[]}".clone(),
+        Option.None,
+    )
+    assert !empty_actions.success
+    let empty_actions_object: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":{\"actions\":[]}}".clone(),
+        Option.None,
+    )
+    assert !empty_actions_object.success
+    let empty_role: AccessAuthorizeResult = access_authorize_role(
+        AccessRole { statements: Vec.new<AccessStatement>() },
+        "{\"organization\":[\"update\"]}".clone(),
+        Option.None,
+    )
+    assert !empty_role.success
+
+    // Per-resource connectors: OR requires one allowed action, AND requires all.
+    let per_or: AccessAuthorizeResult = access_authorize_role(
+        member.clone(),
+        "{\"ac\":{\"actions\":[\"read\",\"update\"],\"connector\":\"OR\"}}".clone(),
+        Option.None,
+    )
+    assert per_or.success
+    let per_and: AccessAuthorizeResult = access_authorize_role(
+        member.clone(),
+        "{\"ac\":{\"actions\":[\"read\",\"update\"]}}".clone(),
+        Option.None,
+    )
+    assert !per_and.success
+    let case_sensitive_connector: AccessAuthorizeResult = access_authorize_role(
+        member.clone(),
+        "{\"ac\":{\"actions\":[\"read\",\"update\"],\"connector\":\"or\"}}".clone(),
+        Option.None,
+    )
+    assert !case_sensitive_connector.success
+
+    // Invalid requests and non-string actions deny.
+    let invalid_root: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "[]".clone(),
+        Option.None,
+    )
+    assert !invalid_root.success
+    let invalid_json: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{bad".clone(),
+        Option.None,
+    )
+    assert !invalid_json.success
+    let invalid_resource: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":7}".clone(),
+        Option.None,
+    )
+    assert !invalid_resource.success
+    let invalid_action: AccessAuthorizeResult = access_authorize_role(
+        admin.clone(),
+        "{\"organization\":[7]}".clone(),
+        Option.None,
+    )
+    assert !invalid_action.success
+
+    // Parsing helpers and JSON role representation.
+    let statements_json: str = "[{\"resource\":\"project\",\"actions\":[\"read\",\"write\"]}]"
+    let parsed_statements: Vec<AccessStatement> = match access_statements_from_json(statements_json.clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Vec.new<AccessStatement>()
+        },
+    };
+    assert parsed_statements.len() == 1u64
+    assert parsed_statements[0u64].resource == "project"
+    assert parsed_statements[0u64].actions.len() == 2u64
+    assert access_statements_from_json("{}".clone()) is Option.None
+    assert access_statements_from_json("[{\"resource\":\"\",\"actions\":[]}]".clone()) is Option.None
+    assert access_statements_from_json("[{\"resource\":\"x\",\"actions\":[1]}]".clone()) is Option.None
+    let parsed_role: Option<AccessRole> = access_role_from_json(statements_json)
+    assert parsed_role is Option.Some { .. }
+    let control: AccessControl = access_create_control(access_default_statements())
+    let new_role: AccessRole = access_control_new_role(control, parsed_statements)
+    assert new_role.statements.len() == 1u64
+
+    // Custom statements/roles replace defaults only when configured.
+    let custom_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    custom_statements.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["read".clone(), "write".clone()],
+    })
+    custom_statements.push(AccessStatement {
+        resource: "task".clone(),
+        actions: ["read".clone()],
+    })
+    let viewer_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    viewer_statements.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["read".clone()],
+    })
+    let editor_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    editor_statements.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["read".clone(), "write".clone()],
+    })
+    editor_statements.push(AccessStatement {
+        resource: "task".clone(),
+        actions: ["read".clone()],
+    })
+    let empty_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    empty_statements.push(AccessStatement {
+        resource: "project".clone(),
+        actions: Vec.new<str>(),
+    })
+    let custom_roles: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    custom_roles.push(AccessRoleDefinition {
+        name: "viewer".clone(),
+        statements: viewer_statements,
+    })
+    custom_roles.push(AccessRoleDefinition {
+        name: "editor".clone(),
+        statements: editor_statements,
+    })
+    custom_roles.push(AccessRoleDefinition {
+        name: "empty".clone(),
+        statements: empty_statements,
+    })
+    let custom: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            statements: custom_statements.clone(),
+            roles: custom_roles.clone(),
+            ..OrganizationSettings.default()
+        },
+        ..config.clone()
+    }
+    validate_config(custom.clone())?
+    assert access_effective_statements(custom.clone()).len() == 2u64
+    assert access_effective_roles(custom.clone()).len() == 3u64
+    let viewer: AccessRole = match access_role_for_name(custom.clone(), "viewer".clone()) {
+        .Some(value) => value,
+        .None => AccessRole { statements: Vec.new<AccessStatement>() },
+    };
+    assert access_authorize_role(
+        viewer.clone(),
+        "{\"project\":[\"read\"]}".clone(),
+        Option.None,
+    ).success
+    assert !access_authorize_role(
+        viewer,
+        "{\"project\":[\"read\",\"write\"]}".clone(),
+        Option.None,
+    ).success
+    let editor: AccessRole = match access_role_for_name(custom.clone(), "editor".clone()) {
+        .Some(value) => value,
+        .None => AccessRole { statements: Vec.new<AccessStatement>() },
+    };
+    assert access_authorize_role(
+        editor,
+        "{\"project\":[\"read\",\"write\"],\"task\":[\"read\"]}".clone(),
+        Option.None,
+    ).success
+    let empty_custom: AccessRole = match access_role_for_name(custom.clone(), "empty".clone()) {
+        .Some(value) => value,
+        .None => AccessRole { statements: Vec.new<AccessStatement>() },
+    };
+    assert !access_authorize_role(
+        empty_custom,
+        "{\"project\":[\"read\"]}".clone(),
+        Option.None,
+    ).success
+
+    // Internal access_handle response shapes and validation errors.
+    let owner_call: Call = org_test_call(
+        config.clone(),
+        "{\"roleName\":\"owner\",\"request\":{\"organization\":[\"update\"]}}".clone(),
+    )
+    let owner_reply: Reply = access_handle(owner_call)
+    assert owner_reply.status == 200u16
+    assert (std.bytes.to_str(owner_reply.body.view_of()) ?? "") == "{\"success\":true}"
+
+    let role_call: Call = org_test_call(
+        config.clone(),
+        "{\"role\":[{\"resource\":\"project\",\"actions\":[\"read\"]}],\"request\":{\"project\":[\"read\"]}}".clone(),
+    )
+    let role_reply: Reply = access_handle(role_call)
+    assert role_reply.status == 200u16
+    assert (std.bytes.to_str(role_reply.body.view_of()) ?? "") == "{\"success\":true}"
+
+    let object_role_call: Call = org_test_call(
+        config.clone(),
+        "{\"role\":{\"statements\":[{\"resource\":\"project\",\"actions\":[\"read\"]}]},\"request\":{\"project\":[\"read\"]}}".clone(),
+    )
+    let object_role_reply: Reply = access_handle(object_role_call)
+    assert (std.bytes.to_str(object_role_reply.body.view_of()) ?? "") == "{\"success\":true}"
+
+    let alias_call: Call = org_test_call(
+        config.clone(),
+        "{\"roleName\":\"admin\",\"permission\":{\"organization\":[\"update\"]}}".clone(),
+    )
+    let alias_reply: Reply = access_handle(alias_call)
+    assert (std.bytes.to_str(alias_reply.body.view_of()) ?? "") == "{\"success\":true}"
+
+    let unknown_role_call: Call = org_test_call(
+        config.clone(),
+        "{\"roleName\":\"ghost\",\"request\":{\"organization\":[\"update\"]}}".clone(),
+    )
+    let unknown_role_reply: Reply = access_handle(unknown_role_call)
+    assert (std.bytes.to_str(unknown_role_reply.body.view_of()) ?? "").contains("\"success\":false")
+
+    let bad_call: Call = org_test_call(config.clone(), "not-json".clone())
+    let bad_reply: Reply = access_handle(bad_call)
+    assert bad_reply.status == 400u16
+    assert (std.bytes.to_str(bad_reply.body.view_of()) ?? "").contains("VALIDATION_ERROR")
+
+    let access_meta: Feature = access_feature(config.clone())?
+    assert access_meta.name == "access"
+    assert access_meta.operations.len() == 0u64
+    assert access_meta.schema_extensions.len() == 0u64
+
+    // Organization permission evaluation routes through access_handle.
+    let perm_call: Call = org_test_call(config.clone(), "{}".clone())
+    assert org_has_permission(
+        perm_call.clone(),
+        "owner".clone(),
+        "{\"organization\":[\"delete\"]}".clone(),
+        false,
+    )
+    assert org_has_permission(
+        perm_call.clone(),
+        "owner".clone(),
+        "{\"unknown\":[\"anything\"]}".clone(),
+        true,
+    )
+    assert !org_has_permission(
+        perm_call.clone(),
+        "owner".clone(),
+        "{\"unknown\":[\"anything\"]}".clone(),
+        false,
+    )
+    assert org_has_permission(
+        perm_call.clone(),
+        "admin".clone(),
+        "{\"organization\":[\"update\"]}".clone(),
+        false,
+    )
+    assert !org_has_permission(
+        perm_call.clone(),
+        "admin".clone(),
+        "{\"organization\":[\"delete\"]}".clone(),
+        false,
+    )
+    assert org_has_permission(
+        perm_call.clone(),
+        "member".clone(),
+        "{\"ac\":[\"read\"]}".clone(),
+        false,
+    )
+    assert !org_has_permission(
+        perm_call.clone(),
+        "member".clone(),
+        "{\"member\":[\"update\"]}".clone(),
+        false,
+    )
+    assert org_has_permission(
+        perm_call.clone(),
+        "member,admin".clone(),
+        "{\"organization\":[\"update\"]}".clone(),
+        false,
+    )
+    assert org_has_permission(
+        perm_call.clone(),
+        "member,owner".clone(),
+        "{\"organization\":[\"delete\"]}".clone(),
+        false,
+    )
+    assert !org_has_permission(
+        perm_call.clone(),
+        "owner".clone(),
+        "{}".clone(),
+        false,
+    )
+    assert !org_has_permission(
+        perm_call.clone(),
+        "ghost".clone(),
+        "{\"organization\":[\"update\"]}".clone(),
+        false,
+    )
+    assert org_can_view_invitations(perm_call.clone(), "admin".clone())
+    assert !org_can_view_invitations(perm_call.clone(), "member".clone())
+    assert org_can_view_invitations(perm_call.clone(), "owner".clone())
+
+    let root_config: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            creator_role: "root".clone(),
+            ..OrganizationSettings.default()
+        },
+        ..config.clone()
+    }
+    let root_perm_call: Call = org_test_call(root_config.clone(), "{}".clone())
+    assert org_has_permission(
+        root_perm_call.clone(),
+        "root".clone(),
+        "{\"anything\":[\"goes\"]}".clone(),
+        true,
+    )
+    assert !org_has_permission(
+        root_perm_call,
+        "root".clone(),
+        "{\"organization\":[\"update\"]}".clone(),
+        false,
+    )
+
+    // Creator-role invitations are hidden from non-creator viewers.
+    let invitations: Vec<InvitationRow> = Vec.new<InvitationRow>()
+    invitations.push(InvitationRow {
+        id: "inv-owner".clone(),
+        organization_id: "org-1".clone(),
+        email: "a@example.test".clone(),
+        role: Option.Some("owner".clone()),
+        status: "pending".clone(),
+        expires_at: "2027-01-01T00:00:00Z".clone(),
+        created_at: "2026-01-01T00:00:00Z".clone(),
+        inviter_id: "u-1".clone(),
+    })
+    invitations.push(InvitationRow {
+        id: "inv-member".clone(),
+        organization_id: "org-1".clone(),
+        email: "b@example.test".clone(),
+        role: Option.Some("member,admin".clone()),
+        status: "pending".clone(),
+        expires_at: "2027-01-01T00:00:00Z".clone(),
+        created_at: "2026-01-01T00:00:00Z".clone(),
+        inviter_id: "u-1".clone(),
+    })
+    invitations.push(InvitationRow {
+        id: "inv-none".clone(),
+        organization_id: "org-1".clone(),
+        email: "c@example.test".clone(),
+        role: Option.None,
+        status: "pending".clone(),
+        expires_at: "2027-01-01T00:00:00Z".clone(),
+        created_at: "2026-01-01T00:00:00Z".clone(),
+        inviter_id: "u-1".clone(),
+    })
+    invitations.push(InvitationRow {
+        id: "inv-owner-member".clone(),
+        organization_id: "org-1".clone(),
+        email: "d@example.test".clone(),
+        role: Option.Some("member,owner".clone()),
+        status: "pending".clone(),
+        expires_at: "2027-01-01T00:00:00Z".clone(),
+        created_at: "2026-01-01T00:00:00Z".clone(),
+        inviter_id: "u-1".clone(),
+    })
+    let filtered: Vec<InvitationRow> = org_without_creator_role_invitations(
+        config.clone(),
+        invitations.clone(),
+        "admin".clone(),
+    )
+    assert filtered.len() == 2u64
+    assert filtered[0u64].id == "inv-member"
+    assert filtered[1u64].id == "inv-none"
+    let owner_view: Vec<InvitationRow> = org_without_creator_role_invitations(
+        config.clone(),
+        invitations.clone(),
+        "owner".clone(),
+    )
+    assert owner_view.len() == 4u64
+    let root_filtered: Vec<InvitationRow> = org_without_creator_role_invitations(
+        root_config,
+        invitations.clone(),
+        "admin".clone(),
+    )
+    assert root_filtered.len() == 4u64
+}
+
+test "organization_role_parsing_effective_settings_and_hooks" {
+    let parsed: Vec<str> = parse_role_list(" owner, admin , ,member ".clone())
+    assert parsed.len() == 3u64
+    assert parsed[0u64] == "owner"
+    assert parsed[1u64] == "admin"
+    assert parsed[2u64] == "member"
+    assert parse_role_list("".clone()).len() == 0u64
+    assert parse_role_list(" , ".clone()).len() == 0u64
+    assert parse_roles(" owner , admin ".clone()) == "owner,admin"
+    let multi: Vec<str> = Vec.new<str>()
+    multi.push("a, b".clone())
+    multi.push(" c ".clone())
+    let array_roles: Vec<str> = parse_role_list_array(multi.clone())
+    assert array_roles.len() == 3u64
+    assert parse_roles_array(multi) == "a,b,c"
+
+    let str_value: std.json.Value = try {
+        std.json.Value.parse("\" owner ,member \"".clone())?
+    } catch {
+        _ => std.json.Value.Null
+    };
+    match organization_role_value_list(str_value) {
+        .Some(list) => {
+            assert list.len() == 2u64
+            assert list[0u64] == "owner"
+            assert list[1u64] == "member"
+        },
+        .None => assert false,
+    }
+    let list_value: std.json.Value = try {
+        std.json.Value.parse("[\"admin, member\",\"owner\"]".clone())?
+    } catch {
+        _ => std.json.Value.Null
+    };
+    assert organization_role_value_text(list_value) == Option.Some("admin,member,owner".clone())
+    let number_value: std.json.Value = try {
+        std.json.Value.parse("7".clone())?
+    } catch {
+        _ => std.json.Value.Null
+    };
+    assert organization_role_value_list(number_value.clone()) is Option.None
+    assert organization_role_value_text(number_value) is Option.None
+
+    let base: Config = org_test_config()
+    assert !organization_require_verified_email(base.clone())
+    let serial: Config = Config {
+        id_generation: .Serial,
+        ..base.clone()
+    };
+    assert organization_require_verified_email(serial)
+    let configured: Config = Config {
+        id_generation: .Configured,
+        ..base.clone()
+    };
+    assert organization_require_verified_email(configured)
+    let explicit_off: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            require_email_verification_on_invitation: Option.Some(false),
+            ..OrganizationSettings.default()
+        },
+        ..serial.clone()
+    };
+    assert !organization_require_verified_email(explicit_off)
+    let explicit_on: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            require_email_verification_on_invitation: Option.Some(true),
+            ..OrganizationSettings.default()
+        },
+        ..base.clone()
+    };
+    assert organization_require_verified_email(explicit_on)
+
+    assert organization_effective_invitation_seconds(base.clone()) == DEFAULT_INVITATION_EXPIRES_IN_SECONDS
+    assert organization_effective_membership_limit(base.clone()) == DEFAULT_ORGANIZATION_MEMBERSHIP_LIMIT
+    assert organization_effective_invitation_limit(base.clone()) == DEFAULT_INVITATION_LIMIT
+    let custom_limits: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            invitation_expires_in_seconds: 60u64,
+            membership_limit: 5u64,
+            invitation_limit: 2u64,
+            ..OrganizationSettings.default()
+        },
+        ..base.clone()
+    };
+    assert organization_effective_invitation_seconds(custom_limits.clone()) == 60u64
+    assert organization_effective_membership_limit(custom_limits.clone()) == 5u64
+    assert organization_effective_invitation_limit(custom_limits) == 2u64
+
+    assert organization_payload_matches_veto(
+        "{\"invitation\":{\"id\":\"inv-1\",\"email\":\"a@example.test\"},\"nested\":[{\"x\":\"needle\"}]}".clone(),
+        "needle".clone(),
+    )
+    assert organization_payload_matches_veto(
+        "{\"invitation\":{\"id\":\"inv-1\"}}".clone(),
+        "inv-1".clone(),
+    )
+    assert !organization_payload_matches_veto("{\"invitation\":{\"id\":\"inv-1\"}}".clone(), "other".clone())
+    assert !organization_payload_matches_veto("not-json".clone(), "other".clone())
+
+    let hook_line: str = organization_hook_effect_line(
+        "beforeCreateInvitation".clone(),
+        "org.hook.effect".clone(),
+        "{\"id\":\"inv-1\"}".clone(),
+    )
+    assert hook_line.contains("\"kind\":\"hook\"")
+    assert hook_line.contains("\"name\":\"org.hook.effect\"")
+    assert hook_line.contains("\"id\":\"inv-1\"")
+
+    let request: OrganizationInvitationEmail = OrganizationInvitationEmail {
+        invitation_id: "inv-1".clone(),
+        email: "invitee@example.test".clone(),
+        role: "member".clone(),
+        organization_id: "org-1".clone(),
+        organization_name: "Acme".clone(),
+        organization_slug: "acme".clone(),
+        inviter_id: "u-1".clone(),
+        inviter_name: "Owner".clone(),
+        inviter_email: "owner@example.test".clone(),
+        template: "email.organization_invitation".clone(),
+        effect_names: ["invitation.sent".clone()],
+    };
+    let invite_line: str = organization_invitation_effect_line(
+        "invitation.sent".clone(),
+        request.clone(),
+    )
+    assert invite_line.contains("\"kind\":\"delivery\"")
+    assert invite_line.contains("\"name\":\"invitation.sent\"")
+    assert invite_line.contains("\"template\":\"email.organization_invitation\"")
+    assert invite_line.contains("\"invitationId\":\"inv-1\"")
+
+    // Typed invitation email service renders delivery + probe-only effect line.
+    provide {
+        OrgTestLogMem,
+        OrgTestDelivery,
+        OrgTestEvents,
+    } {
+        organization_send_invitation_configured(request.clone())?
+        let messages: Vec<str> = OrgTestLog.messages()
+        let effects: Vec<str> = OrgTestLog.effects()
+        assert messages.len() == 1u64
+        assert messages[0u64] == "invitee@example.test|email.organization_invitation|11"
+        assert effects.len() == 1u64
+        assert effects[0u64].contains("\"name\":\"invitation.sent\"")
+        assert effects[0u64].contains("\"target\":\"invitee@example.test\"")
+    }
+
+    // Hook veto and after-hook failures propagate typed errors.
+    let hooks: Vec<OrganizationHookEffect> = Vec.new<OrganizationHookEffect>()
+    hooks.push(OrganizationHookEffect {
+        kind: "beforeCreateInvitation".clone(),
+        name: "org-veto-hook".clone(),
+        veto_value: Option.Some("inv-1".clone()),
+    })
+    hooks.push(OrganizationHookEffect {
+        kind: "afterCreateInvitation".clone(),
+        name: "org-after-fail".clone(),
+        veto_value: Option.None,
+    })
+    let hook_config: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            hooks: hooks,
+            ..OrganizationSettings.default()
+        },
+        ..base.clone()
+    };
+    let veto: Result<(), AuthError> = try {
+        provide { OrgTestHookServices } {
+            organization_before_hooks(
+                hook_config.clone(),
+                "beforeCreateInvitation".clone(),
+                "{\"invitation\":{\"id\":\"inv-1\"}}".clone(),
+            )?
+            Result.Ok(())
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match veto {
+        .Err(err) => {
+            assert err.code == "ORGANIZATION_HOOK_VETOED"
+            assert err.status == 400u16
+        },
+        .Ok(_) => assert false,
+    }
+    let veto_ok: Result<(), AuthError> = try {
+        provide { OrgTestHookServices } {
+            organization_before_hooks(
+                hook_config.clone(),
+                "beforeCreateInvitation".clone(),
+                "{\"invitation\":{\"id\":\"inv-2\"}}".clone(),
+            )?
+            organization_before_hooks(
+                hook_config.clone(),
+                "beforeAcceptInvitation".clone(),
+                "{\"invitation\":{\"id\":\"inv-1\"}}".clone(),
+            )?
+            Result.Ok(())
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match veto_ok {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let after_fail: Result<(), AuthError> = try {
+        provide { OrgTestHookServices } {
+            organization_after_hooks(
+                hook_config.clone(),
+                "afterCreateInvitation".clone(),
+                "{\"invitation\":{\"id\":\"inv-1\"}}".clone(),
+            )?
+            Result.Ok(())
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match after_fail {
+        .Err(err) => assert err.code == "AFTER_HOOK_FAILED",
+        .Ok(_) => assert false,
+    }
+    let after_ok: Result<(), AuthError> = try {
+        provide { OrgTestHookServices } {
+            organization_after_hooks(
+                hook_config,
+                "afterAcceptInvitation".clone(),
+                "{\"invitation\":{\"id\":\"inv-1\"}}".clone(),
+            )?
+            Result.Ok(())
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match after_ok {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+}
+
+test "organization_config_schema_models_and_metadata" {
+    let config: Config = org_test_config()
+    validate_config(config.clone())?
+
+    let schema_out: Schema = provide { OrgTestDb } {
+        schema(config.clone())?
+    }
+    let mut_has_org: bool = false
+    let mut_has_member: bool = false
+    let mut_has_invitation: bool = false
+    let mut_has_session_field: bool = false
+    let mut_member_fk_org: bool = false
+    let mut_member_fk_user: bool = false
+    let mut_invite_fk_org: bool = false
+    let mut_invite_fk_inviter: bool = false
+    for table in schema_out.tables {
+        if table.name == "organization" {
+            mut_has_org = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("id".clone())
+            assert mut_names.contains("name".clone())
+            assert mut_names.contains("slug".clone())
+            assert mut_names.contains("logo".clone())
+            assert mut_names.contains("createdAt".clone())
+            assert mut_names.contains("metadata".clone())
+        } else if table.name == "member" {
+            mut_has_member = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("organizationId".clone())
+            assert mut_names.contains("userId".clone())
+            assert mut_names.contains("role".clone())
+            assert mut_names.contains("createdAt".clone())
+            for fk in table.foreign_keys {
+                if fk.column == "organizationId" && fk.ref_table == "organization" {
+                    mut_member_fk_org = true
+                }
+                if fk.column == "userId" && fk.ref_table == "user" {
+                    mut_member_fk_user = true
+                }
+            }
+        } else if table.name == "invitation" {
+            mut_has_invitation = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("organizationId".clone())
+            assert mut_names.contains("email".clone())
+            assert mut_names.contains("role".clone())
+            assert mut_names.contains("status".clone())
+            assert mut_names.contains("expiresAt".clone())
+            assert mut_names.contains("createdAt".clone())
+            assert mut_names.contains("inviterId".clone())
+            for fk in table.foreign_keys {
+                if fk.column == "organizationId" && fk.ref_table == "organization" {
+                    mut_invite_fk_org = true
+                }
+                if fk.column == "inviterId" && fk.ref_table == "user" {
+                    mut_invite_fk_inviter = true
+                }
+            }
+        } else if table.name == "session" {
+            for col in table.columns {
+                if col.name == "activeOrganizationId" {
+                    mut_has_session_field = true
+                    assert col.nullable
+                    assert col.data_type == "text"
+                }
+            }
+        }
+    }
+    assert mut_has_org && mut_has_member && mut_has_invitation
+    assert mut_has_session_field
+    assert mut_member_fk_org && mut_member_fk_user
+    assert mut_invite_fk_org && mut_invite_fk_inviter
+
+    // Disabled configuration contributes no organization tables or fields.
+    let disabled: Config = org_test_disabled_config()
+    validate_config(disabled.clone())?
+    let disabled_schema: Schema = provide { OrgTestDb } {
+        schema(disabled)?
+    }
+    for table in disabled_schema.tables {
+        assert table.name != "organization"
+        assert table.name != "member"
+        assert table.name != "invitation"
+        if table.name == "session" {
+            for col in table.columns {
+                assert col.name != "activeOrganizationId"
+            }
+        }
+    }
+
+    // Mapped tables/columns, additional fields and a custom session column.
+    let mapped_models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in config.models.clone() {
+        if entry.model == "organization" {
+            mapped_models.push(ModelConfig {
+                model: "organization".clone(),
+                table: "tenants".clone(),
+                fields: [
+                    FieldMapping { canonical: "name".clone(), column: "display_name".clone() },
+                    FieldMapping { canonical: "slug".clone(), column: "tenant_slug".clone() },
+                ],
+                additional_fields: [
+                    AdditionalField {
+                        name: "plan".clone(),
+                        column: "plan_code".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            })
+        } else if entry.model == "member" {
+            mapped_models.push(ModelConfig {
+                model: "member".clone(),
+                table: "memberships".clone(),
+                fields: [
+                    FieldMapping { canonical: "organizationId".clone(), column: "tenant_id".clone() },
+                    FieldMapping { canonical: "userId".clone(), column: "member_user_id".clone() },
+                    FieldMapping { canonical: "role".clone(), column: "member_role".clone() },
+                ],
+                additional_fields: Vec.new<AdditionalField>(),
+            })
+        } else if entry.model == "invitation" {
+            mapped_models.push(ModelConfig {
+                model: "invitation".clone(),
+                table: "invites".clone(),
+                fields: [
+                    FieldMapping { canonical: "organizationId".clone(), column: "tenant_id".clone() },
+                    FieldMapping { canonical: "inviterId".clone(), column: "invited_by".clone() },
+                ],
+                additional_fields: Vec.new<AdditionalField>(),
+            })
+        } else if entry.model == "session" {
+            mapped_models.push(ModelConfig {
+                model: "session".clone(),
+                table: "sessions".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "device".clone(),
+                        column: "device_label".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "activeOrganizationId".clone(),
+                        column: "active_org".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: false,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            })
+        } else {
+            mapped_models.push(entry.clone())
+        }
+    }
+    let mapped: Config = apply_organization_models(Config {
+        models: mapped_models,
+        ..config.clone()
+    })
+    validate_config(mapped.clone())?
+    let mapped_schema: Schema = provide { OrgTestDb } {
+        schema(mapped.clone())?
+    }
+    let mut_found_tenants: bool = false
+    let mut_found_memberships: bool = false
+    let mut_found_invites: bool = false
+    let mut_found_sessions: bool = false
+    for table in mapped_schema.tables {
+        if table.name == "tenants" {
+            mut_found_tenants = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("display_name".clone())
+            assert mut_names.contains("tenant_slug".clone())
+            assert mut_names.contains("plan_code".clone())
+            assert !mut_names.contains("name".clone())
+        } else if table.name == "memberships" {
+            mut_found_memberships = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("tenant_id".clone())
+            assert mut_names.contains("member_user_id".clone())
+            assert mut_names.contains("member_role".clone())
+            for fk in table.foreign_keys {
+                if fk.column == "tenant_id" && fk.ref_table == "tenants" {
+                    assert true
+                }
+            }
+        } else if table.name == "invites" {
+            mut_found_invites = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("tenant_id".clone())
+            assert mut_names.contains("invited_by".clone())
+        } else if table.name == "sessions" {
+            mut_found_sessions = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("device_label".clone())
+            assert mut_names.contains("active_org".clone())
+            assert !mut_names.contains("activeOrganizationId".clone())
+        }
+    }
+    assert mut_found_tenants && mut_found_memberships && mut_found_invites && mut_found_sessions
+
+    // ID generation strategies propagate to organization tables and references.
+    for mode in [IdGeneration.Uuid, IdGeneration.Serial, IdGeneration.Configured] {
+        let generator: Option<ConfiguredIdGenerator> = if mode is IdGeneration.Configured {
+            Option.Some(ConfiguredIdGenerator {
+                kind: .Deterministic,
+                prefix: "cfg_".clone(),
+                start: 1u64,
+            })
+        } else {
+            Option.None
+        };
+        let id_config: Config = Config {
+            id_generation: mode,
+            id_generator: generator,
+            ..config.clone()
+        }
+        validate_config(id_config.clone())?
+        let id_schema: Schema = provide { OrgTestDb } {
+            schema(id_config)?
+        }
+        let mut_org_found: bool = false
+        let mut_member_found: bool = false
+        let mut_invite_found: bool = false
+        for table in id_schema.tables {
+            if table.name == "organization" {
+                mut_org_found = true
+                if mode is IdGeneration.Uuid {
+                    assert table.columns[0u64].data_type == "uuid"
+                    assert table.columns[0u64].has_default
+                } else if mode is IdGeneration.Serial {
+                    assert table.columns[0u64].data_type == "integer"
+                    assert table.columns[0u64].identity is IdentityKind.ByDefault
+                } else {
+                    assert table.columns[0u64].data_type == "text"
+                    assert table.columns[0u64].identity is IdentityKind.None
+                }
+            } else if table.name == "member" {
+                mut_member_found = true
+                for col in table.columns {
+                    if col.name == "organizationId" || col.name == "userId" {
+                        if mode is IdGeneration.Uuid {
+                            assert col.data_type == "uuid"
+                        } else if mode is IdGeneration.Serial {
+                            assert col.data_type == "integer"
+                        } else {
+                            assert col.data_type == "text"
+                        }
+                    }
+                }
+            } else if table.name == "invitation" {
+                mut_invite_found = true
+            }
+        }
+        assert mut_org_found && mut_member_found && mut_invite_found
+    }
+
+    // Feature/operation metadata matches the pinned contract.
+    let feature: Feature = organization_feature(config.clone())?
+    assert feature.name == "organization"
+    assert feature.operations.len() == 23u64
+    let auth: Auth = configure(config.clone())?
+    let ids: Vec<str> = [
+        "createOrganization".clone(),
+        "updateOrganization".clone(),
+        "deleteOrganization".clone(),
+        "setActiveOrganization".clone(),
+        "getOrganization".clone(),
+        "getFullOrganization".clone(),
+        "listOrganizations".clone(),
+        "createInvitation".clone(),
+        "cancelInvitation".clone(),
+        "acceptInvitation".clone(),
+        "getInvitation".clone(),
+        "rejectInvitation".clone(),
+        "listInvitations".clone(),
+        "getActiveMember".clone(),
+        "checkOrganizationSlug".clone(),
+        "addMember".clone(),
+        "removeMember".clone(),
+        "updateMemberRole".clone(),
+        "leaveOrganization".clone(),
+        "listUserInvitations".clone(),
+        "listMembers".clone(),
+        "getActiveMemberRole".clone(),
+        "hasPermission".clone(),
+    ]
+    for id in ids.clone() {
+        assert organization_operation(id.clone())
+        assert find_operation(auth.clone(), id.clone()) is Option.Some { .. }
+    }
+    assert !organization_operation("unknownOperation".clone())
+
+    let create_op: Operation = match find_operation(auth.clone(), "createOrganization".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    assert create_op.method is http.Method.Post
+    assert create_op.path == "/organization/create"
+    assert create_op.visibility is Visibility.Public
+    assert create_op.policy is Policy.Public
+    assert create_op.validator == Option.Some("organization_createOrganization_json".clone())
+
+    let get_invitation_op: Operation = match find_operation(auth.clone(), "getInvitation".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Get, ""),
+    };
+    assert get_invitation_op.method is http.Method.Get
+    assert get_invitation_op.path == "/organization/get-invitation"
+    assert get_invitation_op.visibility is Visibility.Public
+    assert get_invitation_op.policy is Policy.Public
+    let list_user_invitations_op: Operation = match find_operation(auth.clone(), "listUserInvitations".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Get, ""),
+    };
+    assert list_user_invitations_op.policy is Policy.Public
+    let check_slug_op: Operation = match find_operation(auth.clone(), "checkOrganizationSlug".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    assert check_slug_op.policy is Policy.Public
+
+    let add_member_op: Operation = match find_operation(auth.clone(), "addMember".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    assert add_member_op.visibility is Visibility.Private
+    assert add_member_op.policy is Policy.Trusted
+    assert add_member_op.path.is_empty()
+    assert add_member_op.validator == Option.Some("organization_addMember_json".clone())
+    assert find_public_operation(auth.clone(), .Post, "/api/auth/organization/add-member") is Option.None
+    assert find_public_operation(auth.clone(), .Post, "/api/auth/organization/create") is Option.Some { .. }
+    assert find_public_operation(auth.clone(), .Post, "/api/auth/organization/accept-invitation") is Option.Some { .. }
+    let mut_member_has_no_active: bool = false
+    let mut_member_has_limit: bool = false
+    let mut_member_has_user_not_found: bool = false
+    for spec in add_member_op.errors {
+        if spec.code == "NO_ACTIVE_ORGANIZATION" {
+            mut_member_has_no_active = spec.status == 400u16 && spec.message == "No active organization"
+        } else if spec.code == "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED" {
+            mut_member_has_limit = spec.status == 403u16 && spec.message == "Organization membership limit reached"
+        } else if spec.code == "USER_NOT_FOUND" {
+            mut_member_has_user_not_found = spec.status == 400u16 && spec.message == "User not found"
+        }
+    }
+    assert mut_member_has_no_active && mut_member_has_limit && mut_member_has_user_not_found
+
+    let accept_op: Operation = match find_operation(auth.clone(), "acceptInvitation".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    let mut_accept_verified: bool = false
+    let mut_accept_recipient: bool = false
+    let mut_accept_missing: bool = false
+    for spec in accept_op.errors {
+        if spec.code == "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION" {
+            mut_accept_verified = spec.status == 403u16
+                && spec.message == "Email verification required before accepting or rejecting invitation"
+        } else if spec.code == "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION" {
+            mut_accept_recipient = spec.status == 403u16
+                && spec.message == "You are not the recipient of the invitation"
+        } else if spec.code == "INVITATION_NOT_FOUND" {
+            mut_accept_missing = spec.status == 400u16 && spec.message == "Invitation not found"
+        }
+    }
+    assert mut_accept_verified && mut_accept_recipient && mut_accept_missing
+
+    let invite_op: Operation = match find_operation(auth.clone(), "createInvitation".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    let mut_invite_role: bool = false
+    let mut_invite_limit: bool = false
+    for spec in invite_op.errors {
+        if spec.code == "ROLE_NOT_FOUND" {
+            mut_invite_role = spec.status == 400u16 && spec.message == "Role not found"
+        } else if spec.code == "INVITATION_LIMIT_REACHED" {
+            mut_invite_limit = spec.status == 403u16
+        }
+    }
+    assert mut_invite_role && mut_invite_limit
+
+    let has_permission_op: Operation = match find_operation(auth.clone(), "hasPermission".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    assert has_permission_op.validator == Option.Some("organization_hasPermission_json".clone())
+    let mut_has_perm_member: bool = false
+    for spec in has_permission_op.errors {
+        if spec.code == "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION" {
+            mut_has_perm_member = spec.status == 403u16
+        }
+    }
+    assert mut_has_perm_member
+
+    let validators: Vec<ValidatorSpec> = organization_validators()
+    assert validators.len() == 14u64
+    let mut_has_validator: bool = false
+    for spec in validators {
+        if spec.target == "hasPermission" && spec.name == "organization_hasPermission_json" {
+            mut_has_validator = true
+        }
+    }
+    assert mut_has_validator
+
+    let mut_has_org_type: bool = false
+    let mut_has_member_type: bool = false
+    let mut_has_invitation_type: bool = false
+    let mut_has_add_input: bool = false
+    let mut_has_perm_output: bool = false
+    for public_type in organization_public_types() {
+        if public_type.name == "Organization" {
+            mut_has_org_type = true
+        } else if public_type.name == "Member" {
+            mut_has_member_type = true
+        } else if public_type.name == "Invitation" {
+            mut_has_invitation_type = true
+        } else if public_type.name == "OrganizationAddMemberInput" {
+            mut_has_add_input = true
+        } else if public_type.name == "OrganizationHasPermissionOutput" {
+            mut_has_perm_output = true
+        }
+    }
+    assert mut_has_org_type && mut_has_member_type && mut_has_invitation_type
+    assert mut_has_add_input && mut_has_perm_output
+
+    // Direct addMember requires explicit trusted context; unknown ops/paths 404.
+    let untrusted: Result<Reply, AuthError> = try {
+        provide {
+            CustomOperations.None,
+            OrgTestDb,
+            IdentityHooks.None,
+            VerificationHooks.None,
+            VerificationCleanup.Default,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            CacheSigner.Default,
+            EmailServices.None,
+            OAuthProviderService.None,
+            OAuthContext.None,
+            OrganizationServices.None,
+        } {
+            Result.Ok(invoke(
+                auth.clone(),
+                TrustedContext.untrusted(),
+                "addMember".clone(),
+                "{\"userId\":\"u-1\",\"role\":\"member\"}".clone(),
+            )?)
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match untrusted {
+        .Err(err) => assert err.code == "untrusted_context",
+        .Ok(_) => assert false,
+    }
+    let unknown_op: Result<Reply, AuthError> = try {
+        provide {
+            OrgTestDb,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            CacheSigner.Default,
+            OrganizationServices.None,
+        } {
+            Result.Ok(organization_handle_op(
+                "unknownOperation".clone(),
+                org_test_call(config.clone(), "{}".clone()),
+            )?)
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match unknown_op {
+        .Err(err) => {
+            assert err.status == 404u16
+            assert err.code == "NOT_FOUND"
+        },
+        .Ok(_) => assert false,
+    }
+    let unknown_call: Call = org_test_call(config.clone(), "{}".clone())
+    unknown_call.path = "/api/auth/organization/unknown".clone()
+    let unknown_path: Result<Reply, AuthError> = try {
+        provide {
+            OrgTestDb,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            CacheSigner.Default,
+            OrganizationServices.None,
+        } {
+            Result.Ok(organization_handle(unknown_call)?)
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match unknown_path {
+        .Err(err) => assert err.status == 404u16,
+        .Ok(_) => assert false,
+    }
+}
+
+test "organization_config_validation_rejects_bad_configurations" {
+    let config: Config = org_test_config()
+    validate_config(config.clone())?
+
+    let rejected_mismatch: bool = try {
+        validate_config(Config {
+            features: Features {
+                organization: false,
+                ..config.features.clone()
+            },
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_mismatch
+
+    let disabled: Config = org_test_disabled_config()
+    validate_config(disabled.clone())?
+    let rejected_disabled_models: bool = try {
+        validate_config(Config {
+            features: Features {
+                organization: false,
+                ..disabled.features.clone()
+            },
+            organization: OrganizationSettings.default(),
+            models: config.models.clone(),
+            ..disabled.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_disabled_models
+    let rejected_disabled_settings: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                membership_limit: 5u64,
+                ..OrganizationSettings.default()
+            },
+            ..disabled.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_disabled_settings
+
+    let rejected_missing_models: bool = try {
+        validate_config(Config {
+            models: default_model_configs(),
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_missing_models
+
+    let rejected_teams: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                teams_enabled: true,
+                ..OrganizationSettings.default()
+            },
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert rejected_teams
+    let rejected_dynamic: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                dynamic_access_control_enabled: true,
+                ..OrganizationSettings.default()
+            },
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert rejected_dynamic
+
+    for settings in [
+        OrganizationSettings {
+            enabled: true,
+            membership_limit: 1_000_001u64,
+            ..OrganizationSettings.default()
+        },
+        OrganizationSettings {
+            enabled: true,
+            invitation_limit: 1_000_001u64,
+            ..OrganizationSettings.default()
+        },
+        OrganizationSettings {
+            enabled: true,
+            invitation_expires_in_seconds: 31_536_001u64,
+            ..OrganizationSettings.default()
+        },
+        OrganizationSettings {
+            enabled: true,
+            creator_role: "bad role".clone(),
+            ..OrganizationSettings.default()
+        },
+        OrganizationSettings {
+            enabled: true,
+            creator_role: "".clone(),
+            ..OrganizationSettings.default()
+        },
+    ] {
+        let rejected: bool = try {
+            validate_config(Config {
+                organization: settings.clone(),
+                ..config.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    // Invalid custom statements and roles are rejected at startup.
+    let bad_statements: Vec<Vec<AccessStatement>> = Vec.new<Vec<AccessStatement>>()
+    let empty_actions: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    empty_actions.push(AccessStatement {
+        resource: "project".clone(),
+        actions: Vec.new<str>(),
+    })
+    bad_statements.push(empty_actions)
+    let duplicate_resource: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    duplicate_resource.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["read".clone()],
+    })
+    duplicate_resource.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["write".clone()],
+    })
+    bad_statements.push(duplicate_resource)
+    let duplicate_action: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    duplicate_action.push(AccessStatement {
+        resource: "project".clone(),
+        actions: ["read".clone(), "read".clone()],
+    })
+    bad_statements.push(duplicate_action)
+    let invalid_resource: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    invalid_resource.push(AccessStatement {
+        resource: "bad resource".clone(),
+        actions: ["read".clone()],
+    })
+    bad_statements.push(invalid_resource)
+    for statements in bad_statements {
+        let rejected: bool = try {
+            validate_config(Config {
+                organization: OrganizationSettings {
+                    enabled: true,
+                    statements: statements.clone(),
+                    roles: Vec.new<AccessRoleDefinition>(),
+                    ..OrganizationSettings.default()
+                },
+                ..config.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    let bad_roles: Vec<Vec<AccessRoleDefinition>> = Vec.new<Vec<AccessRoleDefinition>>()
+    let unknown_resource_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    unknown_resource_statements.push(AccessStatement {
+        resource: "ghost".clone(),
+        actions: ["read".clone()],
+    })
+    let unknown_resource_roles: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    unknown_resource_roles.push(AccessRoleDefinition {
+        name: "viewer".clone(),
+        statements: unknown_resource_statements,
+    })
+    bad_roles.push(unknown_resource_roles)
+    let unknown_action_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    unknown_action_statements.push(AccessStatement {
+        resource: "organization".clone(),
+        actions: ["invite".clone()],
+    })
+    let unknown_action_roles: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    unknown_action_roles.push(AccessRoleDefinition {
+        name: "admin".clone(),
+        statements: unknown_action_statements,
+    })
+    bad_roles.push(unknown_action_roles)
+    let duplicate_roles: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    let one_statement: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    one_statement.push(AccessStatement {
+        resource: "organization".clone(),
+        actions: ["update".clone()],
+    })
+    duplicate_roles.push(AccessRoleDefinition {
+        name: "viewer".clone(),
+        statements: one_statement.clone(),
+    })
+    duplicate_roles.push(AccessRoleDefinition {
+        name: "viewer".clone(),
+        statements: one_statement.clone(),
+    })
+    bad_roles.push(duplicate_roles)
+    let duplicate_role_resources: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    let duplicate_role_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    duplicate_role_statements.push(AccessStatement {
+        resource: "organization".clone(),
+        actions: ["update".clone()],
+    })
+    duplicate_role_statements.push(AccessStatement {
+        resource: "organization".clone(),
+        actions: ["delete".clone()],
+    })
+    duplicate_role_resources.push(AccessRoleDefinition {
+        name: "viewer".clone(),
+        statements: duplicate_role_statements,
+    })
+    bad_roles.push(duplicate_role_resources)
+    for roles in bad_roles {
+        let rejected: bool = try {
+            validate_config(Config {
+                organization: OrganizationSettings {
+                    enabled: true,
+                    roles: roles.clone(),
+                    ..OrganizationSettings.default()
+                },
+                ..config.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    // Invalid hook kinds, names and veto values reject at startup.
+    let mut_bad_hooks: Vec<Vec<OrganizationHookEffect>> = Vec.new<Vec<OrganizationHookEffect>>()
+    let bad_kind: Vec<OrganizationHookEffect> = Vec.new<OrganizationHookEffect>()
+    bad_kind.push(OrganizationHookEffect {
+        kind: "beforeNothing".clone(),
+        name: "org.hook".clone(),
+        veto_value: Option.None,
+    })
+    mut_bad_hooks.push(bad_kind)
+    let bad_name: Vec<OrganizationHookEffect> = Vec.new<OrganizationHookEffect>()
+    bad_name.push(OrganizationHookEffect {
+        kind: "beforeCreateInvitation".clone(),
+        name: "bad name".clone(),
+        veto_value: Option.None,
+    })
+    mut_bad_hooks.push(bad_name)
+    let bad_veto: Vec<OrganizationHookEffect> = Vec.new<OrganizationHookEffect>()
+    bad_veto.push(OrganizationHookEffect {
+        kind: "beforeCreateInvitation".clone(),
+        name: "org.hook".clone(),
+        veto_value: Option.Some("".clone()),
+    })
+    mut_bad_hooks.push(bad_veto)
+    for hooks in mut_bad_hooks {
+        let rejected: bool = try {
+            validate_config(Config {
+                organization: OrganizationSettings {
+                    enabled: true,
+                    hooks: hooks.clone(),
+                    ..OrganizationSettings.default()
+                },
+                ..config.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+    }
+
+    // Invitation email configuration requires a configured delivery template.
+    let rejected_email_no_delivery: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                send_invitation_email: true,
+                invitation_template: "email.organization_invitation".clone(),
+                ..OrganizationSettings.default()
+            },
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "missing_delivery_service"
+    }
+    assert rejected_email_no_delivery
+
+    let email_config: Config = Config {
+        delivery: org_test_delivery_settings(),
+        organization: OrganizationSettings {
+            enabled: true,
+            send_invitation_email: true,
+            invitation_template: "email.organization_invitation".clone(),
+            invitation_effects: ["invitation.sent".clone()],
+            ..OrganizationSettings.default()
+        },
+        ..config.clone()
+    };
+    validate_config(email_config.clone())?
+    let rejected_email_bad_template: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                send_invitation_email: true,
+                invitation_template: "email.missing".clone(),
+                ..OrganizationSettings.default()
+            },
+            ..email_config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_email_bad_template
+    let rejected_effects_without_email: bool = try {
+        validate_config(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                invitation_effects: ["invitation.sent".clone()],
+                ..OrganizationSettings.default()
+            },
+            ..config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_effects_without_email
+}

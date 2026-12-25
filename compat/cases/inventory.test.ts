@@ -15,6 +15,33 @@ const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const contractPath = resolve(compatRoot, "contracts/1.7.31.json");
 const cloneRoot = "../../better-auth";
 
+const organizationCoveredOperations = new Set([
+  "acceptInvitation",
+  "addMember",
+  "cancelInvitation",
+  "checkOrganizationSlug",
+  "createInvitation",
+  "createOrganization",
+  "deleteOrganization",
+  "getActiveMember",
+  "getActiveMemberRole",
+  "getFullOrganization",
+  "getInvitation",
+  "getOrganization",
+  "hasPermission",
+  "leaveOrganization",
+  "listInvitations",
+  "listMembers",
+  "listOrganizations",
+  "listUserInvitations",
+  "rejectInvitation",
+  "removeMember",
+  "setActiveOrganization",
+  "updateMemberRole",
+  "updateOrganization",
+]);
+
+
 describe("versioned contract inventory", () => {
   it("keeps hidden operations", async () => {
     const x = await inventory(cloneRoot);
@@ -107,7 +134,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(47);
+    expect(coveredNonCore).toHaveLength(70);
     const twoFactorCoveredOperations = new Set([
       "disableTwoFactor",
       "enableTwoFactor",
@@ -126,7 +153,10 @@ describe("versioned contract inventory", () => {
           row.feature === "social" ||
           (row.feature === "one-tap" && row.operation === "oneTapCallback") ||
           (row.feature === "two-factor" &&
-            twoFactorCoveredOperations.has(row.operation)),
+            twoFactorCoveredOperations.has(row.operation)) ||
+          (row.feature === "organization" &&
+            (row.mode === "http" || row.mode === "library") &&
+            organizationCoveredOperations.has(row.operation)),
       ),
     ).toBe(true);
     expect(
@@ -142,6 +172,11 @@ describe("versioned contract inventory", () => {
             !(
               row.feature === "two-factor" &&
               twoFactorCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "organization" &&
+              (row.mode === "http" || row.mode === "library") &&
+              organizationCoveredOperations.has(row.operation)
             ),
         )
         .every((row) => row.status === "uncovered"),
@@ -163,6 +198,7 @@ describe("versioned contract inventory", () => {
         cryptoReview: string;
         scope: string;
         socialProviderModes: string;
+        organization?: string;
       };
       summary: {
         totalRows: number;
@@ -206,6 +242,9 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/clientAssertion/i);
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/private_key_jwt/i);
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/not covered|withheld/i);
+    expect(matrix.claimBoundary.organization).toMatch(/23 organization/i);
+    expect(matrix.claimBoundary.organization).toMatch(/single-winner|single winner/i);
+    expect(matrix.claimBoundary.organization).toMatch(/uncovered/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -219,8 +258,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(80);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 80);
+    expect(matrix.summary.coveredRows).toBe(103);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 103);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -326,6 +365,36 @@ describe("versioned contract inventory", () => {
         expect(row.status, row.operation).toBe("uncovered");
       }
     }
+    const organizationRows = matrix.rows.filter(
+      (row) => row.feature === "organization",
+    );
+    expect(organizationRows).toHaveLength(45);
+    for (const row of organizationRows) {
+      const baseOperation =
+        (row.mode === "http" || row.mode === "library") &&
+        organizationCoveredOperations.has(row.operation);
+      if (baseOperation) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("organization");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/organization.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.3/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const accessRows = matrix.rows.filter((row) => row.feature === "access");
+    expect(accessRows).toHaveLength(2);
+    expect(accessRows.every((row) => row.status === "uncovered")).toBe(true);
   });
 
   it("inventories companion package subpath and client exports", async () => {

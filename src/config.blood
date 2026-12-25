@@ -39,6 +39,9 @@ pub const DEFAULT_BACKUP_CODE_LENGTH: u64 = 10u64
 pub const DEFAULT_ACCOUNT_LOCKOUT_MAX_FAILED_ATTEMPTS: u64 = 10u64
 pub const DEFAULT_ACCOUNT_LOCKOUT_DURATION_SECONDS: u64 = 900u64
 pub const TWO_FACTOR_APP_NAME_DEFAULT: str = "Better Auth"
+pub const DEFAULT_ORGANIZATION_MEMBERSHIP_LIMIT: u64 = 100u64
+pub const DEFAULT_INVITATION_EXPIRES_IN_SECONDS: u64 = 172_800u64
+pub const DEFAULT_INVITATION_LIMIT: u64 = 100u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -468,6 +471,7 @@ pub struct Features {
     pub email_verification: bool,
     pub session_cache: bool,
     pub two_factor: bool = false,
+    pub organization: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -544,6 +548,79 @@ pub fn TwoFactorSettings.default() -> TwoFactorSettings {
         account_lockout_enabled: true,
         account_lockout_max_failed_attempts: DEFAULT_ACCOUNT_LOCKOUT_MAX_FAILED_ATTEMPTS,
         account_lockout_duration_seconds: DEFAULT_ACCOUNT_LOCKOUT_DURATION_SECONDS,
+    }
+}
+
+/// One configured access-control statement: a resource and its allowed
+/// actions. Shared by default/custom statements and role definitions.
+@derive(Eq)
+pub struct AccessStatement {
+    pub resource: str,
+    pub actions: Vec<str>,
+}
+
+/// One configured named role with its allowed statements.
+@derive(Eq)
+pub struct AccessRoleDefinition {
+    pub name: str,
+    pub statements: Vec<AccessStatement>,
+}
+
+/// One typed organization hook effect fixture. Production hosts have no hook
+/// effects configured; probe hosts emit the effect and apply veto behavior.
+@derive(Eq)
+pub struct OrganizationHookEffect {
+    pub kind: str,
+    pub name: str,
+    pub veto_value: Option<str>,
+}
+
+/// Matched `organization` plugin options. Upstream JavaScript callbacks
+/// (sendInvitationEmail, organizationHooks, dynamic limits) are mapped to
+/// typed delivery templates/effects and hook fixtures; unsupported options
+/// are rejected at startup.
+@derive(Eq)
+pub struct OrganizationSettings {
+    pub enabled: bool,
+    pub allow_user_to_create_organization: bool,
+    pub organization_limit: Option<u64>,
+    pub creator_role: str,
+    pub membership_limit: u64,
+    pub invitation_expires_in_seconds: u64,
+    pub invitation_limit: u64,
+    pub cancel_pending_invitations_on_reinvite: bool,
+    pub require_email_verification_on_invitation: Option<bool>,
+    pub disable_organization_deletion: bool,
+    pub send_invitation_email: bool,
+    pub invitation_template: str,
+    pub invitation_effects: Vec<str>,
+    pub hooks: Vec<OrganizationHookEffect>,
+    pub statements: Vec<AccessStatement>,
+    pub roles: Vec<AccessRoleDefinition>,
+    pub teams_enabled: bool,
+    pub dynamic_access_control_enabled: bool,
+}
+
+pub fn OrganizationSettings.default() -> OrganizationSettings {
+    OrganizationSettings {
+        enabled: false,
+        allow_user_to_create_organization: true,
+        organization_limit: Option.None,
+        creator_role: "owner".clone(),
+        membership_limit: DEFAULT_ORGANIZATION_MEMBERSHIP_LIMIT,
+        invitation_expires_in_seconds: DEFAULT_INVITATION_EXPIRES_IN_SECONDS,
+        invitation_limit: DEFAULT_INVITATION_LIMIT,
+        cancel_pending_invitations_on_reinvite: false,
+        require_email_verification_on_invitation: Option.None,
+        disable_organization_deletion: false,
+        send_invitation_email: false,
+        invitation_template: "".clone(),
+        invitation_effects: Vec.new<str>(),
+        hooks: Vec.new<OrganizationHookEffect>(),
+        statements: Vec.new<AccessStatement>(),
+        roles: Vec.new<AccessRoleDefinition>(),
+        teams_enabled: false,
+        dynamic_access_control_enabled: false,
     }
 }
 
@@ -1095,6 +1172,95 @@ pub fn apply_two_factor_models(config: Config) -> Config {
     }
 }
 
+/// Additional session field contributed by the enabled organization feature.
+pub fn organization_active_org_field() -> AdditionalField {
+    AdditionalField {
+        name: "activeOrganizationId".clone(),
+        column: "activeOrganizationId".clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+pub fn organization_model_config(model: str, table: str) -> ModelConfig {
+    ModelConfig {
+        model: model.clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the organization model/field contributions to a model list while
+/// preserving configured organization/member/invitation/session mappings.
+pub fn apply_organization_model_entries(
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have_org: bool = false
+    let mut_have_member: bool = false
+    let mut_have_invitation: bool = false
+    for entry in models {
+        if entry.model == "session" {
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have: bool = false
+            for field in entry.additional_fields {
+                if field.name == "activeOrganizationId" {
+                    mut_have = true
+                }
+                fields.push(field.clone())
+            }
+            if !mut_have {
+                fields.push(organization_active_org_field())
+            }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else if entry.model == "organization" {
+            mut_have_org = true
+            out.push(entry.clone())
+        } else if entry.model == "member" {
+            mut_have_member = true
+            out.push(entry.clone())
+        } else if entry.model == "invitation" {
+            mut_have_invitation = true
+            out.push(entry.clone())
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !mut_have_org {
+        out.push(organization_model_config("organization", "organization"))
+    }
+    if !mut_have_member {
+        out.push(organization_model_config("member", "member"))
+    }
+    if !mut_have_invitation {
+        out.push(organization_model_config("invitation", "invitation"))
+    }
+    out
+}
+
+/// Apply the config-aware organization model/field mappings when enabled.
+pub fn apply_organization_models(config: Config) -> Config {
+    if !config.features.organization {
+        return config.clone()
+    }
+    Config {
+        models: apply_organization_model_entries(config.models.clone()),
+        ..config.clone()
+    }
+}
+
 /// Request-local copy of the browser policy and limit settings. It never
 /// carries keys, cookies or other secrets.
 @derive(Eq)
@@ -1219,6 +1385,7 @@ pub struct Config {
     pub one_tap: OneTapSettings = OneTapSettings.default(),
     pub validate_user_info: Option<ValidateUserInfoRule> = Option.None,
     pub two_factor: TwoFactorSettings = TwoFactorSettings.default(),
+    pub organization: OrganizationSettings = OrganizationSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -1246,6 +1413,7 @@ pub fn Features.default() -> Features {
         email_verification: false,
         session_cache: false,
         two_factor: false,
+        organization: false,
     }
 }
 
@@ -1295,6 +1463,7 @@ pub fn Config.default() -> Config {
         one_tap: OneTapSettings.default(),
         validate_user_info: Option.None,
         two_factor: TwoFactorSettings.default(),
+        organization: OrganizationSettings.default(),
     }
 }
 
@@ -2797,6 +2966,283 @@ priv fn validate_two_factor(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_access_token(text: str) -> bool {
+    if text.is_empty() || text.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 && b != 46u8 && b != 58u8 && b != 47u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_access_statements(statements: Vec<AccessStatement>) -> bool {
+    if statements.len() == 0u64 {
+        return false
+    }
+    let resources: Vec<str> = Vec.new<str>()
+    for statement in statements {
+        if !valid_access_token(statement.resource.clone())
+            || resources.contains(statement.resource.clone())
+            || statement.actions.len() == 0u64
+        {
+            return false
+        }
+        resources.push(statement.resource.clone())
+        let actions: Vec<str> = Vec.new<str>()
+        for action in statement.actions {
+            if !valid_access_token(action.clone()) || actions.contains(action.clone()) {
+                return false
+            }
+            actions.push(action.clone())
+        }
+    }
+    true
+}
+
+priv fn valid_access_roles(
+    roles: Vec<AccessRoleDefinition>,
+    statements: Vec<AccessStatement>,
+) -> bool {
+    if roles.len() == 0u64 {
+        return false
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for role in roles {
+        if !valid_access_token(role.name.clone()) || names.contains(role.name.clone()) {
+            return false
+        }
+        names.push(role.name.clone())
+        let seen_resources: Vec<str> = Vec.new<str>()
+        for statement in role.statements {
+            if seen_resources.contains(statement.resource.clone()) {
+                return false
+            }
+            seen_resources.push(statement.resource.clone())
+            let mut_found: bool = false
+            let mut_allowed: Vec<str> = Vec.new<str>()
+            for base in statements.clone() {
+                if base.resource == statement.resource {
+                    mut_found = true
+                    for action in base.actions {
+                        mut_allowed.push(action.clone())
+                    }
+                }
+            }
+            if !mut_found {
+                return false
+            }
+            let actions: Vec<str> = Vec.new<str>()
+            for action in statement.actions {
+                if !mut_allowed.contains(action.clone()) || actions.contains(action.clone()) {
+                    return false
+                }
+                actions.push(action.clone())
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_organization_hook_kind(kind: str) -> bool {
+    kind == "beforeCreateOrganization"
+        || kind == "afterCreateOrganization"
+        || kind == "beforeUpdateOrganization"
+        || kind == "afterUpdateOrganization"
+        || kind == "beforeDeleteOrganization"
+        || kind == "afterDeleteOrganization"
+        || kind == "beforeAddMember"
+        || kind == "afterAddMember"
+        || kind == "beforeRemoveMember"
+        || kind == "afterRemoveMember"
+        || kind == "beforeUpdateMemberRole"
+        || kind == "afterUpdateMemberRole"
+        || kind == "beforeCreateInvitation"
+        || kind == "afterCreateInvitation"
+        || kind == "beforeAcceptInvitation"
+        || kind == "afterAcceptInvitation"
+        || kind == "beforeRejectInvitation"
+        || kind == "afterRejectInvitation"
+        || kind == "beforeCancelInvitation"
+        || kind == "afterCancelInvitation"
+}
+
+priv fn validate_organization_hooks(
+    hooks: Vec<OrganizationHookEffect>,
+) -> () fails { AuthError } {
+    for effect in hooks {
+        if !valid_organization_hook_kind(effect.kind.clone())
+            || !valid_delivery_name(effect.name.clone())
+        {
+            fail invalid_config()
+        }
+        match effect.veto_value.clone() {
+            .Some(value) => if !valid_delete_veto_value(value) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn validate_organization(config: Config) -> () fails { AuthError } {
+    let settings: OrganizationSettings = config.organization
+    if config.features.organization != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_org: Option<ModelConfig> = Option.None
+    let mut_member: Option<ModelConfig> = Option.None
+    let mut_invitation: Option<ModelConfig> = Option.None
+    let mut_session: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "organization" {
+            mut_org = Option.Some(entry.clone())
+        } else if entry.model == "member" {
+            mut_member = Option.Some(entry.clone())
+        } else if entry.model == "invitation" {
+            mut_invitation = Option.Some(entry.clone())
+        } else if entry.model == "session" {
+            mut_session = Option.Some(entry.clone())
+        }
+    }
+    let mut_session_field: Option<AdditionalField> = Option.None
+    match mut_session.clone() {
+        .Some(session_model) => {
+            for field in session_model.additional_fields {
+                if field.name == "activeOrganizationId" {
+                    mut_session_field = Option.Some(field.clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    if !settings.enabled {
+        if mut_org is Option.Some { .. }
+            || mut_member is Option.Some { .. }
+            || mut_invitation is Option.Some { .. }
+            || mut_session_field is Option.Some { .. }
+        {
+            fail invalid_config()
+        }
+        let defaults: OrganizationSettings = OrganizationSettings.default()
+        if settings.allow_user_to_create_organization != defaults.allow_user_to_create_organization
+            || settings.organization_limit != defaults.organization_limit
+            || settings.creator_role != defaults.creator_role
+            || settings.membership_limit != defaults.membership_limit
+            || settings.invitation_expires_in_seconds != defaults.invitation_expires_in_seconds
+            || settings.invitation_limit != defaults.invitation_limit
+            || settings.cancel_pending_invitations_on_reinvite != defaults.cancel_pending_invitations_on_reinvite
+            || settings.require_email_verification_on_invitation != defaults.require_email_verification_on_invitation
+            || settings.disable_organization_deletion != defaults.disable_organization_deletion
+            || settings.send_invitation_email != defaults.send_invitation_email
+            || !settings.invitation_template.is_empty()
+            || settings.invitation_effects.len() != 0u64
+            || settings.hooks.len() != 0u64
+            || settings.statements.len() != 0u64
+            || settings.roles.len() != 0u64
+            || settings.teams_enabled
+            || settings.dynamic_access_control_enabled
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if settings.teams_enabled || settings.dynamic_access_control_enabled {
+        fail unsupported_feature()
+    }
+    if mut_org is Option.None
+        || mut_member is Option.None
+        || mut_invitation is Option.None
+        || mut_session is Option.None
+    {
+        fail invalid_config()
+    }
+    let org_model: ModelConfig = match mut_org {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let member_model: ModelConfig = match mut_member {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let invitation_model: ModelConfig = match mut_invitation {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    if org_model.table.is_empty()
+        || member_model.table.is_empty()
+        || invitation_model.table.is_empty()
+    {
+        fail invalid_config()
+    }
+    let active_field: AdditionalField = match mut_session_field {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    if !(active_field.field_type is FieldType.String)
+        || active_field.input
+        || !active_field.returned
+        || active_field.required
+        || active_field.has_default
+        || active_field.unique
+        || active_field.index
+    {
+        fail invalid_config()
+    }
+    if settings.membership_limit > 1_000_000u64
+        || settings.invitation_limit > 1_000_000u64
+        || settings.invitation_expires_in_seconds > 31_536_000u64
+        || !valid_access_token(settings.creator_role.clone())
+    {
+        fail invalid_config()
+    }
+    let statements: Vec<AccessStatement> = if settings.statements.len() > 0u64 {
+        if !valid_access_statements(settings.statements.clone()) {
+            fail invalid_config()
+        }
+        settings.statements.clone()
+    } else {
+        access_default_statements()
+    }
+    let roles: Vec<AccessRoleDefinition> = if settings.roles.len() > 0u64 {
+        settings.roles.clone()
+    } else {
+        access_default_role_definitions()
+    }
+    if !valid_access_roles(roles, statements) {
+        fail invalid_config()
+    }
+    if !valid_effect_names(settings.invitation_effects.clone()) {
+        fail invalid_config()
+    }
+    validate_organization_hooks(settings.hooks.clone())?
+    if settings.send_invitation_email {
+        match config.delivery.email.clone() {
+            .Some(_) => (),
+            .None => fail missing_delivery_service(),
+        }
+        if settings.invitation_template.is_empty()
+            || !delivery_has_email_template(
+                config.delivery.clone(),
+                settings.invitation_template.clone(),
+            )
+        {
+            fail invalid_config()
+        }
+    } else if !settings.invitation_template.is_empty()
+        || settings.invitation_effects.len() > 0u64
+    {
+        fail invalid_config()
+    }
+}
+
 /// Validate a matched deployment configuration before any request is served.
 /// Error codes and messages never include configured secrets or origins.
 pub fn validate_config(config: Config) -> () fails { AuthError } {
@@ -2838,6 +3284,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_user_delete(config.clone())?
     validate_on_api_error(config.clone())?
     validate_two_factor(config.clone())?
+    validate_organization(config.clone())?
 }
 
 test "config_maps_session_lifetime_and_requires_postgres_authority" {

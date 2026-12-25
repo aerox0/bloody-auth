@@ -1,0 +1,3949 @@
+namespace bloody_auth
+
+/// Typed invitation email request mapped from upstream `sendInvitationEmail`.
+/// Production hosts deliver through the configured HTTPS Delivery service;
+/// probe hosts also emit configured delivery effect fixtures.
+@derive(Eq)
+pub struct OrganizationInvitationEmail {
+    pub invitation_id: str,
+    pub email: str,
+    pub role: str,
+    pub organization_id: str,
+    pub organization_name: str,
+    pub organization_slug: str,
+    pub inviter_id: str,
+    pub inviter_name: str,
+    pub inviter_email: str,
+    pub template: str,
+    pub effect_names: Vec<str>,
+}
+
+@derive(Copy, Eq)
+pub enum OrganizationHookDecision {
+    Continue,
+    Veto,
+}
+
+/// Host-provided organization hooks and invitation email callback mapping.
+/// Upstream JavaScript callbacks become this typed service plus configured
+/// probe-only hook/effect fixtures.
+pub service OrganizationServices {
+    fn before_hook(
+        kind: str,
+        payload_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> OrganizationHookDecision;
+    fn after_hook(
+        kind: str,
+        payload_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { AuthError };
+    fn send_invitation(request: OrganizationInvitationEmail) -> () fails { AuthError };
+}
+
+pub layer OrganizationServices.None: OrganizationServices {
+    fn before_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> OrganizationHookDecision {
+        .Continue
+    }
+
+    fn after_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
+
+    fn send_invitation(_request: OrganizationInvitationEmail) -> () fails { AuthError } {
+        fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "delivery_unavailable",
+            "delivery service is not configured",
+        )
+    }
+}
+
+/// Production-capable typed service: delivers invitation emails through the
+/// host Delivery service and emits configured probe-only effect fixtures.
+pub layer OrganizationServices.Configured: OrganizationServices needs {
+    Delivery,
+    EmailEvents,
+} {
+    fn before_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> OrganizationHookDecision {
+        .Continue
+    }
+
+    fn after_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
+
+    fn send_invitation(request: OrganizationInvitationEmail) -> () fails { AuthError } {
+        organization_send_invitation_configured(request)?
+    }
+}
+
+pub fn organization_invitation_effect_line(
+    effect_name: str,
+    request: OrganizationInvitationEmail,
+) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"delivery\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"channel\":\"email\",\"target\":")
+    out.push(json_quote(request.email))
+    out.push(",\"url\":\"\",\"data\":{\"template\":")
+    out.push(json_quote(request.template))
+    out.push(",\"invitationId\":")
+    out.push(json_quote(request.invitation_id))
+    out.push(",\"role\":")
+    out.push(json_quote(request.role))
+    out.push(",\"organizationId\":")
+    out.push(json_quote(request.organization_id))
+    out.push("}}}")
+    out
+}
+
+pub fn organization_send_invitation_configured(
+    request: OrganizationInvitationEmail,
+) -> () needs { Delivery, EmailEvents } fails { AuthError } {
+    let variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+    variables.push(MessageVariable { name: "name".clone(), value: request.email.clone() })
+    variables.push(MessageVariable { name: "email".clone(), value: request.email.clone() })
+    variables.push(MessageVariable { name: "role".clone(), value: request.role.clone() })
+    variables.push(MessageVariable { name: "invitationId".clone(), value: request.invitation_id.clone() })
+    variables.push(MessageVariable { name: "organizationId".clone(), value: request.organization_id.clone() })
+    variables.push(MessageVariable { name: "organizationName".clone(), value: request.organization_name.clone() })
+    variables.push(MessageVariable { name: "organizationSlug".clone(), value: request.organization_slug.clone() })
+    variables.push(MessageVariable { name: "inviterName".clone(), value: request.inviter_name.clone() })
+    variables.push(MessageVariable { name: "inviterEmail".clone(), value: request.inviter_email.clone() })
+    variables.push(MessageVariable { name: "link".clone(), value: "https://example.test/invitation".clone() })
+    variables.push(MessageVariable { name: "url".clone(), value: "https://example.test/invitation".clone() })
+    let message: Message = Message.new(
+        "email".clone(),
+        request.email.clone(),
+        request.template.clone(),
+        variables,
+    )
+    deliver(message)?
+    let i: u64 = 0u64
+    while i < request.effect_names.len() {
+        EmailEvents.emit(organization_invitation_effect_line(
+            request.effect_names[i].clone(),
+            request.clone(),
+        ))
+        i += 1u64
+    }
+}
+
+pub fn organization_hook_effect_line(
+    kind: str,
+    effect_name: str,
+    payload_json: str,
+) -> str {
+    let _ = kind
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"data\":")
+    out.push(payload_json)
+    out.push("}}")
+    out
+}
+
+/// Recursively search a hook payload for a configured veto value (matching
+/// upstream fixtures that veto on invitation id/email or user id/email).
+pub fn organization_payload_matches_veto(
+    payload_json: str,
+    veto_value: str,
+) -> bool {
+    let parsed: Option<std.json.Value> = org_parse_json(payload_json)
+    match parsed {
+        .Some(value) => org_json_value_contains(value, veto_value),
+        .None => false,
+    }
+}
+
+priv fn org_json_value_contains(value: std.json.Value, needle: str) -> bool {
+    match value {
+        .Str { value } => value == needle,
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if org_json_value_contains(items[i].clone(), needle.clone()) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let _ = keys[i].clone()
+                if org_json_value_contains(values[i].clone(), needle.clone()) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Run all configured before hooks for `kind`. A veto aborts before any
+/// invitation claim or membership write.
+pub fn organization_before_hooks(
+    config: Config,
+    kind: str,
+    payload_json: str,
+) -> () needs { OrganizationServices } fails { AuthError } {
+    for effect in config.organization.hooks {
+        if effect.kind == kind {
+            match OrganizationServices.before_hook(
+                kind.clone(),
+                payload_json.clone(),
+                effect.name.clone(),
+                effect.veto_value.clone(),
+            ) {
+                .Continue => (),
+                .Veto => fail org_auth_error(
+                    400u16,
+                    "ORGANIZATION_HOOK_VETOED".clone(),
+                    "Organization hook vetoed".clone(),
+                ),
+            }
+        }
+    }
+}
+
+pub fn organization_after_hooks(
+    config: Config,
+    kind: str,
+    payload_json: str,
+) -> () needs { OrganizationServices } fails { AuthError } {
+    for effect in config.organization.hooks {
+        if effect.kind == kind {
+            OrganizationServices.after_hook(
+                kind.clone(),
+                payload_json.clone(),
+                effect.name.clone(),
+                effect.veto_value.clone(),
+            )?
+        }
+    }
+}
+
+/// Pinned `parseRoleList` semantics: split comma strings, trim each role and
+/// drop empty entries.
+pub fn parse_role_list_array(roles: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for role in roles {
+        for part in role.split(",") {
+            let trimmed: str = part.trim().clone()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_role_list(role: str) -> Vec<str> {
+    let roles: Vec<str> = Vec.new<str>()
+    roles.push(role.clone())
+    parse_role_list_array(roles)
+}
+
+pub fn parse_roles_array(roles: Vec<str>) -> str {
+    let parsed: Vec<str> = parse_role_list_array(roles)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(parsed[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn parse_roles(role: str) -> str {
+    let roles: Vec<str> = Vec.new<str>()
+    roles.push(role.clone())
+    parse_roles_array(roles)
+}
+
+/// Extract a string or string-array role body value into normalized list.
+pub fn organization_role_value_list(value: std.json.Value) -> Option<Vec<str>> {
+    match value {
+        .Str { value } => Option.Some(parse_role_list(value.clone())),
+        .List { items } => {
+            let roles: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => roles.push(value.clone()),
+                    _ => return Option.None,
+                }
+                i += 1u64
+            }
+            Option.Some(parse_role_list_array(roles))
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn organization_role_value_text(value: std.json.Value) -> Option<str> {
+    match organization_role_value_list(value) {
+        .Some(list) => Option.Some(parse_roles_array(list)),
+        .None => Option.None,
+    }
+}
+
+/// Effective `requireEmailVerificationOnInvitation`: explicit option wins;
+/// otherwise opaque invitation IDs (default text/uuid generation) preserve the
+/// emailed flow while serial/configured IDs require verified email.
+pub fn organization_require_verified_email(config: Config) -> bool {
+    match config.organization.require_email_verification_on_invitation {
+        .Some(value) => value,
+        .None => config.id_generation is IdGeneration.Serial
+            || config.id_generation is IdGeneration.Configured,
+    }
+}
+
+pub fn organization_effective_invitation_seconds(config: Config) -> u64 {
+    if config.organization.invitation_expires_in_seconds == 0u64 {
+        DEFAULT_INVITATION_EXPIRES_IN_SECONDS
+    } else {
+        config.organization.invitation_expires_in_seconds
+    }
+}
+
+pub fn organization_effective_membership_limit(config: Config) -> u64 {
+    if config.organization.membership_limit == 0u64 {
+        100u64
+    } else {
+        config.organization.membership_limit
+    }
+}
+
+pub fn organization_effective_invitation_limit(config: Config) -> u64 {
+    if config.organization.invitation_limit == 0u64 {
+        0u64
+    } else {
+        config.organization.invitation_limit
+    }
+}
+
+pub fn org_auth_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    }
+    AuthError.new(cause, status, code, message)
+}
+
+@derive(std.Json, Eq)
+priv struct OrgMessageOnly {
+    pub message: str,
+}
+
+@derive(std.Json, Eq)
+priv struct OrgErrorBody {
+    pub message: str,
+    pub code: str,
+}
+
+pub fn org_message_only_reply(status: u16, message: str) -> Reply {
+    Reply.json(status, OrgMessageOnly { message: message.clone() })
+}
+
+pub fn org_error_reply(status: u16, code: str, message: str) -> Reply {
+    Reply.json(status, OrgErrorBody { message: message.clone(), code: code.clone() })
+}
+
+pub fn org_code_message(code: str) -> str {
+    if code == "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION" { "You are not allowed to create a new organization".clone() }
+    else if code == "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS" { "You have reached the maximum number of organizations".clone() }
+    else if code == "ORGANIZATION_ALREADY_EXISTS" { "Organization already exists".clone() }
+    else if code == "ORGANIZATION_SLUG_ALREADY_TAKEN" { "Organization slug already taken".clone() }
+    else if code == "ORGANIZATION_NOT_FOUND" { "Organization not found".clone() }
+    else if code == "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION" { "User is not a member of the organization".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_ORGANIZATION" { "You are not allowed to update this organization".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION" { "You are not allowed to delete this organization".clone() }
+    else if code == "NO_ACTIVE_ORGANIZATION" { "No active organization".clone() }
+    else if code == "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" { "User is already a member of this organization".clone() }
+    else if code == "MEMBER_NOT_FOUND" { "Member not found".clone() }
+    else if code == "ROLE_NOT_FOUND" { "Role not found".clone() }
+    else if code == "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER" { "You cannot leave the organization as the only owner".clone() }
+    else if code == "YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER" { "You cannot leave the organization without an owner".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER" { "You are not allowed to delete this member".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION" { "You are not allowed to invite users to this organization".clone() }
+    else if code == "USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION" { "User is already invited to this organization".clone() }
+    else if code == "INVITATION_NOT_FOUND" { "Invitation not found".clone() }
+    else if code == "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION" { "You are not the recipient of the invitation".clone() }
+    else if code == "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION" { "Email verification required before accepting or rejecting invitation".clone() }
+    else if code == "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION" { "Email verification required to view or list invitations for the session email".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION" { "You are not allowed to cancel this invitation".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS" { "You are not allowed to list invitations for this organization".clone() }
+    else if code == "INVITER_IS_NO_LONGER_A_MEMBER_OF_THE_ORGANIZATION" { "Inviter is no longer a member of the organization".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE" { "You are not allowed to invite a user with this role".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER" { "You are not allowed to update this member".clone() }
+    else if code == "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED" { "Organization membership limit reached".clone() }
+    else if code == "INVITATION_LIMIT_REACHED" { "Invitation limit reached".clone() }
+    else if code == "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION" { "You are not a member of this organization".clone() }
+    else if code == "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS_ORGANIZATION" { "You are not allowed to access this organization as an owner".clone() }
+    else if code == "INVALID_EMAIL" { "Invalid email".clone() }
+    else if code == "USER_NOT_FOUND" { "User not found".clone() }
+    else if code == "UNAUTHORIZED" { "Unauthorized".clone() }
+    else if code == "ORGANIZATION_DELETION_DISABLED" { "Organization deletion is disabled".clone() }
+    else if code == "INTERNAL_SERVER_ERROR" { "Internal Server Error".clone() }
+    else if code == "BAD_REQUEST" { "Invalid JSON in request body".clone() }
+    else { code.clone() }
+}
+
+pub fn org_error(status: u16, code: str) -> Reply {
+    org_error_reply(status, code.clone(), org_code_message(code))
+}
+
+pub fn org_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+pub fn org_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+pub fn org_json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+pub fn org_validation_reply(errors: Vec<str>) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), join_errors(errors))
+}
+
+pub fn org_expected_error(
+    mut errors: Vec<str>,
+    label: str,
+    expected: str,
+    value: Option<std.json.Value>,
+) {
+    let kind: str = match value {
+        .None => "undefined".clone(),
+        .Some(.Null) => "null".clone(),
+        .Some(.Bool { .. }) => "boolean".clone(),
+        .Some(.Number { .. }) => "number".clone(),
+        .Some(.Str { .. }) => "string".clone(),
+        .Some(.List { .. }) => "array".clone(),
+        .Some(.Object { .. }) => "object".clone(),
+    };
+    errors.push("[${label}] Invalid input: expected ${expected}, received ${kind}")
+}
+
+pub fn org_pair_find(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option.None
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            found = Option.Some(values[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+pub fn org_pairs_to_json(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    skip: Vec<str>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if !skip.contains(keys[i].clone()) {
+            first = json_object_entry(mut out, first, keys[i].clone(), values[i].clone().encode())
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+pub fn org_parse_body(
+    call: Call,
+) -> Result<(Vec<str>, Vec<std.json.Value>), Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(org_validation_reply([
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ]))
+    }
+    let parsed: Option<std.json.Value> = org_parse_json(call.input.clone())
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out_keys: Vec<str> = Vec.new<str>()
+            let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+                i += 1u64
+            }
+            Result.Ok((out_keys, out_values))
+        },
+        _ => Result.Err(credential_error(
+            400u16,
+            "BAD_REQUEST".clone(),
+            "Invalid JSON in request body".clone(),
+        )),
+    }
+}
+
+pub fn org_require_string(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<str> {
+    match org_pair_find(keys, values, name.clone()) {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            let _ = other
+            org_expected_error(mut errors, "body.${name}".clone(), "string".clone(), org_pair_find(keys, values, name))
+            Option.None
+        },
+        .None => {
+            org_expected_error(mut errors, "body.${name}".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+    }
+}
+
+pub fn org_require_nonempty_string(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<str> {
+    match org_pair_find(keys.clone(), values.clone(), name.clone()) {
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                errors.push("[body.${name}] Too small: expected string to have >=1 characters".clone())
+                Option.None
+            } else {
+                Option.Some(value.clone())
+            }
+        },
+        other => {
+            org_expected_error(mut errors, "body.${name}".clone(), "string".clone(), other)
+            Option.None
+        },
+    }
+}
+
+pub fn org_optional_string(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<Option<str>> {
+    match org_pair_find(keys.clone(), values.clone(), name.clone()) {
+        .None => Option.Some(Option.None),
+        .Some(.Str { value }) => Option.Some(Option.Some(value.clone())),
+        .Some(.Null) => Option.Some(Option.None),
+        other => {
+            org_expected_error(mut errors, "body.${name}".clone(), "string".clone(), other)
+            Option.None
+        },
+    }
+}
+
+pub fn org_optional_bool(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<Option<bool>> {
+    match org_pair_find(keys.clone(), values.clone(), name.clone()) {
+        .None => Option.Some(Option.None),
+        .Some(.Bool { value }) => Option.Some(Option.Some(value)),
+        other => {
+            org_expected_error(mut errors, "body.${name}".clone(), "boolean".clone(), other)
+            Option.None
+        },
+    }
+}
+
+/// Query/direct input lookup returning the raw JSON value (query strings as
+/// `.Str`; trusted direct JSON keeps its decoded type).
+pub fn org_query_value(call: Call, name: str) -> Option<std.json.Value> {
+    let query: str = call.query.clone()
+    let found: Option<std.json.Value> = Option.None
+    if !query.is_empty() {
+        for part in query.split("&") {
+            if !part.is_empty() {
+                let pair: Vec<str> = part.splitn("=", 2u64)
+                let key: str = decode_form(pair[0u64].clone())
+                if key == name {
+                    let raw: str = if pair.len() > 1u64 {
+                        pair[1u64].clone()
+                    } else {
+                        "".clone()
+                    };
+                    found = Option.Some(std.json.Value.Str { value: decode_form(raw) })
+                }
+            }
+        }
+    }
+    if found is Option.Some { .. } {
+        return found
+    }
+    if call.context.trusted && !call.input.is_empty() {
+        let parsed: Option<std.json.Value> = org_parse_json(call.input.clone())
+        match parsed {
+            .Some(root) => return org_json_field(root, name),
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+pub fn org_query_string(call: Call, name: str) -> Option<str> {
+    match org_query_value(call.clone(), name.clone()) {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn org_query_u64(call: Call, name: str) -> Option<u64> {
+    match org_query_value(call.clone(), name.clone()) {
+        .Some(.Number { .. }) => match org_query_value(call, name) {
+            .Some(value) => value.as_u64(),
+            .None => Option.None,
+        },
+        .Some(.Str { value }) => {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(value.clone())?)
+            } catch {
+                _ => Option.None,
+            };
+            parsed
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn org_query_array_strings(call: Call, name: str) -> Option<Vec<str>> {
+    match org_query_value(call, name) {
+        .Some(.List { items }) => {
+            let out: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value),
+                    .Number { .. } => out.push(items[i].clone().encode()),
+                    _ => return Option.None,
+                }
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        .Some(.Str { value }) => {
+            let out: Vec<str> = Vec.new<str>()
+            out.push(value.clone())
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_array_strings(value: std.json.Value) -> Option<Vec<str>> {
+    match value {
+        .List { items } => {
+            let out: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value),
+                    .Number { .. } => out.push(items[i].clone().encode()),
+                    _ => return Option.None,
+                }
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+/// Permission check using access_handle for the access statement evaluation.
+pub fn org_has_permission(
+    call: Call,
+    role_text: str,
+    permissions_json: str,
+    allow_creator_all_permissions: bool,
+) -> bool {
+    let config: Config = call.config.clone()
+    if permissions_json == "{}" || permissions_json.is_empty() {
+        return false
+    }
+    let roles: Vec<str> = parse_role_list(role_text)
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    let is_creator: bool = roles.contains(creator_role.clone())
+    if is_creator && allow_creator_all_permissions {
+        return true
+    }
+    for role_name in roles {
+        match access_role_for_name(config.clone(), role_name.clone()) {
+            .Some(role) => {
+                let statements_json: str = access_role_statements_json(role)
+                let input_json: str = "{\"role\":${statements_json},\"request\":${permissions_json},\"connector\":\"AND\"}".clone()
+                let probe_call: Call = call.clone()
+                probe_call.input = input_json
+                probe_call.body_len = probe_call.input.len
+                let reply: Reply = access_handle(probe_call)
+                if reply.status == 200u16 {
+                    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+                    match org_parse_json(text) {
+                        .Some(root) => if org_json_bool(root, "success".clone()) == Option.Some(true) {
+                            return true
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn org_can_view_invitations(
+    call: Call,
+    role_text: str,
+) -> bool {
+    org_has_permission(
+        call,
+        role_text,
+        "{\"invitation\":[\"create\"]}".clone(),
+        false,
+    )
+}
+
+pub fn org_without_creator_role_invitations(
+    config: Config,
+    invitations: Vec<InvitationRow>,
+    role_text: str,
+) -> Vec<InvitationRow> {
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    if parse_role_list(role_text).contains(creator_role.clone()) {
+        return invitations.clone()
+    }
+    let out: Vec<InvitationRow> = Vec.new<InvitationRow>()
+    for invitation in invitations {
+        let role: str = match invitation.role.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        if !parse_role_list(role.clone()).contains(creator_role.clone()) {
+            out.push(invitation.clone())
+        }
+    }
+    out
+}
+
+priv fn org_error_status(code: str) -> u16 {
+    if code == "UNAUTHORIZED" || code == "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER" {
+        401u16
+    } else if code == "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION"
+        || code == "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS"
+        || code == "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_ORGANIZATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION"
+        || code == "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION"
+        || code == "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION"
+        || code == "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER"
+        || code == "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED"
+        || code == "INVITATION_LIMIT_REACHED"
+        || code == "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION"
+        || code == "YOU_ARE_NOT_ALLOWED_TO_ACCESS_THIS_ORGANIZATION"
+    {
+        403u16
+    } else if code == "ORGANIZATION_DELETION_DISABLED" {
+        404u16
+    } else if code == "INTERNAL_SERVER_ERROR" {
+        500u16
+    } else {
+        400u16
+    }
+}
+
+priv fn org_error_specs(codes: Vec<str>) -> Vec<ErrorSpec> {
+    let out: Vec<ErrorSpec> = Vec.new<ErrorSpec>()
+    for code in codes {
+        out.push(ErrorSpec {
+            code: code.clone(),
+            status: org_error_status(code.clone()),
+            message: org_code_message(code),
+        })
+    }
+    out
+}
+
+priv fn org_op(
+    id: str,
+    method: http.Method,
+    path: str,
+    visibility: Visibility,
+    policy: Policy,
+    input_type: str,
+    output_type: str,
+    validator: Option<str>,
+    codes: Vec<str>,
+) -> Operation {
+    Operation {
+        id: id.clone(),
+        method: method,
+        path: path.clone(),
+        visibility: visibility,
+        policy: policy,
+        input_type: input_type.clone(),
+        output_type: output_type.clone(),
+        validator: validator.clone(),
+        handler: .Builtin,
+        errors: org_error_specs(codes),
+        ..Operation.default(id, method, path)
+    }
+}
+
+pub fn organization_public_types() -> Vec<PublicType> {
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "Organization".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "slug".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "logo".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationMemberUser".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "image".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "Member".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "role".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "OrganizationMemberUser".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "Invitation".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "role".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "status".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "expiresAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "inviterId".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationCreateInput".clone(),
+        fields: [
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "slug".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "logo".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "keepCurrentActiveOrganization".clone(), type_name: "bool".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationUpdateInput".clone(),
+        fields: [
+            PublicField { name: "data".clone(), type_name: "json".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationDeleteInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationSetActiveInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationSlug".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationGetInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationSlug".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationGetFullInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationSlug".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "membersLimit".clone(), type_name: "number".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationListInput".clone(),
+        fields: Vec.new<PublicField>(),
+    })
+    types.push(PublicType {
+        name: "OrganizationInviteInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "role".clone(), type_name: "json".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "resend".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "teamId".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationInvitationActionInput".clone(),
+        fields: [
+            PublicField { name: "invitationId".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationGetInvitationInput".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationListInvitationsInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationCheckSlugInput".clone(),
+        fields: [
+            PublicField { name: "slug".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationAddMemberInput".clone(),
+        fields: [
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "role".clone(), type_name: "json".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "teamId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationRemoveMemberInput".clone(),
+        fields: [
+            PublicField { name: "memberIdOrEmail".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationUpdateMemberRoleInput".clone(),
+        fields: [
+            PublicField { name: "role".clone(), type_name: "json".clone(), optional: false },
+            PublicField { name: "memberId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationLeaveInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationListUserInvitationsInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationListMembersInput".clone(),
+        fields: [
+            PublicField { name: "limit".clone(), type_name: "number".clone(), optional: true },
+            PublicField { name: "offset".clone(), type_name: "number".clone(), optional: true },
+            PublicField { name: "sortBy".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "sortDirection".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "filterField".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "filterValue".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "filterOperator".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationSlug".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationGetActiveMemberRoleInput".clone(),
+        fields: [
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationSlug".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationHasPermissionInput".clone(),
+        fields: [
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "permission".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "permissions".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationMemberListOutput".clone(),
+        fields: [
+            PublicField { name: "members".clone(), type_name: "Member".clone(), optional: false },
+            PublicField { name: "total".clone(), type_name: "number".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationActiveMemberRoleOutput".clone(),
+        fields: [
+            PublicField { name: "role".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationCheckSlugOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationHasPermissionOutput".clone(),
+        fields: [
+            PublicField { name: "error".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "success".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationAcceptInvitationOutput".clone(),
+        fields: [
+            PublicField { name: "invitation".clone(), type_name: "Invitation".clone(), optional: false },
+            PublicField { name: "member".clone(), type_name: "Member".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OrganizationRemoveMemberOutput".clone(),
+        fields: [
+            PublicField { name: "member".clone(), type_name: "Member".clone(), optional: false },
+        ],
+    })
+    types
+}
+
+pub fn organization_validators() -> Vec<ValidatorSpec> {
+    let specs: Vec<ValidatorSpec> = Vec.new<ValidatorSpec>()
+    let post_ops: Vec<str> = [
+        "createOrganization".clone(),
+        "updateOrganization".clone(),
+        "deleteOrganization".clone(),
+        "setActiveOrganization".clone(),
+        "createInvitation".clone(),
+        "cancelInvitation".clone(),
+        "acceptInvitation".clone(),
+        "rejectInvitation".clone(),
+        "checkOrganizationSlug".clone(),
+        "addMember".clone(),
+        "removeMember".clone(),
+        "updateMemberRole".clone(),
+        "leaveOrganization".clone(),
+        "hasPermission".clone(),
+    ]
+    for id in post_ops {
+        specs.push(ValidatorSpec {
+            name: "organization_${id}_json".clone(),
+            target: id.clone(),
+            kind: "json".clone(),
+        })
+    }
+    specs
+}
+
+pub fn organization_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.organization || !config.organization.enabled {
+        fail org_auth_error(
+            400u16,
+            "invalid_feature".clone(),
+            "organization feature is not enabled".clone(),
+        )
+    }
+    let create_codes: Vec<str> = [
+        "ORGANIZATION_ALREADY_EXISTS".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION".clone(),
+        "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS".clone(),
+    ]
+    let update_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "ORGANIZATION_SLUG_ALREADY_TAKEN".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_ORGANIZATION".clone(),
+    ]
+    let delete_codes: Vec<str> = [
+        "BAD_REQUEST".clone(),
+        "INTERNAL_SERVER_ERROR".clone(),
+        "ORGANIZATION_DELETION_DISABLED".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION".clone(),
+    ]
+    let set_active_codes: Vec<str> = [
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+    ]
+    let get_org_codes: Vec<str> = [
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+    ]
+    let get_full_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+    ]
+    let list_orgs_codes: Vec<str> = ["UNAUTHORIZED".clone()]
+    let invite_codes: Vec<str> = [
+        "BAD_REQUEST".clone(),
+        "INTERNAL_SERVER_ERROR".clone(),
+        "INVALID_EMAIL".clone(),
+        "INVALID_TEAM_ID".clone(),
+        "INVITATION_LIMIT_REACHED".clone(),
+        "MEMBER_NOT_FOUND".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "ROLE_NOT_FOUND".clone(),
+        "TEAM_MEMBER_LIMIT_REACHED".clone(),
+        "TEAM_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone(),
+        "USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE".clone(),
+    ]
+    let cancel_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "INVITATION_NOT_FOUND".clone(),
+        "MEMBER_NOT_FOUND".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION".clone(),
+    ]
+    let accept_codes: Vec<str> = [
+        "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone(),
+        "INVITATION_NOT_FOUND".clone(),
+        "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "TEAM_MEMBER_LIMIT_REACHED".clone(),
+        "TEAM_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(),
+    ]
+    let get_invitation_codes: Vec<str> = [
+        "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone(),
+        "INVITATION_NOT_FOUND".clone(),
+        "INVITER_IS_NO_LONGER_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(),
+    ]
+    let reject_codes: Vec<str> = [
+        "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone(),
+        "INVITATION_NOT_FOUND".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(),
+    ]
+    let list_invitations_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS".clone(),
+    ]
+    let get_active_member_codes: Vec<str> = [
+        "MEMBER_NOT_FOUND".clone(),
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "UNAUTHORIZED".clone(),
+    ]
+    let check_slug_codes: Vec<str> = [
+        "ORGANIZATION_SLUG_ALREADY_TAKEN".clone(),
+        "UNAUTHORIZED".clone(),
+    ]
+    let add_member_codes: Vec<str> = [
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "TEAM_MEMBER_LIMIT_REACHED".clone(),
+        "TEAM_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone(),
+        "USER_NOT_FOUND".clone(),
+    ]
+    let remove_member_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "MEMBER_NOT_FOUND".clone(),
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER".clone(),
+        "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone(),
+    ]
+    let update_member_role_codes: Vec<str> = [
+        "BAD_REQUEST".clone(),
+        "INTERNAL_SERVER_ERROR".clone(),
+        "MEMBER_NOT_FOUND".clone(),
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "ROLE_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone(),
+        "YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER".clone(),
+    ]
+    let leave_codes: Vec<str> = [
+        "MEMBER_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone(),
+    ]
+    let list_user_invitations_codes: Vec<str> = [
+        "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone(),
+    ]
+    let list_members_codes: Vec<str> = [
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(),
+    ]
+    let active_member_role_codes: Vec<str> = [
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "ORGANIZATION_NOT_FOUND".clone(),
+        "UNAUTHORIZED".clone(),
+        "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(),
+    ]
+    let has_permission_codes: Vec<str> = [
+        "INTERNAL_SERVER_ERROR".clone(),
+        "NO_ACTIVE_ORGANIZATION".clone(),
+        "UNAUTHORIZED".clone(),
+        "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(),
+    ]
+    let create_op: Operation = org_op("createOrganization".clone(), .Post, "/organization/create".clone(), .Public, .Public, "OrganizationCreateInput".clone(), "Organization".clone(), Option.Some("organization_createOrganization_json".clone()), create_codes)
+    let update_op: Operation = org_op("updateOrganization".clone(), .Post, "/organization/update".clone(), .Public, .Stored, "OrganizationUpdateInput".clone(), "Organization".clone(), Option.Some("organization_updateOrganization_json".clone()), update_codes)
+    let delete_op: Operation = org_op("deleteOrganization".clone(), .Post, "/organization/delete".clone(), .Public, .Stored, "OrganizationDeleteInput".clone(), "Organization".clone(), Option.Some("organization_deleteOrganization_json".clone()), delete_codes)
+    let set_active_op: Operation = org_op("setActiveOrganization".clone(), .Post, "/organization/set-active".clone(), .Public, .Stored, "OrganizationSetActiveInput".clone(), "Organization".clone(), Option.Some("organization_setActiveOrganization_json".clone()), set_active_codes)
+    let get_org_op: Operation = org_op("getOrganization".clone(), .Get, "/organization/get-organization".clone(), .Public, .Stored, "OrganizationGetInput".clone(), "Organization".clone(), Option.None, get_org_codes)
+    let get_full_op: Operation = org_op("getFullOrganization".clone(), .Get, "/organization/get-full-organization".clone(), .Public, .Stored, "OrganizationGetFullInput".clone(), "Organization".clone(), Option.None, get_full_codes)
+    let list_orgs_op: Operation = org_op("listOrganizations".clone(), .Get, "/organization/list".clone(), .Public, .Stored, "OrganizationListInput".clone(), "Organization".clone(), Option.None, list_orgs_codes)
+    let invite_op: Operation = org_op("createInvitation".clone(), .Post, "/organization/invite-member".clone(), .Public, .Stored, "OrganizationInviteInput".clone(), "Invitation".clone(), Option.Some("organization_createInvitation_json".clone()), invite_codes)
+    let cancel_op: Operation = org_op("cancelInvitation".clone(), .Post, "/organization/cancel-invitation".clone(), .Public, .Stored, "OrganizationInvitationActionInput".clone(), "Invitation".clone(), Option.Some("organization_cancelInvitation_json".clone()), cancel_codes)
+    let accept_op: Operation = org_op("acceptInvitation".clone(), .Post, "/organization/accept-invitation".clone(), .Public, .Stored, "OrganizationInvitationActionInput".clone(), "OrganizationAcceptInvitationOutput".clone(), Option.Some("organization_acceptInvitation_json".clone()), accept_codes)
+    let get_invitation_op: Operation = org_op("getInvitation".clone(), .Get, "/organization/get-invitation".clone(), .Public, .Public, "OrganizationGetInvitationInput".clone(), "Invitation".clone(), Option.None, get_invitation_codes)
+    let reject_op: Operation = org_op("rejectInvitation".clone(), .Post, "/organization/reject-invitation".clone(), .Public, .Stored, "OrganizationInvitationActionInput".clone(), "Invitation".clone(), Option.Some("organization_rejectInvitation_json".clone()), reject_codes)
+    let list_invitations_op: Operation = org_op("listInvitations".clone(), .Get, "/organization/list-invitations".clone(), .Public, .Stored, "OrganizationListInvitationsInput".clone(), "Invitation".clone(), Option.None, list_invitations_codes)
+    let get_active_member_op: Operation = org_op("getActiveMember".clone(), .Get, "/organization/get-active-member".clone(), .Public, .Stored, "OrganizationListInput".clone(), "Member".clone(), Option.None, get_active_member_codes)
+    let check_slug_op: Operation = org_op("checkOrganizationSlug".clone(), .Post, "/organization/check-slug".clone(), .Public, .Public, "OrganizationCheckSlugInput".clone(), "OrganizationCheckSlugOutput".clone(), Option.Some("organization_checkOrganizationSlug_json".clone()), check_slug_codes)
+    let add_member_op: Operation = org_op("addMember".clone(), .Post, "".clone(), .Private, .Trusted, "OrganizationAddMemberInput".clone(), "Member".clone(), Option.Some("organization_addMember_json".clone()), add_member_codes)
+    let remove_member_op: Operation = org_op("removeMember".clone(), .Post, "/organization/remove-member".clone(), .Public, .Stored, "OrganizationRemoveMemberInput".clone(), "OrganizationRemoveMemberOutput".clone(), Option.Some("organization_removeMember_json".clone()), remove_member_codes)
+    let update_member_role_op: Operation = org_op("updateMemberRole".clone(), .Post, "/organization/update-member-role".clone(), .Public, .Stored, "OrganizationUpdateMemberRoleInput".clone(), "Member".clone(), Option.Some("organization_updateMemberRole_json".clone()), update_member_role_codes)
+    let leave_op: Operation = org_op("leaveOrganization".clone(), .Post, "/organization/leave".clone(), .Public, .Stored, "OrganizationLeaveInput".clone(), "Member".clone(), Option.Some("organization_leaveOrganization_json".clone()), leave_codes)
+    let list_user_invitations_op: Operation = org_op("listUserInvitations".clone(), .Get, "/organization/list-user-invitations".clone(), .Public, .Public, "OrganizationListUserInvitationsInput".clone(), "Invitation".clone(), Option.None, list_user_invitations_codes)
+    let list_members_op: Operation = org_op("listMembers".clone(), .Get, "/organization/list-members".clone(), .Public, .Stored, "OrganizationListMembersInput".clone(), "OrganizationMemberListOutput".clone(), Option.None, list_members_codes)
+    let active_member_role_op: Operation = org_op("getActiveMemberRole".clone(), .Get, "/organization/get-active-member-role".clone(), .Public, .Stored, "OrganizationGetActiveMemberRoleInput".clone(), "OrganizationActiveMemberRoleOutput".clone(), Option.None, active_member_role_codes)
+    let has_permission_op: Operation = org_op("hasPermission".clone(), .Post, "/organization/has-permission".clone(), .Public, .Stored, "OrganizationHasPermissionInput".clone(), "OrganizationHasPermissionOutput".clone(), Option.Some("organization_hasPermission_json".clone()), has_permission_codes)
+    let session_table: str = match resolved_model(config.clone(), "session".clone()) {
+        .Some(value) => value.table.clone(),
+        .None => "session".clone(),
+    }
+    let session_ext: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: session_table,
+            fields: [
+                SchemaField {
+                    name: org_col(config.clone(), "session".clone(), "activeOrganizationId".clone(), "activeOrganizationId".clone()),
+                    data_type: "text".clone(),
+                    nullable: true,
+                },
+            ],
+        },
+    ]
+    Feature {
+        name: "organization".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: session_ext,
+        public_types: organization_public_types(),
+        validators: organization_validators(),
+        operations: [
+            create_op,
+            update_op,
+            delete_op,
+            set_active_op,
+            get_org_op,
+            get_full_op,
+            list_orgs_op,
+            invite_op,
+            cancel_op,
+            accept_op,
+            get_invitation_op,
+            reject_op,
+            list_invitations_op,
+            get_active_member_op,
+            check_slug_op,
+            add_member_op,
+            remove_member_op,
+            update_member_role_op,
+            leave_op,
+            list_user_invitations_op,
+            list_members_op,
+            active_member_role_op,
+            has_permission_op,
+        ],
+        ..Feature.new("organization")
+    }
+}
+
+priv fn org_organization_output(config: Config, id: str) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let bind: sql.Val = bind_field_text(config.clone(), "organization".clone(), "id".clone(), id.clone())?
+    let raw: Option<str> = org_fetch_row_json(config.clone(), "organization".clone(), "id".clone(), bind)?
+    match raw {
+        .Some(text) => org_output_json(config, "organization".clone(), text),
+        .None => Option.None,
+    }
+}
+
+priv fn org_invitation_output(config: Config, id: str) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let bind: sql.Val = bind_field_text(config.clone(), "invitation".clone(), "id".clone(), id.clone())?
+    let raw: Option<str> = org_fetch_row_json(config.clone(), "invitation".clone(), "id".clone(), bind)?
+    match raw {
+        .Some(text) => org_output_json(config, "invitation".clone(), text),
+        .None => Option.None,
+    }
+}
+
+priv fn org_member_output(config: Config, id: str, include_user: bool) -> Option<str> needs { sql.Db } fails { AuthError } {
+    match org_find_member_by_id(config.clone(), id.clone())? {
+        .Some(row) => org_member_output_json(config, row, include_user)?,
+        .None => Option.None,
+    }
+}
+
+priv fn org_user_public_json(user: User) -> str {
+    let image_json: str = match user.image.clone() {
+        .Some(value) => json_quote(value),
+        .None => "null".clone(),
+    };
+    "{\"id\":${json_quote(user.id.clone())},\"name\":${json_quote(user.name.clone())},\"email\":${json_quote(user.email.clone())},\"emailVerified\":${if user.email_verified { "true" } else { "false" }},\"image\":${image_json},\"createdAt\":${json_quote(normalize_iso_millis(user.created_at.clone()))},\"updatedAt\":${json_quote(normalize_iso_millis(user.updated_at.clone()))}}".clone()
+}
+
+priv fn org_organization_payload_json(
+    org: OrganizationRow,
+) -> str {
+    let logo_json: str = match org.logo.clone() {
+        .Some(value) => json_quote(value),
+        .None => "null".clone(),
+    };
+    let meta_json: str = match org.metadata.clone() {
+        .Some(value) => match org_parse_json(value.clone()) {
+            .Some(parsed) => parsed.encode(),
+            .None => "null".clone(),
+        },
+        .None => "null".clone(),
+    };
+    "{\"id\":${json_quote(org.id.clone())},\"name\":${json_quote(org.name.clone())},\"slug\":${json_quote(org.slug.clone())},\"logo\":${logo_json},\"metadata\":${meta_json},\"createdAt\":${json_quote(normalize_iso_millis(org.created_at.clone()))}}".clone()
+}
+
+priv fn org_member_payload_json(
+    config: Config,
+    member: MemberRow,
+) -> str needs { sql.Db } fails { AuthError } {
+    match org_member_output(config, member.id.clone(), true)? {
+        .Some(value) => value,
+        .None => "{\"id\":${json_quote(member.id.clone())},\"organizationId\":${json_quote(member.organization_id.clone())},\"userId\":${json_quote(member.user_id.clone())},\"role\":${json_quote(member.role.clone())},\"createdAt\":${json_quote(normalize_iso_millis(member.created_at.clone()))}}".clone(),
+    }
+}
+
+priv fn org_invitation_payload_json(
+    config: Config,
+    invitation: InvitationRow,
+) -> str needs { sql.Db } fails { AuthError } {
+    match org_invitation_output(config, invitation.id.clone())? {
+        .Some(value) => value,
+        .None => "{\"id\":${json_quote(invitation.id.clone())},\"organizationId\":${json_quote(invitation.organization_id.clone())},\"email\":${json_quote(invitation.email.clone())},\"status\":${json_quote(invitation.status.clone())},\"expiresAt\":${json_quote(normalize_iso_millis(invitation.expires_at.clone()))},\"createdAt\":${json_quote(normalize_iso_millis(invitation.created_at.clone()))},\"inviterId\":${json_quote(invitation.inviter_id.clone())}}".clone(),
+    }
+}
+
+priv fn org_array_json(items: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn org_merge_object_one(base: str, key: str, value_json: str) -> str {
+    let trimmed: str = base.trim().clone()
+    let out: str = if trimmed.ends_with("}".clone()) && trimmed.len > 0u64 {
+        trimmed[0u64..trimmed.len - 1u64].clone()
+    } else {
+        "{\"value\":${base}".clone()
+    };
+    let first: bool = out == "{"
+    let mut_out: str = out.clone()
+    let mut_first: bool = first
+    mut_first = json_object_entry(mut mut_out, mut_first, key.clone(), value_json.clone())
+    let _ = mut_first
+    mut_out.push("}")
+    mut_out
+}
+
+priv fn org_merge_object_two(base: str, key1: str, value1: str, key2: str, value2: str) -> str {
+    let merged: str = org_merge_object_one(base, key1, value1)
+    org_merge_object_one(merged, key2, value2)
+}
+
+priv fn org_now_iso() -> str needs { std.sys.Clock } {
+    format_iso_millis(std.sys.Clock.wall())
+}
+
+priv fn org_iso_after_seconds(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+priv fn org_iso_before_now(text: str) -> bool needs { std.sys.Clock } {
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match session_timestamp_ms(text) {
+        .Some(ms) => ms < now_ms,
+        .None => false,
+    }
+}
+
+priv fn org_build_session_cookie_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    lifecycle_session_cookie_headers(
+        call,
+        config,
+        session,
+        user,
+        Option.None,
+        Option.None,
+    )
+}
+
+priv fn org_session_active_organization(session_ctx: SessionContext) -> Option<str> {
+    org_session_active_org(session_ctx.session_json.clone())
+}
+
+priv fn org_hook_payload_base(
+    organization: OrganizationRow,
+    user_json: str,
+) -> str {
+    let org_json: str = org_organization_payload_json(organization)
+    "{\"organization\":${org_json},\"user\":${user_json}}".clone()
+}
+
+priv fn org_member_has_creator(config: Config, role_text: str) -> bool {
+    let creator: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    parse_role_list(role_text).contains(creator)
+}
+
+priv fn org_wrap_session_outcome(
+    outcome: Result<Reply, AuthError>,
+    headers: Vec<Header>,
+) -> Reply {
+    match outcome {
+        .Ok(reply) => org_prepend_headers(reply.clone(), headers.clone()),
+        .Err(err) => org_prepend_headers(error_reply(err), headers.clone()),
+    }
+}
+
+priv fn org_run_session_inner(
+    call: Call,
+    session_ctx: SessionContext,
+    handler: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    if handler == "update" {
+        org_update_inner(call, session_ctx)?
+    } else if handler == "delete" {
+        org_delete_inner(call, session_ctx)?
+    } else if handler == "setActive" {
+        org_set_active_inner(call, session_ctx)?
+    } else if handler == "getOrganization" {
+        org_get_organization_inner(call, session_ctx)?
+    } else if handler == "getFullOrganization" {
+        org_get_full_organization_inner(call, session_ctx)?
+    } else if handler == "listOrganizations" {
+        org_list_organizations_inner(call, session_ctx)?
+    } else if handler == "createInvitation" {
+        org_create_invitation_inner(call, session_ctx)?
+    } else if handler == "cancelInvitation" {
+        org_cancel_invitation_inner(call, session_ctx)?
+    } else if handler == "acceptInvitation" {
+        org_accept_invitation_inner(call, session_ctx)?
+    } else if handler == "rejectInvitation" {
+        org_reject_invitation_inner(call, session_ctx)?
+    } else if handler == "listInvitations" {
+        org_list_invitations_inner(call, session_ctx)?
+    } else if handler == "getActiveMember" {
+        org_get_active_member_inner(call, session_ctx)?
+    } else if handler == "removeMember" {
+        org_remove_member_inner(call, session_ctx)?
+    } else if handler == "updateMemberRole" {
+        org_update_member_role_inner(call, session_ctx)?
+    } else if handler == "leaveOrganization" {
+        org_leave_inner(call, session_ctx)?
+    } else if handler == "listMembers" {
+        org_list_members_inner(call, session_ctx)?
+    } else if handler == "getActiveMemberRole" {
+        org_active_member_role_inner(call, session_ctx)?
+    } else if handler == "hasPermission" {
+        org_has_permission_inner(call, session_ctx)?
+    } else {
+        fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())
+    }
+}
+
+priv fn org_session_route(call: Call, handler: str) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved = require_session_context(call.clone(), .Stored);
+    let (session_ctx, headers) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_run_session_inner(call, session_ctx, handler)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+/// POST /organization/create
+pub fn org_handle_create(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved_session: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
+    let session_opt: Option<SessionContext> = resolved_session.0
+    let headers: Vec<Header> = resolved_session.1
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_create_inner(call, session_opt)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+priv fn org_create_inner(call: Call, session_opt: Option<SessionContext>) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let name: Option<str> = org_require_nonempty_string(keys.clone(), values.clone(), "name".clone(), mut errors)
+    let slug: Option<str> = org_require_nonempty_string(keys.clone(), values.clone(), "slug".clone(), mut errors)
+    let logo: Option<Option<str>> = org_optional_string(keys.clone(), values.clone(), "logo".clone(), mut errors)
+    let keep: Option<Option<bool>> = org_optional_bool(keys.clone(), values.clone(), "keepCurrentActiveOrganization".clone(), mut errors)
+    let user_id_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "userId".clone())
+    let user_id_field: Option<str> = match user_id_value.clone() {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(.Number { .. }) => Option.Some(user_id_value.clone().map(|move v| v.encode()).unwrap_or("".clone())),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.userId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    let metadata_field: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "metadata".clone())
+    match metadata_field.clone() {
+        .None | .Some(.Object { .. }) => (),
+        .Some(other) => org_expected_error(mut errors, "body.metadata".clone(), "record".clone(), Option.Some(other)),
+    }
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let org_name: str = match name { .Some(v) => v, .None => "".clone() };
+    let org_slug: str = match slug { .Some(v) => v, .None => "".clone() };
+    let session_present: bool = session_opt is Option.Some { .. }
+    let mut_user: Option<User> = Option.None
+    match session_opt.clone() {
+        .Some(context) => mut_user = Option.Some(context.user.clone()),
+        .None => {
+            if !call.context.trusted {
+                fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone()))
+            }
+            match user_id_field.clone() {
+                .Some(id) => match find_user_by_id_with_config(config.clone(), id.clone())? {
+                    .Some(found) => mut_user = Option.Some(found),
+                    .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+                },
+                .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+            }
+        },
+    }
+    let user: User = match mut_user {
+        .Some(value) => value,
+        .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+    };
+    let is_system_action: bool = !session_present && user_id_field is Option.Some { .. }
+    if !config.organization.allow_user_to_create_organization && !is_system_action {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION".clone()))
+    }
+    match config.organization.organization_limit {
+        .Some(limit) => {
+            let orgs: Vec<OrganizationRow> = org_list_organizations_for_user(config.clone(), user.id.clone())?
+            if orgs.len() >= limit {
+                fail org_auth_error(403u16, "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS".clone(), org_code_message("YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS".clone()))
+            }
+        },
+        .None => (),
+    }
+    match org_find_organization_by_slug(config.clone(), org_slug.clone())? {
+        .Some(_) => fail org_auth_error(400u16, "ORGANIZATION_ALREADY_EXISTS".clone(), org_code_message("ORGANIZATION_ALREADY_EXISTS".clone())),
+        .None => (),
+    }
+    let reserved: Vec<str> = [
+        "name".clone(),
+        "slug".clone(),
+        "userId".clone(),
+        "logo".clone(),
+        "metadata".clone(),
+        "keepCurrentActiveOrganization".clone(),
+    ]
+    let mut_org_json: str = "{\"name\":${json_quote(org_name.clone())},\"slug\":${json_quote(org_slug.clone())},\"createdAt\":${json_quote(org_now_iso())}".clone()
+    let mut_first: bool = false
+    match logo.clone() {
+        .Some(.Some(value)) => mut_first = json_object_entry(mut mut_org_json, mut_first, "logo".clone(), json_quote(value)),
+        .Some(.None) => mut_first = json_object_entry(mut mut_org_json, mut_first, "logo".clone(), "null".clone()),
+        .None => (),
+    }
+    match metadata_field.clone() {
+        .Some(value) => mut_first = json_object_entry(mut mut_org_json, mut_first, "metadata".clone(), json_quote(value.encode())),
+        .None => (),
+    }
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if !reserved.contains(keys[i].clone()) {
+            mut_first = json_object_entry(mut mut_org_json, mut_first, keys[i].clone(), values[i].clone().encode())
+        }
+        i += 1u64
+    }
+    let _ = mut_first
+    mut_org_json.push("}")
+    let user_json: str = org_user_public_json(user.clone())
+    let org_input_payload: str = "{\"organization\":${mut_org_json},\"user\":${user_json}}".clone()
+    organization_before_hooks(config.clone(), "beforeCreateOrganization".clone(), org_input_payload)?
+    let org_id: str = org_insert_row(config.clone(), "organization".clone(), mut_org_json)?
+    let org_row: OrganizationRow = match org_find_organization_by_id(config.clone(), org_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
+    };
+    let org_payload: str = org_organization_payload_json(org_row.clone())
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    let member_json: str = "{\"userId\":${json_quote(user.id.clone())},\"organizationId\":${json_quote(org_id.clone())},\"role\":${json_quote(creator_role.clone())},\"createdAt\":${json_quote(org_now_iso())}}".clone()
+    let before_member_payload: str = "{\"member\":${member_json},\"user\":${user_json},\"organization\":${org_payload}}".clone()
+    organization_before_hooks(config.clone(), "beforeAddMember".clone(), before_member_payload)?
+    let member_id: str = org_insert_row(config.clone(), "member".clone(), member_json)?
+    let member_row: MemberRow = match org_find_member_by_id(config.clone(), member_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
+    };
+    let member_out: str = match org_member_output_json(config.clone(), member_row.clone(), false)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let after_member_payload: str = "{\"member\":${member_out},\"user\":${user_json},\"organization\":${org_payload}}".clone()
+    organization_after_hooks(config.clone(), "afterAddMember".clone(), after_member_payload)?
+    let after_org_payload: str = "{\"organization\":${org_payload},\"member\":${member_out},\"user\":${user_json}}".clone()
+    organization_after_hooks(config.clone(), "afterCreateOrganization".clone(), after_org_payload)?
+    let keep_current: bool = match keep {
+        .Some(.Some(value)) => value,
+        _ => false,
+    };
+    if session_present && !keep_current {
+        let context: SessionContext = match session_opt.clone() {
+            .Some(value) => value,
+            .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+        };
+        let _ = org_set_session_active_org(config.clone(), context.session.token.clone(), Option.Some(org_id.clone()))?
+    }
+    let org_out_base: str = match org_organization_output(config.clone(), org_id.clone())? {
+        .Some(value) => org_metadata_output_parse(value),
+        .None => "{}".clone(),
+    };
+    let org_out: str = org_merge_object_one(org_out_base, "members".clone(), "[${member_out}]".clone())
+    org_json_text_reply(200u16, org_out)
+}
+
+/// POST /organization/update
+pub fn org_handle_update(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "update".clone())
+}
+
+priv fn org_update_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let data_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "data".clone())
+    let mut_dkeys: Vec<str> = Vec.new<str>()
+    let mut_dvalues: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match data_value.clone() {
+        .Some(.Object { keys: dkeys, values: dvalues }) => {
+            let i: u64 = 0u64
+            while i < dkeys.len() && i < dvalues.len() {
+                mut_dkeys.push(dkeys[i].clone())
+                mut_dvalues.push(dvalues[i].clone())
+                i += 1u64
+            }
+        },
+        other => org_expected_error(mut errors, "body.data".clone(), "object".clone(), other),
+    }
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let dkeys: Vec<str> = mut_dkeys.clone()
+    let dvalues: Vec<std.json.Value> = mut_dvalues.clone()
+    let data_errors: Vec<str> = Vec.new<str>()
+    match org_pair_find(dkeys.clone(), dvalues.clone(), "name".clone()) {
+        .None => (),
+        .Some(.Str { value }) => if value.is_empty() {
+            data_errors.push("[body.data.name] Too small: expected string to have >=1 characters".clone())
+        },
+        other => org_expected_error(mut data_errors, "body.data.name".clone(), "string".clone(), other),
+    }
+    match org_pair_find(dkeys.clone(), dvalues.clone(), "slug".clone()) {
+        .None => (),
+        .Some(.Str { value }) => if value.is_empty() {
+            data_errors.push("[body.data.slug] Too small: expected string to have >=1 characters".clone())
+        },
+        other => org_expected_error(mut data_errors, "body.data.slug".clone(), "string".clone(), other),
+    }
+    match org_pair_find(dkeys.clone(), dvalues.clone(), "logo".clone()) {
+        .None | .Some(.Null) | .Some(.Str { .. }) => (),
+        other => org_expected_error(mut data_errors, "body.data.logo".clone(), "string".clone(), other),
+    }
+    match org_pair_find(dkeys.clone(), dvalues.clone(), "metadata".clone()) {
+        .None | .Some(.Object { .. }) => (),
+        other => org_expected_error(mut data_errors, "body.data.metadata".clone(), "record".clone(), other),
+    }
+    if data_errors.len() > 0u64 {
+        return org_validation_reply(data_errors)
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        },
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone())),
+    };
+    if !org_has_permission(call.clone(), member.role.clone(), "{\"organization\":[\"update\"]}".clone(), false) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_ORGANIZATION".clone()))
+    }
+    match org_pair_find(dkeys.clone(), dvalues.clone(), "slug".clone()) {
+        .Some(.Str { value }) => match org_find_organization_by_slug(config.clone(), value.clone())? {
+            .Some(existing) => if existing.id != organization_id {
+                fail org_auth_error(400u16, "ORGANIZATION_SLUG_ALREADY_TAKEN".clone(), org_code_message("ORGANIZATION_SLUG_ALREADY_TAKEN".clone()))
+            },
+            .None => (),
+        },
+        _ => (),
+    }
+    let org_row: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let before_payload: str = org_hook_payload_base(org_row.clone(), org_user_public_json(session_ctx.user.clone()))
+    organization_before_hooks(config.clone(), "beforeUpdateOrganization".clone(), before_payload)?
+    let mut_update: str = "{".clone()
+    let mut_first: bool = true
+    let di: u64 = 0u64
+    while di < dkeys.len() && di < dvalues.len() {
+        let key: str = dkeys[di].clone()
+        if key == "metadata" {
+            match dvalues[di].clone() {
+                .Object { .. } => mut_first = json_object_entry(mut mut_update, mut_first, key, json_quote(dvalues[di].clone().encode())),
+                _ => (),
+            }
+        } else {
+            mut_first = json_object_entry(mut mut_update, mut_first, key, dvalues[di].clone().encode())
+        }
+        di += 1u64
+    }
+    let _ = mut_first
+    mut_update.push("}")
+    if mut_update != "{}" {
+        let _ = org_update_row(config.clone(), "organization".clone(), organization_id.clone(), mut_update)?
+    }
+    let updated_row: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let updated_out_base: str = match org_organization_output(config.clone(), organization_id.clone())? {
+        .Some(value) => org_metadata_output_parse(value),
+        .None => "{}".clone(),
+    };
+    let after_payload: str = "{\"organization\":${org_organization_payload_json(updated_row.clone())},\"user\":${org_user_public_json(session_ctx.user.clone())},\"member\":${org_member_payload_json(config.clone(), member.clone())?}}".clone()
+    organization_after_hooks(config.clone(), "afterUpdateOrganization".clone(), after_payload)?
+    org_json_text_reply(200u16, updated_out_base)
+}
+
+/// POST /organization/delete
+pub fn org_handle_delete(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "delete".clone())
+}
+
+priv fn org_delete_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let organization_id: Option<str> = org_require_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    if config.organization.disable_organization_deletion {
+        fail org_auth_error(404u16, "ORGANIZATION_DELETION_DISABLED".clone(), org_code_message("ORGANIZATION_DELETION_DISABLED".clone()))
+    }
+    let org_id: str = match organization_id {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), org_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone())),
+    };
+    if !org_has_permission(call.clone(), member.role.clone(), "{\"organization\":[\"delete\"]}".clone(), false) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION".clone()))
+    }
+    let org: OrganizationRow = match org_find_organization_by_id(config.clone(), org_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "BAD_REQUEST".clone(), "Bad Request".clone()),
+    };
+    let before_payload: str = "{\"organization\":${org_organization_payload_json(org.clone())},\"user\":${org_user_public_json(session_ctx.user.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeDeleteOrganization".clone(), before_payload)?
+    let deleted: Result<(), AuthError> = try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = org_delete_where(config.clone(), "member".clone(), "organizationId".clone(), org_id.clone())?
+                let _ = org_delete_where(config.clone(), "invitation".clone(), "organizationId".clone(), org_id.clone())?
+                let _ = org_delete_by_id(config.clone(), "organization".clone(), org_id.clone())?
+                ()
+            }
+        })?;
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+        _ => Result.Err(org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    deleted?
+    if org_session_active_organization(session_ctx.clone()) == Option.Some(org_id.clone()) {
+        let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+    }
+    let after_payload: str = "{\"organization\":${org_organization_payload_json(org.clone())},\"user\":${org_user_public_json(session_ctx.user.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterDeleteOrganization".clone(), after_payload)?
+    let org_out: str = match org_organization_output(config.clone(), org_id.clone())? {
+        .Some(value) => value,
+        .None => org_organization_payload_json(org.clone()),
+    };
+    org_json_text_reply(200u16, org_out)
+}
+
+/// POST /organization/set-active
+pub fn org_handle_set_active(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "setActive".clone())
+}
+
+priv fn org_set_active_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let org_id_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "organizationId".clone())
+    let org_id_field: Option<Option<str>> = match org_id_value.clone() {
+        .None => Option.Some(Option.None),
+        .Some(.Null) => Option.Some(Option.None),
+        .Some(.Str { value }) => Option.Some(Option.Some(value.clone())),
+        other => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), other)
+            Option.None
+        },
+    };
+    let org_slug_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationSlug".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationSlug".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let explicit_null: bool = match org_id_value.clone() {
+        .Some(.Null) => true,
+        _ => false,
+    };
+    let session_active: Option<str> = org_session_active_organization(session_ctx.clone())
+    if explicit_null {
+        match session_active.clone() {
+            .None => return org_json_text_reply(200u16, "null".clone()),
+            .Some(_) => {
+                let updated = match org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)? {
+                    .Some(value) => value,
+                    .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+                };
+                let cookie_headers: Vec<Header> = org_build_session_cookie_headers(call.clone(), config.clone(), updated, session_ctx.user.clone())?
+                return org_append_headers(org_json_text_reply(200u16, "null".clone()), cookie_headers)
+            },
+        }
+    }
+    let mut_org_id: str = match org_id_field.clone() {
+        .Some(.Some(value)) => value,
+        _ => "".clone(),
+    };
+    if mut_org_id.is_empty() && org_slug_field is Option.None {
+        match session_active.clone() {
+            .None => return org_json_text_reply(200u16, "null".clone()),
+            .Some(value) => mut_org_id = value,
+        }
+    }
+    if org_slug_field is Option.Some { .. } && mut_org_id.is_empty() {
+        let slug: str = match org_slug_field {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        match org_find_organization_by_slug(config.clone(), slug)? {
+            .Some(org) => mut_org_id = org.id.clone(),
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        }
+    }
+    if mut_org_id.is_empty() {
+        fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone()))
+    }
+    let organization_id: str = mut_org_id.clone()
+    match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(_) => (),
+        .None => {
+            let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+            fail org_auth_error(403u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone()))
+        },
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let updated: Session = match org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.Some(organization.id.clone()))? {
+        .Some(value) => value,
+        .None => fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone())),
+    };
+    let cookie_headers: Vec<Header> = org_build_session_cookie_headers(call.clone(), config.clone(), updated, session_ctx.user.clone())?
+    let org_out: str = match org_organization_output(config.clone(), organization.id.clone())? {
+        .Some(value) => value,
+        .None => org_organization_payload_json(organization),
+    };
+    org_append_headers(org_json_text_reply(200u16, org_out), cookie_headers)
+}
+
+/// GET /organization/get-organization
+pub fn org_handle_get_organization(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "getOrganization".clone())
+}
+
+priv fn org_get_organization_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let query_slug: Option<str> = org_query_string(call.clone(), "organizationSlug".clone())
+    let query_id: Option<str> = org_query_string(call.clone(), "organizationId".clone())
+    let mut_org_id: str = match query_slug.clone() {
+        .Some(value) => value,
+        .None => match query_id.clone() {
+            .Some(value) => value,
+            .None => match org_session_active_organization(session_ctx.clone()) {
+                .Some(value) => value,
+                .None => return org_json_text_reply(200u16, "null".clone()),
+            },
+        },
+    };
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), mut_org_id.clone())? {
+        .Some(value) => value,
+        .None => match query_slug.clone() {
+            .Some(slug) => match org_find_organization_by_slug(config.clone(), slug)? {
+                .Some(value) => value,
+                .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+            },
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        },
+    };
+    match org_find_member_by_org_user(config.clone(), organization.id.clone(), session_ctx.user.id.clone())? {
+        .Some(_) => (),
+        .None => {
+            let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+            fail org_auth_error(403u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone()))
+        },
+    }
+    let org_out: str = match org_organization_output(config.clone(), organization.id.clone())? {
+        .Some(value) => value,
+        .None => org_organization_payload_json(organization),
+    };
+    org_json_text_reply(200u16, org_out)
+}
+
+/// GET /organization/get-full-organization
+pub fn org_handle_get_full_organization(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "getFullOrganization".clone())
+}
+
+priv fn org_get_full_organization_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let query_slug: Option<str> = org_query_string(call.clone(), "organizationSlug".clone())
+    let query_id: Option<str> = org_query_string(call.clone(), "organizationId".clone())
+    let members_limit: Option<u64> = org_query_u64(call.clone(), "membersLimit".clone())
+    let mut_org_id: str = match query_slug.clone() {
+        .Some(value) => value,
+        .None => match query_id.clone() {
+            .Some(value) => value,
+            .None => match org_session_active_organization(session_ctx.clone()) {
+                .Some(value) => value,
+                .None => return org_json_text_reply(200u16, "null".clone()),
+            },
+        },
+    };
+    let organization: OrganizationRow = match query_slug.clone() {
+        .Some(slug) => match org_find_organization_by_slug(config.clone(), slug)? {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        },
+        .None => match org_find_organization_by_id(config.clone(), mut_org_id.clone())? {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        },
+    };
+    let actor_member: MemberRow = match org_find_member_by_org_user(config.clone(), organization.id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => {
+            let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+            fail org_auth_error(403u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone()))
+        },
+    };
+    let all_members: Vec<MemberRow> = org_list_members_rows(config.clone(), organization.id.clone())?
+    let members_json: Vec<str> = Vec.new<str>()
+    let mlimit: u64 = match members_limit {
+        .Some(value) => value,
+        .None => all_members.len(),
+    };
+    let mi: u64 = 0u64
+    while mi < all_members.len() && mi < mlimit {
+        match org_member_payload_json(config.clone(), all_members[mi].clone())? {
+            value => members_json.push(value),
+        }
+        mi += 1u64
+    }
+    let all_invitations: Vec<InvitationRow> = org_list_invitations_for_org(config.clone(), organization.id.clone())?
+    let can_view: bool = all_invitations.len() > 0u64 && org_can_view_invitations(call.clone(), actor_member.role.clone())
+    let invitations_json: Vec<str> = Vec.new<str>()
+    if can_view {
+        let filtered: Vec<InvitationRow> = org_without_creator_role_invitations(config.clone(), all_invitations.clone(), actor_member.role.clone())
+        for invitation in filtered {
+            match org_invitation_payload_json(config.clone(), invitation)? {
+                value => invitations_json.push(value),
+            }
+        }
+    }
+    let org_out: str = match org_organization_output(config.clone(), organization.id.clone())? {
+        .Some(value) => value,
+        .None => org_organization_payload_json(organization),
+    };
+    let with_members: str = org_merge_object_one(org_out, "members".clone(), org_array_json(members_json))
+    let with_invitations: str = org_merge_object_one(with_members, "invitations".clone(), org_array_json(invitations_json))
+    org_json_text_reply(200u16, with_invitations)
+}
+
+/// GET /organization/list
+pub fn org_handle_list_organizations(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "listOrganizations".clone())
+}
+
+priv fn org_list_organizations_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let rows: Vec<OrganizationRow> = org_list_organizations_for_user(config.clone(), session_ctx.user.id.clone())?
+    let items: Vec<str> = Vec.new<str>()
+    for row in rows {
+        match org_organization_output(config.clone(), row.id.clone())? {
+            .Some(value) => items.push(value),
+            .None => items.push(org_organization_payload_json(row.clone())),
+        }
+    }
+    org_json_text_reply(200u16, org_array_json(items))
+}
+
+/// POST /organization/check-slug
+pub fn org_handle_check_slug(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
+    let session_opt: Option<SessionContext> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_check_slug_inner(call, session_opt)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+priv fn org_check_slug_inner(call: Call, session_opt: Option<SessionContext>) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    if session_opt is Option.None && !call.context.trusted {
+        fail org_auth_error(401u16, "UNAUTHORIZED".clone(), org_code_message("UNAUTHORIZED".clone()))
+    }
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let slug: Option<str> = org_require_string(keys.clone(), values.clone(), "slug".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let slug_text: str = match slug {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    match org_find_organization_by_slug(config.clone(), slug_text)? {
+        .Some(_) => fail org_auth_error(400u16, "ORGANIZATION_SLUG_ALREADY_TAKEN".clone(), org_code_message("ORGANIZATION_SLUG_ALREADY_TAKEN".clone())),
+        .None => (),
+    }
+    org_json_text_reply(200u16, "{\"status\":true}".clone())
+}
+
+/// POST /organization/has-permission
+pub fn org_handle_has_permission(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "hasPermission".clone())
+}
+
+priv fn org_has_permission_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let permission_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "permission".clone())
+    let permissions_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "permissions".clone())
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    let has_permission_key: bool = permission_value is Option.Some { .. }
+    let has_permissions_key: bool = permissions_value is Option.Some { .. }
+    if has_permission_key == has_permissions_key {
+        errors.push("[body] Invalid input: expected exactly one of permission or permissions".clone())
+    }
+    let chosen: Option<std.json.Value> = permissions_value.clone();
+    let mut_permissions_json: str = "{}".clone()
+    match chosen.clone() {
+        .Some(.Object { .. }) => {
+            let mut_value: std.json.Value = match chosen {
+                .Some(value) => value,
+                .None => std.json.Value.Null,
+            };
+            mut_permissions_json = mut_value.encode()
+        },
+        .None => if has_permission_key {
+            // Pinned handler reads `ctx.body.permissions` only; the deprecated
+            // `permission` alias validates but evaluates as undefined (false).
+            mut_permissions_json = "{}".clone()
+        } else {
+            org_expected_error(mut errors, "body.permissions".clone(), "record".clone(), Option.None)
+        },
+        other => org_expected_error(mut errors, "body.permissions".clone(), "record".clone(), other),
+    }
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+        },
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(401u16, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION".clone())),
+    };
+    let allowed: bool = org_has_permission(call.clone(), member.role.clone(), mut_permissions_json.clone(), false)
+    let body: str = "{\"error\":null,\"success\":${if allowed { "true" } else { "false" }}}".clone()
+    org_json_text_reply(200u16, body)
+}
+
+priv fn org_send_invitation_email(
+    config: Config,
+    invitation: InvitationRow,
+    organization: OrganizationRow,
+    inviter: User,
+) -> () needs { OrganizationServices } fails { AuthError } {
+    if !config.organization.send_invitation_email {
+        return
+    }
+    let role: str = match invitation.role.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let request: OrganizationInvitationEmail = OrganizationInvitationEmail {
+        invitation_id: invitation.id.clone(),
+        email: invitation.email.clone(),
+        role: role,
+        organization_id: organization.id.clone(),
+        organization_name: organization.name.clone(),
+        organization_slug: organization.slug.clone(),
+        inviter_id: inviter.id.clone(),
+        inviter_name: inviter.name.clone(),
+        inviter_email: inviter.email.clone(),
+        template: config.organization.invitation_template.clone(),
+        effect_names: config.organization.invitation_effects.clone(),
+    };
+    OrganizationServices.send_invitation(request)?
+}
+
+priv fn org_invitation_hook_payload(
+    invitation: InvitationRow,
+    user_json: str,
+    organization_json: str,
+) -> str {
+    let role_json: str = match invitation.role.clone() {
+        .Some(value) => json_quote(value),
+        .None => "null".clone(),
+    };
+    let inv_json: str = "{\"id\":${json_quote(invitation.id.clone())},\"organizationId\":${json_quote(invitation.organization_id.clone())},\"email\":${json_quote(invitation.email.clone())},\"role\":${role_json},\"status\":${json_quote(invitation.status.clone())},\"expiresAt\":${json_quote(normalize_iso_millis(invitation.expires_at.clone()))},\"createdAt\":${json_quote(normalize_iso_millis(invitation.created_at.clone()))},\"inviterId\":${json_quote(invitation.inviter_id.clone())}}".clone()
+    "{\"invitation\":${inv_json},\"user\":${user_json},\"organization\":${organization_json}}".clone()
+}
+
+/// POST /organization/invite-member
+pub fn org_handle_create_invitation(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "createInvitation".clone())
+}
+
+priv fn org_create_invitation_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let email_field: Option<str> = org_require_string(keys.clone(), values.clone(), "email".clone(), mut errors)
+    let role_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "role".clone())
+    let role_list: Option<Vec<str>> = match role_value.clone() {
+        .Some(value) => match organization_role_value_list(value.clone()) {
+            .Some(list) => Option.Some(list),
+            .None => {
+                org_expected_error(mut errors, "body.role".clone(), "string or array".clone(), role_value)
+                Option.None
+            },
+        },
+        .None => {
+            org_expected_error(mut errors, "body.role".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+    };
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    let resend_field: Option<Option<bool>> = org_optional_bool(keys.clone(), values.clone(), "resend".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        },
+    };
+    let email: str = credential_ascii_lower(match email_field { .Some(value) => value, .None => "".clone() });
+    if !valid_email(email.clone()) {
+        fail org_auth_error(400u16, "INVALID_EMAIL".clone(), org_code_message("INVALID_EMAIL".clone()))
+    }
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    if !org_has_permission(call.clone(), member.role.clone(), "{\"invitation\":[\"create\"]}".clone(), false) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION".clone()))
+    }
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    let roles_array: Vec<str> = match role_list {
+        .Some(value) => value,
+        .None => Vec.new<str>(),
+    };
+    if roles_array.len() == 0u64 {
+        fail org_auth_error(400u16, "ROLE_NOT_FOUND".clone(), org_code_message("ROLE_NOT_FOUND".clone()))
+    }
+    let roles: str = parse_roles_array(roles_array.clone())
+    let mut_unknown: Vec<str> = Vec.new<str>()
+    for role in roles_array.clone() {
+        if !(role == "admin" || role == "member" || role == "owner") {
+            let mut_known: bool = false
+            for def in config.organization.roles.clone() {
+                if def.name == role {
+                    mut_known = true
+                }
+            }
+            if !mut_known {
+                mut_unknown.push(role.clone())
+            }
+        }
+    }
+    if mut_unknown.len() > 0u64 {
+        let mut_list: str = ""
+        let ui: u64 = 0u64
+        while ui < mut_unknown.len() {
+            if ui > 0u64 { mut_list.push(", ") }
+            mut_list.push(mut_unknown[ui].clone())
+            ui += 1u64
+        }
+        return org_message_only_reply(400u16, "ROLE_NOT_FOUND: ${mut_list}".clone())
+    }
+    if !org_member_has_creator(config.clone(), member.role.clone()) && roles_array.contains(creator_role.clone()) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE".clone()))
+    }
+    match org_find_member_by_org_email(config.clone(), organization_id.clone(), email.clone())? {
+        .Some(_) => fail org_auth_error(400u16, "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
+        .None => (),
+    }
+    let already_invited: Vec<InvitationRow> = org_list_pending_invitations_for_email(config.clone(), organization_id.clone(), email.clone())?
+    let resend: bool = match resend_field {
+        .Some(.Some(value)) => value,
+        _ => false,
+    };
+    if already_invited.len() > 0u64 && !resend && !config.organization.cancel_pending_invitations_on_reinvite {
+        fail org_auth_error(400u16, "USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION".clone(), org_code_message("USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION".clone()))
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    if already_invited.len() > 0u64 && resend {
+        let existing: InvitationRow = already_invited[0u64].clone()
+        let existing_role: str = match existing.role.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        if !org_member_has_creator(config.clone(), member.role.clone())
+            && parse_role_list(existing_role).contains(creator_role.clone())
+        {
+            fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE".clone()))
+        }
+        let new_expires_at: str = org_iso_after_seconds(organization_effective_invitation_seconds(config.clone()))
+        let update_json: str = "{\"expiresAt\":${json_quote(new_expires_at.clone())}}".clone()
+        let _ = org_update_row(config.clone(), "invitation".clone(), existing.id.clone(), update_json)?
+        let updated: InvitationRow = match org_find_invitation_by_id(config.clone(), existing.id.clone())? {
+            .Some(value) => value,
+            .None => existing.clone(),
+        };
+        org_send_invitation_email(config.clone(), updated.clone(), organization.clone(), session_ctx.user.clone())?
+        let out: str = org_invitation_payload_json(config.clone(), updated)?
+        return org_json_text_reply(200u16, out)
+    }
+    if already_invited.len() > 0u64 && config.organization.cancel_pending_invitations_on_reinvite {
+        let _ = org_transition_invitation(config.clone(), already_invited[0u64].id.clone(), "canceled".clone(), Option.None)?
+    }
+    let invitation_limit: u64 = organization_effective_invitation_limit(config.clone())
+    let pending: Vec<InvitationRow> = org_list_pending_invitations(config.clone(), organization_id.clone())?
+    if pending.len() >= invitation_limit {
+        fail org_auth_error(403u16, "INVITATION_LIMIT_REACHED".clone(), org_code_message("INVITATION_LIMIT_REACHED".clone()))
+    }
+    let reserved: Vec<str> = [
+        "email".clone(),
+        "role".clone(),
+        "organizationId".clone(),
+        "resend".clone(),
+        "teamId".clone(),
+    ]
+    let mut_invitation_json: str = "{\"role\":${json_quote(roles.clone())},\"email\":${json_quote(email.clone())},\"organizationId\":${json_quote(organization_id.clone())},\"status\":\"pending\",\"expiresAt\":${json_quote(org_iso_after_seconds(organization_effective_invitation_seconds(config.clone())))},\"createdAt\":${json_quote(org_now_iso())},\"inviterId\":${json_quote(session_ctx.user.id.clone())}".clone()
+    let mut_first: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if !reserved.contains(keys[i].clone()) {
+            mut_first = json_object_entry(mut mut_invitation_json, mut_first, keys[i].clone(), values[i].clone().encode())
+        }
+        i += 1u64
+    }
+    let _ = mut_first
+    mut_invitation_json.push("}")
+    let before_payload: str = "{\"invitation\":${mut_invitation_json},\"inviter\":${org_user_public_json(session_ctx.user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeCreateInvitation".clone(), before_payload)?
+    let invitation_id: str = org_insert_row(config.clone(), "invitation".clone(), mut_invitation_json)?
+    let invitation: InvitationRow = match org_find_invitation_by_id(config.clone(), invitation_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
+    };
+    org_send_invitation_email(config.clone(), invitation.clone(), organization.clone(), session_ctx.user.clone())?
+    let invitation_out: str = org_invitation_payload_json(config.clone(), invitation.clone())?
+    let after_payload: str = "{\"invitation\":${invitation_out},\"inviter\":${org_user_public_json(session_ctx.user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterCreateInvitation".clone(), after_payload)?
+    org_json_text_reply(200u16, invitation_out)
+}
+
+/// POST /organization/accept-invitation
+pub fn org_handle_accept_invitation(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "acceptInvitation".clone())
+}
+
+priv fn org_accept_invitation_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let invitation_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "invitationId".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let invitation_id: str = match invitation_id_field { .Some(value) => value, .None => "".clone() };
+    let invitation: InvitationRow = match org_find_invitation_by_id(config.clone(), invitation_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone())),
+    };
+    if invitation.status != "pending" || org_iso_before_now(invitation.expires_at.clone()) {
+        fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone()))
+    }
+    if credential_ascii_lower(invitation.email.clone()) != credential_ascii_lower(session_ctx.user.email.clone()) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(), org_code_message("YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone()))
+    }
+    if organization_require_verified_email(config.clone()) && !session_ctx.user.email_verified {
+        fail org_auth_error(403u16, "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone(), org_code_message("EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone()))
+    }
+    let member_count: i64 = org_count_members(config.clone(), invitation.organization_id.clone())?
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), invitation.organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    if member_count >= organization_effective_membership_limit(config.clone()).to_i64() {
+        fail org_auth_error(403u16, "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone(), org_code_message("ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone()))
+    }
+    let before_payload: str = org_invitation_hook_payload(
+        invitation.clone(),
+        org_user_public_json(session_ctx.user.clone()),
+        org_organization_payload_json(organization.clone()),
+    )
+    organization_before_hooks(config.clone(), "beforeAcceptInvitation".clone(), before_payload)?
+    let accepted: InvitationRow = match org_transition_invitation(config.clone(), invitation_id.clone(), "accepted".clone(), Option.Some("pending".clone()))? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone())),
+    };
+    let role_text: str = match accepted.role.clone() {
+        .Some(value) => parse_roles(value),
+        .None => "".clone(),
+    };
+    let member_json: str = "{\"organizationId\":${json_quote(accepted.organization_id.clone())},\"userId\":${json_quote(session_ctx.user.id.clone())},\"role\":${json_quote(role_text.clone())},\"createdAt\":${json_quote(org_now_iso())}}".clone()
+    let member_insert_outcome: Result<String_Result, AuthError> = try {
+        let inserted: str = sql.tx(|mut tx: sql.Tx| -> str {
+            provide { sql.InTx(tx.id()) } {
+                let member_id: str = org_insert_row(config.clone(), "member".clone(), member_json.clone())?
+                let _ = org_set_session_active_org(
+                    config.clone(),
+                    session_ctx.session.token.clone(),
+                    Option.Some(accepted.organization_id.clone()),
+                )?
+                member_id
+            }
+        })?;
+        Result.Ok(String_Result { value: inserted })
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+        _ => Result.Err(org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    let member_id: str = match member_insert_outcome {
+        .Ok(value) => value.value,
+        .Err(err) => {
+            let released: Result<Option<InvitationRow>, AuthError> = try {
+                Result.Ok(org_transition_invitation(config.clone(), invitation_id.clone(), "pending".clone(), Option.Some("accepted".clone()))?)
+            } catch {
+                _ => Result.Ok(Option.None)
+            };
+            let _ = released;
+            fail err
+        },
+    };
+    let member_row: MemberRow = match org_find_member_by_id(config.clone(), member_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
+    };
+    let member_out: str = match org_member_output_json(config.clone(), member_row.clone(), false)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let invitation_out: str = org_invitation_payload_json(config.clone(), accepted.clone())?
+    let after_payload: str = "{\"invitation\":${invitation_out},\"member\":${member_out},\"user\":${org_user_public_json(session_ctx.user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterAcceptInvitation".clone(), after_payload)?
+    let body: str = "{\"invitation\":${invitation_out},\"member\":${member_out}}".clone()
+    org_json_text_reply(200u16, body)
+}
+
+@derive(Eq)
+pub struct String_Result {
+    pub value: str,
+}
+
+/// POST /organization/reject-invitation
+pub fn org_handle_reject_invitation(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "rejectInvitation".clone())
+}
+
+priv fn org_reject_invitation_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let invitation_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "invitationId".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let invitation_id: str = match invitation_id_field { .Some(value) => value, .None => "".clone() };
+    let invitation: InvitationRow = match org_find_invitation_by_id(config.clone(), invitation_id.clone())? {
+        .Some(value) => value,
+        .None => return org_error_reply(400u16, "INVITATION_NOT_FOUND".clone(), "Invitation not found!".clone()),
+    };
+    if invitation.status != "pending" {
+        return org_error_reply(400u16, "INVITATION_NOT_FOUND".clone(), "Invitation not found!".clone())
+    }
+    if credential_ascii_lower(invitation.email.clone()) != credential_ascii_lower(session_ctx.user.email.clone()) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(), org_code_message("YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone()))
+    }
+    if organization_require_verified_email(config.clone()) && !session_ctx.user.email_verified {
+        fail org_auth_error(403u16, "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone(), org_code_message("EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION".clone()))
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), invitation.organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let before_payload: str = org_invitation_hook_payload(
+        invitation.clone(),
+        org_user_public_json(session_ctx.user.clone()),
+        org_organization_payload_json(organization.clone()),
+    )
+    organization_before_hooks(config.clone(), "beforeRejectInvitation".clone(), before_payload)?
+    let rejected: InvitationRow = match org_transition_invitation(config.clone(), invitation_id.clone(), "rejected".clone(), Option.None)? {
+        .Some(value) => value,
+        .None => invitation.clone(),
+    };
+    let rejected_out: str = org_invitation_payload_json(config.clone(), rejected.clone())?
+    let after_payload: str = org_invitation_hook_payload(
+        rejected.clone(),
+        org_user_public_json(session_ctx.user.clone()),
+        org_organization_payload_json(organization.clone()),
+    )
+    organization_after_hooks(config.clone(), "afterRejectInvitation".clone(), after_payload)?
+    let body: str = "{\"invitation\":${rejected_out},\"member\":null}".clone()
+    org_json_text_reply(200u16, body)
+}
+
+/// POST /organization/cancel-invitation
+pub fn org_handle_cancel_invitation(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "cancelInvitation".clone())
+}
+
+priv fn org_cancel_invitation_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let invitation_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "invitationId".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let invitation_id: str = match invitation_id_field { .Some(value) => value, .None => "".clone() };
+    let invitation: InvitationRow = match org_find_invitation_by_id(config.clone(), invitation_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone())),
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), invitation.organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    if !org_has_permission(call.clone(), member.role.clone(), "{\"invitation\":[\"cancel\"]}".clone(), false) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION".clone()))
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), invitation.organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let before_payload: str = "{\"invitation\":${org_invitation_payload_json(config.clone(), invitation.clone())?},\"cancelledBy\":${org_user_public_json(session_ctx.user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeCancelInvitation".clone(), before_payload)?
+    let canceled: InvitationRow = match org_transition_invitation(config.clone(), invitation_id.clone(), "canceled".clone(), Option.None)? {
+        .Some(value) => value,
+        .None => invitation.clone(),
+    };
+    let canceled_out: str = org_invitation_payload_json(config.clone(), canceled.clone())?
+    let after_payload: str = "{\"invitation\":${canceled_out},\"cancelledBy\":${org_user_public_json(session_ctx.user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterCancelInvitation".clone(), after_payload)?
+    org_json_text_reply(200u16, canceled_out)
+}
+
+/// GET /organization/get-invitation
+pub fn org_handle_get_invitation(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
+    let session_opt: Option<SessionContext> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_get_invitation_inner(call, session_opt)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+priv fn org_get_invitation_inner(call: Call, session_opt: Option<SessionContext>) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let id_field: Option<str> = org_query_string(call.clone(), "id".clone())
+    let invitation_id: str = match id_field {
+        .Some(value) => value,
+        .None => return org_validation_reply(["[query.id] Invalid input: expected string, received undefined".clone()]),
+    };
+    let session_ctx: SessionContext = match session_opt {
+        .Some(value) => value,
+        .None => return org_message_only_reply(401u16, "Not authenticated".clone()),
+    };
+    let invitation: InvitationRow = match org_find_invitation_by_id(config.clone(), invitation_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone())),
+    };
+    if invitation.status != "pending" || org_iso_before_now(invitation.expires_at.clone()) {
+        fail org_auth_error(400u16, "INVITATION_NOT_FOUND".clone(), org_code_message("INVITATION_NOT_FOUND".clone()))
+    }
+    if credential_ascii_lower(invitation.email.clone()) != credential_ascii_lower(session_ctx.user.email.clone()) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone(), org_code_message("YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION".clone()))
+    }
+    if organization_require_verified_email(config.clone()) && !session_ctx.user.email_verified {
+        fail org_auth_error(403u16, "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone(), org_code_message("EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone()))
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), invitation.organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    match org_find_member_by_org_user(config.clone(), invitation.organization_id.clone(), invitation.inviter_id.clone())? {
+        .Some(_) => (),
+        .None => fail org_auth_error(400u16, "INVITER_IS_NO_LONGER_A_MEMBER_OF_THE_ORGANIZATION".clone(), org_code_message("INVITER_IS_NO_LONGER_A_MEMBER_OF_THE_ORGANIZATION".clone())),
+    }
+    let inviter: Option<User> = find_user_by_id_with_config(config.clone(), invitation.inviter_id.clone())?
+    let inviter_email: str = match inviter {
+        .Some(value) => value.email.clone(),
+        .None => "".clone(),
+    };
+    let invitation_out: str = org_invitation_payload_json(config.clone(), invitation.clone())?
+    let merged: str = org_merge_object_one(invitation_out, "organizationName".clone(), json_quote(organization.name.clone()))
+    let merged2: str = org_merge_object_one(merged, "organizationSlug".clone(), json_quote(organization.slug.clone()))
+    let merged3: str = org_merge_object_one(merged2, "inviterEmail".clone(), json_quote(inviter_email))
+    org_json_text_reply(200u16, merged3)
+}
+
+/// GET /organization/list-invitations
+pub fn org_handle_list_invitations(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "listInvitations".clone())
+}
+
+priv fn org_list_invitations_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let org_id: str = match org_query_string(call.clone(), "organizationId".clone()) {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => return org_message_only_reply(400u16, "Organization ID is required".clone()),
+        },
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), org_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => return org_message_only_reply(403u16, "You are not a member of this organization".clone()),
+    };
+    if !org_can_view_invitations(call.clone(), member.role.clone()) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS".clone()))
+    }
+    let invitations: Vec<InvitationRow> = org_list_invitations_for_org(config.clone(), org_id.clone())?
+    let filtered: Vec<InvitationRow> = org_without_creator_role_invitations(config.clone(), invitations, member.role.clone())
+    let items: Vec<str> = Vec.new<str>()
+    for invitation in filtered {
+        match org_invitation_payload_json(config.clone(), invitation)? {
+            value => items.push(value),
+        }
+    }
+    org_json_text_reply(200u16, org_array_json(items))
+}
+
+/// GET /organization/list-user-invitations
+pub fn org_handle_list_user_invitations(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
+    let session_opt: Option<SessionContext> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_list_user_invitations_inner(call, session_opt)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+priv fn org_list_user_invitations_inner(call: Call, session_opt: Option<SessionContext>) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let query_email: Option<str> = org_query_string(call.clone(), "email".clone())
+    if !call.context.trusted && query_email is Option.Some { .. } {
+        return org_message_only_reply(400u16, "User email cannot be passed for client side API calls.".clone())
+    }
+    if session_opt is Option.Some { .. } {
+        let session_ctx: SessionContext = match session_opt.clone() {
+            .Some(value) => value,
+            .None => return org_message_only_reply(400u16, "Missing session headers, or email query parameter.".clone()),
+        };
+        if !session_ctx.user.email_verified {
+            fail org_auth_error(403u16, "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone(), org_code_message("EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION".clone()))
+        }
+    }
+    let mut_email: str = match session_opt.clone() {
+        .Some(value) => value.user.email.clone(),
+        .None => match query_email.clone() {
+            .Some(value) => value,
+            .None => return org_message_only_reply(400u16, "Missing session headers, or email query parameter.".clone()),
+        },
+    };
+    mut_email = credential_ascii_lower(mut_email.clone())
+    let invitations: Vec<InvitationRow> = org_list_invitations_for_email(config.clone(), mut_email.clone())?
+    let items: Vec<str> = Vec.new<str>()
+    for invitation in invitations {
+        if invitation.status == "pending" {
+            let inv_out: str = org_invitation_payload_json(config.clone(), invitation.clone())?
+            let org_name: str = match org_find_organization_by_id(config.clone(), invitation.organization_id.clone())? {
+                .Some(value) => value.name.clone(),
+                .None => "".clone(),
+            };
+            items.push(org_merge_object_one(inv_out, "organizationName".clone(), json_quote(org_name)))
+        }
+    }
+    org_json_text_reply(200u16, org_array_json(items))
+}
+
+/// GET /organization/get-active-member
+pub fn org_handle_get_active_member(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "getActiveMember".clone())
+}
+
+priv fn org_get_active_member_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let org_id: str = match org_session_active_organization(session_ctx.clone()) {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+    };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), org_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    let out: str = org_member_payload_json(config.clone(), member)?
+    org_json_text_reply(200u16, out)
+}
+
+/// GET /organization/get-active-member-role
+pub fn org_handle_get_active_member_role(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "getActiveMemberRole".clone())
+}
+
+priv fn org_active_member_role_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let query_slug: Option<str> = org_query_string(call.clone(), "organizationSlug".clone())
+    let mut_org_id: str = match org_query_string(call.clone(), "organizationId".clone()) {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+    };
+    if query_slug is Option.Some { .. } {
+        let slug: str = match query_slug { .Some(value) => value, .None => "".clone() };
+        match org_find_organization_by_slug(config.clone(), slug)? {
+            .Some(org) => mut_org_id = org.id.clone(),
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        }
+    }
+    if mut_org_id.is_empty() {
+        fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone()))
+    }
+    let organization_id: str = mut_org_id.clone()
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(403u16, "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
+    };
+    let target_user: Option<str> = org_query_string(call.clone(), "userId".clone())
+    match target_user {
+        .None => org_json_text_reply(200u16, "{\"role\":${json_quote(member.role.clone())}}".clone()),
+        .Some(user_id) => {
+            let target: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), user_id.clone())? {
+                .Some(value) => value,
+                .None => fail org_auth_error(403u16, "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
+            };
+            org_json_text_reply(200u16, "{\"role\":${json_quote(target.role.clone())}}".clone())
+        },
+    }
+}
+
+/// GET /organization/list-members
+pub fn org_handle_list_members(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "listMembers".clone())
+}
+
+priv fn org_member_field_json(config: Config, row: MemberRow, field: str) -> Option<std.json.Value> needs { sql.Db } fails { AuthError } {
+    if field == "id" {
+        return Option.Some(std.json.Value.Str { value: row.id.clone() })
+    } else if field == "organizationId" {
+        return Option.Some(std.json.Value.Str { value: row.organization_id.clone() })
+    } else if field == "userId" {
+        return Option.Some(std.json.Value.Str { value: row.user_id.clone() })
+    } else if field == "role" {
+        return Option.Some(std.json.Value.Str { value: row.role.clone() })
+    } else if field == "createdAt" {
+        return Option.Some(std.json.Value.Str { value: normalize_iso_millis(row.created_at.clone()) })
+    }
+    let bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "id".clone(), row.id.clone())?
+    let raw: Option<str> = org_fetch_row_json(config.clone(), "member".clone(), "id".clone(), bind)?
+    match raw {
+        .Some(text) => match org_output_json(config, "member".clone(), text) {
+            .Some(output) => match org_parse_json(output) {
+                .Some(root) => org_json_field(root, field.clone()),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn org_member_matches_filter(
+    config: Config,
+    row: MemberRow,
+    field: str,
+    operator: str,
+    value: std.json.Value,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let actual_opt: Option<std.json.Value> = org_member_field_json(config, row, field.clone())?
+    let actual: std.json.Value = match actual_opt {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    let actual_text: str = match actual.clone() {
+        .Str { value } => value.clone(),
+        .Null => "null".clone(),
+        other => other.encode(),
+    };
+    let expected_text: str = match value.clone() {
+        .Str { value } => value.clone(),
+        .Null => "null".clone(),
+        other => other.encode(),
+    };
+    if operator == "in" || operator == "not_in" {
+        let list: Vec<str> = match org_json_array_strings(value.clone()) {
+            .Some(items) => items,
+            .None => Vec.new<str>(),
+        };
+        let contains: bool = list.contains(actual_text.clone())
+        if operator == "in" { contains } else { !contains }
+    } else if operator == "ne" {
+        actual_text != expected_text
+    } else if operator == "contains" {
+        actual_text.contains(expected_text)
+    } else if operator == "starts_with" {
+        actual_text.starts_with(expected_text)
+    } else if operator == "ends_with" {
+        actual_text.ends_with(expected_text)
+    } else if operator == "lt" || operator == "lte" || operator == "gt" || operator == "gte" {
+        let cmp: i64 = if actual_text < expected_text { -1i64 } else if actual_text > expected_text { 1i64 } else { 0i64 }
+        if operator == "lt" { cmp < 0i64 }
+        else if operator == "lte" { cmp <= 0i64 }
+        else if operator == "gt" { cmp > 0i64 }
+        else { cmp >= 0i64 }
+    } else {
+        actual_text == expected_text
+    }
+}
+
+priv fn org_member_sort_text(config: Config, row: MemberRow, field: str) -> str needs { sql.Db } fails { AuthError } {
+    match org_member_field_json(config, row, field)? {
+        .Some(.Str { value }) => value.clone(),
+        .Some(other) => other.encode(),
+        .None => "".clone(),
+    }
+}
+
+priv fn org_list_members_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let query_slug: Option<str> = org_query_string(call.clone(), "organizationSlug".clone())
+    let mut_org_id: str = match org_query_string(call.clone(), "organizationId".clone()) {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+    };
+    if query_slug is Option.Some { .. } {
+        let slug: str = match query_slug { .Some(value) => value, .None => "".clone() };
+        match org_find_organization_by_slug(config.clone(), slug)? {
+            .Some(org) => mut_org_id = org.id.clone(),
+            .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+        }
+    }
+    if mut_org_id.is_empty() {
+        fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone()))
+    }
+    let organization_id: str = mut_org_id.clone();
+    match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(_) => (),
+        .None => fail org_auth_error(403u16, "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
+    }
+    let all: Vec<MemberRow> = org_list_members_rows(config.clone(), organization_id.clone())?
+    let filter_field: Option<str> = org_query_string(call.clone(), "filterField".clone())
+    let filter_value: Option<std.json.Value> = org_query_value(call.clone(), "filterValue".clone())
+    let filter_operator: str = match org_query_string(call.clone(), "filterOperator".clone()) {
+        .Some(value) => value,
+        .None => "eq".clone(),
+    };
+    let filtered: Vec<MemberRow> = Vec.new<MemberRow>()
+    for row in all.clone() {
+        let mut_keep: bool = true
+        match filter_field.clone() {
+            .Some(field) => match filter_value.clone() {
+                .Some(value) => mut_keep = org_member_matches_filter(config.clone(), row.clone(), field, filter_operator.clone(), value)?
+                .None => (),
+            },
+            .None => (),
+        }
+        if mut_keep {
+            filtered.push(row.clone())
+        }
+    }
+    let sort_by: Option<str> = org_query_string(call.clone(), "sortBy".clone())
+    let sort_dir: str = match org_query_string(call.clone(), "sortDirection".clone()) {
+        .Some(value) => value,
+        .None => "asc".clone(),
+    };
+    let rows: Vec<MemberRow> = filtered.clone()
+    let total: u64 = rows.len()
+    match sort_by {
+        .Some(field) => {
+            let n: u64 = rows.len()
+            let mut_i: u64 = 0u64
+            while mut_i < n {
+                let mut_j: u64 = 0u64
+                while mut_j + 1u64 < n - mut_i {
+                    let left: str = org_member_sort_text(config.clone(), rows[mut_j].clone(), field.clone())?
+                    let right: str = org_member_sort_text(config.clone(), rows[mut_j + 1u64].clone(), field.clone())?
+                    let swap: bool = if sort_dir == "desc" { left < right } else { left > right }
+                    if swap {
+                        let temp: MemberRow = rows[mut_j].clone()
+                        rows[mut_j] = rows[mut_j + 1u64].clone()
+                        rows[mut_j + 1u64] = temp
+                    }
+                    mut_j += 1u64
+                }
+                mut_i += 1u64
+            }
+        },
+        .None => (),
+    }
+    let limit: u64 = match org_query_u64(call.clone(), "limit".clone()) {
+        .Some(value) => value,
+        .None => organization_effective_membership_limit(config.clone()),
+    };
+    let offset: u64 = match org_query_u64(call.clone(), "offset".clone()) {
+        .Some(value) => value,
+        .None => 0u64,
+    };
+    let members_json: Vec<str> = Vec.new<str>()
+    let mut_idx: u64 = 0u64
+    while mut_idx < rows.len() && members_json.len() < limit {
+        if mut_idx >= offset {
+            match org_member_payload_json(config.clone(), rows[mut_idx].clone())? {
+                value => members_json.push(value),
+            }
+        }
+        mut_idx += 1u64
+    }
+    let body: str = "{\"members\":${org_array_json(members_json)},\"total\":${std.text.show(total.to_i64())}}".clone()
+    org_json_text_reply(200u16, body)
+}
+
+/// POST /organization/remove-member
+pub fn org_handle_remove_member(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "removeMember".clone())
+}
+
+priv fn org_remove_member_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let target_field: Option<str> = org_require_string(keys.clone(), values.clone(), "memberIdOrEmail".clone(), mut errors)
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+        },
+    };
+    let actor: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    let target_text: str = match target_field { .Some(value) => value, .None => "".clone() };
+    let mut_by_email: bool = false
+    let target: MemberRow = if target_text.contains("@".clone()) {
+        mut_by_email = true
+        match org_find_member_by_org_email(config.clone(), organization_id.clone(), target_text.clone())? {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+        }
+    } else {
+        match org_find_member_by_id(config.clone(), target_text.clone())? {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+        }
+    };
+    if org_member_has_creator(config.clone(), target.role.clone()) {
+        if !org_member_has_creator(config.clone(), actor.role.clone()) {
+            fail org_auth_error(400u16, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone(), org_code_message("YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone()))
+        }
+        let members: Vec<MemberRow> = org_list_members_rows(config.clone(), organization_id.clone())?
+        let mut_owners: u64 = 0u64
+        for member in members {
+            if org_member_has_creator(config.clone(), member.role.clone()) {
+                mut_owners += 1u64
+            }
+        }
+        if mut_owners <= 1u64 {
+            fail org_auth_error(400u16, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone(), org_code_message("YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone()))
+        }
+    }
+    if !org_has_permission(call.clone(), actor.role.clone(), "{\"member\":[\"delete\"]}".clone(), false) {
+        fail org_auth_error(401u16, "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER".clone()))
+    }
+    if target.organization_id != organization_id {
+        fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone()))
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let user_being_removed: Option<User> = find_user_by_id_with_config(config.clone(), target.user_id.clone())?
+    let removed_user: User = match user_being_removed {
+        .Some(value) => value,
+        .None => return org_message_only_reply(400u16, "User not found".clone()),
+    };
+    let target_out: str = match org_member_output_json(config.clone(), target.clone(), true)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let before_payload: str = "{\"member\":${target_out},\"user\":${org_user_public_json(removed_user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeRemoveMember".clone(), before_payload)?
+    let _ = org_delete_by_id(config.clone(), "member".clone(), target.id.clone())?
+    if session_ctx.user.id == target.user_id && org_session_active_organization(session_ctx.clone()) == Option.Some(organization_id.clone()) {
+        let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+    }
+    let after_payload: str = "{\"member\":${target_out},\"user\":${org_user_public_json(removed_user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterRemoveMember".clone(), after_payload)?
+    let _ = mut_by_email
+    let body: str = "{\"member\":${target_out}}".clone()
+    org_json_text_reply(200u16, body)
+}
+
+/// POST /organization/update-member-role
+pub fn org_handle_update_member_role(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "updateMemberRole".clone())
+}
+
+priv fn org_update_member_role_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let role_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "role".clone())
+    let role_to_set: Option<Vec<str>> = match role_value.clone() {
+        .Some(value) => match organization_role_value_list(value.clone()) {
+            .Some(list) => Option.Some(list),
+            .None => {
+                org_expected_error(mut errors, "body.role".clone(), "string or array".clone(), role_value)
+                Option.None
+            },
+        },
+        .None => {
+            org_expected_error(mut errors, "body.role".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+    };
+    let member_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "memberId".clone(), mut errors)
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let roles_list: Vec<str> = match role_to_set { .Some(value) => value, .None => Vec.new<str>() };
+    if roles_list.len() == 0u64 {
+        fail org_auth_error(400u16, "BAD_REQUEST".clone(), "Bad Request".clone())
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match org_session_active_organization(session_ctx.clone()) {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+        },
+    };
+    let actor: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    let member_id: str = match member_id_field { .Some(value) => value, .None => "".clone() };
+    let target: MemberRow = if actor.id == member_id {
+        actor.clone()
+    } else {
+        match org_find_member_by_id(config.clone(), member_id.clone())? {
+            .Some(value) => value,
+            .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+        }
+    };
+    if target.organization_id != organization_id {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone()))
+    }
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    let updating_roles: Vec<str> = parse_role_list(actor.role.clone())
+    let target_roles: Vec<str> = parse_role_list(target.role.clone())
+    let is_updating_creator: bool = target_roles.contains(creator_role.clone())
+    let updater_is_creator: bool = updating_roles.contains(creator_role.clone())
+    let is_setting_creator: bool = roles_list.contains(creator_role.clone())
+    let member_is_updating_themselves: bool = actor.id == target.id
+    if (is_updating_creator && !updater_is_creator) || (is_setting_creator && !updater_is_creator) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone()))
+    }
+    if updater_is_creator && member_is_updating_themselves {
+        let members: Vec<MemberRow> = org_list_members_rows(config.clone(), organization_id.clone())?
+        let mut_owners: u64 = 0u64
+        for member in members {
+            if org_member_has_creator(config.clone(), member.role.clone()) {
+                mut_owners += 1u64
+            }
+        }
+        if mut_owners <= 1u64 && !is_setting_creator {
+            fail org_auth_error(400u16, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER".clone(), org_code_message("YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER".clone()))
+        }
+    }
+    if !org_has_permission(call.clone(), actor.role.clone(), "{\"member\":[\"update\"]}".clone(), true) {
+        fail org_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone(), org_code_message("YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER".clone()))
+    }
+    let mut_unknown: Vec<str> = Vec.new<str>()
+    for role in roles_list.clone() {
+        if !(role == "admin" || role == "member" || role == "owner") {
+            let mut_known: bool = false
+            for def in config.organization.roles.clone() {
+                if def.name == role {
+                    mut_known = true
+                }
+            }
+            if !mut_known {
+                mut_unknown.push(role.clone())
+            }
+        }
+    }
+    if mut_unknown.len() > 0u64 {
+        let mut_list: str = ""
+        let ui: u64 = 0u64
+        while ui < mut_unknown.len() {
+            if ui > 0u64 { mut_list.push(", ") }
+            mut_list.push(mut_unknown[ui].clone())
+            ui += 1u64
+        }
+        fail org_auth_error(400u16, "ROLE_NOT_FOUND".clone(), "ROLE_NOT_FOUND: ${mut_list}".clone())
+    }
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    let user_being_updated: Option<User> = find_user_by_id_with_config(config.clone(), target.user_id.clone())?
+    let updated_user: User = match user_being_updated {
+        .Some(value) => value,
+        .None => return org_message_only_reply(400u16, "User not found".clone()),
+    };
+    let previous_role: str = target.role.clone()
+    let new_role: str = parse_roles_array(roles_list)
+    let target_out: str = match org_member_output_json(config.clone(), target.clone(), false)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let before_payload: str = "{\"member\":${target_out},\"newRole\":${json_quote(new_role.clone())},\"user\":${org_user_public_json(updated_user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeUpdateMemberRole".clone(), before_payload)?
+    let _ = org_update_row(config.clone(), "member".clone(), target.id.clone(), "{\"role\":${json_quote(new_role.clone())}}".clone())?
+    let updated_row: MemberRow = match org_find_member_by_id(config.clone(), target.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    let updated_out: str = match org_member_output_json(config.clone(), updated_row.clone(), false)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let after_payload: str = "{\"member\":${updated_out},\"previousRole\":${json_quote(previous_role.clone())},\"user\":${org_user_public_json(updated_user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterUpdateMemberRole".clone(), after_payload)?
+    org_json_text_reply(200u16, updated_out)
+}
+
+/// POST /organization/leave
+pub fn org_handle_leave(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    org_session_route(call, "leaveOrganization".clone())
+}
+
+priv fn org_leave_inner(call: Call, session_ctx: SessionContext) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let org_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let organization_id: str = match org_id_field { .Some(value) => value, .None => "".clone() };
+    let member: MemberRow = match org_find_member_by_org_user(config.clone(), organization_id.clone(), session_ctx.user.id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "MEMBER_NOT_FOUND".clone(), org_code_message("MEMBER_NOT_FOUND".clone())),
+    };
+    if org_member_has_creator(config.clone(), member.role.clone()) {
+        let members: Vec<MemberRow> = org_list_members_rows(config.clone(), organization_id.clone())?
+        let mut_owners: u64 = 0u64
+        for row in members {
+            if org_member_has_creator(config.clone(), row.role.clone()) {
+                mut_owners += 1u64
+            }
+        }
+        if mut_owners <= 1u64 {
+            fail org_auth_error(400u16, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone(), org_code_message("YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER".clone()))
+        }
+    }
+    let member_out: str = org_member_payload_json(config.clone(), member.clone())?
+    let _ = org_delete_by_id(config.clone(), "member".clone(), member.id.clone())?
+    if org_session_active_organization(session_ctx.clone()) == Option.Some(organization_id.clone()) {
+        let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
+    }
+    org_json_text_reply(200u16, member_out)
+}
+
+/// POST /organization/add-member (server-only trusted operation)
+pub fn org_handle_add_member(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let resolved: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
+    let session_opt: Option<SessionContext> = resolved.0
+    let headers: Vec<Header> = resolved.1
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(org_add_member_inner(call, session_opt)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    org_wrap_session_outcome(outcome, headers)
+}
+
+priv fn org_add_member_inner(call: Call, session_opt: Option<SessionContext>) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    let user_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "userId".clone()) {
+        .None => {
+            org_expected_error(mut errors, "body.userId".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(.Number { .. }) => {
+            let val: Option<str> = org_pair_find(keys.clone(), values.clone(), "userId".clone()).map(|move v| v.encode())
+            val
+        },
+        .Some(other) => {
+            org_expected_error(mut errors, "body.userId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    let role_value: Option<std.json.Value> = org_pair_find(keys.clone(), values.clone(), "role".clone())
+    let role_list: Option<Vec<str>> = match role_value.clone() {
+        .Some(value) => match organization_role_value_list(value.clone()) {
+            .Some(list) => Option.Some(list),
+            .None => {
+                org_expected_error(mut errors, "body.role".clone(), "string or array".clone(), role_value)
+                Option.None
+            },
+        },
+        .None => {
+            org_expected_error(mut errors, "body.role".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+    };
+    let org_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "organizationId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.organizationId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    let team_id_field: Option<str> = match org_pair_find(keys.clone(), values.clone(), "teamId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            org_expected_error(mut errors, "body.teamId".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+    };
+    if errors.len() > 0u64 {
+        return org_validation_reply(errors)
+    }
+    let organization_id: str = match org_id_field.clone() {
+        .Some(value) => value,
+        .None => match session_opt.clone() {
+            .Some(ctx) => match org_session_active_organization(ctx) {
+                .Some(value) => value,
+                .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+            },
+            .None => fail org_auth_error(400u16, "NO_ACTIVE_ORGANIZATION".clone(), org_code_message("NO_ACTIVE_ORGANIZATION".clone())),
+        },
+    };
+    if team_id_field is Option.Some { .. } && !config.organization.teams_enabled {
+        return org_message_only_reply(400u16, "Teams are not enabled".clone())
+    }
+    let user_id: str = match user_id_field { .Some(value) => value, .None => "".clone() };
+    let user: User = match find_user_by_id_with_config(config.clone(), user_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "USER_NOT_FOUND".clone(), org_code_message("USER_NOT_FOUND".clone())),
+    };
+    match org_find_member_by_org_email(config.clone(), organization_id.clone(), user.email.clone())? {
+        .Some(_) => fail org_auth_error(400u16, "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
+        .None => (),
+    }
+    let count: i64 = org_count_members(config.clone(), organization_id.clone())?
+    let organization: OrganizationRow = match org_find_organization_by_id(config.clone(), organization_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(400u16, "ORGANIZATION_NOT_FOUND".clone(), org_code_message("ORGANIZATION_NOT_FOUND".clone())),
+    };
+    if count >= organization_effective_membership_limit(config.clone()).to_i64() {
+        fail org_auth_error(403u16, "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone(), org_code_message("ORGANIZATION_MEMBERSHIP_LIMIT_REACHED".clone()))
+    }
+    let reserved: Vec<str> = [
+        "userId".clone(),
+        "role".clone(),
+        "organizationId".clone(),
+        "teamId".clone(),
+    ]
+    let roles: Vec<str> = match role_list { .Some(value) => value, .None => Vec.new<str>() };
+    let mut_member_json: str = "{\"organizationId\":${json_quote(organization_id.clone())},\"userId\":${json_quote(user.id.clone())},\"role\":${json_quote(parse_roles_array(roles))},\"createdAt\":${json_quote(org_now_iso())}".clone()
+    let mut_first: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if !reserved.contains(keys[i].clone()) {
+            mut_first = json_object_entry(mut mut_member_json, mut_first, keys[i].clone(), values[i].clone().encode())
+        }
+        i += 1u64
+    }
+    let _ = mut_first
+    mut_member_json.push("}")
+    let before_payload: str = "{\"member\":${mut_member_json},\"user\":${org_user_public_json(user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_before_hooks(config.clone(), "beforeAddMember".clone(), before_payload)?
+    let member_id: str = org_insert_row(config.clone(), "member".clone(), mut_member_json)?
+    let member_row: MemberRow = match org_find_member_by_id(config.clone(), member_id.clone())? {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
+    };
+    let member_out: str = match org_member_output_json(config.clone(), member_row.clone(), false)? {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    };
+    let after_payload: str = "{\"member\":${member_out},\"user\":${org_user_public_json(user.clone())},\"organization\":${org_organization_payload_json(organization.clone())}}".clone()
+    organization_after_hooks(config.clone(), "afterAddMember".clone(), after_payload)?
+    org_json_text_reply(200u16, member_out)
+}
+
+pub fn organization_handle_op(
+    op_id: str,
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    if op_id == "createOrganization" {
+        org_handle_create(call)
+    } else if op_id == "updateOrganization" {
+        org_handle_update(call)
+    } else if op_id == "deleteOrganization" {
+        org_handle_delete(call)
+    } else if op_id == "setActiveOrganization" {
+        org_handle_set_active(call)
+    } else if op_id == "getOrganization" {
+        org_handle_get_organization(call)
+    } else if op_id == "getFullOrganization" {
+        org_handle_get_full_organization(call)
+    } else if op_id == "listOrganizations" {
+        org_handle_list_organizations(call)
+    } else if op_id == "createInvitation" {
+        org_handle_create_invitation(call)
+    } else if op_id == "cancelInvitation" {
+        org_handle_cancel_invitation(call)
+    } else if op_id == "acceptInvitation" {
+        org_handle_accept_invitation(call)
+    } else if op_id == "getInvitation" {
+        org_handle_get_invitation(call)
+    } else if op_id == "rejectInvitation" {
+        org_handle_reject_invitation(call)
+    } else if op_id == "listInvitations" {
+        org_handle_list_invitations(call)
+    } else if op_id == "getActiveMember" {
+        org_handle_get_active_member(call)
+    } else if op_id == "checkOrganizationSlug" {
+        org_handle_check_slug(call)
+    } else if op_id == "addMember" {
+        org_handle_add_member(call)
+    } else if op_id == "removeMember" {
+        org_handle_remove_member(call)
+    } else if op_id == "updateMemberRole" {
+        org_handle_update_member_role(call)
+    } else if op_id == "leaveOrganization" {
+        org_handle_leave(call)
+    } else if op_id == "listUserInvitations" {
+        org_handle_list_user_invitations(call)
+    } else if op_id == "listMembers" {
+        org_handle_list_members(call)
+    } else if op_id == "getActiveMemberRole" {
+        org_handle_get_active_member_role(call)
+    } else if op_id == "hasPermission" {
+        org_handle_has_permission(call)
+    } else {
+        fail org_auth_error(404u16, "NOT_FOUND".clone(), "not found".clone())
+    }
+}
+
+priv fn org_op_from_path(relative: str) -> str {
+    if relative == "/organization/create" { "createOrganization".clone() }
+    else if relative == "/organization/update" { "updateOrganization".clone() }
+    else if relative == "/organization/delete" { "deleteOrganization".clone() }
+    else if relative == "/organization/set-active" { "setActiveOrganization".clone() }
+    else if relative == "/organization/get-organization" { "getOrganization".clone() }
+    else if relative == "/organization/get-full-organization" { "getFullOrganization".clone() }
+    else if relative == "/organization/list" { "listOrganizations".clone() }
+    else if relative == "/organization/invite-member" { "createInvitation".clone() }
+    else if relative == "/organization/cancel-invitation" { "cancelInvitation".clone() }
+    else if relative == "/organization/accept-invitation" { "acceptInvitation".clone() }
+    else if relative == "/organization/get-invitation" { "getInvitation".clone() }
+    else if relative == "/organization/reject-invitation" { "rejectInvitation".clone() }
+    else if relative == "/organization/list-invitations" { "listInvitations".clone() }
+    else if relative == "/organization/get-active-member" { "getActiveMember".clone() }
+    else if relative == "/organization/check-slug" { "checkOrganizationSlug".clone() }
+    else if relative == "/organization/remove-member" { "removeMember".clone() }
+    else if relative == "/organization/update-member-role" { "updateMemberRole".clone() }
+    else if relative == "/organization/leave" { "leaveOrganization".clone() }
+    else if relative == "/organization/list-user-invitations" { "listUserInvitations".clone() }
+    else if relative == "/organization/list-members" { "listMembers".clone() }
+    else if relative == "/organization/get-active-member-role" { "getActiveMemberRole".clone() }
+    else if relative == "/organization/has-permission" { "hasPermission".clone() }
+    else { "".clone() }
+}
+
+pub fn organization_handle(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} fails { AuthError } {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = org_op_from_path(relative)
+    if op_id.is_empty() {
+        fail org_auth_error(404u16, "NOT_FOUND".clone(), "not found".clone())
+    }
+    organization_handle_op(op_id, call)?
+}
+
+pub fn organization_operation(op_id: str) -> bool {
+    op_id == "createOrganization"
+        || op_id == "updateOrganization"
+        || op_id == "deleteOrganization"
+        || op_id == "setActiveOrganization"
+        || op_id == "getOrganization"
+        || op_id == "getFullOrganization"
+        || op_id == "listOrganizations"
+        || op_id == "createInvitation"
+        || op_id == "cancelInvitation"
+        || op_id == "acceptInvitation"
+        || op_id == "getInvitation"
+        || op_id == "rejectInvitation"
+        || op_id == "listInvitations"
+        || op_id == "getActiveMember"
+        || op_id == "checkOrganizationSlug"
+        || op_id == "addMember"
+        || op_id == "removeMember"
+        || op_id == "updateMemberRole"
+        || op_id == "leaveOrganization"
+        || op_id == "listUserInvitations"
+        || op_id == "listMembers"
+        || op_id == "getActiveMemberRole"
+        || op_id == "hasPermission"
+}

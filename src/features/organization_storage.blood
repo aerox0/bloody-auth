@@ -1,0 +1,733 @@
+namespace bloody_auth
+
+@derive(sql.Row, Eq)
+pub struct OrganizationRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "name") pub name: str,
+    @sql.Row(column: "slug") pub slug: str,
+    @sql.Row(column: "logo") pub logo: Option<str>,
+    @sql.Row(column: "createdAt") pub created_at: str,
+    @sql.Row(column: "metadata") pub metadata: Option<str>,
+}
+
+@derive(sql.Row, Eq)
+pub struct MemberRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "organizationId") pub organization_id: str,
+    @sql.Row(column: "userId") pub user_id: str,
+    @sql.Row(column: "role") pub role: str,
+    @sql.Row(column: "createdAt") pub created_at: str,
+}
+
+@derive(sql.Row, Eq)
+pub struct InvitationRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "organizationId") pub organization_id: str,
+    @sql.Row(column: "email") pub email: str,
+    @sql.Row(column: "role") pub role: Option<str>,
+    @sql.Row(column: "status") pub status: str,
+    @sql.Row(column: "expiresAt") pub expires_at: str,
+    @sql.Row(column: "createdAt") pub created_at: str,
+    @sql.Row(column: "inviterId") pub inviter_id: str,
+}
+
+@derive(sql.Row)
+priv struct OrgIdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct OrgCountRow {
+    pub count: i64,
+}
+
+@derive(sql.Row)
+priv struct OrgUserIdRow {
+    pub user_id: str,
+}
+
+@derive(sql.Row)
+priv struct OrgTextRow {
+    pub value: str,
+}
+
+priv fn org_storage_error() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "storage_unavailable",
+        "database operation failed",
+    )
+}
+
+pub fn org_col(config: Config, model: str, canonical: str, fallback: str) -> str {
+    match model_column(config.clone(), model.clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn org_table(config: Config, model: str) -> str {
+    qualified_table(config, model)
+}
+
+pub fn org_parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_str(value: std.json.Value, key: str) -> Option<str> {
+    match org_json_field(value, key) {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_opt_str(value: std.json.Value, key: str) -> Option<Option<str>> {
+    match org_json_field(value, key) {
+        .Some(.Null) | .None => Option.Some(Option.None),
+        .Some(.Str { value }) => Option.Some(Option.Some(value.clone())),
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match org_json_field(value, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn org_json_truthy_field(value: std.json.Value, key: str) -> bool {
+    match org_json_field(value, key) {
+        .Some(inner) => json_truthy(inner),
+        .None => false,
+    }
+}
+
+/// Fetch one core row through canonical aliases. Callers decode with the
+/// model-specific struct; storage errors map to a sanitized error.
+pub fn org_fetch_row_json(
+    config: Config,
+    model: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let columns: str = physical_select_list(config.clone(), model.clone(), false)
+    let table: str = qualified_table(config.clone(), model.clone())
+    let where_column: str = match model_column(config.clone(), model.clone(), where_field) {
+        .Some(column) => column,
+        .None => fail org_storage_error(),
+    }
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let result: Result<Option<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(.Some(row)) => Option.Some(row.row_json.clone()),
+        .Ok(.None) => Option.None,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_output_json(
+    config: Config,
+    model: str,
+    row_json: str,
+) -> Option<str> {
+    let result: Result<str, AuthError> = try {
+        Result.Ok(project_output(row_json, model, config)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn org_find_organization_by_id(
+    config: Config,
+    id: str,
+) -> Option<OrganizationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "organization".clone())
+    let table: str = qualified_table(config.clone(), "organization".clone())
+    let id_col: str = org_col(config.clone(), "organization".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "organization".clone(), "id".clone(), id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<OrganizationRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OrganizationRow>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_find_organization_by_slug(
+    config: Config,
+    slug: str,
+) -> Option<OrganizationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "organization".clone())
+    let table: str = qualified_table(config.clone(), "organization".clone())
+    let slug_col: str = org_col(config.clone(), "organization".clone(), "slug".clone(), "slug".clone())
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(slug_col)} = ? LIMIT 1"
+    let result: Result<Option<OrganizationRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OrganizationRow>(statement, [sql.text(slug.clone())])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_find_member_by_id(
+    config: Config,
+    id: str,
+) -> Option<MemberRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "member".clone())
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let id_col: str = org_col(config.clone(), "member".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "id".clone(), id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<MemberRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<MemberRow>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_find_member_by_org_user(
+    config: Config,
+    organization_id: str,
+    user_id: str,
+) -> Option<MemberRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "member".clone())
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let org_col_name: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let user_col_name: str = org_col(config.clone(), "member".clone(), "userId".clone(), "userId".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), organization_id.clone())?
+    let user_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "userId".clone(), user_id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(org_col_name)} = ? AND ${quote_ident(user_col_name)} = ? LIMIT 1"
+    let result: Result<Option<MemberRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<MemberRow>(statement, [org_bind, user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_find_member_by_org_email(
+    config: Config,
+    organization_id: str,
+    email: str,
+) -> Option<MemberRow> needs { sql.Db } fails { AuthError } {
+    let user: Option<User> = find_user_by_email_with_config(
+        config.clone(),
+        credential_ascii_lower(email.clone()),
+    )?
+    match user {
+        .Some(found) => org_find_member_by_org_user(
+            config,
+            organization_id,
+            found.id.clone(),
+        )?,
+        .None => Option.None,
+    }
+}
+
+pub fn org_list_members_rows(
+    config: Config,
+    organization_id: str,
+) -> Vec<MemberRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "member".clone())
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let org_col_name: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), organization_id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(org_col_name)} = ?"
+    let result: Result<Vec<MemberRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<MemberRow>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_list_organizations_for_user(
+    config: Config,
+    user_id: str,
+) -> Vec<OrganizationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "organization".clone())
+    let org_table_name: str = qualified_table(config.clone(), "organization".clone())
+    let member_table_name: str = qualified_table(config.clone(), "member".clone())
+    let member_user_col: str = org_col(config.clone(), "member".clone(), "userId".clone(), "userId".clone())
+    let member_org_col: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_id_col: str = org_col(config.clone(), "organization".clone(), "id".clone(), "id".clone())
+    let user_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "userId".clone(), user_id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${org_table_name} WHERE ${quote_ident(org_id_col)} IN (SELECT ${quote_ident(member_org_col)} FROM ${member_table_name} WHERE ${quote_ident(member_user_col)} = ?)"
+    let result: Result<Vec<OrganizationRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<OrganizationRow>(statement, [user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_count_members(
+    config: Config,
+    organization_id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let org_col_name: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), organization_id.clone())?
+    let statement: str = "SELECT COUNT(*)::bigint AS count FROM ${table} WHERE ${quote_ident(org_col_name)} = ?"
+    let result: Result<OrgCountRow, sql.Error> = try {
+        Result.Ok(sql.query_one<OrgCountRow>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(row) => row.count,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_find_invitation_by_id(
+    config: Config,
+    id: str,
+) -> Option<InvitationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "invitation".clone())
+    let table: str = qualified_table(config.clone(), "invitation".clone())
+    let id_col: str = org_col(config.clone(), "invitation".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "invitation".clone(), "id".clone(), id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<InvitationRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<InvitationRow>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_list_invitations_for_org(
+    config: Config,
+    organization_id: str,
+) -> Vec<InvitationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "invitation".clone())
+    let table: str = qualified_table(config.clone(), "invitation".clone())
+    let org_col_name: str = org_col(config.clone(), "invitation".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "invitation".clone(), "organizationId".clone(), organization_id.clone())?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(org_col_name)} = ?"
+    let result: Result<Vec<InvitationRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<InvitationRow>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_list_invitations_for_email(
+    config: Config,
+    email: str,
+) -> Vec<InvitationRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "invitation".clone())
+    let table: str = qualified_table(config.clone(), "invitation".clone())
+    let email_col_name: str = org_col(config.clone(), "invitation".clone(), "email".clone(), "email".clone())
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(email_col_name)} = ?"
+    let result: Result<Vec<InvitationRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<InvitationRow>(statement, [sql.text(credential_ascii_lower(email.clone()))])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_list_pending_invitations(
+    config: Config,
+    organization_id: str,
+) -> Vec<InvitationRow> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let all: Vec<InvitationRow> = org_list_invitations_for_org(config, organization_id)?
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let out: Vec<InvitationRow> = Vec.new<InvitationRow>()
+    for row in all {
+        if row.status == "pending" {
+            match session_timestamp_ms(row.expires_at.clone()) {
+                .Some(ms) => if ms > now_ms {
+                    out.push(row.clone())
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+pub fn org_list_pending_invitations_for_email(
+    config: Config,
+    organization_id: str,
+    email: str,
+) -> Vec<InvitationRow> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let all: Vec<InvitationRow> = org_list_invitations_for_email(config, email.clone())?
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let out: Vec<InvitationRow> = Vec.new<InvitationRow>()
+    for row in all {
+        if row.status == "pending" && row.organization_id == organization_id {
+            match session_timestamp_ms(row.expires_at.clone()) {
+                .Some(ms) => if ms > now_ms {
+                    out.push(row.clone())
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+pub fn org_insert_row(
+    config: Config,
+    model: str,
+    canonical_json: str,
+) -> str needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), model.clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let row_json: str = if include_id {
+        match explicit_id.clone() {
+            .Some(value) => {
+                let parsed: Option<std.json.Value> = org_parse_json(canonical_json.clone())
+                match parsed {
+                    .Some(.Object { keys, values }) => {
+                        let out: str = "{\"id\":${json_quote(value)}"
+                        let mut_first: bool = false
+                        let mut_i: u64 = 0u64
+                        while mut_i < keys.len() && mut_i < values.len() {
+                            if keys[mut_i] != "id" {
+                                mut_first = json_object_entry(
+                                    mut out,
+                                    mut_first,
+                                    keys[mut_i].clone(),
+                                    values[mut_i].clone().encode(),
+                                )
+                            }
+                            mut_i += 1u64
+                        }
+                        out.push("}")
+                        out
+                    },
+                    _ => canonical_json.clone(),
+                }
+            },
+            .None => canonical_json.clone(),
+        }
+    } else {
+        canonical_json.clone()
+    };
+    let create_json: str = project_create_row(row_json, model.clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        model.clone(),
+        create_json,
+        include_id,
+    )?
+    match explicit_id {
+        .Some(id) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    fail org_storage_error()
+                } else {
+                    id
+                },
+                .Err(_) => fail org_storage_error(),
+            }
+        },
+        .None => {
+            let id_col: str = org_col(config.clone(), model.clone(), "id".clone(), "id".clone())
+            let returning_sql: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<OrgIdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<OrgIdRow>(returning_sql, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(.Some(inserted)) => inserted.id.clone(),
+                _ => fail org_storage_error(),
+            }
+        },
+    }
+}
+
+pub fn org_update_row(
+    config: Config,
+    model: str,
+    id: str,
+    update_json: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(config.clone(), model.clone(), "id".clone(), id.clone())?
+    let (statement, params) = build_update(
+        config.clone(),
+        model.clone(),
+        update_json,
+        "id".clone(),
+        id_bind,
+    )?
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes == 1i64,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_delete_by_id(
+    config: Config,
+    model: str,
+    id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let id_col: str = org_col(config.clone(), model.clone(), "id".clone(), "id".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), model.clone(), "id".clone(), id.clone())?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_delete_where(
+    config: Config,
+    model: str,
+    where_field: str,
+    value_text: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let where_col: str = match model_column(config.clone(), model.clone(), where_field.clone()) {
+        .Some(column) => column,
+        .None => fail org_storage_error(),
+    }
+    let bind: sql.Val = bind_field_text(config.clone(), model.clone(), where_field, value_text)?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(where_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+/// Atomically transition an invitation status, optionally guarded by the
+/// current status. Returns the updated row or None when the guard fails.
+pub fn org_transition_invitation(
+    config: Config,
+    invitation_id: str,
+    new_status: str,
+    from_status: Option<str>,
+) -> Option<InvitationRow> needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "invitation".clone())
+    let id_col: str = org_col(config.clone(), "invitation".clone(), "id".clone(), "id".clone())
+    let status_col: str = org_col(config.clone(), "invitation".clone(), "status".clone(), "status".clone())
+    let columns: str = canonical_select_list(config.clone(), "invitation".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), "invitation".clone(), "id".clone(), invitation_id.clone())?
+    let status_bind: sql.Val = bind_field_text(config.clone(), "invitation".clone(), "status".clone(), new_status.clone())?
+    let previous_bind: Option<sql.Val> = match from_status.clone() {
+        .Some(previous) => Option.Some(bind_field_text(config.clone(), "invitation".clone(), "status".clone(), previous)?),
+        .None => Option.None,
+    };
+    let result: Result<Option<InvitationRow>, sql.Error> = try {
+        match previous_bind {
+            .Some(prev_bind) => Result.Ok(sql.returning_opt<InvitationRow>(
+                "UPDATE ${table} SET ${quote_ident(status_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(status_col)} = ? RETURNING ${columns}",
+                [status_bind, id_bind, prev_bind],
+            )?),
+            .None => Result.Ok(sql.returning_opt<InvitationRow>(
+                "UPDATE ${table} SET ${quote_ident(status_col)} = ? WHERE ${quote_ident(id_col)} = ? RETURNING ${columns}",
+                [status_bind, id_bind],
+            )?),
+        }
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+pub fn org_set_session_active_org(
+    config: Config,
+    token: str,
+    organization_id: Option<str>,
+) -> Option<Session> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let update_json: str = match organization_id {
+        .Some(value) => "{\"activeOrganizationId\":${json_quote(value)}}".clone(),
+        .None => "{\"activeOrganizationId\":null}".clone(),
+    };
+    update_session_by_token_with_config(config, token, update_json)?
+}
+
+pub fn org_session_active_org(session_json: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = org_parse_json(session_json)
+    match parsed {
+        .Some(root) => match org_json_field(root, "activeOrganizationId".clone()) {
+            .Some(.Str { value }) => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn org_member_output_json(
+    config: Config,
+    row: MemberRow,
+    include_user: bool,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "member".clone(),
+        "id".clone(),
+        row.id.clone(),
+    )?
+    let raw: Option<str> = org_fetch_row_json(
+        config.clone(),
+        "member".clone(),
+        "id".clone(),
+        id_bind,
+    )?
+    let base: str = match raw {
+        .Some(text) => match org_output_json(config.clone(), "member".clone(), text) {
+            .Some(value) => value,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    if !include_user {
+        return Option.Some(base)
+    }
+    let user: Option<User> = find_user_by_id_with_config(config, row.user_id.clone())?
+    match user {
+        .Some(found) => {
+            let image_json: str = match found.image.clone() {
+                .Some(value) => json_quote(value),
+                .None => "null".clone(),
+            };
+            let user_json: str = "{\"id\":${json_quote(found.id.clone())},\"name\":${json_quote(found.name.clone())},\"email\":${json_quote(found.email.clone())},\"image\":${image_json}}"
+            Option.Some(org_merge_user_into_member(base, user_json))
+        },
+        .None => Option.Some(base),
+    }
+}
+
+priv fn org_merge_user_into_member(member_json: str, user_json: str) -> str {
+    let trimmed: str = member_json.trim().clone()
+    if trimmed.ends_with("}".clone()) {
+        let prefix: str = trimmed[0u64..trimmed.len - 1u64].clone()
+        if prefix == "{" {
+            return "{\"user\":${user_json}}".clone()
+        }
+        return "${prefix},\"user\":${user_json}}".clone()
+    }
+    member_json.clone()
+}
+
+pub fn org_metadata_output_parse(json_text: str) -> str {
+    let parsed: Option<std.json.Value> = org_parse_json(json_text)
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let mut_first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key == "metadata" {
+                    match values[i].clone() {
+                        .Null => (),
+                        .Str { value } => {
+                            let meta: Option<std.json.Value> = org_parse_json(value.clone())
+                            match meta {
+                                .Some(parsed_meta) => {
+                                    mut_first = json_object_entry(mut out, mut_first, key, parsed_meta.encode())
+                                },
+                                .None => {
+                                    mut_first = json_object_entry(mut out, mut_first, key, json_quote(value))
+                                },
+                            }
+                        },
+                        other => {
+                            mut_first = json_object_entry(mut out, mut_first, key, other.encode())
+                        },
+                    }
+                } else {
+                    mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                }
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
+        _ => json_text.clone(),
+    }
+}

@@ -643,6 +643,99 @@ pub layer ProbeEmailEvents: bloody_auth.EmailEvents needs { std.sys.Stdio } {
     }
 }
 
+priv fn probe_organization_emit(line: str) needs { std.sys.Stdio } {
+    if line.is_empty() {
+        return
+    }
+    let output: str = "${line}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln("bloody_auth_probe: organization effect write failed")
+    }
+}
+
+/// Probe-only organization hooks and invitation mailer for direct probe calls.
+pub layer ProbeOrganizationServices(
+    hooks: Vec<bloody_auth.OrganizationHookEffect>,
+): bloody_auth.OrganizationServices needs {
+    bloody_auth.Delivery,
+    bloody_auth.EmailEvents,
+    std.sys.Stdio,
+} {
+    fn before_hook(
+        kind: str,
+        payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> bloody_auth.OrganizationHookDecision {
+        for effect in hooks.clone() {
+            if effect.kind == kind {
+                match effect.veto_value.clone() {
+                    .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                        payload_json.clone(),
+                        value,
+                    ) {
+                        return .Veto
+                    },
+                    .None => (),
+                }
+                probe_organization_emit(
+                    bloody_auth.organization_hook_effect_line(
+                        kind.clone(),
+                        effect.name.clone(),
+                        payload_json.clone(),
+                    ),
+                )
+            }
+        }
+        .Continue
+    }
+
+    fn after_hook(
+        kind: str,
+        payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        for effect in hooks.clone() {
+            if effect.kind == kind {
+                match effect.veto_value.clone() {
+                    .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                        payload_json.clone(),
+                        value,
+                    ) {
+                        fail bloody_auth.org_auth_error(
+                            400u16,
+                            "ORGANIZATION_HOOK_FAILED".clone(),
+                            "Organization hook failed".clone(),
+                        )
+                    },
+                    .None => (),
+                }
+                probe_organization_emit(
+                    bloody_auth.organization_hook_effect_line(
+                        kind.clone(),
+                        effect.name.clone(),
+                        payload_json.clone(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn send_invitation(
+        request: bloody_auth.OrganizationInvitationEmail,
+    ) -> () fails { bloody_auth.AuthError } {
+        bloody_auth.organization_send_invitation_configured(request)?
+    }
+}
+
 /// Probe-only implementation of the host's direct-call extension point. It
 /// opens its own short-lived pool so the probe package can exercise the
 /// library without adding test operations to the shipped server.
@@ -710,6 +803,7 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     ProbeEmailEvents,
                     bloody_auth.EmailServices.Configured,
+                    ProbeOrganizationServices(settings.config.organization.hooks.clone()),
                     bloody_auth.OAuthProviderService.Default,
                     ProbeOAuthContext(oauth_runtime.server_context_json.clone()),
                 } {

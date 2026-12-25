@@ -446,6 +446,9 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "linked.facade.refreshToken"
         || operation.starts_with("twoFactor.facade.")
         || operation.starts_with("twoFactor.direct.")
+        || operation.starts_with("organization.facade.")
+        || operation.starts_with("organization.direct.")
+        || operation == "access.authorize"
 }
 
 @derive(std.Json)
@@ -699,7 +702,7 @@ priv fn delivery_probe_transaction(
             |mut tx: sql.Tx| -> Result<i64, sql.Error> {
                 pending.clear()
                 try {
-                    let inserted: i64 = provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, sql.InTx(tx.id()) } {
+                    let inserted: i64 = provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None, sql.InTx(tx.id()) } {
                         sql.exec(
                             "INSERT INTO \"verification\" (\"id\", \"identifier\", \"value\", \"expiresAt\", \"createdAt\", \"updatedAt\") VALUES (?, ?, ?, ?, ?, ?)",
                             [
@@ -981,6 +984,7 @@ priv fn one_tap_probe_facade(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
 } {
@@ -1406,6 +1410,7 @@ priv fn session_probe_execute(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     let principal: bloody_auth.Principal =
         session_probe_principal(auth.clone(), input.clone())?
@@ -1598,6 +1603,7 @@ priv fn email_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     if operation == "email.direct.send" {
         let email: str = identity_required_str(input.clone(), "email")?
@@ -1838,6 +1844,7 @@ priv fn credential_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     CredentialFixture,
 } {
     let ctx: bloody_auth.TrustedContext =
@@ -1969,6 +1976,7 @@ priv fn reset_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     let ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.library()
     if operation == "reset.direct.request" {
@@ -2162,6 +2170,7 @@ priv fn user_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     let include_headers: bool =
         identity_bool_or(input.clone(), "returnHeaders", false)?
@@ -2530,6 +2539,7 @@ priv fn linked_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     OAuthFixtureStore,
 } {
     if operation == "oauth.fixture.configure" {
@@ -2833,6 +2843,7 @@ priv fn oauth_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     OAuthStateFixture,
 } {
     let include_headers: bool =
@@ -3178,6 +3189,7 @@ pub fn core_probe_execute(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
     CredentialFixture,
@@ -3191,6 +3203,14 @@ pub fn core_probe_execute(
         || operation.starts_with("twoFactor.direct.")
     {
         return two_factor_direct_probe(auth, operation, input)
+    }
+    if operation.starts_with("organization.facade.")
+        || operation.starts_with("organization.direct.")
+    {
+        return organization_direct_probe(auth, operation, input)
+    }
+    if operation == "access.authorize" {
+        return access_probe_authorize(auth, input)
     }
     if operation == "oauth.fixture.configure"
         || operation == "oauth.fixture.last"
@@ -3484,6 +3504,7 @@ priv fn two_factor_direct_probe(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
 } {
     let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
     let ctx: bloody_auth.TrustedContext = match cookie {
@@ -3730,4 +3751,523 @@ priv fn two_factor_direct_probe(
             Vec.new<bloody_auth.Header>(),
         ),
     }
+}
+
+priv fn organization_probe_missing(
+    field_name: str,
+    coerce: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let expected: str = if coerce { "nonoptional".clone() } else { "string".clone() };
+    linked_probe_error_envelope(
+        400u16,
+        "VALIDATION_ERROR".clone(),
+        "[body.${field_name}] Invalid input: expected ${expected}, received undefined".clone(),
+        Vec.new<bloody_auth.Header>(),
+    )
+}
+
+priv fn organization_probe_object(input: std.json.Value, key: str) -> std.json.Value {
+    match identity_field_value(input.clone(), key.clone()) {
+        .Some(.Object { .. }) => match identity_field_value(input, key) {
+            .Some(value) => value,
+            _ => std.json.Value.Null,
+        },
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn organization_probe_payload(input: std.json.Value) -> std.json.Value {
+    match identity_field_value(input.clone(), "body".clone()) {
+        .Some(.Object { .. }) => match identity_field_value(input.clone(), "body".clone()) {
+            .Some(value) => value,
+            _ => std.json.Value.Null,
+        },
+        _ => match identity_field_value(input.clone(), "query".clone()) {
+            .Some(.Object { .. }) => match identity_field_value(input.clone(), "query".clone()) {
+                .Some(value) => value,
+                _ => std.json.Value.Null,
+            },
+            _ => input,
+        },
+    }
+}
+
+priv fn organization_probe_field(
+    obj: std.json.Value,
+    key: str,
+) -> Option<std.json.Value> {
+    match obj.clone() {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn organization_probe_str(obj: std.json.Value, key: str) -> Option<str> {
+    match organization_probe_field(obj, key) {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn organization_probe_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match organization_probe_field(obj, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn organization_probe_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match organization_probe_field(obj, key) {
+        .Some(.Number { .. }) => match organization_probe_field(obj, key) {
+            .Some(value) => value.as_u64(),
+            _ => Option.None,
+        },
+        .Some(.Str { value }) => {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(value.clone())?)
+            } catch {
+                _ => Option.None,
+            };
+            parsed
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn organization_probe_role_value(obj: std.json.Value) -> Option<std.json.Value> {
+    match organization_probe_field(obj, "role".clone()) {
+        .Some(.Str { .. }) | .Some(.List { .. }) => organization_probe_field(obj, "role".clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn organization_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let payload_value: std.json.Value = organization_probe_payload(input.clone())
+    if operation.starts_with("organization.facade.".clone()) {
+        let suffix: str = operation["organization.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "create" {
+                let name: str = match organization_probe_str(payload_value.clone(), "name".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("name".clone(), false),
+                };
+                let slug: str = match organization_probe_str(payload_value.clone(), "slug".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("slug".clone(), false),
+                };
+                let value: bloody_auth.OrganizationRecord = bloody_auth.api_organization_create(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationCreateInput {
+                        name: name,
+                        slug: slug,
+                        user_id: organization_probe_str(payload_value.clone(), "userId".clone()),
+                        logo: organization_probe_str(payload_value.clone(), "logo".clone()),
+                        metadata: organization_probe_field(payload_value.clone(), "metadata".clone()),
+                        keep_current_active_organization: organization_probe_bool(payload_value.clone(), "keepCurrentActiveOrganization".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "update" {
+                let data: std.json.Value = match organization_probe_field(payload_value.clone(), "data".clone()) {
+                    .Some(.Object { .. }) => match organization_probe_field(payload_value.clone(), "data".clone()) {
+                        .Some(value) => value,
+                        _ => std.json.Value.Null,
+                    },
+                    _ => return organization_probe_missing("data".clone(), false),
+                };
+                let value: bloody_auth.OrganizationRecord = bloody_auth.api_organization_update(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationUpdateInput {
+                        data: data,
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "delete" {
+                let organization_id: str = match organization_probe_str(payload_value.clone(), "organizationId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("organizationId".clone(), false),
+                };
+                let value: bloody_auth.OrganizationRecord = bloody_auth.api_organization_delete(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationIdInput { organization_id: organization_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "setActive" {
+                let value: Option<bloody_auth.OrganizationRecord> = bloody_auth.api_organization_set_active(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationSetActiveInput {
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        organization_slug: organization_probe_str(payload_value.clone(), "organizationSlug".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getOrganization" {
+                let value: Option<bloody_auth.OrganizationRecord> = bloody_auth.api_organization_get(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationGetInput {
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        organization_slug: organization_probe_str(payload_value.clone(), "organizationSlug".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getFullOrganization" {
+                let value: Option<bloody_auth.OrganizationRecord> = bloody_auth.api_organization_get_full(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationGetFullInput {
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        organization_slug: organization_probe_str(payload_value.clone(), "organizationSlug".clone()),
+                        members_limit: organization_probe_u64(payload_value.clone(), "membersLimit".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "list" {
+                let value: Vec<bloody_auth.OrganizationRecord> = bloody_auth.api_organization_list(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationListInput {},
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "invite" {
+                let email: str = match organization_probe_str(payload_value.clone(), "email".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("email".clone(), false),
+                };
+                let role: std.json.Value = match organization_probe_role_value(payload_value.clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("role".clone(), false),
+                };
+                let value: bloody_auth.InvitationRecord = bloody_auth.api_organization_invite(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationInviteInput {
+                        email: email,
+                        role: role,
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        resend: organization_probe_bool(payload_value.clone(), "resend".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "cancelInvitation" {
+                let invitation_id: str = match organization_probe_str(payload_value.clone(), "invitationId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("invitationId".clone(), false),
+                };
+                let value: bloody_auth.InvitationRecord = bloody_auth.api_organization_cancel_invitation(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationInvitationActionInput { invitation_id: invitation_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "acceptInvitation" {
+                let invitation_id: str = match organization_probe_str(payload_value.clone(), "invitationId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("invitationId".clone(), false),
+                };
+                let value: bloody_auth.OrganizationAcceptInvitationOutput = bloody_auth.api_organization_accept_invitation(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationInvitationActionInput { invitation_id: invitation_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getInvitation" {
+                let id: str = match organization_probe_str(payload_value.clone(), "id".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("id".clone(), false),
+                };
+                let value: bloody_auth.InvitationRecord = bloody_auth.api_organization_get_invitation(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationGetInvitationInput { id: id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "rejectInvitation" {
+                let invitation_id: str = match organization_probe_str(payload_value.clone(), "invitationId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("invitationId".clone(), false),
+                };
+                let value: bloody_auth.OrganizationRejectInvitationOutput = bloody_auth.api_organization_reject_invitation(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationInvitationActionInput { invitation_id: invitation_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "listInvitations" {
+                let value: Vec<bloody_auth.InvitationRecord> = bloody_auth.api_organization_list_invitations(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationListInvitationsInput {
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getActiveMember" {
+                let value: bloody_auth.MemberRecord = bloody_auth.api_organization_get_active_member(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationListInput {},
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "checkSlug" {
+                let slug: str = match organization_probe_str(payload_value.clone(), "slug".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("slug".clone(), false),
+                };
+                let value: bloody_auth.OrganizationCheckSlugOutput = bloody_auth.api_organization_check_slug(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationCheckSlugInput { slug: slug },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "addMember" {
+                let user_id: str = match organization_probe_str(payload_value.clone(), "userId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("userId".clone(), false),
+                };
+                let role: std.json.Value = match organization_probe_role_value(payload_value.clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("role".clone(), false),
+                };
+                let value: bloody_auth.MemberRecord = bloody_auth.api_organization_add_member(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationAddMemberInput {
+                        user_id: user_id,
+                        role: role,
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        team_id: organization_probe_str(payload_value.clone(), "teamId".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "removeMember" {
+                let member: str = match organization_probe_str(payload_value.clone(), "memberIdOrEmail".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("memberIdOrEmail".clone(), false),
+                };
+                let value: bloody_auth.OrganizationRemoveMemberOutput = bloody_auth.api_organization_remove_member(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationRemoveMemberInput {
+                        member_id_or_email: member,
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "updateMemberRole" {
+                let role: std.json.Value = match organization_probe_role_value(payload_value.clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("role".clone(), false),
+                };
+                let member_id: str = match organization_probe_str(payload_value.clone(), "memberId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("memberId".clone(), false),
+                };
+                let value: bloody_auth.MemberRecord = bloody_auth.api_organization_update_member_role(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationUpdateMemberRoleInput {
+                        role: role,
+                        member_id: member_id,
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "leave" {
+                let organization_id: str = match organization_probe_str(payload_value.clone(), "organizationId".clone()) {
+                    .Some(value) => value,
+                    .None => return organization_probe_missing("organizationId".clone(), false),
+                };
+                let value: bloody_auth.MemberRecord = bloody_auth.api_organization_leave(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationLeaveInput { organization_id: organization_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "listUserInvitations" {
+                let value: Vec<bloody_auth.InvitationRecord> = bloody_auth.api_organization_list_user_invitations(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationListUserInvitationsInput {
+                        email: organization_probe_str(payload_value.clone(), "email".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "listMembers" {
+                let value: bloody_auth.OrganizationMemberListOutput = bloody_auth.api_organization_list_members(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationListMembersInput {
+                        limit: organization_probe_u64(payload_value.clone(), "limit".clone()),
+                        offset: organization_probe_u64(payload_value.clone(), "offset".clone()),
+                        sort_by: organization_probe_str(payload_value.clone(), "sortBy".clone()),
+                        sort_direction: organization_probe_str(payload_value.clone(), "sortDirection".clone()),
+                        filter_field: organization_probe_str(payload_value.clone(), "filterField".clone()),
+                        filter_value: organization_probe_field(payload_value.clone(), "filterValue".clone()),
+                        filter_operator: organization_probe_str(payload_value.clone(), "filterOperator".clone()),
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        organization_slug: organization_probe_str(payload_value.clone(), "organizationSlug".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getActiveMemberRole" {
+                let value: bloody_auth.OrganizationActiveMemberRoleOutput = bloody_auth.api_organization_get_active_member_role(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationGetActiveMemberRoleInput {
+                        user_id: organization_probe_str(payload_value.clone(), "userId".clone()),
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        organization_slug: organization_probe_str(payload_value.clone(), "organizationSlug".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "hasPermission" {
+                let value: bloody_auth.OrganizationHasPermissionOutput = bloody_auth.api_organization_has_permission(
+                    auth,
+                    ctx,
+                    bloody_auth.OrganizationHasPermissionInput {
+                        organization_id: organization_probe_str(payload_value.clone(), "organizationId".clone()),
+                        permission: organization_probe_field(payload_value.clone(), "permission".clone()),
+                        permissions: organization_probe_field(payload_value.clone(), "permissions".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error("unknown organization facade operation")))
+            }
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    let suffix: str = operation["organization.direct.".len..operation.len].clone()
+    let op_id: str = if suffix == "create" { "createOrganization".clone() }
+    else if suffix == "update" { "updateOrganization".clone() }
+    else if suffix == "delete" { "deleteOrganization".clone() }
+    else if suffix == "setActive" { "setActiveOrganization".clone() }
+    else if suffix == "getOrganization" { "getOrganization".clone() }
+    else if suffix == "getFullOrganization" { "getFullOrganization".clone() }
+    else if suffix == "list" { "listOrganizations".clone() }
+    else if suffix == "invite" { "createInvitation".clone() }
+    else if suffix == "cancelInvitation" { "cancelInvitation".clone() }
+    else if suffix == "acceptInvitation" { "acceptInvitation".clone() }
+    else if suffix == "getInvitation" { "getInvitation".clone() }
+    else if suffix == "rejectInvitation" { "rejectInvitation".clone() }
+    else if suffix == "listInvitations" { "listInvitations".clone() }
+    else if suffix == "getActiveMember" { "getActiveMember".clone() }
+    else if suffix == "checkSlug" { "checkOrganizationSlug".clone() }
+    else if suffix == "addMember" { "addMember".clone() }
+    else if suffix == "removeMember" { "removeMember".clone() }
+    else if suffix == "updateMemberRole" { "updateMemberRole".clone() }
+    else if suffix == "leave" { "leaveOrganization".clone() }
+    else if suffix == "listUserInvitations" { "listUserInvitations".clone() }
+    else if suffix == "listMembers" { "listMembers".clone() }
+    else if suffix == "getActiveMemberRole" { "getActiveMemberRole".clone() }
+    else if suffix == "hasPermission" { "hasPermission".clone() }
+    else { return Result.Err(identity_input_error("unknown organization direct operation")) };
+    let payload: str = payload_value.encode()
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
+}
+
+priv fn access_probe_authorize(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let config: bloody_auth.Config = auth.config.clone()
+    let route_path: str = "/organization/has-permission".clone()
+    let policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    let encoded: str = input.encode()
+    let call: bloody_auth.Call = bloody_auth.Call {
+        input: encoded.clone(),
+        principal: .None,
+        policy: bloody_auth.Policy.Public,
+        context: bloody_auth.TrustedContext.library(),
+        origin: .None,
+        method: http.Method.Post,
+        path: route_path.clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: encoded.len,
+        cookie: .None,
+        user_agent: .None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<bloody_auth.Header>(),
+        config: config,
+    };
+    let reply: bloody_auth.Reply = bloody_auth.access_handle(call)
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? "{}".clone()
+    email_probe_parse_json(text)
 }

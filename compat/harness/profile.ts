@@ -254,6 +254,47 @@ export type ProfileTwoFactorConfig = {
   schema?: ProfileTwoFactorSchemaConfig;
 };
 
+export type ProfileOrganizationHookFixture = {
+  hook: string;
+  name: string;
+  vetoValue?: string;
+};
+
+export type ProfileOrganizationSchemaModel = {
+  modelName?: string;
+  fields?: Record<string, string>;
+  additionalFields?: Record<string, unknown>;
+};
+
+export type ProfileOrganizationSchemaConfig = {
+  organization?: ProfileOrganizationSchemaModel;
+  member?: ProfileOrganizationSchemaModel;
+  invitation?: ProfileOrganizationSchemaModel;
+  session?: { fields?: { activeOrganizationId?: string } };
+};
+
+export type ProfileOrganizationInvitationEmail = {
+  template: string;
+  effect?: string;
+};
+
+export type ProfileOrganizationConfig = {
+  allowUserToCreateOrganization?: boolean;
+  organizationLimit?: number;
+  creatorRole?: string;
+  membershipLimit?: number;
+  invitationExpiresIn?: number;
+  invitationLimit?: number;
+  cancelPendingInvitationsOnReInvite?: boolean;
+  requireEmailVerificationOnInvitation?: boolean;
+  disableOrganizationDeletion?: boolean;
+  invitationEmail?: ProfileOrganizationInvitationEmail;
+  statements?: Record<string, string[]>;
+  roles?: Record<string, Record<string, string[]>>;
+  hooks?: ProfileOrganizationHookFixture[];
+  schema?: ProfileOrganizationSchemaConfig;
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -265,6 +306,7 @@ export type Profile = {
   oauth?: ProfileOAuthConfig;
   oneTap?: ProfileOneTapConfig;
   twoFactor?: ProfileTwoFactorConfig;
+  organization?: ProfileOrganizationConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -299,6 +341,7 @@ const PROFILE_KEYS = new Set([
   "oauth",
   "oneTap",
   "twoFactor",
+  "organization",
   "effects",
   "nodeEnv",
   "fixture",
@@ -315,6 +358,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauth",
   "oneTap",
   "twoFactor",
+  "organization",
   "effects",
   "nodeEnv",
 ]);
@@ -2133,6 +2177,439 @@ function validateTwoFactorDeliveryConsistency(profile: {
   }
 }
 
+const ORGANIZATION_DEFAULT_STATEMENTS: Record<string, string[]> = {
+  organization: ["update", "delete"],
+  member: ["create", "update", "delete"],
+  invitation: ["create", "cancel"],
+  team: ["create", "update", "delete"],
+  ac: ["create", "read", "update", "delete"],
+};
+
+const ORGANIZATION_DEFAULT_ROLES: Record<string, Record<string, string[]>> = {
+  admin: {
+    organization: ["update"],
+    invitation: ["create", "cancel"],
+    member: ["create", "update", "delete"],
+    team: ["create", "update", "delete"],
+    ac: ["create", "read", "update", "delete"],
+  },
+  owner: {
+    organization: ["update", "delete"],
+    member: ["create", "update", "delete"],
+    invitation: ["create", "cancel"],
+    team: ["create", "update", "delete"],
+    ac: ["create", "read", "update", "delete"],
+  },
+  member: {
+    organization: [],
+    member: [],
+    invitation: [],
+    team: [],
+    ac: ["read"],
+  },
+};
+
+const ORGANIZATION_HOOKS = new Set([
+  "beforeCreateOrganization",
+  "afterCreateOrganization",
+  "beforeUpdateOrganization",
+  "afterUpdateOrganization",
+  "beforeDeleteOrganization",
+  "afterDeleteOrganization",
+  "beforeAddMember",
+  "afterAddMember",
+  "beforeRemoveMember",
+  "afterRemoveMember",
+  "beforeUpdateMemberRole",
+  "afterUpdateMemberRole",
+  "beforeCreateInvitation",
+  "afterCreateInvitation",
+  "beforeAcceptInvitation",
+  "afterAcceptInvitation",
+  "beforeRejectInvitation",
+  "afterRejectInvitation",
+  "beforeCancelInvitation",
+  "afterCancelInvitation",
+]);
+
+const ORGANIZATION_MODEL_FIELDS: Record<string, readonly string[]> = {
+  organization: ["name", "slug", "logo", "createdAt", "metadata"],
+  member: ["organizationId", "userId", "role", "createdAt"],
+  invitation: [
+    "organizationId",
+    "email",
+    "role",
+    "status",
+    "expiresAt",
+    "createdAt",
+    "inviterId",
+  ],
+};
+
+const ORGANIZATION_TOKEN = /^[A-Za-z0-9_.:/-]{1,128}$/;
+
+function parseOrganizationStatements(
+  value: unknown,
+  label: string,
+): Record<string, string[]> {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  const out: Record<string, string[]> = {};
+  for (const [resource, actions] of Object.entries(value)) {
+    if (!ORGANIZATION_TOKEN.test(resource)) {
+      throw new TypeError(`${label} has an invalid resource`);
+    }
+    if (!Array.isArray(actions) || actions.length === 0) {
+      throw new TypeError(`${label}.${resource} must be a non-empty action array`);
+    }
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const action of actions) {
+      if (
+        typeof action !== "string" ||
+        !ORGANIZATION_TOKEN.test(action) ||
+        seen.has(action)
+      ) {
+        throw new TypeError(`${label}.${resource} has an invalid action`);
+      }
+      seen.add(action);
+      list.push(action);
+    }
+    out[resource] = list;
+  }
+  if (Object.keys(out).length === 0) {
+    throw new TypeError(`${label} must not be empty`);
+  }
+  return out;
+}
+
+export function parseOrganizationConfig(
+  value: unknown,
+): ProfileOrganizationConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile organization must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "allowUserToCreateOrganization",
+      "organizationLimit",
+      "creatorRole",
+      "membershipLimit",
+      "invitationExpiresIn",
+      "invitationLimit",
+      "cancelPendingInvitationsOnReInvite",
+      "requireEmailVerificationOnInvitation",
+      "disableOrganizationDeletion",
+      "invitationEmail",
+      "statements",
+      "roles",
+      "hooks",
+      "schema",
+    ]),
+    "organization",
+  );
+  rejectCallbackValue(value, "organization");
+  const config: ProfileOrganizationConfig = {};
+  for (const key of [
+    "allowUserToCreateOrganization",
+    "cancelPendingInvitationsOnReInvite",
+    "requireEmailVerificationOnInvitation",
+    "disableOrganizationDeletion",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`organization.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  if (value.organizationLimit !== undefined) {
+    const limit = value.organizationLimit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > 1_000_000) {
+      throw new TypeError("organization.organizationLimit must be a non-negative integer");
+    }
+    config.organizationLimit = limit;
+  }
+  for (const key of ["membershipLimit", "invitationExpiresIn"] as const) {
+    if (value[key] !== undefined) {
+      const entry = value[key];
+      if (
+        typeof entry !== "number" ||
+        !Number.isInteger(entry) ||
+        entry <= 0 ||
+        entry > (key === "membershipLimit" ? 1_000_000 : 31_536_000)
+      ) {
+        throw new TypeError(`organization.${key} is out of range`);
+      }
+      config[key] = entry;
+    }
+  }
+  if (value.invitationLimit !== undefined) {
+    const limit = value.invitationLimit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > 1_000_000) {
+      throw new TypeError("organization.invitationLimit must be a non-negative integer");
+    }
+    config.invitationLimit = limit;
+  }
+  if (value.creatorRole !== undefined) {
+    if (typeof value.creatorRole !== "string" || !ORGANIZATION_TOKEN.test(value.creatorRole)) {
+      throw new TypeError("organization.creatorRole must be a role token");
+    }
+    config.creatorRole = value.creatorRole;
+  }
+  if (value.invitationEmail !== undefined) {
+    if (!isPlainRecord(value.invitationEmail)) {
+      throw new TypeError("organization.invitationEmail must be a plain object");
+    }
+    assertKnownKeys(
+      value.invitationEmail,
+      new Set(["template", "effect"]),
+      "organization.invitationEmail",
+    );
+    const template = value.invitationEmail.template;
+    if (typeof template !== "string" || !DELIVERY_NAME.test(template)) {
+      throw new TypeError("organization.invitationEmail.template must be a delivery template name");
+    }
+    const parsed: ProfileOrganizationInvitationEmail = { template };
+    if (value.invitationEmail.effect !== undefined) {
+      if (
+        typeof value.invitationEmail.effect !== "string" ||
+        !DELIVERY_NAME.test(value.invitationEmail.effect)
+      ) {
+        throw new TypeError("organization.invitationEmail.effect must be a delivery effect name");
+      }
+      parsed.effect = value.invitationEmail.effect;
+    }
+    config.invitationEmail = parsed;
+  }
+  let effectiveStatements: Record<string, string[]> | null = null;
+  if (value.statements !== undefined) {
+    effectiveStatements = parseOrganizationStatements(
+      value.statements,
+      "organization.statements",
+    );
+    config.statements = effectiveStatements;
+  }
+  if (value.roles !== undefined) {
+    if (!isPlainRecord(value.roles)) {
+      throw new TypeError("organization.roles must be a plain object");
+    }
+    const roles: Record<string, Record<string, string[]>> = {};
+    const statements = effectiveStatements ?? ORGANIZATION_DEFAULT_STATEMENTS;
+    for (const [name, rawStatements] of Object.entries(value.roles)) {
+      if (!ORGANIZATION_TOKEN.test(name)) {
+        throw new TypeError("organization.roles has an invalid role name");
+      }
+      if (!isPlainRecord(rawStatements)) {
+        throw new TypeError(`organization.roles.${name} must be a plain object`);
+      }
+      const parsedStatements: Record<string, string[]> = {};
+      for (const [resource, rawActions] of Object.entries(rawStatements)) {
+        const allowed = statements[resource];
+        if (!allowed) {
+          throw new TypeError(`organization.roles.${name} references unknown resource ${resource}`);
+        }
+        if (!Array.isArray(rawActions)) {
+          throw new TypeError(`organization.roles.${name}.${resource} must be an array`);
+        }
+        const actions: string[] = [];
+        for (const action of rawActions) {
+          if (typeof action !== "string" || !allowed.includes(action)) {
+            throw new TypeError(`organization.roles.${name}.${resource} has an invalid action`);
+          }
+          actions.push(action);
+        }
+        parsedStatements[resource] = actions;
+      }
+      roles[name] = parsedStatements;
+    }
+    if (Object.keys(roles).length === 0) {
+      throw new TypeError("organization.roles must not be empty");
+    }
+    config.roles = roles;
+  } else if (effectiveStatements !== null) {
+    for (const [name, roleStatements] of Object.entries(ORGANIZATION_DEFAULT_ROLES)) {
+      for (const [resource, actions] of Object.entries(roleStatements)) {
+        const allowed = effectiveStatements[resource];
+        if (!allowed) {
+          throw new TypeError(`organization.statements must include default resource ${resource} for role ${name}`);
+        }
+        for (const action of actions) {
+          if (!allowed.includes(action)) {
+            throw new TypeError(`organization.statements must include default action ${action} for role ${name}`);
+          }
+        }
+      }
+    }
+  }
+  if (value.hooks !== undefined) {
+    if (!Array.isArray(value.hooks)) {
+      throw new TypeError("organization.hooks must be an array");
+    }
+    config.hooks = value.hooks.map((hook, index) => {
+      const label = `organization.hooks[${index}]`;
+      if (!isPlainRecord(hook)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(
+        hook,
+        new Set(["hook", "name", "vetoValue"]),
+        label,
+      );
+      if (typeof hook.hook !== "string" || !hook.hook.startsWith("organization.")) {
+        throw new TypeError(`${label}.hook is not a supported organization hook`);
+      }
+      const kind = hook.hook.slice("organization.".length);
+      if (!ORGANIZATION_HOOKS.has(kind)) {
+        throw new TypeError(`${label}.hook is not a supported organization hook`);
+      }
+      if (typeof hook.name !== "string" || !DELIVERY_NAME.test(hook.name)) {
+        throw new TypeError(`${label}.name must be an effect name`);
+      }
+      if (hook.vetoValue !== undefined) {
+        if (
+          typeof hook.vetoValue !== "string" ||
+          hook.vetoValue.length === 0 ||
+          hook.vetoValue.length > 512 ||
+          hasControlCharacter(hook.vetoValue)
+        ) {
+          throw new TypeError(`${label}.vetoValue is invalid`);
+        }
+        return { hook: hook.hook as string, name: hook.name, vetoValue: hook.vetoValue };
+      }
+      return { hook: hook.hook as string, name: hook.name };
+    });
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("organization.schema must be a plain object");
+    }
+    assertKnownKeys(
+      value.schema,
+      new Set(["organization", "member", "invitation", "session"]),
+      "organization.schema",
+    );
+    const schema: ProfileOrganizationSchemaConfig = {};
+    for (const model of ["organization", "member", "invitation"] as const) {
+      const raw = value.schema[model];
+      if (raw === undefined) continue;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`organization.schema.${model} must be a plain object`);
+      }
+      assertKnownKeys(
+        raw,
+        new Set(["modelName", "fields", "additionalFields"]),
+        `organization.schema.${model}`,
+      );
+      const parsedModel: ProfileOrganizationSchemaModel = {};
+      if (raw.modelName !== undefined) {
+        if (
+          typeof raw.modelName !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(raw.modelName)
+        ) {
+          throw new TypeError(`organization.schema.${model}.modelName must be a valid table name`);
+        }
+        parsedModel.modelName = raw.modelName;
+      }
+      if (raw.fields !== undefined) {
+        if (!isPlainRecord(raw.fields)) {
+          throw new TypeError(`organization.schema.${model}.fields must be a plain object`);
+        }
+        const allowed = ORGANIZATION_MODEL_FIELDS[model]!;
+        const fields: Record<string, string> = {};
+        for (const [canonical, column] of Object.entries(raw.fields)) {
+          if (!allowed.includes(canonical)) {
+            throw new TypeError(`organization.schema.${model}.fields.${canonical} is unsupported`);
+          }
+          if (
+            typeof column !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+          ) {
+            throw new TypeError(`organization.schema.${model}.fields.${canonical} must be a column name`);
+          }
+          fields[canonical] = column;
+        }
+        parsedModel.fields = fields;
+      }
+      if (raw.additionalFields !== undefined) {
+        if (!isPlainRecord(raw.additionalFields)) {
+          throw new TypeError(`organization.schema.${model}.additionalFields must be a plain object`);
+        }
+        rejectCallbackValue(
+          raw.additionalFields,
+          `organization.schema.${model}.additionalFields`,
+        );
+        parsedModel.additionalFields = raw.additionalFields as Record<string, unknown>;
+      }
+      schema[model] = parsedModel;
+    }
+    if (value.schema.session !== undefined) {
+      if (!isPlainRecord(value.schema.session)) {
+        throw new TypeError("organization.schema.session must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.session,
+        new Set(["fields"]),
+        "organization.schema.session",
+      );
+      const rawFields = value.schema.session.fields;
+      if (rawFields !== undefined) {
+        if (!isPlainRecord(rawFields)) {
+          throw new TypeError("organization.schema.session.fields must be a plain object");
+        }
+        assertKnownKeys(
+          rawFields,
+          new Set(["activeOrganizationId"]),
+          "organization.schema.session.fields",
+        );
+        if (rawFields.activeOrganizationId !== undefined) {
+          if (
+            typeof rawFields.activeOrganizationId !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(rawFields.activeOrganizationId)
+          ) {
+            throw new TypeError(
+              "organization.schema.session.fields.activeOrganizationId must be a column name",
+            );
+          }
+          schema.session = {
+            fields: { activeOrganizationId: rawFields.activeOrganizationId },
+          };
+        }
+      }
+    }
+    if (Object.keys(schema).length > 0) config.schema = schema;
+  }
+  return config;
+}
+
+export function validateOrganizationDeliveryConsistency(profile: {
+  organization?: ProfileOrganizationConfig | undefined;
+  delivery?: ProfileDeliveryConfig | undefined;
+}): void {
+  const invitation = profile.organization?.invitationEmail;
+  if (!invitation) return;
+  if (profile.delivery === undefined) {
+    throw new TypeError(
+      "Profile organization.invitationEmail requires a delivery configuration",
+    );
+  }
+  const template = profile.delivery.templates.find(
+    (entry) => entry.name === invitation.template,
+  );
+  if (!template) {
+    throw new TypeError(
+      `Profile organization.invitationEmail template ${invitation.template} is not configured`,
+    );
+  }
+  if (template.channel !== "email") {
+    throw new TypeError(
+      `Profile organization.invitationEmail template ${invitation.template} must be an email template`,
+    );
+  }
+}
+
 export function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
   if (!isPlainRecord(value)) {
     throw new TypeError("Profile oauth must be a plain object");
@@ -2689,11 +3166,15 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
+  if (profile.organization !== undefined) {
+    reference.organization = parseOrganizationConfig(profile.organization);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
   validateProfileDeliveryConsistency(reference);
   validateTwoFactorDeliveryConsistency(reference);
+  validateOrganizationDeliveryConsistency(reference);
   return reference;
 }
 
@@ -2714,6 +3195,10 @@ export function validateReferenceProfile(
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
       : undefined;
+  const organization =
+    value.organization !== undefined
+      ? parseOrganizationConfig(value.organization)
+      : undefined;
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (
@@ -2725,6 +3210,7 @@ export function validateReferenceProfile(
   }
   validateProfileDeliveryConsistency({ delivery, effects });
   validateTwoFactorDeliveryConsistency({ twoFactor, delivery });
+  validateOrganizationDeliveryConsistency({ organization, delivery });
 }
 
 export function withOrigin(profile: Profile, origin: string): Profile {

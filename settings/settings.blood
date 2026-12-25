@@ -174,6 +174,24 @@ priv fn opt_bool_option(
     }
 }
 
+priv fn opt_u64_option(
+    table: toml.Value,
+    key: str,
+) -> Option<u64> fails { HostError } {
+    match table.get(key) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Int { v } => {
+                if v < 0i64 {
+                    fail invalid_config("${key} must be non-negative")
+                }
+                Option.Some(v.to_u64())
+            },
+            _ => fail invalid_config("${key} must be an integer"),
+        },
+    }
+}
+
 priv fn table_field(
     table: toml.Value,
     key: str,
@@ -459,15 +477,19 @@ priv fn parse_models(
             _ => fail invalid_config("auth.models must be an array of tables"),
         },
     };
-    if !features.two_factor {
-        return parsed
-    }
-    for entry in parsed.clone() {
-        if entry.model == "twoFactor" && entry.table != two_factor_table {
-            fail invalid_config("auth.models twoFactor table must match auth.two_factor.table")
+    let mut_models: Vec<bloody_auth.ModelConfig> = parsed.clone()
+    if features.two_factor {
+        for entry in parsed.clone() {
+            if entry.model == "twoFactor" && entry.table != two_factor_table {
+                fail invalid_config("auth.models twoFactor table must match auth.two_factor.table")
+            }
         }
+        mut_models = bloody_auth.apply_two_factor_model_entries(parsed, two_factor_table)
     }
-    bloody_auth.apply_two_factor_model_entries(parsed, two_factor_table)
+    if features.organization {
+        mut_models = bloody_auth.apply_organization_model_entries(mut_models)
+    }
+    mut_models
 }
 
 priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fails { HostError } {
@@ -2245,12 +2267,14 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "email_verification".clone(),
                 "session_cache".clone(),
                 "two_factor".clone(),
+                "organization".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
                 email_verification: opt_bool(table.clone(), "email_verification", defaults.email_verification)?,
                 session_cache: opt_bool(table.clone(), "session_cache", defaults.session_cache)?,
-                two_factor: opt_bool(table, "two_factor", defaults.two_factor)?,
+                two_factor: opt_bool(table.clone(), "two_factor", defaults.two_factor)?,
+                organization: opt_bool(table, "organization", defaults.organization)?,
             }
         },
     }
@@ -2419,6 +2443,169 @@ priv fn parse_two_factor(
                     "account_lockout_duration_seconds",
                     defaults.account_lockout_duration_seconds,
                 )?,
+            }
+        },
+    }
+}
+
+priv fn parse_access_statements(
+    value: toml.Value,
+    label: str,
+) -> Vec<bloody_auth.AccessStatement> fails { HostError } {
+    let out: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+    match value {
+        .Array { items } => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), ["resource".clone(), "actions".clone()], label)?
+                        out.push(bloody_auth.AccessStatement {
+                            resource: required_str(item.clone(), "resource")?,
+                            actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                        })
+                    },
+                    _ => fail invalid_config("${label} entries must be tables"),
+                }
+            }
+        },
+        _ => fail invalid_config("${label} must be an array of tables"),
+    }
+    out
+}
+
+priv fn parse_organization(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.OrganizationSettings fails { HostError } {
+    let defaults: bloody_auth.OrganizationSettings =
+        bloody_auth.OrganizationSettings.default()
+    match table_field(auth, "organization")? {
+        .None => bloody_auth.OrganizationSettings {
+            enabled: features.organization,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "allow_user_to_create_organization".clone(),
+                "organization_limit".clone(),
+                "creator_role".clone(),
+                "membership_limit".clone(),
+                "invitation_expires_in".clone(),
+                "invitation_limit".clone(),
+                "cancel_pending_invitations_on_reinvite".clone(),
+                "require_email_verification_on_invitation".clone(),
+                "disable_organization_deletion".clone(),
+                "send_invitation_email".clone(),
+                "invitation_template".clone(),
+                "invitation_effects".clone(),
+                "statements".clone(),
+                "role_statements".clone(),
+                "hooks".clone(),
+            ], "auth.organization")?
+            let mut_statements: Vec<bloody_auth.AccessStatement> =
+                Vec.new<bloody_auth.AccessStatement>()
+            match table.get("statements") {
+                .None => (),
+                .Some(value) => mut_statements = parse_access_statements(value, "auth.organization.statements")?,
+            }
+            let mut_roles: Vec<bloody_auth.AccessRoleDefinition> =
+                Vec.new<bloody_auth.AccessRoleDefinition>()
+            match table.get("role_statements") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["role".clone(), "resource".clone(), "actions".clone()], "auth.organization.role_statements")?
+                                    let role_name: str = required_str(item.clone(), "role")?
+                                    let statement: bloody_auth.AccessStatement = bloody_auth.AccessStatement {
+                                        resource: required_str(item.clone(), "resource")?,
+                                        actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                                    }
+                                    let found: Option<u64> = Option.None
+                                    let ri: u64 = 0u64
+                                    while ri < mut_roles.len() {
+                                        if mut_roles[ri].name == role_name {
+                                            found = Option.Some(ri)
+                                        }
+                                        ri += 1u64
+                                    }
+                                    match found {
+                                        .Some(index) => {
+                                            let existing: Vec<bloody_auth.AccessStatement> = mut_roles[index].statements.clone()
+                                            existing.push(statement)
+                                            mut_roles[index] = bloody_auth.AccessRoleDefinition {
+                                                name: role_name.clone(),
+                                                statements: existing,
+                                            }
+                                        },
+                                        .None => {
+                                            let list: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+                                            list.push(statement)
+                                            mut_roles.push(bloody_auth.AccessRoleDefinition {
+                                                name: role_name,
+                                                statements: list,
+                                            })
+                                        },
+                                    }
+                                },
+                                _ => fail invalid_config("auth.organization.role_statements entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.organization.role_statements must be an array of tables"),
+                },
+            }
+            let mut_hooks: Vec<bloody_auth.OrganizationHookEffect> =
+                Vec.new<bloody_auth.OrganizationHookEffect>()
+            match table.get("hooks") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["kind".clone(), "name".clone(), "veto_value".clone()], "auth.organization.hooks")?
+                                    let veto_text: str = opt_str(item.clone(), "veto_value", "".clone())?
+                                    let veto: Option<str> = if veto_text.is_empty() {
+                                        Option.None
+                                    } else {
+                                        Option.Some(veto_text)
+                                    };
+                                    mut_hooks.push(bloody_auth.OrganizationHookEffect {
+                                        kind: required_str(item.clone(), "kind")?,
+                                        name: required_str(item, "name")?,
+                                        veto_value: veto,
+                                    })
+                                },
+                                _ => fail invalid_config("auth.organization.hooks entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.organization.hooks must be an array of tables"),
+                },
+            }
+            bloody_auth.OrganizationSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.organization)?,
+                allow_user_to_create_organization: opt_bool(table.clone(), "allow_user_to_create_organization", defaults.allow_user_to_create_organization)?,
+                organization_limit: opt_u64_option(table.clone(), "organization_limit")?,
+                creator_role: opt_str(table.clone(), "creator_role", defaults.creator_role)?,
+                membership_limit: opt_u64(table.clone(), "membership_limit", defaults.membership_limit)?,
+                invitation_expires_in_seconds: opt_u64(table.clone(), "invitation_expires_in", defaults.invitation_expires_in_seconds)?,
+                invitation_limit: opt_u64(table.clone(), "invitation_limit", defaults.invitation_limit)?,
+                cancel_pending_invitations_on_reinvite: opt_bool(table.clone(), "cancel_pending_invitations_on_reinvite", defaults.cancel_pending_invitations_on_reinvite)?,
+                require_email_verification_on_invitation: opt_bool_option(table.clone(), "require_email_verification_on_invitation")?,
+                disable_organization_deletion: opt_bool(table.clone(), "disable_organization_deletion", defaults.disable_organization_deletion)?,
+                send_invitation_email: opt_bool(table.clone(), "send_invitation_email", defaults.send_invitation_email)?,
+                invitation_template: opt_str(table.clone(), "invitation_template", defaults.invitation_template)?,
+                invitation_effects: opt_str_array(table.clone(), "invitation_effects", Vec.new<str>())?,
+                hooks: mut_hooks,
+                statements: mut_statements,
+                roles: mut_roles,
+                teams_enabled: false,
+                dynamic_access_control_enabled: false,
             }
         },
     }
@@ -3068,6 +3255,8 @@ pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError 
         || config.identity_hooks.after_create.len() > 0u64
         || config.delivery.effects.len() > 0u64
         || config.two_factor.otp_delivery_effects.len() > 0u64
+        || config.organization.hooks.len() > 0u64
+        || config.organization.invitation_effects.len() > 0u64
     if has_fixture {
         fail HostError.new(
             "probe_only_config",
@@ -3157,6 +3346,7 @@ pub fn load_settings(
         "oauth".clone(),
         "one_tap".clone(),
         "two_factor".clone(),
+        "organization".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -3191,6 +3381,8 @@ pub fn load_settings(
     let features: bloody_auth.Features = parse_features(auth)?
     let two_factor: bloody_auth.TwoFactorSettings =
         parse_two_factor(auth.clone(), features.clone())?
+    let organization: bloody_auth.OrganizationSettings =
+        parse_organization(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -3382,6 +3574,7 @@ pub fn load_settings(
         one_tap: one_tap,
         validate_user_info: validate_user_info,
         two_factor: two_factor,
+        organization: organization,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)
