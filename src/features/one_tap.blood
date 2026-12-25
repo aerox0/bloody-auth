@@ -70,10 +70,36 @@ priv struct OneTapMessageBody {
     pub message: str,
 }
 
+@derive(std.Json, Eq)
+priv struct OneTapCodedErrorBody {
+    pub message: str,
+    pub code: str,
+}
+
+priv fn one_tap_coded_error(status: u16, code: str, message: str) -> Reply {
+    Reply.json(
+        status,
+        OneTapCodedErrorBody {
+            message: message.clone(),
+            code: code.clone(),
+        },
+    )
+}
+
+priv fn one_tap_json_kind(value: std.json.Value) -> str {
+    match value {
+        .Null => "null".clone(),
+        .Bool { .. } => "boolean".clone(),
+        .Number { .. } => "number".clone(),
+        .Str { .. } => "string".clone(),
+        .List { .. } => "array".clone(),
+        .Object { .. } => "object".clone(),
+    }
+}
+
 @derive(Eq)
 priv struct OneTapClaims {
     pub id_token: str,
-    pub callback_url: Option<str>,
 }
 
 priv fn one_tap_parse_body(call: Call) -> Result<OneTapClaims, Reply> {
@@ -84,22 +110,51 @@ priv fn one_tap_parse_body(call: Call) -> Result<OneTapClaims, Reply> {
     };
     let root: std.json.Value = match parsed {
         .Some(value) if value is .Object { .. } => value,
-        _ => return Result.Err(one_tap_error(400u16, "Invalid JSON in request body".clone())),
+        .Some(other) => {
+            return Result.Err(one_tap_coded_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body] Invalid input: expected object, received ${one_tap_json_kind(other)}".clone(),
+            ))
+        },
+        .None => {
+            return Result.Err(one_tap_coded_error(
+                400u16,
+                "BAD_REQUEST".clone(),
+                "Invalid JSON in request body".clone(),
+            ))
+        },
     };
     let token: str = match social_json_get(root.clone(), "idToken".clone()) {
-        .Some(.Str { value }) => value,
-        _ => return Result.Err(one_tap_error(400u16, "[body.idToken] Invalid input: expected string, received undefined".clone())),
+        .Some(.Str { value }) => value.clone(),
+        .Some(other) => {
+            return Result.Err(one_tap_coded_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body.idToken] Invalid input: expected string, received ${one_tap_json_kind(other)}".clone(),
+            ))
+        },
+        .None => {
+            return Result.Err(one_tap_coded_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body.idToken] Invalid input: expected string, received undefined".clone(),
+            ))
+        },
     };
-    if token.is_empty() {
-        return Result.Err(one_tap_error(400u16, "[body.idToken] Invalid input: expected string, received empty".clone()))
+    match social_json_get(root, "callbackURL".clone()) {
+        .Some(.Str { .. }) => (),
+        .Some(other) => {
+            return Result.Err(one_tap_coded_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body.callbackURL] Invalid input: expected string, received ${one_tap_json_kind(other)}".clone(),
+            ))
+        },
+        .None => (),
     }
-    let callback_url: Option<str> = match social_json_get(root, "callbackURL".clone()) {
-        .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
-        _ => Option.None,
-    };
     Result.Ok(OneTapClaims {
         id_token: token,
-        callback_url: callback_url,
     })
 }
 
@@ -143,6 +198,7 @@ pub fn one_tap_handle(call: Call) -> Reply needs {
         options: ProviderOptions {
             client_id: audience.clone(),
             disable_sign_up: config.one_tap.disable_sign_up || base_provider.options.disable_sign_up,
+            disable_implicit_sign_up: false,
             ..base_provider.options.clone()
         },
         ..base_provider.clone()
@@ -191,7 +247,7 @@ pub fn one_tap_handle(call: Call) -> Reply needs {
         provider,
         profile,
         account_data,
-        body.callback_url.clone(),
+        Option.None,
     )
     reply
 }

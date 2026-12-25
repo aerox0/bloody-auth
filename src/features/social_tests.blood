@@ -262,17 +262,6 @@ test "social_google_authorize_exchange_profile_refresh" {
     let mismatch_token: str = social_test_jwt(
         "{\"iss\":\"https://accounts.google.com\",\"aud\":\"google-client\",\"sub\":\"google-sub-1\",\"email\":\"google@example.test\",\"email_verified\":true,\"name\":\"Google User\",\"picture\":\"https://avatars.example.test/google\",\"hd\":\"other.test\",\"iat\":0,\"exp\":3600}".clone(),
     )
-    let mismatch_profile: Profile = Profile {
-        name: "".clone(),
-        email: Option.None,
-        image: Option.None,
-        email_verified: false,
-        data_json: "{}".clone(),
-        account_subject: "".clone(),
-        user_fields_json: "{}".clone(),
-        account_fields_json: "{}".clone(),
-    }
-    let _ = mismatch_profile
     let claims: std.json.Value = social_jwt_decode_payload(mismatch_token).unwrap_or(.Null)
     let rejected: bool = try {
         let _ = google_profile_from_claims(provider.clone(), claims)?
@@ -782,4 +771,112 @@ test "social_config_and_one_tap_validation" {
     }
     let feature_error: bool = try { one_tap_feature(base.clone())?; false } catch { _ => true }
     assert feature_error
+}
+
+test "social_secretless_modes_and_discord_scope_order" {
+    // Cloudflare/Vercel/Cognito/Microsoft support pinned secretless clients.
+    let cloudflare_cfg: OAuthProviderConfig = social_test_provider_config(
+        "cloudflare".clone(),
+        "https://stub.example.test/cloudflare".clone(),
+    )
+    cloudflare_cfg.client_secret = "".clone()
+    cloudflare_cfg.token_endpoint_auth = Option.Some("none".clone())
+    let vercel_cfg: OAuthProviderConfig = social_test_provider_config(
+        "vercel".clone(),
+        "https://stub.example.test/vercel".clone(),
+    )
+    vercel_cfg.client_secret = "".clone()
+    vercel_cfg.token_endpoint_auth = Option.Some("none".clone())
+    let cognito_cfg: OAuthProviderConfig = social_test_provider_config(
+        "cognito".clone(),
+        "https://stub.example.test/cognito".clone(),
+    )
+    cognito_cfg.client_secret = "".clone()
+    let microsoft_cfg: OAuthProviderConfig = social_test_provider_config(
+        "microsoft".clone(),
+        "https://stub.example.test/microsoft".clone(),
+    )
+    microsoft_cfg.client_secret = "".clone()
+    validate_config(social_test_config([
+        cloudflare_cfg.clone(),
+        vercel_cfg.clone(),
+        cognito_cfg.clone(),
+        microsoft_cfg.clone(),
+    ]))?
+
+    // Invalid auth-mode combinations and Cognito's required secret are rejected.
+    let cloudflare_none_secret: OAuthProviderConfig = social_test_provider_config(
+        "cloudflare".clone(),
+        "https://stub.example.test/cloudflare".clone(),
+    )
+    cloudflare_none_secret.token_endpoint_auth = Option.Some("none".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([cloudflare_none_secret]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let vercel_basic_no_secret: OAuthProviderConfig = social_test_provider_config(
+        "vercel".clone(),
+        "https://stub.example.test/vercel".clone(),
+    )
+    vercel_basic_no_secret.client_secret = "".clone()
+    vercel_basic_no_secret.token_endpoint_auth = Option.Some("client_secret_basic".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([vercel_basic_no_secret]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let cognito_required: OAuthProviderConfig = social_test_provider_config(
+        "cognito".clone(),
+        "https://stub.example.test/cognito".clone(),
+    )
+    cognito_required.client_secret = "".clone()
+    cognito_required.require_client_secret = true
+    let rejected: bool = try {
+        validate_config(social_test_config([cognito_required]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let microsoft_private_key: OAuthProviderConfig = social_test_provider_config(
+        "microsoft".clone(),
+        "https://stub.example.test/microsoft".clone(),
+    )
+    microsoft_private_key.token_endpoint_auth = Option.Some("private_key_jwt".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([microsoft_private_key]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    // Vercel has no pinned refreshAccessToken hook.
+    let vercel_provider: Provider = vercel(social_test_config([vercel_cfg]))?
+    assert !vercel_provider.options.supports_refresh
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Clock.Fixed } {
+            let unsupported: bool = try {
+                let _ = vercel_refresh(vercel_provider.clone(), "refresh".clone())?
+                false
+            } catch {
+                e => e.code == "TOKEN_REFRESH_NOT_SUPPORTED"
+            }
+            assert unsupported
+        }
+    }
+
+    // Discord pinned scope order is default + request + provider scopes.
+    let mut_discord: OAuthProviderConfig = social_test_provider_config(
+        "discord".clone(),
+        "https://stub.example.test/discord".clone(),
+    )
+    mut_discord.scopes = ["bot".clone()]
+    mut_discord.permissions = Option.Some("8".clone())
+    let discord_provider: Provider = discord(social_test_config([mut_discord]))?
+    let mut_auth: Authorization = social_test_auth_input("discord".clone())
+    mut_auth.scopes = ["applications.commands".clone()]
+    let url: str = discord_authorize(discord_provider, mut_auth)?
+    assert url.contains("scope=identify+email+applications.commands+bot")
+    assert url.contains("permissions=8")
 }

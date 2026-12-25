@@ -118,11 +118,16 @@ function providerConfig(id: string): ProfileOAuthProvider {
   return base;
 }
 
-function socialOAuth(): ProfileOAuthConfig {
+function socialOAuth(
+  googleOverrides?: Partial<ProfileOAuthProvider>,
+): ProfileOAuthConfig {
   const github = providerConfig("github");
   const providers: Record<string, ProfileOAuthProvider> = {};
   for (const id of NON_GITHUB_SOCIAL_PROVIDERS) {
     providers[id] = providerConfig(id);
+  }
+  if (googleOverrides !== undefined) {
+    providers.google = { ...providers.google, ...googleOverrides };
   }
   return {
     allowPrivateIps: true,
@@ -132,6 +137,22 @@ function socialOAuth(): ProfileOAuthConfig {
     github,
     providers,
   };
+}
+
+function socialSecretlessOAuth(): ProfileOAuthConfig {
+  const oauth = socialOAuth();
+  const providers: Record<string, ProfileOAuthProvider> = {
+    ...oauth.providers,
+  };
+  for (const id of ["cloudflare", "vercel", "cognito", "microsoft"]) {
+    const provider: ProfileOAuthProvider = { ...providers[id] };
+    delete provider.clientSecretEnv;
+    if (id === "cloudflare" || id === "vercel") {
+      provider.tokenEndpointAuth = "none";
+    }
+    providers[id] = provider;
+  }
+  return { ...oauth, providers };
 }
 
 function baseOptions(): Profile["options"] {
@@ -254,6 +275,17 @@ export const socialOneTapDisableSignUpProfile: Profile = socialProfileFor({
   id: "social-one-tap-disable-signup",
   oauth: socialOAuth(),
   oneTap: { disableSignUp: true },
+});
+
+export const socialOneTapDisableImplicitSignUpProfile: Profile = socialProfileFor({
+  id: "social-one-tap-disable-implicit-signup",
+  oauth: socialOAuth({ disableImplicitSignUp: true }),
+  oneTap: {},
+});
+
+export const socialSecretlessProfile: Profile = socialProfileFor({
+  id: "social-secretless",
+  oauth: socialSecretlessOAuth(),
 });
 
 export const socialDisabledProfile: Profile = socialProfileFor({

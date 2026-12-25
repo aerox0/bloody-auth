@@ -22,7 +22,9 @@ import {
   SOCIAL_TRUST_ROOTS_ENV,
   socialDisabledProfile,
   socialOneTapClientIdProfile,
+  socialOneTapDisableImplicitSignUpProfile,
   socialOneTapDisableSignUpProfile,
+  socialSecretlessProfile,
   socialWildcardHdProfile,
 } from "../profiles/social.js";
 
@@ -38,7 +40,6 @@ beforeAll(async () => {
     clientSecret: CLIENT_SECRET,
     clientKey: TIKTOK_CLIENT_KEY,
     googleHd: "company.test",
-    cognitoDomain: "example.auth.us-east-1.amazoncognito.com",
     cognitoRegion: "us-east-1",
     cognitoUserPoolId: "us-east-1_example",
   });
@@ -126,7 +127,7 @@ function expectedAccountScope(scope: string): string {
     .join(",");
 }
 
-scenario("social providers", async (s) => {
+scenario("social", async (s) => {
   const socialPeer = requirePeer();
   for (const provider of SOCIAL_PROVIDER_KEYS) {
     socialPeer.reset();
@@ -295,12 +296,126 @@ scenario("social providers", async (s) => {
         );
       }
     }
+
+    const refresh = await postJson(
+      s.a,
+      s.profile.origin,
+      "/refresh-token",
+      { accountId: account.id },
+    );
+    if (provider === "vercel") {
+      expect(refresh.status, provider).toBe(400);
+      const refreshError = (await refresh.json()) as {
+        code?: string;
+        message?: string;
+      };
+      expect(refreshError.code, provider).toBe("TOKEN_REFRESH_NOT_SUPPORTED");
+      expect(refreshError.message, provider).toContain("vercel");
+      expect(
+        socialPeer.tokenRequests.filter((entry) => entry.provider === provider),
+        provider,
+      ).toHaveLength(1);
+    } else {
+      expect(refresh.status, provider).toBe(200);
+      const refreshBody = (await refresh.json()) as Record<string, unknown>;
+      const refreshedAccess =
+        socialPeer.accessTokens[socialPeer.accessTokens.length - 1]!;
+      expect(refreshBody.accessToken, provider).toBe(refreshedAccess);
+      expect(refreshBody.refreshToken, provider).toBe(
+        socialPeer.refreshTokens[0],
+      );
+      const allTokenRequests = socialPeer.tokenRequests.filter(
+        (entry) => entry.provider === provider,
+      );
+      expect(allTokenRequests, provider).toHaveLength(2);
+      const refreshRequest = allTokenRequests[1]!;
+      expect(refreshRequest.path, provider).toMatch(/\/(token|refresh)$/);
+      if (provider === "wechat") {
+        expect(refreshRequest.method, provider).toBe("GET");
+        expect(refreshRequest.query.appid, provider).toBe(CLIENT_ID);
+        expect(refreshRequest.query.secret, provider).toBeUndefined();
+        expect(refreshRequest.query.grant_type, provider).toBe("refresh_token");
+        expect(refreshRequest.query.refresh_token, provider).toBe(
+          socialPeer.refreshTokens[0],
+        );
+      } else {
+        expect(refreshRequest.method, provider).toBe("POST");
+        expect(refreshRequest.body.grant_type, provider).toBe("refresh_token");
+        expect(refreshRequest.body.refresh_token, provider).toBe(
+          socialPeer.refreshTokens[0],
+        );
+        if (provider === "tiktok") {
+          expect(refreshRequest.body.client_key, provider).toBe(
+            TIKTOK_CLIENT_KEY,
+          );
+          expect(refreshRequest.body.client_secret, provider).toBe(
+            CLIENT_SECRET,
+          );
+          expect(refreshRequest.body.client_id, provider).toBeUndefined();
+        } else if (
+          SOCIAL_BASIC_AUTH_PROVIDERS.has(provider) &&
+          provider !== "notion"
+        ) {
+          expect(refreshRequest.headers.authorization, provider).toMatch(
+            /^Basic /,
+          );
+          expect(refreshRequest.body.client_secret, provider).toBeUndefined();
+        } else {
+          expect(refreshRequest.body.client_id, provider).toBe(CLIENT_ID);
+          expect(refreshRequest.body.client_secret, provider).toBe(
+            CLIENT_SECRET,
+          );
+        }
+      }
+    }
   }
 });
 
 scenario("social one tap wrong audience", async (s) => {
   const socialPeer = requirePeer();
   socialPeer.reset();
+  const invalidJson = await s.a.request("/one-tap/callback", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: s.profile.origin,
+    },
+    body: "not-json",
+  });
+  expect(invalidJson.status).toBe(400);
+  expect(await invalidJson.json()).toEqual({
+    message: "Invalid JSON in request body",
+    code: "BAD_REQUEST",
+  });
+  const missingToken = await postJson(s.a, s.profile.origin, "/one-tap/callback", {});
+  expect(missingToken.status).toBe(400);
+  expect(await missingToken.json()).toEqual({
+    message: "[body.idToken] Invalid input: expected string, received undefined",
+    code: "VALIDATION_ERROR",
+  });
+  const numberToken = await postJson(s.a, s.profile.origin, "/one-tap/callback", {
+    idToken: 42,
+  });
+  expect(numberToken.status).toBe(400);
+  expect(await numberToken.json()).toEqual({
+    message: "[body.idToken] Invalid input: expected string, received number",
+    code: "VALIDATION_ERROR",
+  });
+  const emptyToken = await postJson(s.a, s.profile.origin, "/one-tap/callback", {
+    idToken: "",
+  });
+  expect(emptyToken.status).toBe(400);
+  expect(await emptyToken.json()).toEqual({ message: "invalid id token" });
+  const badCallback = await postJson(
+    s.a,
+    s.profile.origin,
+    "/one-tap/callback",
+    { idToken: "stub", callbackURL: 42 },
+  );
+  expect(badCallback.status).toBe(400);
+  expect(await badCallback.json()).toMatchObject({
+    message: "Invalid callbackURL: expected a string",
+  });
   const token = socialPeer.issueGoogleIdToken({
     audience: "other-google-client",
     hd: "company.test",
@@ -391,9 +506,51 @@ scenario("social one tap typed facade", async (s) => {
   const accounts = await accountRows(s);
   expect(accounts).toHaveLength(1);
   expect(accounts[0]!.userId).toBe(first.value?.user?.id);
-  for (const operation of ["jose.rs256Verify", "oneTap.facade.callback"]) {
-    expect((await s.a.get(`/${operation}`)).status).toBe(404);
-    expect((await s.a.post(`/${operation}`, {})).status).toBe(404);
+  for (const side of [s.a, s.b]) {
+    const missingBody = (await side.direct("oneTap.facade.callback", {})) as {
+      ok: boolean;
+      status: number;
+      code?: string;
+      message?: string;
+    };
+    expect(missingBody).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message:
+        "[body.idToken] Invalid input: expected string, received undefined",
+    });
+    const topLevelToken = (await side.direct("oneTap.facade.callback", {
+      idToken: token,
+    })) as { ok: boolean; status: number; code?: string };
+    expect(topLevelToken).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+    });
+    const numberToken = (await side.direct("oneTap.facade.callback", {
+      body: { idToken: 42 },
+    })) as { ok: boolean; status: number; code?: string; message?: string };
+    expect(numberToken).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "[body.idToken] Invalid input: expected string, received number",
+    });
+    const badCallback = (await side.direct("oneTap.facade.callback", {
+      body: { idToken: "stub", callbackURL: 42 },
+    })) as { ok: boolean; status: number; code?: string; message?: string };
+    expect(badCallback).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message:
+        "[body.callbackURL] Invalid input: expected string, received number",
+    });
+    for (const operation of ["jose.rs256Verify", "oneTap.facade.callback"]) {
+      expect((await side.get(`/${operation}`)).status).toBe(404);
+      expect((await side.post(`/${operation}`, {})).status).toBe(404);
+    }
   }
 });
 
@@ -440,6 +597,305 @@ scenario("social one tap hosted domain", async (s) => {
   expect(await (await s.b.get("/get-session")).json()).toBeNull();
   expect(await accountRows(s)).toHaveLength(0);
   expect(await userRows(s)).toHaveLength(0);
+});
+
+it(
+  "runs secretless Cloudflare/Vercel/Cognito/Microsoft providers",
+  { timeout: 600_000 },
+  async () => {
+    await runPair(socialSecretlessProfile, async (s) => {
+  const socialPeer = requirePeer();
+  for (const provider of ["cloudflare", "vercel", "cognito", "microsoft"] as const) {
+    socialPeer.reset();
+    await s.db.query(
+      'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+    );
+    const fixture = socialProfileFixture(provider);
+    const start = await postJson(
+      s.a,
+      s.profile.origin,
+      "/sign-in/social",
+      {
+        provider,
+        callbackURL: "/done",
+        disableRedirect: true,
+      },
+    );
+    expect(start.status, provider).toBe(200);
+    const startBody = (await start.json()) as { url?: string };
+    const auth = socialPeer.authorizeFromUrl(provider, startBody.url!);
+    const callback = await s.b.get(
+      `/callback/${provider}?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}`,
+    );
+    expect(callback.status, provider).toBe(302);
+    expect(callback.headers.get("location"), provider).toBe("/done");
+    const accounts = await accountRows(s);
+    expect(accounts, provider).toHaveLength(1);
+    const account = accounts[0]!;
+    expect(account.providerId, provider).toBe(provider);
+    expect(account.accountId, provider).toBe(fixture.subject);
+    expect(account.accessToken, provider).toBe(socialPeer.accessTokens[0]);
+    const tokenRequests = socialPeer.tokenRequests.filter(
+      (entry) => entry.provider === provider,
+    );
+    expect(tokenRequests, provider).toHaveLength(1);
+    const tokenRequest = tokenRequests[0]!;
+    expect(tokenRequest.method, provider).toBe("POST");
+    expect(tokenRequest.body.client_id, provider).toBe(CLIENT_ID);
+    expect(tokenRequest.body.client_secret, provider).toBeUndefined();
+    expect(tokenRequest.headers.authorization, provider).toBeUndefined();
+
+    const refresh = await postJson(
+      s.a,
+      s.profile.origin,
+      "/refresh-token",
+      { accountId: account.id },
+    );
+    if (provider === "vercel") {
+      expect(refresh.status, provider).toBe(400);
+      const refreshError = (await refresh.json()) as { code?: string };
+      expect(refreshError.code, provider).toBe("TOKEN_REFRESH_NOT_SUPPORTED");
+      expect(
+        socialPeer.tokenRequests.filter((entry) => entry.provider === provider),
+        provider,
+      ).toHaveLength(1);
+    } else {
+      expect(refresh.status, provider).toBe(200);
+      const refreshRequests = socialPeer.tokenRequests.filter(
+        (entry) => entry.provider === provider,
+      );
+      expect(refreshRequests, provider).toHaveLength(2);
+      const refreshRequest = refreshRequests[1]!;
+      expect(refreshRequest.method, provider).toBe("POST");
+      expect(refreshRequest.body.grant_type, provider).toBe("refresh_token");
+      expect(refreshRequest.body.client_id, provider).toBe(CLIENT_ID);
+      expect(refreshRequest.body.client_secret, provider).toBeUndefined();
+      expect(refreshRequest.headers.authorization, provider).toBeUndefined();
+    }
+  }
+
+    });
+  },
+);
+
+scenario("social id token sign-in", async (s) => {
+  const socialPeer = requirePeer();
+  const supported = [
+    "apple",
+    "cognito",
+    "facebook",
+    "google",
+    "kakao",
+    "line",
+    "microsoft",
+  ] as const;
+  const unsupported = SOCIAL_PROVIDER_KEYS.filter(
+    (provider) => !(supported as readonly string[]).includes(provider),
+  );
+  socialPeer.reset();
+  await s.db.query(
+    'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+  );
+  for (const provider of unsupported) {
+    const response = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+      provider,
+      callbackURL: "/done",
+      idToken: { token: "stub" },
+    });
+    expect(response.status, provider).toBe(404);
+    const body = (await response.json()) as { code?: string; message?: string };
+    expect(body.code, provider).toBe("ID_TOKEN_NOT_SUPPORTED");
+    expect(body.message, provider).toBe("id_token not supported");
+  }
+  expect(await userRows(s)).toHaveLength(0);
+  expect(await accountRows(s)).toHaveLength(0);
+
+  for (const provider of supported) {
+    socialPeer.reset();
+    await s.db.query(
+      'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+    );
+    const fixture = socialProfileFixture(provider);
+    const wrongAudience = socialPeer.issueProviderIdToken(provider, {
+      audience: "other-client",
+    });
+    const rejected = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+      provider,
+      callbackURL: "/done",
+      idToken: { token: wrongAudience },
+    });
+    expect(rejected.status, provider).toBe(401);
+    expect(((await rejected.json()) as { code?: string }).code, provider).toBe(
+      "INVALID_TOKEN",
+    );
+    expect(await accountRows(s), provider).toHaveLength(0);
+    expect(await userRows(s), provider).toHaveLength(0);
+
+    if (provider === "google") {
+      const wrongHd = socialPeer.issueProviderIdToken("google", {
+        hd: "other.test",
+      });
+      const hdRejected = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+        provider: "google",
+        callbackURL: "/done",
+        idToken: { token: wrongHd },
+      });
+      expect(hdRejected.status).toBe(401);
+      expect(((await hdRejected.json()) as { code?: string }).code).toBe(
+        "INVALID_TOKEN",
+      );
+    }
+    if (provider === "facebook") {
+      const noAccess = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+        provider: "facebook",
+        callbackURL: "/done",
+        idToken: { token: "opaque-facebook-token" },
+      });
+      expect(noAccess.status).toBe(401);
+      expect(((await noAccess.json()) as { code?: string }).code).toBe(
+        "FAILED_TO_GET_USER_INFO",
+      );
+      const foreignAccess = socialPeer.issueAccessToken("google");
+      const foreign = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+        provider: "facebook",
+        callbackURL: "/done",
+        idToken: {
+          token: "opaque-facebook-token",
+          accessToken: foreignAccess,
+        },
+      });
+      expect(foreign.status).toBe(401);
+      expect(((await foreign.json()) as { code?: string }).code).toBe(
+        "FAILED_TO_GET_USER_INFO",
+      );
+      expect(await accountRows(s)).toHaveLength(0);
+      expect(await userRows(s)).toHaveLength(0);
+    }
+
+    const token = socialPeer.issueProviderIdToken(provider);
+    const opaqueAccess =
+      provider === "facebook"
+        ? socialPeer.issueAccessToken("facebook")
+        : undefined;
+    const accepted = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+      provider,
+      callbackURL: "/done",
+      idToken: {
+        token,
+        ...(opaqueAccess ? { accessToken: opaqueAccess } : {}),
+      },
+    });
+    expect(accepted.status, provider).toBe(200);
+    const acceptedBody = (await accepted.json()) as {
+      redirect?: boolean;
+      token?: string;
+      user?: {
+        id?: string;
+        email?: string;
+        name?: string;
+        emailVerified?: boolean;
+      };
+    };
+    expect(acceptedBody.redirect, provider).toBe(false);
+    expect(typeof acceptedBody.token, provider).toBe("string");
+    expect(acceptedBody.user?.email, provider).toBe(fixture.email);
+    expect(acceptedBody.user?.name, provider).toBe(fixture.name);
+    const accounts = await accountRows(s);
+    expect(accounts, provider).toHaveLength(1);
+    const account = accounts[0]!;
+    expect(account.providerId, provider).toBe(provider);
+    expect(account.accountId, provider).toBe(fixture.subject);
+    expect(account.idToken, provider).toBe(token);
+    if (opaqueAccess) {
+      expect(account.accessToken, provider).toBe(opaqueAccess);
+    } else {
+      expect(account.accessToken ?? null, provider).toBeNull();
+    }
+    expect(acceptedBody.user?.id, provider).toBe(account.userId);
+    const users = await userRows(s);
+    expect(users, provider).toHaveLength(1);
+    expect(users[0]!.email, provider).toBe(fixture.email);
+    expect(users[0]!.name, provider).toBe(fixture.name);
+    expect(users[0]!.emailVerified, provider).toBe(
+      ["apple", "cognito", "google", "microsoft"].includes(provider),
+    );
+    const session = await s.b.get("/get-session");
+    expect(session.status, provider).toBe(200);
+    expect(
+      ((await session.json()) as { user?: { id?: string } }).user?.id,
+      provider,
+    ).toBe(account.userId);
+
+    if (provider === "facebook") {
+      socialPeer.reset();
+      await s.db.query(
+        'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+      );
+      const jws = socialPeer.issueProviderIdToken("facebook");
+      const jwsAccepted = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+        provider: "facebook",
+        callbackURL: "/done",
+        idToken: { token: jws },
+      });
+      expect(jwsAccepted.status).toBe(200);
+      const jwsAccounts = await accountRows(s);
+      expect(jwsAccounts).toHaveLength(1);
+      expect(jwsAccounts[0]!.idToken).toBe(jws);
+      expect(jwsAccounts[0]!.accessToken ?? null).toBeNull();
+    }
+  }
+});
+
+scenario("social apple form post", async (s) => {
+  const socialPeer = requirePeer();
+  socialPeer.reset();
+  await s.db.query(
+    'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+  );
+  const fixture = socialProfileFixture("apple");
+  const start = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+    provider: "apple",
+    callbackURL: "/done",
+    disableRedirect: true,
+  });
+  expect(start.status).toBe(200);
+  const startBody = (await start.json()) as { url?: string };
+  const auth = socialPeer.authorizeFromUrl("apple", startBody.url!);
+  const userJson = JSON.stringify({
+    name: { firstName: "Posted", lastName: "Apple" },
+  });
+  const post = await s.b.request("/callback/apple", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: s.profile.origin,
+    },
+    body: `code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}&user=${encodeURIComponent(userJson)}`,
+  });
+  expect(post.status).toBe(302);
+  const location = post.headers.get("location") ?? "";
+  expect(location).toContain(
+    `${s.profile.origin}${s.profile.basePath}/callback/apple?`,
+  );
+  const next = new URL(location);
+  expect(next.searchParams.get("user")).toBe(userJson);
+  const finish = await s.b.get(`/callback/apple${next.search}`);
+  expect(finish.status).toBe(302);
+  expect(finish.headers.get("location")).toBe("/done");
+  const users = await userRows(s);
+  expect(users).toHaveLength(1);
+  expect(users[0]!.name).toBe("Posted Apple");
+  expect(users[0]!.email).toBe(fixture.email);
+  expect(users[0]!.image ?? null).toBeNull();
+  const accounts = await accountRows(s);
+  expect(accounts).toHaveLength(1);
+  expect(accounts[0]!.providerId).toBe("apple");
+  expect(accounts[0]!.accountId).toBe(fixture.subject);
+  const session = await s.a.get("/get-session");
+  expect(session.status).toBe(200);
+  expect(
+    ((await session.json()) as { user?: { name?: string } }).user?.name,
+  ).toBe("Posted Apple");
 });
 
 describe("social profile variants and One Tap boundaries", () => {
@@ -507,6 +963,23 @@ describe("social profile variants and One Tap boundaries", () => {
     });
   });
 
+  it("ignores provider disableImplicitSignUp for One Tap", { timeout: 600_000 }, async () => {
+    await runPair(socialOneTapDisableImplicitSignUpProfile, async (s) => {
+      const socialPeer = requirePeer();
+      socialPeer.reset();
+      const token = socialPeer.issueGoogleIdToken({
+        audience: CLIENT_ID,
+        hd: "company.test",
+      });
+      const response = await postJson(s.a, s.profile.origin, "/one-tap/callback", {
+        idToken: token,
+      });
+      expect(response.status).toBe(200);
+      expect(await userRows(s)).toHaveLength(1);
+      expect(await accountRows(s)).toHaveLength(1);
+    });
+  });
+
   it("mounts no One Tap or social provider routes when disabled", { timeout: 600_000 }, async () => {
     await runPair(socialDisabledProfile, async (s) => {
       const oneTap = await postJson(s.a, s.profile.origin, "/one-tap/callback", {
@@ -521,6 +994,15 @@ describe("social profile variants and One Tap boundaries", () => {
       expect(social.status).toBe(404);
       const body = (await social.json()) as { code?: string };
       expect(body.code).toBe("PROVIDER_NOT_FOUND");
+      const tables = await s.db.query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+      );
+      expect(tables.rows.map((row) => row.table_name)).toEqual([
+        "account",
+        "session",
+        "user",
+        "verification",
+      ]);
       const bloodSide =
         s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
       if (bloodSide !== null) {
@@ -606,12 +1088,56 @@ describe("social configuration validation", () => {
     expect(() => referenceProfile(missingClient as never)).toThrow(
       /clientIdEnv is required/i,
     );
+    const noneWithSecret = clone();
+    noneWithSecret.oauth.providers.cloudflare.tokenEndpointAuth = "none";
+    expect(() => referenceProfile(noneWithSecret as never)).toThrow(
+      /cannot be combined/i,
+    );
+    const basicWithoutSecret = clone();
+    delete basicWithoutSecret.oauth.providers.vercel.clientSecretEnv;
+    basicWithoutSecret.oauth.providers.vercel.tokenEndpointAuth =
+      "client_secret_basic";
+    expect(() => referenceProfile(basicWithoutSecret as never)).toThrow(
+      /requires clientSecretEnv/i,
+    );
+    const microsoftCallback = clone();
+    microsoftCallback.oauth.providers.microsoft.clientAssertion = () => ({});
+    expect(() => referenceProfile(microsoftCallback as never)).toThrow(
+      /Unsupported callback/i,
+    );
+    const microsoftPrivateKey = clone();
+    microsoftPrivateKey.oauth.providers.microsoft.tokenEndpointAuth =
+      "private_key_jwt";
+    expect(() => referenceProfile(microsoftPrivateKey as never)).toThrow(
+      /Unsupported|not supported/i,
+    );
+    const tiktokClientId = clone();
+    tiktokClientId.oauth.providers.tiktok.clientIdEnv =
+      "BLOOD_TEST_SOCIAL_TIKTOK_UNUSED_CLIENT_ID";
+    expect(() => referenceProfile(tiktokClientId as never)).toThrow(
+      /clientIdEnv is not supported/i,
+    );
     const { renderBloodHostConfig } = await import("../harness/blood.js");
     expect(() => renderBloodHostConfig(unknown as never)).toThrow(
       /Unsupported|unknown/i,
     );
     expect(() => renderBloodHostConfig(callback as never)).toThrow(
       /Unsupported callback/i,
+    );
+    expect(() => renderBloodHostConfig(noneWithSecret as never)).toThrow(
+      /cannot be combined/i,
+    );
+    expect(() => renderBloodHostConfig(basicWithoutSecret as never)).toThrow(
+      /requires clientSecretEnv/i,
+    );
+    expect(() => renderBloodHostConfig(microsoftCallback as never)).toThrow(
+      /Unsupported callback/i,
+    );
+    expect(() => renderBloodHostConfig(microsoftPrivateKey as never)).toThrow(
+      /Unsupported|not supported|unknown/i,
+    );
+    expect(() => renderBloodHostConfig(tiktokClientId as never)).toThrow(
+      /clientIdEnv is not supported/i,
     );
     const badOneTap = { ...socialProfile, oneTap: { unknown: true } };
     expect(() => referenceProfile(badOneTap as never)).toThrow(/oneTap/i);
@@ -621,6 +1147,13 @@ describe("social configuration validation", () => {
     expect(rendered).toContain("[auth.one_tap]");
     expect(rendered).not.toContain(CLIENT_SECRET);
     expect(rendered).not.toContain(TIKTOK_CLIENT_KEY);
+    const secretlessRendered = renderBloodHostConfig(socialSecretlessProfile);
+    expect(secretlessRendered).toContain('token_endpoint_auth = "none"');
+    for (const provider of ["cloudflare", "vercel", "cognito", "microsoft"] as const) {
+      expect(secretlessRendered).not.toContain(
+        SOCIAL_ENV[provider]!.clientSecret,
+      );
+    }
   });
 
   function runProcess(
@@ -662,6 +1195,8 @@ describe("social configuration validation", () => {
       const base = renderBloodHostConfig(socialDisabledProfile);
       const googleTable = (extra: string): string =>
         `\n[auth.oauth.google]\nclient_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"\nclient_secret_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET"\n${extra}`;
+      const providerTable = (id: string, lines: string[]): string =>
+        `\n[auth.oauth.${id}]\n${lines.join("\n")}\n`;
       const cases: Array<{
         label: string;
         toml: string;
@@ -689,6 +1224,65 @@ describe("social configuration validation", () => {
             BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
             BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET: clientSecret,
             BLOOD_TEST_SOCIAL_STARTUP_BAD_ENDPOINT: "http://insecure.example.test/authorize",
+          },
+        },
+        {
+          label: "cognito-requires-secret",
+          toml: `${base}${providerTable("cognito", [
+            'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
+            'domain = "example.auth.us-east-1.amazoncognito.com"',
+            'region = "us-east-1"',
+            'user_pool_id = "us-east-1_example"',
+            "require_client_secret = true",
+          ])}`,
+          code: "invalid_config",
+          env: { BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id" },
+          unset: "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET",
+        },
+        {
+          label: "cloudflare-none-with-secret",
+          toml: `${base}${providerTable("cloudflare", [
+            'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
+            'client_secret_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET"',
+            'token_endpoint_auth = "none"',
+          ])}`,
+          code: "invalid_config",
+          env: {
+            BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET: clientSecret,
+          },
+        },
+        {
+          label: "vercel-basic-without-secret",
+          toml: `${base}${providerTable("vercel", [
+            'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
+            'token_endpoint_auth = "client_secret_basic"',
+          ])}`,
+          code: "invalid_config",
+          env: { BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id" },
+          unset: "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET",
+        },
+        {
+          label: "microsoft-private-key-jwt",
+          toml: `${base}${providerTable("microsoft", [
+            'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
+            'token_endpoint_auth = "private_key_jwt"',
+          ])}`,
+          code: "unknown_config_key",
+          env: { BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id" },
+        },
+        {
+          label: "tiktok-client-id-env",
+          toml: `${base}${providerTable("tiktok", [
+            'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
+            'client_key_env = "BLOOD_TEST_SOCIAL_STARTUP_TIKTOK_KEY"',
+            'client_secret_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET"',
+          ])}`,
+          code: "unknown_config_key",
+          env: {
+            BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_SOCIAL_STARTUP_TIKTOK_KEY: "synthetic-startup-tiktok-key",
+            BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET: clientSecret,
           },
         },
       ];

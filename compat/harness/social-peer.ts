@@ -3,6 +3,7 @@ import {
   createSign,
   generateKeyPairSync,
   randomBytes,
+  verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -57,10 +58,8 @@ export type SocialTokenRequest = {
   method: string;
   path: string;
   headers: Record<string, string>;
-  contentType: string;
   body: Record<string, string>;
   query: Record<string, string>;
-  rawBody: string;
 };
 
 export type SocialUserRequest = {
@@ -70,13 +69,19 @@ export type SocialUserRequest = {
   headers: Record<string, string>;
   body: Record<string, string>;
   query: Record<string, string>;
-  rawBody: string;
 };
 
-export type SocialPeerBehavior = {
-  googleHd?: string;
-  failToken?: boolean;
-  failUser?: boolean;
+export type ProviderIdTokenInput = {
+  audience?: string;
+  sub?: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  picture?: string;
+  hd?: string | null;
+  nonce?: string;
+  iat?: number;
+  exp?: number;
 };
 
 export type SocialPeer = {
@@ -90,13 +95,12 @@ export type SocialPeer = {
   readonly accessTokens: string[];
   readonly refreshTokens: string[];
   readonly issuedCodes: string[];
-  setBehavior(patch: Partial<SocialPeerBehavior>): void;
   reset(): void;
-  clearRequests(): void;
   authorizeFromUrl(provider: string, url: string): SocialAuthorization & {
     location: string;
   };
-  jwks(): { keys: Array<Record<string, unknown>> };
+  issueAccessToken(provider: string): string;
+  issueProviderIdToken(provider: string, input?: ProviderIdTokenInput): string;
   issueGoogleIdToken(input: {
     audience: string;
     sub?: string;
@@ -233,7 +237,6 @@ export async function startSocialPeer(options: {
   clientSecret: string;
   clientKey?: string;
   googleHd?: string;
-  cognitoDomain?: string;
   cognitoRegion?: string;
   cognitoUserPoolId?: string;
   microsoftTenantId?: string;
@@ -262,9 +265,6 @@ export async function startSocialPeer(options: {
   };
   const clientKey = options.clientKey ?? "synthetic-tiktok-client-key";
   const googleHd = options.googleHd ?? "company.test";
-  const cognitoDomain =
-    options.cognitoDomain ?? "example.auth.us-east-1.amazoncognito.com";
-  void cognitoDomain;
   const cognitoRegion = options.cognitoRegion ?? "us-east-1";
   const cognitoUserPoolId =
     options.cognitoUserPoolId ?? "us-east-1_example";
@@ -273,7 +273,6 @@ export async function startSocialPeer(options: {
   const microsoftAuthority =
     options.microsoftAuthority ?? "https://login.microsoftonline.com";
 
-  let behavior: SocialPeerBehavior = { googleHd };
   const authorizations: SocialAuthorization[] = [];
   const tokenRequests: SocialTokenRequest[] = [];
   const userRequests: SocialUserRequest[] = [];
@@ -299,66 +298,97 @@ export async function startSocialPeer(options: {
     return `${input}.${base64Url(signature)}`;
   };
 
-  const buildIdToken = (provider: string, clientId: string): string | null => {
+  const issueAccessToken = (provider: string): string => {
+    const token = `${provider}_access_${randomBytes(12).toString("hex")}`;
+    accessTokens.push(token);
+    tokenOwners.set(token, provider);
+    return token;
+  };
+
+  const issueProviderIdToken = (
+    provider: string,
+    input: ProviderIdTokenInput = {},
+  ): string => {
     const fixture = socialProfileFixture(provider as SocialProviderKey);
     const now = Math.floor(Date.now() / 1000);
-    const base = {
-      iat: now,
-      exp: now + 3600,
-      aud: clientId,
-      email: fixture.email,
-      email_verified: fixture.emailVerified,
-      name: fixture.name,
-      picture: fixture.image ?? undefined,
+    const base: Record<string, unknown> = {
+      iat: input.iat ?? now,
+      exp: input.exp ?? now + 3600,
+      aud: input.audience ?? options.clientId,
+      sub: input.sub ?? fixture.subject,
+      email: input.email ?? fixture.email,
+      email_verified: input.email_verified ?? fixture.emailVerified,
+      name: input.name ?? fixture.name,
+      picture: input.picture ?? fixture.image ?? undefined,
     };
+    if (input.nonce !== undefined) base.nonce = input.nonce;
     if (provider === "google") {
-      return signJwt({
+      const claims: Record<string, unknown> = {
         ...base,
         iss: "https://accounts.google.com",
-        sub: fixture.subject,
-        hd: behavior.googleHd,
-      });
+      };
+      if (input.hd !== null) claims.hd = input.hd ?? googleHd;
+      return signJwt(claims);
     }
     if (provider === "apple") {
-      return signJwt({
-        ...base,
-        iss: "https://appleid.apple.com",
-        sub: fixture.subject,
-      });
+      return signJwt({ ...base, iss: "https://appleid.apple.com" });
     }
     if (provider === "cognito") {
       return signJwt({
         ...base,
         iss: `https://cognito-idp.${cognitoRegion}.amazonaws.com/${cognitoUserPoolId}`,
-        sub: fixture.subject,
       });
+    }
+    if (provider === "facebook") {
+      return signJwt({ ...base, iss: "https://www.facebook.com" });
+    }
+    if (provider === "kakao") {
+      return signJwt({
+        ...base,
+        iss: "https://kauth.kakao.com",
+        nickname: input.name ?? fixture.name,
+      });
+    }
+    if (provider === "line") {
+      return signJwt({ ...base, iss: "https://access.line.me" });
     }
     if (provider === "microsoft") {
       return signJwt({
         ...base,
         iss: `${microsoftAuthority}/${microsoftTenantId}/v2.0`,
         sub: "microsoft-sub-123",
-        oid: fixture.subject,
+        oid: input.sub ?? fixture.subject,
         tid: microsoftTenantId,
-        preferred_username: fixture.email,
+        preferred_username: input.email ?? fixture.email,
       });
     }
     if (provider === "twitch") {
       return signJwt({
         ...base,
         iss: "https://id.twitch.tv/oauth2",
-        sub: fixture.subject,
-        preferred_username: fixture.name,
+        preferred_username: input.name ?? fixture.name,
       });
     }
     if (provider === "paybin") {
-      return signJwt({
-        ...base,
-        iss: "https://idp.paybin.io",
-        sub: fixture.subject,
-      });
+      return signJwt({ ...base, iss: "https://idp.paybin.io" });
     }
-    return null;
+    throw new Error(`Provider ${provider} does not support ID token issuance`);
+  };
+
+  const buildIdToken = (provider: string, clientId: string): string | null => {
+    if (
+      ![
+        "google",
+        "apple",
+        "cognito",
+        "microsoft",
+        "twitch",
+        "paybin",
+      ].includes(provider)
+    ) {
+      return null;
+    }
+    return issueProviderIdToken(provider, { audience: clientId });
   };
 
   const issueGoogleIdToken = (input: {
@@ -797,11 +827,21 @@ export async function startSocialPeer(options: {
 
   const tokenAuthOk = (
     provider: string,
+    action: string,
     headers: Record<string, string>,
     body: Record<string, string>,
     query: Record<string, string>,
   ): boolean => {
+    const isRefresh =
+      action === "refresh" || body.grant_type === "refresh_token";
     if (SOCIAL_APPID_PROVIDERS.has(provider)) {
+      if (provider === "wechat" && isRefresh) {
+        return (
+          query.appid === options.clientId &&
+          !("secret" in query) &&
+          query.grant_type === "refresh_token"
+        );
+      }
       return (
         query.appid === options.clientId &&
         query.secret === options.clientSecret
@@ -814,10 +854,48 @@ export async function startSocialPeer(options: {
       );
     }
     if (SOCIAL_BASIC_AUTH_PROVIDERS.has(provider)) {
+      if (provider === "notion" && isRefresh) {
+        return (
+          body.client_id === options.clientId &&
+          body.client_secret === options.clientSecret
+        );
+      }
+      if (
+        provider === "cloudflare" &&
+        body.client_id === options.clientId &&
+        !("client_secret" in body) &&
+        !headers.authorization
+      ) {
+        return true;
+      }
       return (
         !("client_secret" in body) &&
         basicAuthMatches(headers, options.clientId, options.clientSecret)
       );
+    }
+    if (
+      ["cloudflare", "vercel", "cognito", "microsoft"].includes(provider)
+    ) {
+      if (
+        body.client_id === options.clientId &&
+        !("client_secret" in body) &&
+        !headers.authorization
+      ) {
+        return true;
+      }
+      if (
+        body.client_id === options.clientId &&
+        body.client_secret === options.clientSecret
+      ) {
+        return true;
+      }
+      if (
+        !("client_secret" in body) &&
+        basicAuthMatches(headers, options.clientId, options.clientSecret)
+      ) {
+        return true;
+      }
+      return false;
     }
     return (
       body.client_id === options.clientId &&
@@ -875,17 +953,11 @@ export async function startSocialPeer(options: {
         method,
         path,
         headers,
-        contentType,
         body,
         query,
-        rawBody,
       };
       tokenRequests.push(tokenRequest);
-      if (behavior.failToken) {
-        sendJson(response, 500, { error: "synthetic_token_failure" });
-        return;
-      }
-      if (!tokenAuthOk(provider, headers, body, query)) {
+      if (!tokenAuthOk(provider, action, headers, body, query)) {
         sendJson(response, 401, {
           error: "invalid_client",
           error_description: "client authentication failed",
@@ -967,7 +1039,6 @@ export async function startSocialPeer(options: {
         headers,
         body,
         query,
-        rawBody,
       });
       const idToken = body.id_token ?? "";
       const parts = idToken.split(".");
@@ -975,9 +1046,36 @@ export async function startSocialPeer(options: {
         sendJson(response, 400, { error: "invalid_request" });
         return;
       }
-      const payload = JSON.parse(
-        Buffer.from(parts[1] ?? "", "base64url").toString("utf8"),
-      ) as Record<string, unknown>;
+      let header: Record<string, unknown>;
+      let payload: Record<string, unknown>;
+      try {
+        header = JSON.parse(
+          Buffer.from(parts[0] ?? "", "base64url").toString("utf8"),
+        ) as Record<string, unknown>;
+        payload = JSON.parse(
+          Buffer.from(parts[1] ?? "", "base64url").toString("utf8"),
+        ) as Record<string, unknown>;
+      } catch {
+        sendJson(response, 400, { error: "invalid_request" });
+        return;
+      }
+      if (
+        header.alg !== "RS256" ||
+        !cryptoVerify(
+          "RSA-SHA256",
+          Buffer.from(`${parts[0]}.${parts[1]}`),
+          publicKey,
+          Buffer.from(parts[2] ?? "", "base64url"),
+        )
+      ) {
+        sendJson(response, 400, { error: "invalid_request" });
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      if (typeof payload.exp === "number" && payload.exp <= now) {
+        sendJson(response, 400, { error: "invalid_request" });
+        return;
+      }
       if (payload.aud !== (body.client_id ?? options.clientId)) {
         sendJson(response, 400, { error: "invalid_request" });
         return;
@@ -998,7 +1096,6 @@ export async function startSocialPeer(options: {
         headers: headerRecord(request),
         body: {},
         query,
-        rawBody: "",
       });
       const auth = String(request.headers.authorization ?? "");
       const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
@@ -1019,7 +1116,6 @@ export async function startSocialPeer(options: {
         headers: headerRecord(request),
         body: {},
         query,
-        rawBody: "",
       });
       if (
         query.access_token !== `${options.clientId}|${options.clientSecret}`
@@ -1028,11 +1124,12 @@ export async function startSocialPeer(options: {
         return;
       }
       const fixture = socialProfileFixture("facebook");
+      const valid = tokenOwners.get(query.input_token ?? "") === "facebook";
       sendJson(response, 200, {
         data: {
-          is_valid: true,
+          is_valid: valid,
           app_id: options.clientId,
-          user_id: fixture.subject,
+          user_id: valid ? fixture.subject : "",
         },
       });
       return;
@@ -1051,12 +1148,7 @@ export async function startSocialPeer(options: {
         headers,
         body,
         query,
-        rawBody,
       });
-      if (behavior.failUser) {
-        sendJson(response, 500, { message: "synthetic user failure" });
-        return;
-      }
       let token = "";
       if (SOCIAL_APPID_PROVIDERS.has(provider)) {
         token = query.access_token ?? "";
@@ -1154,11 +1246,7 @@ export async function startSocialPeer(options: {
     get issuedCodes() {
       return issuedCodes;
     },
-    setBehavior(patch: Partial<SocialPeerBehavior>) {
-      behavior = { ...behavior, ...patch };
-    },
     reset() {
-      behavior = { googleHd };
       authorizations.length = 0;
       tokenRequests.length = 0;
       userRequests.length = 0;
@@ -1169,15 +1257,9 @@ export async function startSocialPeer(options: {
       tokenOwners.clear();
       refreshOwners.clear();
     },
-    clearRequests() {
-      authorizations.length = 0;
-      tokenRequests.length = 0;
-      userRequests.length = 0;
-    },
     authorizeFromUrl,
-    jwks() {
-      return jwksValue;
-    },
+    issueAccessToken,
+    issueProviderIdToken,
     issueGoogleIdToken,
     async close() {
       for (const socket of sockets) {

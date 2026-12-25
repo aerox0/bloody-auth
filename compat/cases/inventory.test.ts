@@ -143,6 +143,8 @@ describe("versioned contract inventory", () => {
         securityParity: boolean;
         sessionAuthority: string;
         cryptoReview: string;
+        scope: string;
+        socialProviderModes: string;
       };
       summary: {
         totalRows: number;
@@ -183,6 +185,9 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.securityParity).toBe(false);
     expect(matrix.claimBoundary.sessionAuthority).toMatch(/disableCookieCache|authoritative/i);
     expect(matrix.claimBoundary.cryptoReview).toMatch(/unaudited|review/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/clientAssertion/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/private_key_jwt/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/not covered|withheld/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -249,6 +254,16 @@ describe("versioned contract inventory", () => {
           row.results === "passed",
       ),
     ).toBe(true);
+    for (const provider of ["microsoft", "vercel"]) {
+      const row = socialRows.find((candidate) => candidate.operation === provider);
+      expect(row?.notes, provider).toMatch(/clientAssertion|private_key_jwt/i);
+      expect(row?.notes, provider).toMatch(/rejected|withheld/i);
+      expect(row?.notes, provider).toMatch(/not covered/i);
+    }
+    for (const provider of ["cloudflare", "cognito"]) {
+      const row = socialRows.find((candidate) => candidate.operation === provider);
+      expect(row?.notes, provider).toMatch(/secretless/i);
+    }
     const oneTapCallback = matrix.rows.find(
       (row) =>
         row.feature === "one-tap" && row.operation === "oneTapCallback",

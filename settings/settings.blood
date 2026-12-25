@@ -1754,21 +1754,6 @@ priv fn opt_str_option(
     }
 }
 
-priv fn opt_scalar_str(
-    table: toml.Value,
-    key: str,
-    fallback: str,
-) -> str fails { HostError } {
-    match table.get(key) {
-        .None => fallback,
-        .Some(value) => match value {
-            .Str { v } => v,
-            .Int { v } => "${v}".clone(),
-            _ => fail invalid_config("${key} must be a string or integer"),
-        },
-    }
-}
-
 priv fn oauth_provider_allowed_keys(id: str) -> Vec<str> {
     let keys: Vec<str> = Vec.new<str>()
     for key in [
@@ -1800,6 +1785,9 @@ priv fn oauth_provider_allowed_keys(id: str) -> Vec<str> {
         "user_field_mappings".clone(),
         "account_field_mappings".clone(),
     ] {
+        if id == "tiktok" && key == "client_id_env" {
+            continue
+        }
         keys.push(key.clone())
     }
     if id == "apple" {
@@ -1873,9 +1861,17 @@ priv fn parse_oauth_provider(
         cfg.client_id = "".clone()
     } else {
         let id_env: str = required_str(table.clone(), "client_id_env")?
-        let secret_env: str = required_str(table.clone(), "client_secret_env")?
-        cfg.client_id = resolve_env_required(id_env, "missing_oauth_config")?
-        cfg.client_secret = resolve_env_required(secret_env, "missing_oauth_config")?
+        if bloody_auth.oauth_provider_allows_secretless(id.clone()) {
+            cfg.client_id = resolve_env_required(id_env, "missing_oauth_config")?
+            match opt_str_option(table.clone(), "client_secret_env".clone())? {
+                .Some(name) => cfg.client_secret = resolve_env_required(name, "missing_oauth_config")?,
+                .None => cfg.client_secret = "".clone(),
+            }
+        } else {
+            let secret_env: str = required_str(table.clone(), "client_secret_env")?
+            cfg.client_id = resolve_env_required(id_env, "missing_oauth_config")?
+            cfg.client_secret = resolve_env_required(secret_env, "missing_oauth_config")?
+        }
     }
     match opt_str_option(table.clone(), "client_key_env".clone())? {
         .Some(name) => cfg.client_key = Option.Some(resolve_env_required(name, "missing_oauth_config")?),
@@ -1965,8 +1961,25 @@ priv fn parse_oauth_provider(
         "override_user_info_on_sign_in",
         defaults.override_user_info_on_sign_in,
     )?
-    cfg.issuer = opt_str_option(table.clone(), "issuer".clone())?
-    cfg.endpoint_issuer = opt_str_option(table.clone(), "endpoint_issuer".clone())?
+    let parsed_issuer: Option<str> = opt_str_option(table.clone(), "issuer".clone())?
+    let parsed_endpoint_issuer: Option<str> = opt_str_option(table.clone(), "endpoint_issuer".clone())?
+    if id == "gitlab" || id == "paybin" {
+        // Pinned GitLab/Paybin use `issuer` as the OAuth server base URL, not
+        // as the RFC 9207 callback issuer parameter.
+        match parsed_endpoint_issuer {
+            .Some(value) => {
+                cfg.endpoint_issuer = Option.Some(value)
+                cfg.issuer = parsed_issuer
+            },
+            .None => {
+                cfg.endpoint_issuer = parsed_issuer
+                cfg.issuer = Option.None
+            },
+        }
+    } else {
+        cfg.issuer = parsed_issuer
+        cfg.endpoint_issuer = parsed_endpoint_issuer
+    }
     cfg.requires_id_token_nonce = opt_bool(
         table.clone(),
         "requires_id_token_nonce",

@@ -131,7 +131,7 @@ export type ProfileOAuthFieldMapping = {
 
 export type ProfileOAuthProvider = {
   clientIdEnv?: string;
-  clientSecretEnv: string;
+  clientSecretEnv?: string;
   clientKeyEnv?: string;
   authorizationEndpointEnv?: string;
   tokenEndpointEnv?: string;
@@ -1963,6 +1963,7 @@ const OAUTH_CALLBACK_FIELDS = [
   "getAccountFields",
   "refreshAccessToken",
   "verifyIdToken",
+  "clientAssertion",
 ] as const;
 
 function parseProfileOAuthProvider(
@@ -1997,14 +1998,16 @@ function parseProfileOAuthProvider(
     }
     return entry;
   };
-  const provider: ProfileOAuthProvider = {
-    clientSecretEnv: envField("clientSecretEnv", true)!,
-  };
+  const secretlessAllowed = ["cloudflare", "vercel", "cognito", "microsoft"].includes(id);
+  const provider: ProfileOAuthProvider = {};
+  const clientSecretEnv = envField("clientSecretEnv", !secretlessAllowed);
+  if (clientSecretEnv !== undefined) provider.clientSecretEnv = clientSecretEnv;
   if (id === "tiktok") {
+    if (value.clientIdEnv !== undefined) {
+      throw new TypeError(`${label}.clientIdEnv is not supported`);
+    }
     const clientKeyEnv = envField("clientKeyEnv", true)!;
     provider.clientKeyEnv = clientKeyEnv;
-    const clientIdEnv = envField("clientIdEnv", false);
-    if (clientIdEnv !== undefined) provider.clientIdEnv = clientIdEnv;
   } else {
     provider.clientIdEnv = envField("clientIdEnv", true)!;
     const clientKeyEnv = envField("clientKeyEnv", false);
@@ -2189,6 +2192,25 @@ function parseProfileOAuthProvider(
       | "none"
       | "client_secret_basic"
       | "client_secret_post";
+    if (id === "cloudflare" || id === "vercel") {
+      if (
+        provider.tokenEndpointAuth === "none" &&
+        provider.clientSecretEnv !== undefined
+      ) {
+        throw new TypeError(
+          `${label}.tokenEndpointAuth none cannot be combined with clientSecretEnv`,
+        );
+      }
+      if (
+        (provider.tokenEndpointAuth === "client_secret_basic" ||
+          provider.tokenEndpointAuth === "client_secret_post") &&
+        provider.clientSecretEnv === undefined
+      ) {
+        throw new TypeError(
+          `${label}.tokenEndpointAuth ${provider.tokenEndpointAuth} requires clientSecretEnv`,
+        );
+      }
+    }
   }
   return provider;
 }

@@ -125,7 +125,9 @@ function referenceSocialProviderOptions(
 ): Record<string, unknown> {
   const cfg = config as Record<string, any>;
   const providerOptions: Record<string, unknown> = {
-    clientSecret: envValue(cfg.clientSecretEnv, `${id} client secret`),
+    ...(cfg.clientSecretEnv
+      ? { clientSecret: envValue(cfg.clientSecretEnv, `${id} client secret`) }
+      : {}),
     disableDefaultScope: cfg.disableDefaultScope ?? false,
     scope: cfg.scope ?? [],
     disableImplicitSignUp: cfg.disableImplicitSignUp ?? false,
@@ -152,6 +154,7 @@ function referenceSocialProviderOptions(
   if (cfg.disableIdTokenSignIn) providerOptions.disableIdTokenSignIn = true;
   if (id === "gitlab" || id === "paybin") {
     if (cfg.endpointIssuer) providerOptions.issuer = cfg.endpointIssuer;
+    else if (cfg.issuer) providerOptions.issuer = cfg.issuer;
   }
   if (id === "apple") {
     if (cfg.appBundleIdentifier) providerOptions.appBundleIdentifier = cfg.appBundleIdentifier;
@@ -3401,7 +3404,9 @@ async function runReferenceWorker(): Promise<void> {
                   ? (oauthConfig.github as unknown as Record<string, any> | undefined)
                   : (oauthConfig.providers?.[id] as unknown as Record<string, any> | undefined);
               if (!cfg) continue;
-              if (cfg.issuer) provider.issuer = cfg.issuer;
+              if (cfg.issuer && id !== "gitlab" && id !== "paybin") {
+                provider.issuer = cfg.issuer;
+              }
               if (cfg.requiresIdTokenNonce) provider.requiresIdTokenNonce = true;
               if (cfg.authorizationEndpointEnv) {
                 const configured = process.env[cfg.authorizationEndpointEnv];

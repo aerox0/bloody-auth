@@ -2635,7 +2635,9 @@ function hostConfigToml(
                   ...(id === "tiktok"
                     ? []
                     : [`client_id_env = ${tomlString(provider.clientIdEnv!)}`]),
-                  `client_secret_env = ${tomlString(provider.clientSecretEnv)}`,
+                  ...(provider.clientSecretEnv !== undefined
+                    ? [`client_secret_env = ${tomlString(provider.clientSecretEnv)}`]
+                    : []),
                   ...(provider.clientKeyEnv !== undefined
                     ? [`client_key_env = ${tomlString(provider.clientKeyEnv)}`]
                     : []),
