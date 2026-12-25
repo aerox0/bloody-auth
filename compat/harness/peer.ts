@@ -1043,6 +1043,62 @@ async function runReferenceEmailDirect(
   }
 }
 
+async function runReferenceCredentialDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  fixtureCookie: string | undefined,
+): Promise<unknown> {
+  let cookie: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, "cookie")) {
+    cookie =
+      typeof input.cookie === "string" && input.cookie.length > 0
+        ? input.cookie
+        : undefined;
+  } else {
+    cookie = fixtureCookie;
+  }
+  const headers = new Headers();
+  if (cookie !== undefined) headers.set("cookie", cookie);
+  let body: unknown;
+  if (Object.prototype.hasOwnProperty.call(input, "body")) {
+    body = input.body;
+  } else {
+    const { cookie: _cookie, ...rest } = input;
+    body = rest;
+  }
+  const method = authApi[operation];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, { body, headers });
+    return value === undefined ? null : value;
+  } catch (error) {
+    if (!isRecord(error)) {
+      return { error: { status: 500, code: "", message: "" } };
+    }
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : undefined;
+    if (statusCode === undefined) {
+      // Non-APIError throws (for example malformed stored password records)
+      // surface as an empty sanitized 500, matching better-call's router.
+      return { error: { status: 500, code: "", message: "" } };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { error: { status: statusCode, code, message } };
+  }
+}
+
 async function runReferenceJoseDirect(
   profile: ReferenceProfile,
   operation: string,
@@ -1243,6 +1299,7 @@ async function runReferenceWorker(): Promise<void> {
   let joseModule: ReferenceJoseModule | null = null;
   let cookiesModule: ReferenceCookiesModule | null = null;
   let betterCallModule: ReferenceBetterCallModule | null = null;
+  let credentialFixtureCookie: string | undefined;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -1938,6 +1995,24 @@ async function runReferenceWorker(): Promise<void> {
               authApi,
               message.operation,
               message.input,
+            );
+          } else if (message.operation === "credentials.fixture") {
+            credentialFixtureCookie =
+              typeof message.input.cookie === "string" &&
+              message.input.cookie.length > 0
+                ? message.input.cookie
+                : undefined;
+            value = { status: true };
+          } else if (
+            message.operation === "setPassword" ||
+            message.operation === "verifyPassword" ||
+            message.operation === "changePassword"
+          ) {
+            value = await runReferenceCredentialDirect(
+              authApi,
+              message.operation,
+              message.input,
+              credentialFixtureCookie,
             );
           } else {
             if (

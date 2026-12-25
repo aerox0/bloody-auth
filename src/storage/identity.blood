@@ -108,6 +108,19 @@ priv fn storage_error() -> AuthError {
     AuthError.new(.Internal, 500u16, "storage_error", "database operation failed")
 }
 
+/// Internal sentinel for an insert that produced no row (upstream adapter
+/// returning null or a create hook veto). Callers map it to the operation's
+/// upstream error: sign-in 401 FAILED_TO_CREATE_SESSION, change-password 500
+/// FAILED_TO_GET_SESSION, or storage invariants elsewhere.
+priv fn session_not_created() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "session_not_created",
+        "session was not created",
+    )
+}
+
 @derive(Copy, Eq)
 priv enum StorageErrorContext {
     Identity,
@@ -367,6 +380,7 @@ priv fn execute_insert_id(
     canonical_json: str,
     explicit_id: Option<str>,
     context: StorageErrorContext,
+    not_created_is_session: bool,
 ) -> str needs { sql.Db } fails { AuthError } {
     let include_id: bool = explicit_id is Option.Some { .. }
     let (statement, params) = build_insert(
@@ -384,7 +398,11 @@ priv fn execute_insert_id(
             }
             match result {
                 .Ok(changes) => if changes != 1i64 {
-                    fail storage_error()
+                    if not_created_is_session {
+                        fail session_not_created()
+                    } else {
+                        fail storage_error()
+                    }
                 } else {
                     id.clone()
                 },
@@ -404,7 +422,11 @@ priv fn execute_insert_id(
             }
             match result {
                 .Ok(.Some(row)) => row.id.clone(),
-                .Ok(.None) => fail storage_error(),
+                .Ok(.None) => if not_created_is_session {
+                    fail session_not_created()
+                } else {
+                    fail storage_error()
+                },
                 .Err(err) => fail storage_error_for(err, context),
             }
         },
@@ -450,6 +472,7 @@ priv fn insert_user_and_account(
         user_create,
         explicit_user_id,
         .Identity,
+        false,
     )?
     let created_user: User = User {
         id: user_id.clone(),
@@ -480,6 +503,7 @@ priv fn insert_user_and_account(
         account_create,
         explicit_account_id,
         .Identity,
+        false,
     )?
     let created_account: Account = Account {
         id: account_id,
@@ -665,18 +689,14 @@ pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { Au
     find_identity_with_config(Config.default(), email)?
 }
 
-/// Exact lookup of a user and its credential account by the caller-normalized
-/// email under an explicit configuration. The credential account must belong
-/// to the user row and carry the user's id as its `accountId`, matching
-/// upstream credential sign-in selection.
-pub fn find_identity_with_config(
+/// Exact lookup of a user's credential account matching upstream
+/// `internalAdapter.findCredentialAccount`: `userId`, `providerId =
+/// "credential"` and `accountId = userId`, ordered deterministically by
+/// creation time and id when duplicates exist.
+pub fn find_credential_account_with_config(
     config: Config,
-    email: str,
-) -> Option<Identity> needs { sql.Db } fails { AuthError } {
-    let user: User = match find_user_by_email_with_config(config.clone(), email)? {
-        .Some(value) => value,
-        .None => return .None,
-    }
+    user_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
     let columns: str = canonical_select_list(config.clone(), "account".clone())
     let table: str = qualified_table(config.clone(), "account".clone())
     let user_id_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
@@ -703,7 +723,7 @@ pub fn find_identity_with_config(
         config.clone(),
         "account".clone(),
         "userId".clone(),
-        user.id.clone(),
+        user_id.clone(),
     )?
     let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_id_col)} = ? AND ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 1"
     let account_result: Result<Option<Account>, sql.Error> = try {
@@ -712,19 +732,43 @@ pub fn find_identity_with_config(
             [
                 user_id_bind,
                 sql.text("credential".clone()),
-                sql.text(user.id.clone()),
+                sql.text(user_id.clone()),
             ],
         )?)
     } catch {
         err => Result.Err(err),
     }
     match account_result {
-        .Ok(.Some(account)) => Option.Some(Identity {
+        .Ok(.Some(account)) => Option.Some(account),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+pub fn find_credential_account(user_id: str) -> Option<Account> needs {
+    sql.Db,
+} fails { AuthError } {
+    find_credential_account_with_config(Config.default(), user_id)?
+}
+
+/// Exact lookup of a user and its credential account by the caller-normalized
+/// email under an explicit configuration. The credential account must belong
+/// to the user row and carry the user's id as its `accountId`, matching
+/// upstream credential sign-in selection.
+pub fn find_identity_with_config(
+    config: Config,
+    email: str,
+) -> Option<Identity> needs { sql.Db } fails { AuthError } {
+    let user: User = match find_user_by_email_with_config(config.clone(), email)? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match find_credential_account_with_config(config, user.id.clone())? {
+        .Some(account) => Option.Some(Identity {
             user: user,
             account: account,
         }),
-        .Ok(.None) => Option.None,
-        .Err(err) => fail storage_error_for(err, .Identity),
+        .None => Option.None,
     }
 }
 
@@ -872,4 +916,198 @@ pub fn update_user_by_email(email: str, update_json: str) -> Option<User> needs 
     std.sys.Clock,
 } fails { AuthError } {
     update_user_by_email_with_config(Config.default(), email, update_json)?
+}
+
+priv fn prepared_account_update_json(
+    update_json: str,
+    now_text: str,
+) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    }
+    let value: str = match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "createdAt" && key != "updatedAt" {
+                    let rendered: str = values[i].clone().encode()
+                    first = json_object_entry(mut out, first, key, rendered)
+                }
+                i += 1u64
+            }
+            json_object_entry(mut out, first, "updatedAt".clone(), json_quote(now_text.clone()))
+            out.push("}")
+            out
+        },
+        _ => return Result.Err(invalid_identity()),
+    }
+    Result.Ok(value)
+}
+
+priv fn update_account_matching(
+    config: Config,
+    where_field: str,
+    where_value: sql.Val,
+    update_json: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let prepared: str = match prepared_account_update_json(update_json, now_text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let (statement_base, params) = build_update(
+        config.clone(),
+        "account".clone(),
+        prepared,
+        where_field,
+        where_value,
+    )?
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let statement: str = "${statement_base} RETURNING ${columns}"
+    let updated: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<Account>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match updated {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Update supplied fields of one account row by id and refresh `updatedAt`
+/// like upstream adapter `onUpdate`. Untouched core and additional columns are
+/// preserved; unique/constraint failures map through the shared sanitized
+/// storage error ladder.
+pub fn update_account_with_config(
+    config: Config,
+    account_id: str,
+    update_json: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if account_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    update_account_matching(config, "id".clone(), id_bind, update_json)?
+}
+
+pub fn update_account(
+    account_id: str,
+    update_json: str,
+) -> Option<Account> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_account_with_config(Config.default(), account_id, update_json)?
+}
+
+/// Update only the credential password record for one account id, refreshing
+/// `updatedAt` and preserving additional columns.
+pub fn update_credential_account_password_with_config(
+    config: Config,
+    account_id: str,
+    encoded: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if encoded.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let update_json: str = "{\"password\":${json_quote(encoded)}}"
+    update_account_with_config(config, account_id, update_json)?
+}
+
+pub fn update_credential_account_password(
+    account_id: str,
+    encoded: str,
+) -> Option<Account> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_credential_account_password_with_config(
+        Config.default(),
+        account_id,
+        encoded,
+    )?
+}
+
+/// Create and link one credential account for `user_id` matching upstream
+/// `internalAdapter.linkAccount`: `userId`, `providerId = "credential"`,
+/// `accountId = userId`, hashed password and fresh timestamps. Mapped
+/// schema/tables/columns, configured id generation and additional-field
+/// defaults are applied through the shared projection helpers.
+pub fn link_credential_account_with_config(
+    config: Config,
+    user_id: str,
+    encoded: str,
+) -> Account needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    if user_id.trim().is_empty() || encoded.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let explicit_account_id: Option<str> =
+        explicit_insert_id(config.clone(), "account".clone())?
+    let account: Account = Account {
+        id: match explicit_account_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+        account_id: user_id.clone(),
+        provider_id: "credential".clone(),
+        user_id: user_id.clone(),
+        access_token: .None,
+        refresh_token: .None,
+        id_token: .None,
+        access_token_expires_at: .None,
+        refresh_token_expires_at: .None,
+        scope: .None,
+        password: .Some(encoded.clone()),
+        created_at: now_text.clone(),
+        updated_at: now_text,
+    }
+    let account_core: str = account_core_json(
+        account.clone(),
+        explicit_account_id is Option.Some { .. },
+    )
+    let account_create: str = project_create_row(
+        account_core,
+        "account".clone(),
+        config.clone(),
+    )?
+    let account_id: str = execute_insert_id(
+        config.clone(),
+        "account".clone(),
+        account_create,
+        explicit_account_id,
+        .Identity,
+        false,
+    )?
+    Account {
+        id: account_id,
+        ..account.clone()
+    }
+}
+
+pub fn link_credential_account(
+    user_id: str,
+    encoded: str,
+) -> Account needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    link_credential_account_with_config(Config.default(), user_id, encoded)?
 }
