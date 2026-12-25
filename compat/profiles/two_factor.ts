@@ -273,6 +273,23 @@ export const twoFactorMappedProfile: Profile = twoFactorProfileFor({
   twoFactor: {
     ...defaultTwoFactor(),
     twoFactorTable: "app_two_factor",
+    schema: {
+      twoFactor: {
+        fields: {
+          secret: "mfa_secret",
+          backupCodes: "recovery_codes",
+          userId: "owner_id",
+          verified: "is_verified",
+          failedVerificationCount: "failed_count",
+          lockedUntil: "locked_until",
+        },
+      },
+      user: {
+        fields: {
+          twoFactorEnabled: "mfa_enabled",
+        },
+      },
+    },
   },
 });
 

@@ -111,6 +111,9 @@ function referenceTwoFactorPluginOptions(
   if (config.twoFactorTable !== undefined) {
     options.twoFactorTable = config.twoFactorTable;
   }
+  if (config.schema !== undefined) {
+    options.schema = config.schema;
+  }
   if (config.skipVerificationOnEnable !== undefined) {
     options.skipVerificationOnEnable = config.skipVerificationOnEnable;
   }

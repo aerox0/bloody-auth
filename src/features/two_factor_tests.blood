@@ -25,6 +25,44 @@ priv fn tf_test_config() -> Config {
     apply_two_factor_models(base)
 }
 
+priv fn tf_test_call(config: Config, path: str, input: str) -> Call {
+    let route_path: str = relative_path(path.clone(), config.base_path.clone())
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: input.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: http.Method.Post,
+        path: path.clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: input.len,
+        cookie: .None,
+        user_agent: .None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
 priv layer TwoFactorTestDb: sql.Db {
     fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
     fn run(
@@ -667,4 +705,364 @@ test "two_factor_config_validation_rejects_bad_configurations" {
         e => e.code == "invalid_config"
     }
     assert rejected_disabled_models
+}
+
+
+test "two_factor_models_preserve_mappings_additional_fields_and_ids" {
+    let base: Config = tf_test_config()
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in base.models {
+        if entry.model == "user" {
+            models.push(ModelConfig {
+                model: "user".clone(),
+                table: "app_user".clone(),
+                fields: [
+                    FieldMapping { canonical: "email".clone(), column: "email_address".clone() },
+                ],
+                additional_fields: [
+                    AdditionalField {
+                        name: "twoFactorEnabled".clone(),
+                        column: "mfa_enabled".clone(),
+                        field_type: .Boolean,
+                        required: false,
+                        has_default: true,
+                        default_json: "false".clone(),
+                        input: false,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.None,
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "publicNote".clone(),
+                        column: "public_note".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"keep\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.None,
+                        transform: Option.None,
+                    },
+                ],
+            })
+        } else if entry.model == "twoFactor" {
+            models.push(ModelConfig {
+                model: "twoFactor".clone(),
+                table: "app_two_factor".clone(),
+                fields: [
+                    FieldMapping { canonical: "secret".clone(), column: "mfa_secret".clone() },
+                    FieldMapping { canonical: "backupCodes".clone(), column: "recovery_codes".clone() },
+                    FieldMapping { canonical: "userId".clone(), column: "owner_id".clone() },
+                    FieldMapping { canonical: "verified".clone(), column: "is_verified".clone() },
+                    FieldMapping { canonical: "failedVerificationCount".clone(), column: "failed_count".clone() },
+                    FieldMapping { canonical: "lockedUntil".clone(), column: "locked_until".clone() },
+                ],
+                additional_fields: [
+                    AdditionalField {
+                        name: "label".clone(),
+                        column: "tf_label".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"default-label\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.None,
+                        transform: Option.None,
+                    },
+                ],
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    let custom: Config = Config {
+        two_factor: TwoFactorSettings {
+            enabled: true,
+            table: "app_two_factor".clone(),
+            ..base.two_factor.clone()
+        },
+        models: models,
+        ..base.clone()
+    }
+    let applied: Config = apply_two_factor_models(custom)
+    validate_config(applied.clone())?
+
+    let mut_user_fields: u64 = 0u64
+    let mut_tf_secret: str = "".clone()
+    let mut_tf_label: str = "".clone()
+    let mut_tf_table: str = "".clone()
+    for entry in applied.models.clone() {
+        if entry.model == "user" {
+            assert entry.table == "app_user"
+            let mut_mfa_enabled: bool = false
+            let mut_public_note: bool = false
+            for field in entry.additional_fields {
+                if field.name == "twoFactorEnabled" {
+                    mut_user_fields += 1u64
+                    mut_mfa_enabled = field.column == "mfa_enabled"
+                } else if field.name == "publicNote" {
+                    mut_public_note = field.column == "public_note"
+                }
+            }
+            assert mut_user_fields == 1u64
+            assert mut_mfa_enabled && mut_public_note
+        } else if entry.model == "twoFactor" {
+            mut_tf_table = entry.table.clone()
+            for field in entry.fields {
+                if field.canonical == "secret" {
+                    mut_tf_secret = field.column.clone()
+                }
+            }
+            for field in entry.additional_fields {
+                if field.name == "label" {
+                    mut_tf_label = field.column.clone()
+                }
+            }
+        }
+    }
+    assert mut_tf_table == "app_two_factor"
+    assert mut_tf_secret == "mfa_secret"
+    assert mut_tf_label == "tf_label"
+
+    let schema_out: Schema = provide { TwoFactorTestDb } {
+        schema(applied.clone())?
+    }
+    let mut_tf_found: bool = false
+    let mut_user_found: bool = false
+    for table in schema_out.tables {
+        if table.name == "app_two_factor" {
+            mut_tf_found = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("mfa_secret".clone())
+            assert mut_names.contains("recovery_codes".clone())
+            assert mut_names.contains("owner_id".clone())
+            assert mut_names.contains("is_verified".clone())
+            assert mut_names.contains("failed_count".clone())
+            assert mut_names.contains("locked_until".clone())
+            assert mut_names.contains("tf_label".clone())
+            assert !mut_names.contains("secret".clone())
+        } else if table.name == "app_user" {
+            mut_user_found = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("mfa_enabled".clone())
+            assert mut_names.contains("email_address".clone())
+            assert mut_names.contains("public_note".clone())
+        }
+    }
+    assert mut_tf_found && mut_user_found
+
+    let feature: Feature = two_factor_feature(applied.clone())?
+    let mut_saw_tf_ext: bool = false
+    let mut_saw_user_ext: bool = false
+    for ext in feature.schema_extensions {
+        if ext.table == "app_two_factor" {
+            let mut_names: Vec<str> = Vec.new<str>()
+            for field in ext.fields {
+                mut_names.push(field.name.clone())
+            }
+            assert mut_names.contains("mfa_secret".clone())
+            assert mut_names.contains("owner_id".clone())
+            assert mut_names.contains("locked_until".clone())
+            assert !mut_names.contains("secret".clone())
+            mut_saw_tf_ext = true
+        } else if ext.table == "app_user" {
+            let mut_names: Vec<str> = Vec.new<str>()
+            for field in ext.fields {
+                mut_names.push(field.name.clone())
+            }
+            assert mut_names.contains("mfa_enabled".clone())
+            assert !mut_names.contains("twoFactorEnabled".clone())
+            mut_saw_user_ext = true
+        }
+    }
+    assert mut_saw_tf_ext && mut_saw_user_ext
+
+    for mode in [IdGeneration.Serial, IdGeneration.Configured] {
+        let id_generator: Option<ConfiguredIdGenerator> = if mode is IdGeneration.Configured {
+            Option.Some(ConfiguredIdGenerator {
+                kind: .Deterministic,
+                prefix: "cfg_".clone(),
+                start: 1u64,
+            })
+        } else {
+            Option.None
+        };
+        let id_config: Config = Config {
+            id_generation: mode,
+            id_generator: id_generator,
+            ..applied.clone()
+        }
+        validate_config(id_config.clone())?
+        let id_schema: Schema = provide { TwoFactorTestDb } {
+            schema(id_config)?
+        }
+        let mut_found: bool = false
+        for table in id_schema.tables {
+            if table.name == "app_two_factor" {
+                mut_found = true
+                if mode is IdGeneration.Serial {
+                    assert table.columns[0u64].data_type == "integer"
+                    assert table.columns[0u64].identity is IdentityKind.ByDefault
+                } else {
+                    assert table.columns[0u64].data_type == "text"
+                    assert table.columns[0u64].identity is IdentityKind.None
+                }
+            }
+        }
+        assert mut_found
+    }
+}
+
+test "two_factor_handle_unknown_paths_never_dispatch_private_operations" {
+    let config: Config = tf_test_config()
+    let cases: Vec<(str, str)> = [
+        (
+            "/api/auth/two-factor/unknown".clone(),
+            "{\"userId\":\"victim\",\"secret\":\"JBSWY3DPEHPK3PXP\"}".clone(),
+        ),
+        (
+            "/api/auth/two-factor/generate-totp".clone(),
+            "{\"secret\":\"JBSWY3DPEHPK3PXP\"}".clone(),
+        ),
+        (
+            "/api/auth/two-factor/view-backup-codes".clone(),
+            "{\"userId\":\"victim\"}".clone(),
+        ),
+    ]
+    for pair in cases {
+        let call: Call = tf_test_call(config.clone(), pair.0.clone(), pair.1.clone())
+        let reply: Reply = provide {
+            CustomOperations.None,
+            TwoFactorTestDb,
+            IdentityHooks.None,
+            VerificationHooks.None,
+            VerificationCleanup.Default,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            CacheSigner.Default,
+            EmailServices.None,
+            OAuthProviderService.None,
+            OAuthContext.None,
+        } {
+            two_factor_handle(call)?
+        };
+        assert reply.status == 404u16
+        let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+        assert text.contains("\"code\":\"NOT_FOUND\"")
+        assert !text.contains("backupCodes")
+    }
+}
+
+test "two_factor_metadata_matches_pinned_operation_contract" {
+    let config: Config = tf_test_config()
+    let auth: Auth = configure(config.clone())?
+    let ids: Vec<str> = [
+        "enableTwoFactor".clone(),
+        "disableTwoFactor".clone(),
+        "getTOTPURI".clone(),
+        "verifyTOTP".clone(),
+        "generateTOTP".clone(),
+        "send2FaOTP".clone(),
+        "verifyOTP".clone(),
+        "verifyBackupCode".clone(),
+        "generateBackupCodes".clone(),
+        "viewBackupCodes".clone(),
+    ]
+    for id in ids.clone() {
+        let op: Operation = match find_operation(auth.clone(), id.clone()) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                Operation.default("missing", .Post, "")
+            },
+        };
+        assert op.id == id
+    }
+    assert find_operation(auth.clone(), "sendTwoFactorOTP".clone()) is Option.None
+    assert find_operation(auth.clone(), "verifyTwoFactorOTP".clone()) is Option.None
+
+    let generate: Operation = match find_operation(auth.clone(), "generateTOTP".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    let mut_generate_msg: str = "".clone()
+    for spec in generate.errors {
+        if spec.code == "TOTP_NOT_CONFIGURED" {
+            mut_generate_msg = spec.message.clone()
+        }
+    }
+    assert mut_generate_msg == "TOTP is not available"
+
+    let send: Operation = match find_operation(auth.clone(), "send2FaOTP".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    let mut_send_otp_msg: str = "".clone()
+    let mut_send_verification_msg: str = "".clone()
+    for spec in send.errors {
+        if spec.code == "OTP_NOT_CONFIGURED" {
+            mut_send_otp_msg = spec.message.clone()
+        } else if spec.code == "FAILED_TO_CREATE_VERIFICATION" {
+            mut_send_verification_msg = spec.message.clone()
+        }
+    }
+    assert mut_send_otp_msg == "OTP is not available"
+    assert mut_send_verification_msg == "Unable to create verification"
+
+    let verify_otp: Operation = match find_operation(auth.clone(), "verifyOTP".clone()) {
+        .Some(value) => value,
+        .None => Operation.default("x", .Post, ""),
+    };
+    let mut_session_500: bool = false
+    let mut_session_400: bool = false
+    for spec in verify_otp.errors {
+        if spec.code == "FAILED_TO_CREATE_SESSION" {
+            assert spec.message == "Failed to create session"
+            if spec.status == 500u16 {
+                mut_session_500 = true
+            } else if spec.status == 400u16 {
+                mut_session_400 = true
+            }
+        }
+    }
+    assert mut_session_500 && mut_session_400
+
+    let verify_output: PublicType = match auth.public_type("TwoFactorVerifyOutput".clone()) {
+        .Some(value) => value,
+        .None => PublicType { name: "missing".clone(), fields: Vec.new<PublicField>() },
+    };
+    let mut_user_ref: str = "".clone()
+    for field in verify_output.fields {
+        if field.name == "user" {
+            mut_user_ref = field.type_name.clone()
+        }
+    }
+    assert mut_user_ref == "TwoFactorUser"
+    let two_factor_user: PublicType = match auth.public_type("TwoFactorUser".clone()) {
+        .Some(value) => value,
+        .None => PublicType { name: "missing".clone(), fields: Vec.new<PublicField>() },
+    };
+    let mut_has_enabled: bool = false
+    for field in two_factor_user.fields {
+        if field.name == "twoFactorEnabled" {
+            assert field.type_name == "bool"
+            mut_has_enabled = true
+        }
+    }
+    assert mut_has_enabled
 }

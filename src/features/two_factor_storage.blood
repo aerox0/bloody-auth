@@ -79,32 +79,6 @@ pub fn two_factor_find_by_user(
     }
 }
 
-pub fn two_factor_find_by_id(
-    config: Config,
-    id: str,
-) -> Option<TwoFactor> needs { sql.Db } fails { AuthError } {
-    let columns: str = canonical_select_list(config.clone(), "twoFactor".clone())
-    let table: str = qualified_table(config.clone(), "twoFactor".clone())
-    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
-    let bind: sql.Val = bind_field_text(
-        config.clone(),
-        "twoFactor".clone(),
-        "id".clone(),
-        id.clone(),
-    )?
-    let statement: str =
-        "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
-    let result: Result<Option<TwoFactor>, sql.Error> = try {
-        Result.Ok(sql.query_opt<TwoFactor>(statement, [bind])?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match result {
-        .Ok(value) => value,
-        .Err(_) => fail tf_storage_error(),
-    }
-}
-
 priv fn tf_insert_core_json(
     row: TwoFactor,
     include_id: bool,
@@ -505,14 +479,16 @@ pub fn two_factor_should_require_password(
 }
 
 /// Validate a supplied password, enforcing the configured maximum length
-/// before hashing/verification. Missing credential accounts and wrong
-/// passwords both report false so callers emit INVALID_PASSWORD.
+/// before hashing/verification. Missing credential accounts still pay one KDF
+/// derivation for timing parity, and malformed stored records surface the
+/// same errors as the shared credential verifier instead of failing open.
 pub fn two_factor_validate_password(
     config: Config,
     user_id: str,
     password: str,
 ) -> bool needs {
     sql.Db,
+    std.sys.Random,
     PasswordKdfBudget,
 } fails { AuthError } {
     if utf16_length(password.clone()) > effective_max_password(config.email_password) {
@@ -524,23 +500,23 @@ pub fn two_factor_validate_password(
     }
     let account: Option<Account> =
         find_credential_account_with_config(config, user_id)?
-    let encoded: str = match account {
+    let encoded: Option<str> = match account {
         .Some(value) => match value.password {
-            .Some(password_hash) => password_hash.clone(),
-            .None => return false,
+            .Some(password_hash) => if password_hash.is_empty() {
+                Option.None
+            } else {
+                Option.Some(password_hash.clone())
+            },
+            .None => Option.None,
         },
-        .None => return false,
-    }
-    if encoded.is_empty() {
-        return false
-    }
-    let verified: Result<bool, AuthError> = try {
-        Result.Ok(verify_password(password, encoded)?)
-    } catch {
-        _ => Result.Ok(false),
+        .None => Option.None,
     };
-    match verified {
-        .Ok(value) => value,
-        .Err(_) => false,
-    }
+    let stored: str = match encoded {
+        .Some(value) => value,
+        .None => {
+            let _ = try_hash_password(password)?;
+            return false
+        },
+    };
+    stored_password_verifies(password, stored)?
 }

@@ -727,6 +727,14 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   rateLimit: ["key", "count", "lastRequest"],
+  twoFactor: [
+    "secret",
+    "backupCodes",
+    "userId",
+    "verified",
+    "failedVerificationCount",
+    "lockedUntil",
+  ],
 };
 
 type HostFieldMapping = { canonical: string; column: string };
@@ -979,6 +987,53 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
   if (options.rateLimit !== undefined) {
     const mapping = parseHostModelMapping("rateLimit", options.rateLimit, false);
     if (mapping) mappings.push(mapping);
+  }
+  const twoFactorSchema = profile.twoFactor?.schema;
+  const userFlagColumn = twoFactorSchema?.user?.fields?.twoFactorEnabled;
+  if (userFlagColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "twoFactorEnabled",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "twoFactorEnabled",
+        column: userFlagColumn,
+        type: "boolean",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        defaultJson: "false",
+      });
+    }
+  }
+  if (twoFactorSchema?.twoFactor?.fields !== undefined) {
+    const fields = parseHostFieldMappings(
+      twoFactorSchema.twoFactor.fields,
+      "twoFactor",
+      "twoFactor.schema.twoFactor.fields",
+    );
+    if (fields.length > 0) {
+      mappings.push({
+        model: "twoFactor",
+        table: profile.twoFactor?.twoFactorTable ?? "twoFactor",
+        fields,
+        additionalFields: [],
+      });
+    }
   }
   return mappings;
 }

@@ -167,6 +167,28 @@ function setCookieValues(response: Response): Map<string, string> {
   return map;
 }
 
+function cookieHeaderFromValues(values: Map<string, string>): string {
+  return [...values.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
+function withoutCookieName(cookie: string, name: string): string {
+  return cookie
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !part.startsWith(`${name}=`))
+    .join("; ");
+}
+
+function cookieValueFromHeader(cookie: string, name: string): string {
+  for (const part of cookie.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${name}=`)) {
+      return trimmed.slice(name.length + 1);
+    }
+  }
+  return "";
+}
+
 async function rowsFor(
   s: Pair,
   table: string,
@@ -297,6 +319,271 @@ scenario("two_factor", async (s) => {
   expect(view.value?.status).toBe(true);
   expect(view.value?.backupCodes).toHaveLength(9);
   expect(view.value?.backupCodes).not.toContain(code);
+
+  // disableSession consumes the backup code without issuing a session/cookie.
+  expect((await postJson(s.a, s.profile.origin, "/sign-out", {})).status).toBe(200);
+  const disableSessionLogin = await postJson(s.a, s.profile.origin, "/sign-in/email", {
+    email,
+    password,
+  });
+  expect(disableSessionLogin.status).toBe(200);
+  const noSession = await s.a.post("/two-factor/verify-backup-code", {
+    code: enrollment.backupCodes![1]!,
+    disableSession: true,
+  });
+  expect(noSession.status).toBe(200);
+  const noSessionBody = (await noSession.json()) as {
+    token?: string;
+    user?: { email?: string; twoFactorEnabled?: boolean };
+  };
+  expect(noSessionBody.token).toBeUndefined();
+  expect(noSessionBody.user?.email).toBe(email);
+  expect(noSessionBody.user?.twoFactorEnabled).toBe(true);
+  expect(setCookieValues(noSession).has("better-auth.session_token")).toBe(false);
+  expect(await rowsFor(s, "session")).toHaveLength(0);
+});
+
+scenario("two_factor session middleware parity", async (s) => {
+  await clearTables(s);
+  const origin = s.profile.origin;
+  const dueAt = () => new Date(Date.now() + 86_400_000).toISOString();
+  const sessionRowFor = async (
+    token: string,
+  ): Promise<Record<string, unknown>> => {
+    const result = await s.db.query(
+      'SELECT * FROM "public"."session" WHERE "token" = $1',
+      [token],
+    );
+    expect(result.rows).toHaveLength(1);
+    return result.rows[0] as Record<string, unknown>;
+  };
+  const sessionExpiry = async (token: string): Promise<number> =>
+    new Date(String((await sessionRowFor(token)).expiresAt)).getTime();
+  const setDue = async (token: string): Promise<void> => {
+    await s.db.query(
+      'UPDATE "public"."session" SET "expiresAt" = $2 WHERE "token" = $1',
+      [token, dueAt()],
+    );
+  };
+  const tokenFromCookie = (cookie: string): string =>
+    cookieValueFromHeader(cookie, "better-auth.session_token").split(".")[0]!;
+  const createUser = async (label: string) => {
+    const email = `${label}-${randomBytes(6).toString("hex")}@example.test`;
+    const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+    const signIn = await signUpAndIn(s, email, password);
+    expect(signIn.status).toBe(200);
+    const cookie = cookieHeaderFromValues(setCookieValues(signIn));
+    const token = tokenFromCookie(cookie);
+    return { email, password, cookie, token };
+  };
+  const cookieLabels = (response: Response): string[] =>
+    response.headers.getSetCookie().map((entry) => {
+      if (entry.startsWith("better-auth.session_token=")) return "token";
+      if (entry.startsWith("better-auth.session_data=")) return "data";
+      return "other";
+    });
+
+  // Management route: due session refreshes DB expiry and emits replacement
+  // session_token + session_data headers (cookie cache stripped so both hosts
+  // perform the authoritative read).
+  const managed = await createUser("due-manage");
+  const managedCookie = withoutCookieName(managed.cookie, "better-auth.session_data");
+  await setDue(managed.token);
+  const enabled = await postJson(
+    s.a,
+    origin,
+    "/two-factor/enable",
+    { password: managed.password, method: "totp" },
+    { cookie: managedCookie },
+  );
+  expect(enabled.status).toBe(200);
+  expect(
+    enabled.headers
+      .getSetCookie()
+      .some((entry) => entry.startsWith("better-auth.session_token=")),
+  ).toBe(true);
+  expect(
+    enabled.headers
+      .getSetCookie()
+      .some((entry) => entry.startsWith("better-auth.session_data=")),
+  ).toBe(true);
+  expect(await sessionExpiry(managed.token)).toBeGreaterThan(
+    Date.now() + 6 * 86_400_000,
+  );
+
+  // Fresh management route emits the session cache header.
+  const cached = await createUser("cache-manage");
+  const cachedCookie = withoutCookieName(cached.cookie, "better-auth.session_data");
+  const freshEnable = await postJson(
+    s.a,
+    origin,
+    "/two-factor/enable",
+    { password: cached.password, method: "totp" },
+    { cookie: cachedCookie },
+  );
+  expect(freshEnable.status).toBe(200);
+  expect(cookieLabels(freshEnable)).toContain("data");
+  expect(cookieLabels(freshEnable)).not.toContain("token");
+
+  // Session replacement keeps middleware cache headers before handler cookies,
+  // preserves the old session's IP/user-agent, and the replacement token wins.
+  const cachedSession = await sessionRowFor(cached.token);
+  const cachedUserId = String(cachedSession.userId);
+  await s.db.query(
+    'UPDATE "public"."session" SET "ipAddress" = $2, "userAgent" = $3 WHERE "token" = $1',
+    [cached.token, "198.51.100.10", "two-factor-agent"],
+  );
+  const disabled = await postJson(
+    s.a,
+    origin,
+    "/two-factor/disable",
+    { password: cached.password },
+    { cookie: cachedCookie },
+  );
+  expect(disabled.status).toBe(200);
+  expect(await disabled.json()).toEqual({ status: true });
+  expect(cookieLabels(disabled)).toEqual(["data", "token", "data"]);
+  const sessionResult = await s.db.query(
+    'SELECT * FROM "public"."session" WHERE "userId" = $1',
+    [cachedUserId],
+  );
+  const sessions = sessionResult.rows as Array<Record<string, unknown>>;
+  expect(sessions).toHaveLength(1);
+  const replacement = sessions[0]!;
+  expect(replacement.token).not.toBe(cached.token);
+  expect(replacement.ipAddress).toBe("198.51.100.10");
+  expect(replacement.userAgent).toBe("two-factor-agent");
+  const replacementTokenCookies = disabled.headers
+    .getSetCookie()
+    .filter((entry) => entry.startsWith("better-auth.session_token="));
+  expect(replacementTokenCookies.length).toBeGreaterThan(0);
+  const finalTokenCookie = replacementTokenCookies.at(-1)!;
+  const finalToken = (finalTokenCookie.split(";")[0] ?? "")
+    .slice("better-auth.session_token=".length)
+    .split(".")[0];
+  expect(finalToken).toBe(String(replacement.token));
+
+  // Verify and send routes preserve due-session headers on replies and errors.
+  const verifiedUser = await createUser("due-verify");
+  const enableVerified = await postJson(s.a, origin, "/two-factor/enable", {
+    password: verifiedUser.password,
+    method: "totp",
+  });
+  expect(enableVerified.status).toBe(200);
+  const verifiedEnrollment = (await enableVerified.json()) as { totpURI: string };
+  const confirmed = await postJson(s.a, origin, "/two-factor/verify-totp", {
+    code: totpFromUri(verifiedEnrollment.totpURI),
+  });
+  expect(confirmed.status).toBe(200);
+  const verifiedCookie = cookieHeaderFromValues(setCookieValues(confirmed));
+  const verifiedToken = tokenFromCookie(verifiedCookie);
+  const verifiedCookieWithoutCache = withoutCookieName(
+    verifiedCookie,
+    "better-auth.session_data",
+  );
+
+  await setDue(verifiedToken);
+  const wrongPassword = await postJson(
+    s.a,
+    origin,
+    "/two-factor/get-totp-uri",
+    { password: "wrong-password" },
+    { cookie: verifiedCookieWithoutCache },
+  );
+  expect(wrongPassword.status).toBe(400);
+  expect(await wrongPassword.json()).toMatchObject({ code: "INVALID_PASSWORD" });
+  expect(cookieLabels(wrongPassword)).toEqual(
+    expect.arrayContaining(["token", "data"]),
+  );
+  expect(await sessionExpiry(verifiedToken)).toBeGreaterThan(
+    Date.now() + 6 * 86_400_000,
+  );
+
+  await setDue(verifiedToken);
+  const reverified = await postJson(
+    s.a,
+    origin,
+    "/two-factor/verify-totp",
+    { code: totpFromUri(verifiedEnrollment.totpURI) },
+    { cookie: verifiedCookieWithoutCache },
+  );
+  expect(reverified.status).toBe(200);
+  expect(cookieLabels(reverified)).toEqual(
+    expect.arrayContaining(["token", "data"]),
+  );
+  expect(await sessionExpiry(verifiedToken)).toBeGreaterThan(
+    Date.now() + 6 * 86_400_000,
+  );
+
+  await setDue(verifiedToken);
+  const sentWithSession = await postJson(
+    s.a,
+    origin,
+    "/two-factor/send-otp",
+    {},
+    { cookie: verifiedCookieWithoutCache },
+  );
+  expect(sentWithSession.status).toBe(200);
+  expect(await sentWithSession.json()).toEqual({ status: true });
+  expect(cookieLabels(sentWithSession)).toEqual(
+    expect.arrayContaining(["token", "data"]),
+  );
+  expect(await sessionExpiry(verifiedToken)).toBeGreaterThan(
+    Date.now() + 6 * 86_400_000,
+  );
+
+  // Cleanup headers: invalid session cookie on management and verify/send.
+  const cleanupManage = await s.a.request("/two-factor/enable", {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      "content-type": "application/json",
+      origin,
+      cookie: cachedCookie,
+    },
+    body: JSON.stringify({ password: "unused-password", method: "totp" }),
+  });
+  expect(cleanupManage.status).toBe(401);
+  expect(await cleanupManage.json()).toMatchObject({ code: "UNAUTHORIZED" });
+  expect(
+    cleanupManage.headers
+      .getSetCookie()
+      .some(
+        (entry) =>
+          entry.startsWith("better-auth.session_token=;") &&
+          /max-age=0/i.test(entry),
+      ),
+  ).toBe(true);
+
+  expect((await postJson(s.a, origin, "/sign-out", {})).status).toBe(200);
+  const challenge = await postJson(s.a, origin, "/sign-in/email", {
+    email: verifiedUser.email,
+    password: verifiedUser.password,
+  });
+  expect(challenge.status).toBe(200);
+  const challengeCookie = setCookieValues(challenge).get("better-auth.two_factor");
+  expect(challengeCookie).toBeTruthy();
+  const cleanupSend = await s.a.request("/two-factor/send-otp", {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      "content-type": "application/json",
+      origin,
+      cookie: `better-auth.two_factor=${challengeCookie}; ${cachedCookie}`,
+    },
+    body: "{}",
+  });
+  expect(cleanupSend.status).toBe(200);
+  expect(await cleanupSend.json()).toEqual({ status: true });
+  expect(
+    cleanupSend.headers
+      .getSetCookie()
+      .some(
+        (entry) =>
+          entry.startsWith("better-auth.session_token=;") &&
+          /max-age=0/i.test(entry),
+      ),
+  ).toBe(true);
 });
 
 scenario("two_factor otp flow and disable", async (s) => {
@@ -666,6 +953,28 @@ scenario("two_factor trusted facade isolation", async (s) => {
     ]) {
       expect((await side.post(path, { userId })).status).toBe(404);
     }
+    // Unknown paths and public routes never body-sniff into private trusted ops.
+    for (const path of [
+      "/two-factor/unknown",
+      "/two-factor/generate-totp",
+      "/two-factor/view-backup-codes",
+    ]) {
+      const injected = await side.post(path, {
+        userId,
+        secret: "JBSWY3DPEHPK3PXP",
+      });
+      expect(injected.status).toBe(404);
+      const text = await injected.text();
+      expect(text).not.toContain("backupCodes");
+      expect(text).not.toMatch(/\{"code":"\d{6}"\}/);
+    }
+    const publicInjection = await side.post("/two-factor/verify-totp", {
+      secret: "JBSWY3DPEHPK3PXP",
+    });
+    expect(publicInjection.status).toBe(400);
+    expect(await publicInjection.json()).toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
     const view = (await side.direct("twoFactor.facade.viewBackupCodes", {
       body: { userId },
     })) as {
@@ -738,34 +1047,177 @@ scenario("two_factor trusted facade isolation", async (s) => {
   if (bloodSide !== null) {
     const summary = (await bloodSide.direct("registry.inventory", {})) as {
       features: string[];
+      public_types: string[];
+      public_type_defs: Array<{
+        name: string;
+        fields: Array<{ name: string; type_name: string; optional: boolean }>;
+        array: boolean;
+        item_type: string;
+      }>;
       operations: Array<{
         id: string;
+        method: string;
         path: string;
         visibility: string;
         policy: string;
+        errors: string[];
+        input_type: string;
+        output_type: string;
       }>;
     };
     expect(summary.features).toContain("two_factor");
-    for (const id of [
-      "enableTwoFactor",
-      "disableTwoFactor",
-      "getTOTPURI",
-      "verifyTOTP",
-      "generateTOTP",
-      "sendTwoFactorOTP",
-      "verifyTwoFactorOTP",
-      "verifyBackupCode",
-      "generateBackupCodes",
-      "viewBackupCodes",
-    ]) {
+    expect(summary.public_types).toContain("TwoFactorUser");
+    const twoFactorUserType = summary.public_type_defs.find(
+      (entry) => entry.name === "TwoFactorUser",
+    );
+    expect(twoFactorUserType?.fields.map((field) => field.name)).toEqual(
+      expect.arrayContaining(["id", "email", "twoFactorEnabled"]),
+    );
+    const verifyOutputType = summary.public_type_defs.find(
+      (entry) => entry.name === "TwoFactorVerifyOutput",
+    );
+    expect(
+      verifyOutputType?.fields.find((field) => field.name === "user"),
+    ).toMatchObject({ type_name: "TwoFactorUser", optional: false });
+    const expectedOps: Record<
+      string,
+      {
+        method: string;
+        path: string;
+        visibility: string;
+        policy: string;
+        errors: string[];
+      }
+    > = {
+      enableTwoFactor: {
+        method: "POST",
+        path: "/two-factor/enable",
+        visibility: "public",
+        policy: "stored",
+        errors: [
+          "INVALID_PASSWORD",
+          "OTP_NOT_CONFIGURED",
+          "PASSWORD_TOO_LONG",
+          "TOTP_ALREADY_ENABLED",
+          "TOTP_NOT_CONFIGURED",
+          "UNAUTHORIZED",
+        ],
+      },
+      disableTwoFactor: {
+        method: "POST",
+        path: "/two-factor/disable",
+        visibility: "public",
+        policy: "stored",
+        errors: ["INVALID_PASSWORD", "PASSWORD_TOO_LONG", "UNAUTHORIZED"],
+      },
+      generateBackupCodes: {
+        method: "POST",
+        path: "/two-factor/generate-backup-codes",
+        visibility: "public",
+        policy: "stored",
+        errors: ["INVALID_PASSWORD", "TWO_FACTOR_NOT_ENABLED", "UNAUTHORIZED"],
+      },
+      generateTOTP: {
+        method: "POST",
+        path: "",
+        visibility: "private",
+        policy: "trusted",
+        errors: ["TOTP_NOT_CONFIGURED"],
+      },
+      getTOTPURI: {
+        method: "POST",
+        path: "/two-factor/get-totp-uri",
+        visibility: "public",
+        policy: "stored",
+        errors: [
+          "INVALID_PASSWORD",
+          "TOTP_NOT_CONFIGURED",
+          "TOTP_NOT_ENABLED",
+          "UNAUTHORIZED",
+        ],
+      },
+      send2FaOTP: {
+        method: "POST",
+        path: "/two-factor/send-otp",
+        visibility: "public",
+        policy: "public",
+        errors: [
+          "FAILED_TO_CREATE_SESSION",
+          "FAILED_TO_CREATE_VERIFICATION",
+          "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
+          "INVALID_TWO_FACTOR_COOKIE",
+          "OTP_NOT_CONFIGURED",
+          "TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE",
+        ],
+      },
+      verifyBackupCode: {
+        method: "POST",
+        path: "/two-factor/verify-backup-code",
+        visibility: "public",
+        policy: "public",
+        errors: [
+          "ACCOUNT_TEMPORARILY_LOCKED",
+          "BACKUP_CODES_NOT_ENABLED",
+          "FAILED_TO_CREATE_SESSION",
+          "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
+          "INVALID_BACKUP_CODE",
+          "INVALID_TWO_FACTOR_COOKIE",
+          "TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE",
+        ],
+      },
+      verifyOTP: {
+        method: "POST",
+        path: "/two-factor/verify-otp",
+        visibility: "public",
+        policy: "public",
+        errors: [
+          "ACCOUNT_TEMPORARILY_LOCKED",
+          "FAILED_TO_CREATE_SESSION",
+          "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
+          "INVALID_TWO_FACTOR_COOKIE",
+          "OTP_HAS_EXPIRED",
+          "TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE",
+        ],
+      },
+      verifyTOTP: {
+        method: "POST",
+        path: "/two-factor/verify-totp",
+        visibility: "public",
+        policy: "public",
+        errors: [
+          "ACCOUNT_TEMPORARILY_LOCKED",
+          "FAILED_TO_CREATE_SESSION",
+          "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
+          "INVALID_TWO_FACTOR_COOKIE",
+          "TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE",
+          "TOTP_NOT_CONFIGURED",
+          "TOTP_NOT_ENABLED",
+        ],
+      },
+      viewBackupCodes: {
+        method: "POST",
+        path: "",
+        visibility: "private",
+        policy: "trusted",
+        errors: ["BACKUP_CODES_NOT_ENABLED", "INVALID_BACKUP_CODE"],
+      },
+    };
+    for (const [id, expected] of Object.entries(expectedOps)) {
       const op = summary.operations.find((entry) => entry.id === id);
       expect(op, id).toBeDefined();
-      if (id === "viewBackupCodes" || id === "generateTOTP") {
-        expect(op?.visibility, id).toBe("private");
-        expect(op?.policy, id).toBe("trusted");
-      } else {
-        expect(op?.visibility, id).toBe("public");
+      expect(op?.method, id).toBe(expected.method);
+      expect(op?.path, id).toBe(expected.path);
+      expect(op?.visibility, id).toBe(expected.visibility);
+      expect(op?.policy, id).toBe(expected.policy);
+      for (const code of expected.errors) {
+        expect(op?.errors, `${id}:${code}`).toContain(code);
       }
+    }
+    for (const id of ["verifyTOTP", "verifyOTP", "verifyBackupCode"]) {
+      expect(
+        summary.operations.find((entry) => entry.id === id)?.output_type,
+        id,
+      ).toBe("TwoFactorVerifyOutput");
     }
   }
 });
@@ -1129,22 +1581,35 @@ it(
         'SELECT * FROM "auth_alt"."app_user" ORDER BY 1',
       );
       expect(userRows.rows).toHaveLength(1);
-      expect((userRows.rows[0] as Record<string, unknown>).twoFactorEnabled).toBe(
+      expect((userRows.rows[0] as Record<string, unknown>).mfa_enabled).toBe(
         false,
       );
       const factorRows = await s.db.query(
         'SELECT * FROM "auth_alt"."app_two_factor" ORDER BY 1',
       );
       expect(factorRows.rows).toHaveLength(1);
+      const factorRow = factorRows.rows[0] as Record<string, unknown>;
+      expect(typeof factorRow.mfa_secret).toBe("string");
+      expect(typeof factorRow.recovery_codes).toBe("string");
+      expect(typeof factorRow.owner_id).toBe("string");
+      expect(factorRow.is_verified).toBe(false);
+      expect(factorRow.secret).toBeUndefined();
+      expect(factorRow.backupCodes).toBeUndefined();
       const confirm = await postJson(s.a, s.profile.origin, "/two-factor/verify-totp", {
         code: totpFromUri(enrollment.totpURI),
       });
       expect(confirm.status).toBe(200);
       const updated = await s.db.query(
-        'SELECT "twoFactorEnabled" FROM "auth_alt"."app_user" ORDER BY 1',
+        'SELECT "mfa_enabled" FROM "auth_alt"."app_user" ORDER BY 1',
       );
       expect(
-        (updated.rows[0] as Record<string, unknown>).twoFactorEnabled,
+        (updated.rows[0] as Record<string, unknown>).mfa_enabled,
+      ).toBe(true);
+      const verifiedRow = await s.db.query(
+        'SELECT "is_verified" FROM "auth_alt"."app_two_factor" ORDER BY 1',
+      );
+      expect(
+        (verifiedRow.rows[0] as Record<string, unknown>).is_verified,
       ).toBe(true);
       const tables = await s.db.query(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'auth_alt'",
@@ -1165,12 +1630,30 @@ it(
         (columns.rows as Array<{ column_name: string }>).map((r) => r.column_name),
       ).toEqual(
         expect.arrayContaining([
-          "twoFactorEnabled",
+          "mfa_enabled",
           "full_name",
           "email_address",
           "public_note",
         ]),
       );
+      const factorColumns = await s.db.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'auth_alt' AND table_name = 'app_two_factor'",
+      );
+      const factorColumnNames = (
+        factorColumns.rows as Array<{ column_name: string }>
+      ).map((r) => r.column_name);
+      expect(factorColumnNames).toEqual(
+        expect.arrayContaining([
+          "mfa_secret",
+          "recovery_codes",
+          "owner_id",
+          "is_verified",
+          "failed_count",
+          "locked_until",
+        ]),
+      );
+      expect(factorColumnNames).not.toContain("secret");
+      expect(factorColumnNames).not.toContain("backupCodes");
     });
   },
 );
@@ -1189,22 +1672,37 @@ scenario("two_factor cross-host challenge and trust", async (s) => {
     totpURI: string;
     backupCodes: string[];
   };
-  expect(
-    (
-      await postJson(s.a, s.profile.origin, "/two-factor/verify-totp", {
-        code: totpFromUri(enrollment.totpURI),
-      })
-    ).status,
-  ).toBe(200);
+  // TOTP secret enrolled on A is verified on B.
+  const crossConfirm = await s.b.post("/two-factor/verify-totp", {
+    code: totpFromUri(enrollment.totpURI),
+  });
+  expect(crossConfirm.status).toBe(200);
   expect((await postJson(s.a, s.profile.origin, "/sign-out", {})).status).toBe(200);
 
-  // Challenge started on A is completed on B.
+  // Challenge started on A is completed on B with TOTP.
   const login = await postJson(s.a, s.profile.origin, "/sign-in/email", {
     email,
     password,
   });
   expect(login.status).toBe(200);
   expect(await login.json()).toEqual({
+    twoFactorRedirect: true,
+    twoFactorMethods: ["totp", "otp"],
+  });
+  const crossTotp = await s.b.post("/two-factor/verify-totp", {
+    code: totpFromUri(enrollment.totpURI),
+  });
+  expect(crossTotp.status).toBe(200);
+  expect(await (await s.a.get("/get-session")).json()).not.toBeNull();
+  expect((await postJson(s.b, s.profile.origin, "/sign-out", {})).status).toBe(200);
+
+  // Challenge started on A is completed on B with a backup code.
+  const loginBackup = await postJson(s.a, s.profile.origin, "/sign-in/email", {
+    email,
+    password,
+  });
+  expect(loginBackup.status).toBe(200);
+  expect(await loginBackup.json()).toEqual({
     twoFactorRedirect: true,
     twoFactorMethods: ["totp", "otp"],
   });
@@ -1492,6 +1990,19 @@ it(
       expect(result.stderr).not.toContain(dbUrl);
       expect(result.stderr).not.toContain(dbPassword);
     }
+
+    // Standalone startup rejects probe-only OTP delivery effects.
+    const probeOnlyStandalone = standaloneRendered.replace(
+      "otp_delivery_effects = []",
+      'otp_delivery_effects = ["twoFactor.sendOTP"]',
+    );
+    expect(probeOnlyStandalone).not.toBe(standaloneRendered);
+    const standaloneRejected = await runStartup(probeOnlyStandalone);
+    expect(standaloneRejected.exitCode).not.toBe(0);
+    expect(standaloneRejected.stderr).toMatch(/probe_only_config|probe-only/i);
+    expect(standaloneRejected.stderr).not.toContain(secret);
+    expect(standaloneRejected.stderr).not.toContain(dbUrl);
+    expect(standaloneRejected.stderr).not.toContain(dbPassword);
 
     // Schema CLI parity for the mapped UUID/renamed two-factor schema.
     const schemaTool = await ensureSchemaTool();

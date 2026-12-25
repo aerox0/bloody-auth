@@ -235,6 +235,11 @@ export type ProfileTwoFactorAccountLockoutConfig = {
   durationSeconds?: number;
 };
 
+export type ProfileTwoFactorSchemaConfig = {
+  twoFactor?: { fields?: Record<string, string> };
+  user?: { fields?: Record<string, string> };
+};
+
 export type ProfileTwoFactorConfig = {
   issuer?: string;
   twoFactorTable?: string;
@@ -246,6 +251,7 @@ export type ProfileTwoFactorConfig = {
   totp?: ProfileTwoFactorTotpConfig;
   otp?: ProfileTwoFactorOtpConfig;
   backupCodes?: ProfileTwoFactorBackupCodesConfig;
+  schema?: ProfileTwoFactorSchemaConfig;
 };
 
 export type Profile = {
@@ -1788,6 +1794,7 @@ export function parseTwoFactorConfig(value: unknown): ProfileTwoFactorConfig {
       "totp",
       "otp",
       "backupCodes",
+      "schema",
     ]),
     "twoFactor",
   );
@@ -2017,6 +2024,85 @@ export function parseTwoFactorConfig(value: unknown): ProfileTwoFactorConfig {
       backup.allowPasswordless = value.backupCodes.allowPasswordless;
     }
     config.backupCodes = backup;
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("twoFactor.schema must be a plain object");
+    }
+    assertKnownKeys(
+      value.schema,
+      new Set(["twoFactor", "user"]),
+      "twoFactor.schema",
+    );
+    const schema: ProfileTwoFactorSchemaConfig = {};
+    const parseFields = (
+      raw: unknown,
+      allowed: readonly string[],
+      label: string,
+    ): Record<string, string> => {
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(raw, new Set(allowed), label);
+      const fields: Record<string, string> = {};
+      for (const [canonical, column] of Object.entries(raw)) {
+        if (typeof column !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)) {
+          throw new TypeError(`${label}.${canonical} must be a valid column name`);
+        }
+        fields[canonical] = column;
+      }
+      return fields;
+    };
+    if (value.schema.twoFactor !== undefined) {
+      if (!isPlainRecord(value.schema.twoFactor)) {
+        throw new TypeError("twoFactor.schema.twoFactor must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.twoFactor,
+        new Set(["fields"]),
+        "twoFactor.schema.twoFactor",
+      );
+      if (value.schema.twoFactor.fields !== undefined) {
+        const fields = parseFields(
+          value.schema.twoFactor.fields,
+          [
+            "secret",
+            "backupCodes",
+            "userId",
+            "verified",
+            "failedVerificationCount",
+            "lockedUntil",
+          ],
+          "twoFactor.schema.twoFactor.fields",
+        );
+        if (Object.keys(fields).length > 0) {
+          schema.twoFactor = { fields };
+        }
+      }
+    }
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("twoFactor.schema.user must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.user,
+        new Set(["fields"]),
+        "twoFactor.schema.user",
+      );
+      if (value.schema.user.fields !== undefined) {
+        const fields = parseFields(
+          value.schema.user.fields,
+          ["twoFactorEnabled"],
+          "twoFactor.schema.user.fields",
+        );
+        if (Object.keys(fields).length > 0) {
+          schema.user = { fields };
+        }
+      }
+    }
+    if (Object.keys(schema).length > 0) {
+      config.schema = schema;
+    }
   }
   return config;
 }
