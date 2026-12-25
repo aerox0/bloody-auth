@@ -39,7 +39,9 @@ export type ProfileHookFixture =
   | { hook: "verification.create.before"; name: string; vetoValue?: string }
   | { hook: "verification.create.after"; name: string }
   | { hook: "verification.delete.before"; name: string; vetoValue?: string }
-  | { hook: "verification.delete.after"; name: string };
+  | { hook: "verification.delete.after"; name: string }
+  | { hook: "emailVerification.before"; name: string }
+  | { hook: "emailVerification.after"; name: string };
 
 export type NormalizedVerificationIdentifier = {
   mode: "plain" | "hashed" | "custom_sha256_hex";
@@ -59,6 +61,13 @@ export type ProfileDeliveryFixture =
       delivery: "emailVerification";
       name: string;
       channel: "email";
+      template?: string;
+    }
+  | {
+      delivery: "changeEmailConfirmation";
+      name: string;
+      channel: "email";
+      template?: string;
     }
   | {
       delivery: "delivery";
@@ -103,6 +112,7 @@ export type Profile = {
   options: ProfileOptions;
   delivery?: ProfileDeliveryConfig;
   effects?: ProfileEffects;
+  nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
 };
 
@@ -133,6 +143,7 @@ const PROFILE_KEYS = new Set([
   "options",
   "delivery",
   "effects",
+  "nodeEnv",
   "fixture",
 ]);
 
@@ -145,6 +156,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "options",
   "delivery",
   "effects",
+  "nodeEnv",
 ]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -258,6 +270,9 @@ function cloneOptions(options: unknown): ProfileOptions {
   >;
   validateGenerateIdOption(cloned);
   validateVerificationOptions(cloned);
+  validateEmailVerificationOptions(cloned);
+  validateChangeEmailOptions(cloned);
+  validateOnAPIErrorOptions(cloned);
   return cloned as ProfileOptions;
 }
 
@@ -351,6 +366,211 @@ function validateVerificationOptions(options: Record<string, unknown>): void {
       verification.storeIdentifier,
       "options.verification.storeIdentifier",
     );
+  }
+}
+
+function validateEmailVerificationOptions(
+  options: Record<string, unknown>,
+): void {
+  if (options.emailVerification === undefined) return;
+  if (!isPlainRecord(options.emailVerification)) {
+    throw new TypeError("Profile options.emailVerification must be a plain object");
+  }
+  const record = options.emailVerification;
+  const allowed = new Set([
+    "enabled",
+    "expiresIn",
+    "sendOnSignUp",
+    "sendOnSignIn",
+    "autoSignInAfterVerification",
+  ]);
+  for (const key of Object.keys(record)) {
+    if (key === "sendVerificationEmail" || key === "beforeEmailVerification" || key === "afterEmailVerification") {
+      throw new TypeError(
+        `Unsupported callback options.emailVerification.${key}; use effects fixtures and host services`,
+      );
+    }
+    if (!allowed.has(key)) {
+      throw new TypeError(
+        `Unsupported field options.emailVerification.${key}`,
+      );
+    }
+  }
+  if (record.enabled !== undefined && typeof record.enabled !== "boolean") {
+    throw new TypeError("options.emailVerification.enabled must be a boolean");
+  }
+  if (
+    record.expiresIn !== undefined &&
+    (typeof record.expiresIn !== "number" ||
+      !Number.isInteger(record.expiresIn) ||
+      record.expiresIn <= 0 ||
+      record.expiresIn > 315_576_000)
+  ) {
+    throw new TypeError(
+      "options.emailVerification.expiresIn must be a positive integer",
+    );
+  }
+  for (const key of [
+    "sendOnSignUp",
+    "sendOnSignIn",
+    "autoSignInAfterVerification",
+  ] as const) {
+    if (record[key] !== undefined && typeof record[key] !== "boolean") {
+      throw new TypeError(`options.emailVerification.${key} must be a boolean`);
+    }
+  }
+}
+
+function validateChangeEmailOptions(options: Record<string, unknown>): void {
+  if (options.user === undefined) return;
+  if (!isPlainRecord(options.user)) {
+    throw new TypeError("Profile options.user must be a plain object");
+  }
+  const changeEmail = options.user.changeEmail;
+  if (changeEmail === undefined) return;
+  if (!isPlainRecord(changeEmail)) {
+    throw new TypeError("Profile options.user.changeEmail must be a plain object");
+  }
+  const allowed = new Set(["enabled", "updateEmailWithoutVerification"]);
+  for (const key of Object.keys(changeEmail)) {
+    if (key === "sendChangeEmailConfirmation") {
+      throw new TypeError(
+        "Unsupported callback options.user.changeEmail.sendChangeEmailConfirmation; use effects fixtures and host services",
+      );
+    }
+    if (!allowed.has(key)) {
+      throw new TypeError(
+        `Unsupported field options.user.changeEmail.${key}`,
+      );
+    }
+  }
+  if (changeEmail.enabled !== undefined && typeof changeEmail.enabled !== "boolean") {
+    throw new TypeError("options.user.changeEmail.enabled must be a boolean");
+  }
+  if (
+    changeEmail.updateEmailWithoutVerification !== undefined &&
+    typeof changeEmail.updateEmailWithoutVerification !== "boolean"
+  ) {
+    throw new TypeError(
+      "options.user.changeEmail.updateEmailWithoutVerification must be a boolean",
+    );
+  }
+}
+
+function validateStringRecord(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  label: string,
+): void {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`Unsupported field ${label}.${key}`);
+    }
+    if (typeof entry !== "string" || entry.length > 4096) {
+      throw new TypeError(`${label}.${key} must be a bounded string`);
+    }
+  }
+}
+
+function validateOnAPIErrorOptions(options: Record<string, unknown>): void {
+  if (options.onAPIError === undefined) return;
+  if (!isPlainRecord(options.onAPIError)) {
+    throw new TypeError("Profile options.onAPIError must be a plain object");
+  }
+  const record = options.onAPIError;
+  for (const key of Object.keys(record)) {
+    if (key === "throw" || key === "onError") {
+      throw new TypeError(
+        `Unsupported callback option options.onAPIError.${key}`,
+      );
+    }
+    if (key !== "errorURL" && key !== "customizeDefaultErrorPage") {
+      throw new TypeError(`Unsupported field options.onAPIError.${key}`);
+    }
+  }
+  if (record.errorURL !== undefined) {
+    if (typeof record.errorURL !== "string" || record.errorURL.length === 0) {
+      throw new TypeError("options.onAPIError.errorURL must be a non-empty string");
+    }
+  }
+  if (record.customizeDefaultErrorPage !== undefined) {
+    const custom = record.customizeDefaultErrorPage;
+    if (!isPlainRecord(custom)) {
+      throw new TypeError(
+        "options.onAPIError.customizeDefaultErrorPage must be a plain object",
+      );
+    }
+    const allowed = new Set([
+      "colors",
+      "size",
+      "font",
+      "disableTitleBorder",
+      "disableCornerDecorations",
+      "disableBackgroundGrid",
+    ]);
+    for (const key of Object.keys(custom)) {
+      if (!allowed.has(key)) {
+        throw new TypeError(
+          `Unsupported field options.onAPIError.customizeDefaultErrorPage.${key}`,
+        );
+      }
+    }
+    if (custom.colors !== undefined) {
+      validateStringRecord(
+        custom.colors,
+        new Set([
+          "background",
+          "foreground",
+          "primary",
+          "primaryForeground",
+          "mutedForeground",
+          "border",
+          "destructive",
+          "titleBorder",
+          "titleColor",
+          "gridColor",
+          "cardBackground",
+          "cornerBorder",
+        ]),
+        "options.onAPIError.customizeDefaultErrorPage.colors",
+      );
+    }
+    if (custom.size !== undefined) {
+      validateStringRecord(
+        custom.size,
+        new Set([
+          "radiusSm",
+          "radiusMd",
+          "radiusLg",
+          "textSm",
+          "text2xl",
+          "text4xl",
+          "text6xl",
+        ]),
+        "options.onAPIError.customizeDefaultErrorPage.size",
+      );
+    }
+    if (custom.font !== undefined) {
+      validateStringRecord(
+        custom.font,
+        new Set(["defaultFamily", "monoFamily"]),
+        "options.onAPIError.customizeDefaultErrorPage.font",
+      );
+    }
+    for (const flag of [
+      "disableTitleBorder",
+      "disableCornerDecorations",
+      "disableBackgroundGrid",
+    ] as const) {
+      if (custom[flag] !== undefined && typeof custom[flag] !== "boolean") {
+        throw new TypeError(
+          `options.onAPIError.customizeDefaultErrorPage.${flag} must be a boolean`,
+        );
+      }
+    }
   }
 }
 
@@ -522,6 +742,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
         "verification.create.after",
         "verification.delete.before",
         "verification.delete.after",
+        "emailVerification.before",
+        "emailVerification.after",
       ]);
       if (typeof hook.hook !== "string" || !allowedHooks.has(hook.hook)) {
         throw new TypeError(
@@ -567,7 +789,9 @@ function cloneEffects(effects: unknown): ProfileEffects {
       return {
         hook: hook.hook as
           | "verification.create.after"
-          | "verification.delete.after",
+          | "verification.delete.after"
+          | "emailVerification.before"
+          | "emailVerification.after",
         name: hook.name,
       };
     });
@@ -583,10 +807,13 @@ function cloneEffects(effects: unknown): ProfileEffects {
           `Profile effects.deliveries[${index}] must be a plain object`,
         );
       }
-      if (delivery.delivery === "emailVerification") {
+      if (
+        delivery.delivery === "emailVerification" ||
+        delivery.delivery === "changeEmailConfirmation"
+      ) {
         assertKnownKeys(
           delivery,
-          new Set(["delivery", "name", "channel"]),
+          new Set(["delivery", "name", "channel", "template"]),
           `effects.deliveries[${index}]`,
         );
         if (typeof delivery.name !== "string" || delivery.name.length === 0) {
@@ -599,10 +826,23 @@ function cloneEffects(effects: unknown): ProfileEffects {
             `Profile effects.deliveries[${index}].channel must be email`,
           );
         }
+        if (delivery.template !== undefined) {
+          if (
+            typeof delivery.template !== "string" ||
+            delivery.template.length === 0
+          ) {
+            throw new TypeError(
+              `Profile effects.deliveries[${index}].template must be a non-empty string`,
+            );
+          }
+        }
         return {
-          delivery: "emailVerification",
+          delivery: delivery.delivery,
           name: delivery.name,
           channel: "email",
+          ...(delivery.template !== undefined
+            ? { template: delivery.template as string }
+            : {}),
         };
       }
       if (delivery.delivery === "delivery") {
@@ -957,14 +1197,13 @@ export function validateProfileDeliveryConsistency(profile: {
   const deliveryFixtures = (profile.effects?.deliveries ?? []).filter(
     (fixture) => fixture.delivery === "delivery",
   );
-  if (deliveryFixtures.length === 0) return;
-  if (profile.delivery === undefined) {
+  if (deliveryFixtures.length > 0 && profile.delivery === undefined) {
     throw new TypeError(
       "Profile delivery fixtures require a delivery configuration",
     );
   }
   for (const fixture of deliveryFixtures) {
-    const template = profile.delivery.templates.find(
+    const template = profile.delivery?.templates.find(
       (entry) => entry.name === fixture.template,
     );
     if (!template) {
@@ -975,6 +1214,33 @@ export function validateProfileDeliveryConsistency(profile: {
     if (template.channel !== fixture.channel) {
       throw new TypeError(
         `Profile delivery fixture channel does not match template ${fixture.template}`,
+      );
+    }
+  }
+  if (profile.delivery === undefined) return;
+  for (const fixture of profile.effects?.deliveries ?? []) {
+    if (
+      fixture.delivery !== "emailVerification" &&
+      fixture.delivery !== "changeEmailConfirmation"
+    ) {
+      continue;
+    }
+    const templateName =
+      fixture.template ??
+      (fixture.delivery === "emailVerification"
+        ? "email.verification"
+        : "email.change_email_confirmation");
+    const template = profile.delivery.templates.find(
+      (entry) => entry.name === templateName,
+    );
+    if (!template) {
+      throw new TypeError(
+        `Profile ${fixture.delivery} fixture template ${templateName} is not configured`,
+      );
+    }
+    if (template.channel !== "email") {
+      throw new TypeError(
+        `Profile ${fixture.delivery} fixture template ${templateName} must be an email template`,
       );
     }
   }
@@ -989,6 +1255,13 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (typeof profile.fixture !== "function") {
     throw new TypeError("Profile fixture must be a function");
   }
+  if (
+    profile.nodeEnv !== undefined &&
+    profile.nodeEnv !== "test" &&
+    profile.nodeEnv !== "production"
+  ) {
+    throw new TypeError("Profile nodeEnv must be test or production");
+  }
   const reference: ReferenceProfile = {
     id: profile.id,
     origin: profile.origin,
@@ -996,6 +1269,7 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
     schema: profile.schema,
     keys: parseSyntheticKeys(profile.keys, "Profile"),
     options: cloneOptions(profile.options),
+    ...(profile.nodeEnv !== undefined ? { nodeEnv: profile.nodeEnv } : {}),
   };
   if (profile.delivery !== undefined) {
     reference.delivery = parseDeliveryConfig(profile.delivery);
@@ -1020,6 +1294,13 @@ export function validateReferenceProfile(
     value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
+  if (
+    value.nodeEnv !== undefined &&
+    value.nodeEnv !== "test" &&
+    value.nodeEnv !== "production"
+  ) {
+    throw new TypeError("Reference profile nodeEnv must be test or production");
+  }
   validateProfileDeliveryConsistency({ delivery, effects });
 }
 

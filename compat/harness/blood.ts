@@ -16,6 +16,8 @@ import {
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
   parseDeliveryConfig,
+  type ProfileDeliveryFixture,
+  type ProfileHookFixture,
   parseSyntheticKeys,
   parseVerificationStoreIdentifier,
   validateGenerateIdOption,
@@ -146,6 +148,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     "trustedOrigins",
     "rateLimit",
     "advanced",
+    "onAPIError",
   ];
   for (const key of Object.keys(options)) {
     if (key === "plugins") continue;
@@ -830,6 +833,12 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         ["modelName", "fields", "additionalFields", "storeAccountCookie"],
         `options.${model}`,
       );
+    } else if (model === "user") {
+      rejectUnknownKeys(
+        record,
+        ["modelName", "fields", "additionalFields", "changeEmail"],
+        `options.${model}`,
+      );
     } else if (model !== "session") {
       rejectUnknownKeys(
         record,
@@ -1171,26 +1180,376 @@ function cookieAttributeLines(
   ];
 }
 
+type HostEmailVerificationOptions = {
+  enabled: boolean;
+  expiresIn: number;
+  sendOnSignUp?: boolean;
+  sendOnSignIn: boolean;
+  autoSignInAfterVerification: boolean;
+  sendVerificationEmail: boolean;
+  template: string;
+  effects: string[];
+  beforeEffects: string[];
+  afterEffects: string[];
+};
+
+type HostDeliveryFixture = {
+  name: string;
+  channel: string;
+  template: string;
+};
+
+function hostEmailVerificationOptions(
+  profile: Profile,
+  verificationFixtures: readonly ProfileDeliveryFixture[],
+  hookFixtures: readonly ProfileHookFixture[],
+): HostEmailVerificationOptions {
+  const options = profile.options as Record<string, unknown>;
+  const raw = options.emailVerification;
+  let enabled = false;
+  let expiresIn = 3600;
+  let sendOnSignUp: boolean | undefined;
+  let sendOnSignIn = false;
+  let autoSignInAfterVerification = false;
+  let explicitEnabled = false;
+  if (raw !== undefined) {
+    const record = requireRecord(raw, "options.emailVerification");
+    for (const key of [
+      "sendVerificationEmail",
+      "beforeEmailVerification",
+      "afterEmailVerification",
+    ]) {
+      if (record[key] !== undefined) {
+        throw new Error(
+          `Blood host does not support options.emailVerification.${key} callback; use effects fixtures and host services`,
+        );
+      }
+    }
+    rejectUnknownKeys(
+      record,
+      [
+        "enabled",
+        "expiresIn",
+        "sendOnSignUp",
+        "sendOnSignIn",
+        "autoSignInAfterVerification",
+      ],
+      "options.emailVerification",
+    );
+    if (record.enabled !== undefined) {
+      if (typeof record.enabled !== "boolean") {
+        throw new Error("options.emailVerification.enabled must be a boolean");
+      }
+      explicitEnabled = true;
+      enabled = record.enabled;
+    }
+    if (record.expiresIn !== undefined) {
+      if (
+        typeof record.expiresIn !== "number" ||
+        !Number.isInteger(record.expiresIn) ||
+        record.expiresIn <= 0 ||
+        record.expiresIn > 315_576_000
+      ) {
+        throw new Error(
+          "options.emailVerification.expiresIn must be a positive integer",
+        );
+      }
+      expiresIn = record.expiresIn;
+    }
+    if (record.sendOnSignUp !== undefined) {
+      if (typeof record.sendOnSignUp !== "boolean") {
+        throw new Error(
+          "options.emailVerification.sendOnSignUp must be a boolean",
+        );
+      }
+      sendOnSignUp = record.sendOnSignUp;
+    }
+    if (record.sendOnSignIn !== undefined) {
+      if (typeof record.sendOnSignIn !== "boolean") {
+        throw new Error(
+          "options.emailVerification.sendOnSignIn must be a boolean",
+        );
+      }
+      sendOnSignIn = record.sendOnSignIn;
+    }
+    if (record.autoSignInAfterVerification !== undefined) {
+      if (typeof record.autoSignInAfterVerification !== "boolean") {
+        throw new Error(
+          "options.emailVerification.autoSignInAfterVerification must be a boolean",
+        );
+      }
+      autoSignInAfterVerification = record.autoSignInAfterVerification;
+    }
+  }
+  const beforeEffects = hookFixtures
+    .filter((hook) => hook.hook === "emailVerification.before")
+    .map((hook) => hook.name);
+  const afterEffects = hookFixtures
+    .filter((hook) => hook.hook === "emailVerification.after")
+    .map((hook) => hook.name);
+  if (verificationFixtures.length > 0 || beforeEffects.length > 0 || afterEffects.length > 0) {
+    if (!explicitEnabled || raw === undefined) {
+      enabled = true;
+    }
+  }
+  if (
+    raw !== undefined &&
+    (sendOnSignUp !== undefined ||
+      sendOnSignIn ||
+      autoSignInAfterVerification ||
+      expiresIn !== 3600)
+  ) {
+    enabled = true;
+  }
+  const sendVerificationEmail = verificationFixtures.length > 0;
+  let template = "";
+  if (sendVerificationEmail) {
+    const first = verificationFixtures[0] as { template?: string };
+    template = first.template ?? "email.verification";
+    for (const fixture of verificationFixtures) {
+      const current = (fixture as { template?: string }).template ?? "email.verification";
+      if (current !== template) {
+        throw new Error(
+          "Blood host requires all emailVerification fixtures to share one delivery template",
+        );
+      }
+    }
+  }
+  return {
+    enabled,
+    expiresIn,
+    ...(sendOnSignUp !== undefined ? { sendOnSignUp } : {}),
+    sendOnSignIn,
+    autoSignInAfterVerification,
+    sendVerificationEmail,
+    template,
+    effects: verificationFixtures.map((fixture) => fixture.name),
+    beforeEffects,
+    afterEffects,
+  };
+}
+
+function hostChangeEmailOptions(
+  profile: Profile,
+  confirmationFixtures: readonly ProfileDeliveryFixture[],
+): {
+  enabled: boolean;
+  updateWithoutVerification: boolean;
+  sendConfirmation: boolean;
+  template: string;
+  effects: string[];
+} {
+  const options = profile.options as Record<string, unknown>;
+  let enabled = false;
+  let updateWithoutVerification = false;
+  const rawUser = options.user;
+  if (rawUser !== undefined) {
+    const user = requireRecord(rawUser, "options.user");
+    if (user.changeEmail !== undefined) {
+      const change = requireRecord(user.changeEmail, "options.user.changeEmail");
+      if (change.sendChangeEmailConfirmation !== undefined) {
+        throw new Error(
+          "Blood host does not support options.user.changeEmail.sendChangeEmailConfirmation callback; use effects fixtures and host services",
+        );
+      }
+      rejectUnknownKeys(
+        change,
+        ["enabled", "updateEmailWithoutVerification"],
+        "options.user.changeEmail",
+      );
+      if (change.enabled !== undefined) {
+        if (typeof change.enabled !== "boolean") {
+          throw new Error("options.user.changeEmail.enabled must be a boolean");
+        }
+        enabled = change.enabled;
+      }
+      if (change.updateEmailWithoutVerification !== undefined) {
+        if (typeof change.updateEmailWithoutVerification !== "boolean") {
+          throw new Error(
+            "options.user.changeEmail.updateEmailWithoutVerification must be a boolean",
+          );
+        }
+        updateWithoutVerification = change.updateEmailWithoutVerification;
+      }
+    }
+  }
+  const sendConfirmation = confirmationFixtures.length > 0;
+  let template = "";
+  if (sendConfirmation) {
+    const first = confirmationFixtures[0] as { template?: string };
+    template = first.template ?? "email.change_email_confirmation";
+    for (const fixture of confirmationFixtures) {
+      const current =
+        (fixture as { template?: string }).template ??
+        "email.change_email_confirmation";
+      if (current !== template) {
+        throw new Error(
+          "Blood host requires all changeEmailConfirmation fixtures to share one delivery template",
+        );
+      }
+    }
+  }
+  return {
+    enabled,
+    updateWithoutVerification,
+    sendConfirmation,
+    template,
+    effects: confirmationFixtures.map((fixture) => fixture.name),
+  };
+}
+
+type HostOnApiErrorOptions = {
+  errorURL?: string;
+  production: boolean;
+  customize?: Record<string, unknown>;
+};
+
+function validateHostErrorURL(value: string): boolean {
+  if (value.length === 0) return false;
+  if (value.startsWith("/")) {
+    if (value.startsWith("//") || value.startsWith("/\\") || value.includes("\\")) {
+      return false;
+    }
+    try {
+      const parsed = new URL(value, "https://better-auth.invalid");
+      return parsed.origin === "https://better-auth.invalid";
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function hostOnApiErrorOptions(profile: Profile): HostOnApiErrorOptions {
+  const nodeEnv = (profile as { nodeEnv?: unknown }).nodeEnv;
+  if (nodeEnv !== undefined && nodeEnv !== "test" && nodeEnv !== "production") {
+    throw new Error("Profile nodeEnv must be test or production");
+  }
+  const production = nodeEnv === "production";
+  const options = profile.options as Record<string, unknown>;
+  const raw = options.onAPIError;
+  if (raw === undefined) {
+    return { production };
+  }
+  const record = requireRecord(raw, "options.onAPIError");
+  for (const key of Object.keys(record)) {
+    if (key === "throw" || key === "onError") {
+      throw new Error(
+        `Blood host does not support options.onAPIError.${key} callback`,
+      );
+    }
+    if (key !== "errorURL" && key !== "customizeDefaultErrorPage") {
+      throw new Error(`Blood host does not support options.onAPIError.${key}`);
+    }
+  }
+  let errorURL: string | undefined;
+  if (record.errorURL !== undefined) {
+    if (typeof record.errorURL !== "string" || record.errorURL.length === 0) {
+      throw new Error("options.onAPIError.errorURL must be a non-empty string");
+    }
+    if (!validateHostErrorURL(record.errorURL)) {
+      throw new Error("options.onAPIError.errorURL must be a valid URL");
+    }
+    errorURL = record.errorURL;
+  }
+  let customize: Record<string, unknown> | undefined;
+  if (record.customizeDefaultErrorPage !== undefined) {
+    const custom = requireRecord(
+      record.customizeDefaultErrorPage,
+      "options.onAPIError.customizeDefaultErrorPage",
+    );
+    rejectUnknownKeys(
+      custom,
+      [
+        "colors",
+        "size",
+        "font",
+        "disableTitleBorder",
+        "disableCornerDecorations",
+        "disableBackgroundGrid",
+      ],
+      "options.onAPIError.customizeDefaultErrorPage",
+    );
+    const stringSections: Array<[string, readonly string[]]> = [
+      [
+        "colors",
+        [
+          "background",
+          "foreground",
+          "primary",
+          "primaryForeground",
+          "mutedForeground",
+          "border",
+          "destructive",
+          "titleBorder",
+          "titleColor",
+          "gridColor",
+          "cardBackground",
+          "cornerBorder",
+        ],
+      ],
+      [
+        "size",
+        [
+          "radiusSm",
+          "radiusMd",
+          "radiusLg",
+          "textSm",
+          "text2xl",
+          "text4xl",
+          "text6xl",
+        ],
+      ],
+      ["font", ["defaultFamily", "monoFamily"]],
+    ];
+    for (const [section, keys] of stringSections) {
+      if (custom[section] !== undefined) {
+        const nested = requireRecord(
+          custom[section],
+          `options.onAPIError.customizeDefaultErrorPage.${section}`,
+        );
+        rejectUnknownKeys(
+          nested,
+          keys,
+          `options.onAPIError.customizeDefaultErrorPage.${section}`,
+        );
+        for (const [key, value] of Object.entries(nested)) {
+          if (typeof value !== "string" || value.length > 4096) {
+            throw new Error(
+              `options.onAPIError.customizeDefaultErrorPage.${section}.${key} must be a bounded string`,
+            );
+          }
+        }
+      }
+    }
+    for (const flag of [
+      "disableTitleBorder",
+      "disableCornerDecorations",
+      "disableBackgroundGrid",
+    ] as const) {
+      if (custom[flag] !== undefined && typeof custom[flag] !== "boolean") {
+        throw new Error(
+          `options.onAPIError.customizeDefaultErrorPage.${flag} must be a boolean`,
+        );
+      }
+    }
+    customize = custom;
+  }
+  return {
+    ...(errorURL !== undefined ? { errorURL } : {}),
+    production,
+    ...(customize !== undefined ? { customize } : {}),
+  };
+}
+
 function hostConfigToml(profile: Profile): string {
   const emailPassword = hostEmailPasswordOptions(profile);
   const emailAndPassword = emailPassword.enabled;
-  const rawEmailVerification = profile.options.emailVerification;
-  if (rawEmailVerification !== undefined) {
-    const record = requireRecord(
-      rawEmailVerification,
-      "options.emailVerification",
-    );
-    rejectUnknownKeys(record, ["enabled"], "options.emailVerification");
-    if (
-      record.enabled !== undefined &&
-      typeof record.enabled !== "boolean"
-    ) {
-      throw new Error("options.emailVerification.enabled must be a boolean");
-    }
-  }
-  const emailVerification =
-    (rawEmailVerification as { enabled?: boolean } | undefined)?.enabled ===
-    true;
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
   const cookieSettings = hostCookieSettings(profile, sessionOptions);
@@ -1210,13 +1569,19 @@ function hostConfigToml(profile: Profile): string {
     throw new Error("Blood host does not support profile plugins");
   }
   const effects = profile.effects;
-  // Verification hook fixtures are supplied by the probe-only direct layer
-  // (never by the production server); other profile effects remain rejected.
-  const unsupportedHooks = (effects?.hooks ?? []).some(
-    (hook) => !hook.hook.startsWith("verification."),
-  );
-  if (unsupportedHooks) {
-    throw new Error("Blood host does not support profile effects");
+  const hookFixtures = effects?.hooks ?? [];
+  const allowedHooks = new Set([
+    "verification.create.before",
+    "verification.create.after",
+    "verification.delete.before",
+    "verification.delete.after",
+    "emailVerification.before",
+    "emailVerification.after",
+  ]);
+  for (const hook of hookFixtures) {
+    if (!allowedHooks.has(hook.hook)) {
+      throw new Error("Blood host does not support profile effects");
+    }
   }
   const delivery = profile.delivery !== undefined
     ? parseDeliveryConfig(profile.delivery)
@@ -1225,23 +1590,64 @@ function hostConfigToml(profile: Profile): string {
     delivery,
     effects: profile.effects,
   });
-  const deliveryFixtures: Array<{
-    name: string;
-    channel: string;
-    template: string;
-  }> = [];
+  const deliveryFixtures: HostDeliveryFixture[] = [];
+  const verificationFixtures: ProfileDeliveryFixture[] = [];
+  const confirmationFixtures: ProfileDeliveryFixture[] = [];
   for (const fixture of effects?.deliveries ?? []) {
-    if (fixture.delivery === "emailVerification") {
-      throw new Error(
-        "Blood host does not support email verification delivery fixtures",
-      );
+    if (fixture.delivery === "delivery") {
+      deliveryFixtures.push({
+        name: fixture.name,
+        channel: fixture.channel,
+        template: fixture.template,
+      });
+    } else if (fixture.delivery === "emailVerification") {
+      verificationFixtures.push(fixture);
+    } else if (fixture.delivery === "changeEmailConfirmation") {
+      confirmationFixtures.push(fixture);
+    } else {
+      throw new Error("Blood host does not support profile effects");
     }
-    deliveryFixtures.push({
-      name: fixture.name,
-      channel: fixture.channel,
-      template: fixture.template,
-    });
   }
+  if (
+    (verificationFixtures.length > 0 || confirmationFixtures.length > 0) &&
+    delivery === undefined
+  ) {
+    throw new Error(
+      "Blood host requires a delivery configuration for email verification delivery fixtures",
+    );
+  }
+  const emailVerification = hostEmailVerificationOptions(
+    profile,
+    verificationFixtures,
+    hookFixtures,
+  );
+  if (
+    emailVerification.sendVerificationEmail &&
+    delivery !== undefined &&
+    !delivery.templates.some(
+      (template) =>
+        template.name === emailVerification.template &&
+        template.channel === "email",
+    )
+  ) {
+    throw new Error(
+      `Blood host email verification template ${emailVerification.template} is not configured`,
+    );
+  }
+  const changeEmail = hostChangeEmailOptions(profile, confirmationFixtures);
+  if (
+    changeEmail.sendConfirmation &&
+    delivery !== undefined &&
+    !delivery.templates.some(
+      (template) =>
+        template.name === changeEmail.template && template.channel === "email",
+    )
+  ) {
+    throw new Error(
+      `Blood host change email confirmation template ${changeEmail.template} is not configured`,
+    );
+  }
+  const onApiError = hostOnApiErrorOptions(profile);
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
   const verification = hostVerificationOptions(profile);
@@ -1339,7 +1745,7 @@ function hostConfigToml(profile: Profile): string {
     "",
     "[auth.features]",
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,
-    `email_verification = ${emailVerification ? "true" : "false"}`,
+    `email_verification = ${emailVerification.enabled ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
@@ -1373,6 +1779,92 @@ function hostConfigToml(profile: Profile): string {
     `max_password_length = ${emailPassword.maxPasswordLength}`,
     `disable_sign_up = ${emailPassword.disableSignUp ? "true" : "false"}`,
     `require_email_verification = ${emailPassword.requireEmailVerification ? "true" : "false"}`,
+    "",
+    "[auth.email_verification]",
+    `enabled = ${emailVerification.enabled ? "true" : "false"}`,
+    `expires_in = ${emailVerification.expiresIn}`,
+    ...(emailVerification.sendOnSignUp !== undefined
+      ? [`send_on_sign_up = ${emailVerification.sendOnSignUp ? "true" : "false"}`]
+      : []),
+    `send_on_sign_in = ${emailVerification.sendOnSignIn ? "true" : "false"}`,
+    `auto_sign_in_after_verification = ${emailVerification.autoSignInAfterVerification ? "true" : "false"}`,
+    `send_verification_email = ${emailVerification.sendVerificationEmail ? "true" : "false"}`,
+    `send_verification_template = ${tomlString(emailVerification.template)}`,
+    `verification_effects = ${JSON.stringify(emailVerification.effects)}`,
+    `before_hook_effects = ${JSON.stringify(emailVerification.beforeEffects)}`,
+    `after_hook_effects = ${JSON.stringify(emailVerification.afterEffects)}`,
+    "",
+    "[auth.change_email]",
+    `enabled = ${changeEmail.enabled ? "true" : "false"}`,
+    `update_email_without_verification = ${changeEmail.updateWithoutVerification ? "true" : "false"}`,
+    `send_change_email_confirmation = ${changeEmail.sendConfirmation ? "true" : "false"}`,
+    `confirmation_template = ${tomlString(changeEmail.template)}`,
+    `confirmation_effects = ${JSON.stringify(changeEmail.effects)}`,
+    "",
+    "[auth.on_api_error]",
+    `error_url = ${tomlString(onApiError.errorURL ?? "")}`,
+    `production = ${onApiError.production ? "true" : "false"}`,
+    ...(onApiError.customize !== undefined
+      ? (() => {
+          const lines = ["", "[auth.on_api_error.customize_default_error_page]"];
+          for (const flag of [
+            "disableTitleBorder",
+            "disableCornerDecorations",
+            "disableBackgroundGrid",
+          ] as const) {
+            if (onApiError.customize![flag] !== undefined) {
+              const tomlKey = flag.replace(/[A-Z]/g, (ch) => `_${ch.toLowerCase()}`);
+              lines.push(`${tomlKey} = ${onApiError.customize![flag] ? "true" : "false"}`);
+            }
+          }
+          const sections: Array<[string, Record<string, string>]> = [
+            [
+              "colors",
+              {
+                background: "background",
+                foreground: "foreground",
+                primary: "primary",
+                primaryForeground: "primary_foreground",
+                mutedForeground: "muted_foreground",
+                border: "border",
+                destructive: "destructive",
+                titleBorder: "title_border",
+                titleColor: "title_color",
+                gridColor: "grid_color",
+                cardBackground: "card_background",
+                cornerBorder: "corner_border",
+              },
+            ],
+            [
+              "size",
+              {
+                radiusSm: "radius_sm",
+                radiusMd: "radius_md",
+                radiusLg: "radius_lg",
+                textSm: "text_sm",
+                text2xl: "text_2xl",
+                text4xl: "text_4xl",
+                text6xl: "text_6xl",
+              },
+            ],
+            [
+              "font",
+              { defaultFamily: "default_family", monoFamily: "mono_family" },
+            ],
+          ];
+          for (const [section, mapping] of sections) {
+            const values = onApiError.customize![section];
+            if (values === undefined) continue;
+            const record = values as Record<string, string>;
+            if (Object.keys(record).length === 0) continue;
+            lines.push("", `[auth.on_api_error.customize_default_error_page.${section}]`);
+            for (const [key, value] of Object.entries(record)) {
+              lines.push(`${mapping[key]} = ${tomlString(value)}`);
+            }
+          }
+          return lines;
+        })()
+      : []),
     "",
     "[auth.verification]",
     `store_in_database = ${verification.storeInDatabase ? "true" : "false"}`,

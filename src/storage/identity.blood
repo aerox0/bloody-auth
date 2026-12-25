@@ -750,3 +750,126 @@ pub fn find_user_by_email_with_config(
         .Err(err) => fail storage_error_for(err, .Identity),
     }
 }
+
+priv fn prepared_user_update_json(update_json: str, now_text: str) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    }
+    let value: str = match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "createdAt" && key != "updatedAt" {
+                    let rendered: str = values[i].clone().encode()
+                    if key == "email" {
+                        match values[i].clone() {
+                            .Str { value: text } => if !text.is_empty() {
+                                rendered = json_quote(credential_ascii_lower(text))
+                            },
+                            _ => (),
+                        }
+                    }
+                    first = json_object_entry(mut out, first, key, rendered)
+                }
+                i += 1u64
+            }
+            json_object_entry(mut out, first, "updatedAt".clone(), json_quote(now_text.clone()))
+            out.push("}")
+            out
+        },
+        _ => return Result.Err(invalid_identity()),
+    }
+    Result.Ok(value)
+}
+
+priv fn update_user_matching(
+    config: Config,
+    where_field: str,
+    where_value: sql.Val,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let prepared: str = match prepared_user_update_json(update_json, now_text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let (statement_base, params) = build_update(
+        config.clone(),
+        "user".clone(),
+        prepared,
+        where_field,
+        where_value,
+    )?
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let statement: str = "${statement_base} RETURNING ${columns}"
+    let updated: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<User>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match updated {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Update supplied fields of one user by id, lowercasing email and refreshing
+/// `updatedAt` like upstream internalAdapter.updateUser. Untouched core and
+/// additional columns are preserved; unique/constraint failures map through the
+/// shared sanitized storage error ladder.
+pub fn update_user_with_config(
+    config: Config,
+    user_id: str,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    update_user_matching(config, "id".clone(), id_bind, update_json)?
+}
+
+/// Update supplied fields of one user by caller-normalized email, matching
+/// upstream internalAdapter.updateUserByEmail (which lowercases both the
+/// lookup and any supplied email value).
+pub fn update_user_by_email_with_config(
+    config: Config,
+    email: str,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if email.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let email_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "email".clone(),
+        credential_ascii_lower(email),
+    )?
+    update_user_matching(config, "email".clone(), email_bind, update_json)?
+}
+
+pub fn update_user(user_id: str, update_json: str) -> Option<User> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_user_with_config(Config.default(), user_id, update_json)?
+}
+
+pub fn update_user_by_email(email: str, update_json: str) -> Option<User> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_user_by_email_with_config(Config.default(), email, update_json)?
+}

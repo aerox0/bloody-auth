@@ -267,12 +267,10 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ],
     },
   };
-  // This reference trace profile declares upstream email-verification delivery
-  // and a user.create.after hook. Host-configured delivery/effects plumbing
-  // exists after Task 3.4, but sign-up verification email generation depends on
-  // HS256 claims (Task 3.6) and email-link routes (Task 3.8); until then the
-  // Blood host explicitly rejects this unsupported profile instead of dropping
-  // its effects. Keep this baseline trace test on the reference pair.
+  // This baseline trace fixture declares email-verification delivery without a
+  // host delivery configuration, so it stays on the reference pair; the
+  // email_links scenario covers matched email verification effects across all
+  // pairings and both Blood host modes.
   await runPair(profile, async (s: Pair) => {
     const fixture = s.profile.fixture();
     const signUp = await s.a.post("/sign-up/email", {

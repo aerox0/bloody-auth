@@ -885,9 +885,47 @@ describe("delivery profile and host mapping", () => {
         },
       }),
     ).not.toThrow();
+    const verificationToml = renderBloodHostConfig({
+      ...deliveryProfile,
+      effects: {
+        deliveries: [
+          {
+            delivery: "emailVerification",
+            name: "email.verification",
+            channel: "email",
+          },
+        ],
+      },
+    });
+    expect(verificationToml).toContain("email_verification = true");
+    expect(verificationToml).toContain("send_verification_email = true");
+    expect(verificationToml).toContain(
+      'verification_effects = ["email.verification"]',
+    );
+    const signUpToml = renderBloodHostConfig({
+      ...deliveryProfile,
+      options: {
+        ...deliveryProfile.options,
+        emailVerification: { sendOnSignUp: true },
+      },
+    } as Profile);
+    expect(signUpToml).toContain("send_on_sign_up = true");
+    expect(signUpToml).toContain("send_verification_email = false");
     expect(() =>
       renderBloodHostConfig({
         ...deliveryProfile,
+        options: {
+          ...deliveryProfile.options,
+          emailVerification: {
+            sendVerificationEmail: { fixture: "unsupported" },
+          },
+        },
+      } as unknown as Profile),
+    ).toThrow(/emailVerification.*callback/i);
+    expect(() =>
+      renderBloodHostConfig({
+        ...deliveryProfile,
+        delivery: undefined,
         effects: {
           deliveries: [
             {
@@ -897,17 +935,8 @@ describe("delivery profile and host mapping", () => {
             },
           ],
         },
-      }),
-    ).toThrow(/email verification delivery/i);
-    expect(() =>
-      renderBloodHostConfig({
-        ...deliveryProfile,
-        options: {
-          ...deliveryProfile.options,
-          emailVerification: { sendOnSignUp: true },
-        },
-      } as Profile),
-    ).toThrow(/emailVerification/i);
+      } as unknown as Profile),
+    ).toThrow(/delivery configuration/i);
   });
 
   it(

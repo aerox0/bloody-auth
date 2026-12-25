@@ -17,6 +17,7 @@ import {
 } from "./profile.js";
 import {
   DeliveryFixtureError,
+  deliverProfileMessage,
   runReferenceDelivery,
   runReferenceDeliveryTransaction,
 } from "./delivery.js";
@@ -124,7 +125,7 @@ export async function startReference(
   const workerEnv: NodeJS.ProcessEnv = {
     ...process.env,
     BLOODY_REFERENCE_WORKER: "1",
-    NODE_ENV: "test",
+    NODE_ENV: config.nodeEnv ?? "test",
   };
   delete workerEnv.BETTER_AUTH_SECRET;
   delete workerEnv.BETTER_AUTH_SECRETS;
@@ -1273,6 +1274,11 @@ async function runReferenceWorker(): Promise<void> {
                 userHookFixtures.push({ name: fixture.name });
               } else if (fixture.hook.startsWith("verification.")) {
                 verificationFixtures.push(fixture);
+              } else if (
+                fixture.hook === "emailVerification.before" ||
+                fixture.hook === "emailVerification.after"
+              ) {
+                // Attached to options.emailVerification below.
               } else {
                 throw new Error("Unsupported hook fixture");
               }
@@ -1401,10 +1407,14 @@ async function runReferenceWorker(): Promise<void> {
           const emailVerificationFixtures = deliveryFixtures.filter(
             (fixture) => fixture.delivery === "emailVerification",
           );
+          const changeEmailConfirmationFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "changeEmailConfirmation",
+          );
           for (const fixture of deliveryFixtures) {
             if (
               !isRecord(fixture) ||
               (fixture.delivery !== "emailVerification" &&
+                fixture.delivery !== "changeEmailConfirmation" &&
                 fixture.delivery !== "delivery") ||
               typeof fixture.name !== "string" ||
               fixture.name.length === 0 ||
@@ -1413,7 +1423,8 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Unsupported delivery fixture");
             }
             if (
-              fixture.delivery === "emailVerification" &&
+              (fixture.delivery === "emailVerification" ||
+                fixture.delivery === "changeEmailConfirmation") &&
               fixture.channel !== "email"
             ) {
               throw new Error("Unsupported delivery fixture");
@@ -1426,25 +1437,158 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Unsupported delivery fixture");
             }
           }
-          if (emailVerificationFixtures.length > 0) {
+          const beforeVerificationHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "emailVerification.before",
+          );
+          const afterVerificationHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "emailVerification.after",
+          );
+          if (
+            emailVerificationFixtures.length > 0 ||
+            beforeVerificationHooks.length > 0 ||
+            afterVerificationHooks.length > 0
+          ) {
             const emailVerification = isRecord(options.emailVerification)
               ? { ...options.emailVerification }
               : {};
-            emailVerification.sendVerificationEmail = async (
+            if (beforeVerificationHooks.length > 0) {
+              emailVerification.beforeEmailVerification = async (
+                user: unknown,
+              ) => {
+                for (const fixture of beforeVerificationHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (afterVerificationHooks.length > 0) {
+              emailVerification.afterEmailVerification = async (
+                user: unknown,
+              ) => {
+                for (const fixture of afterVerificationHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (emailVerificationFixtures.length > 0) {
+              emailVerification.sendVerificationEmail = async (
+                data: unknown,
+              ) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error("Invalid email verification fixture payload");
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (emailVerificationFixtures[0] as { template?: string })
+                    .template ?? "email.verification";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of emailVerificationFixtures) {
+                  if (fixture.delivery !== "emailVerification") continue;
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            options.emailVerification = emailVerification;
+          }
+          if (changeEmailConfirmationFixtures.length > 0) {
+            const userOptions = isRecord(options.user)
+              ? { ...options.user }
+              : {};
+            const changeEmail = isRecord(userOptions.changeEmail)
+              ? { ...userOptions.changeEmail }
+              : {};
+            changeEmail.sendChangeEmailConfirmation = async (
               data: unknown,
             ) => {
               if (
                 !isRecord(data) ||
                 typeof data.url !== "string" ||
                 typeof data.token !== "string" ||
+                typeof data.newEmail !== "string" ||
                 !isRecord(data.user)
               ) {
-                throw new Error("Invalid email verification fixture payload");
+                throw new Error(
+                  "Invalid change-email confirmation fixture payload",
+                );
               }
               const target =
                 typeof data.user.email === "string" ? data.user.email : "";
-              for (const fixture of emailVerificationFixtures) {
-                if (fixture.delivery !== "emailVerification") continue;
+              const template =
+                (changeEmailConfirmationFixtures[0] as { template?: string })
+                  .template ?? "email.change_email_confirmation";
+              if (workerConfig.profile.delivery !== undefined) {
+                await deliverProfileMessage(
+                  workerConfig.profile,
+                  {
+                    channel: "email",
+                    recipient: target,
+                    template,
+                    variables: {
+                      name:
+                        typeof data.user.name === "string"
+                          ? data.user.name
+                          : "",
+                      email: target,
+                      token: data.token,
+                      link: data.url,
+                      url: data.url,
+                      newEmail: data.newEmail,
+                    },
+                  },
+                  process.env,
+                );
+              }
+              for (const fixture of changeEmailConfirmationFixtures) {
+                if (fixture.delivery !== "changeEmailConfirmation") continue;
                 send({
                   type: "effect",
                   effect: {
@@ -1453,12 +1597,17 @@ async function runReferenceWorker(): Promise<void> {
                     channel: fixture.channel,
                     target,
                     url: data.url,
-                    data: { token: data.token, user: data.user },
+                    data: {
+                      token: data.token,
+                      user: data.user,
+                      newEmail: data.newEmail,
+                    },
                   },
                 });
               }
             };
-            options.emailVerification = emailVerification;
+            userOptions.changeEmail = changeEmail;
+            options.user = userOptions;
           }
           const auth = betterAuth(options);
           authApi = auth.api;

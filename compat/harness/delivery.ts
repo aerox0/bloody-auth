@@ -470,6 +470,17 @@ export function deliveryEffectsFor(
   return events;
 }
 
+export async function deliverProfileMessage(
+  profile: ReferenceProfile,
+  input: unknown,
+  env: NodeJS.ProcessEnv,
+): Promise<RenderedDelivery> {
+  const message = parseDeliveryMessage(input);
+  const rendered = renderProfileDelivery(profile, message);
+  await postDelivery(rendered, message, env);
+  return rendered;
+}
+
 export async function runReferenceDelivery(
   profile: ReferenceProfile,
   input: unknown,

@@ -1,0 +1,1572 @@
+namespace bloody_auth
+
+/// Public `{status: true}` response shared by send/verify/change-email.
+@derive(std.Json, Eq)
+pub struct EmailStatusOutput {
+    pub status: bool,
+}
+
+/// Error body carrying only `message` (upstream `APIError.fromStatus` with no
+/// code, e.g. "Email is the same").
+@derive(std.Json, Eq)
+priv struct EmailMessageOnly {
+    pub message: str,
+}
+
+/// One typed email-send request. `effect_names` are probe-only fixtures; the
+/// production host never emits them.
+@derive(Eq)
+pub struct EmailSendRequest {
+    pub kind: str,
+    pub user: User,
+    pub recipient: str,
+    pub url: str,
+    pub token: str,
+    pub template: str,
+    pub effect_names: Vec<str>,
+    pub new_email: Option<str>,
+}
+
+/// Probe-only effect sink. Production hosts provide `EmailEvents.None`; the
+/// probe host writes real IPC effect lines to stdout.
+pub service EmailEvents {
+    fn emit(line: str) -> ();
+}
+
+pub layer EmailEvents.None: EmailEvents {
+    fn emit(_line: str) -> () {}
+}
+
+/// Typed host service for email-verification hooks and email sends. Upstream
+/// exposes JavaScript callbacks; Blood maps them to this service plus explicit
+/// configured delivery templates and probe-only effect fixtures.
+pub service EmailServices {
+    fn send(request: EmailSendRequest) -> () fails { AuthError };
+    fn hook(kind: str, effect_name: str, user: User) -> () fails { AuthError };
+}
+
+pub layer EmailServices.None: EmailServices {
+    fn send(_request: EmailSendRequest) -> () fails { AuthError } {
+        fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "delivery_unavailable",
+            "delivery service is not configured",
+        )
+    }
+
+    fn hook(_kind: str, _effect_name: str, _user: User) -> () fails { AuthError } {}
+}
+
+priv fn email_effect_user_json(user: User) -> str {
+    std.json.encode(public_user_json_from_user(user))
+}
+
+pub fn email_hook_effect_line(kind: str, effect_name: str, user: User) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"data\":{\"user\":")
+    out.push(email_effect_user_json(user))
+    out.push("}}}")
+    let _ = kind
+    out
+}
+
+pub fn email_delivery_effect_line(
+    effect_name: str,
+    request: EmailSendRequest,
+) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"delivery\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"channel\":\"email\",\"target\":")
+    out.push(json_quote(request.recipient))
+    out.push(",\"url\":")
+    out.push(json_quote(request.url))
+    out.push(",\"data\":{\"token\":")
+    out.push(json_quote(request.token))
+    out.push(",\"user\":")
+    out.push(email_effect_user_json(request.user))
+    match request.new_email {
+        .Some(value) => {
+            out.push(",\"newEmail\":")
+            out.push(json_quote(value))
+        },
+        .None => (),
+    }
+    out.push("}}}")
+    out
+}
+
+priv fn email_push_variable(
+    mut variables: Vec<MessageVariable>,
+    name: str,
+    value: str,
+) {
+    variables.push(MessageVariable {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+/// Production-capable typed service: renders the configured email template,
+/// delivers through the host Delivery service, then emits configured probe
+/// effects. Delivery failures propagate as sanitized AuthError values.
+pub layer EmailServices.Configured: EmailServices needs {
+    Delivery,
+    EmailEvents,
+} {
+    fn send(request: EmailSendRequest) -> () fails { AuthError } {
+        let variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+        email_push_variable(
+            mut variables,
+            "name".clone(),
+            request.user.name.clone(),
+        )
+        email_push_variable(
+            mut variables,
+            "email".clone(),
+            request.user.email.clone(),
+        )
+        email_push_variable(
+            mut variables,
+            "token".clone(),
+            request.token.clone(),
+        )
+        email_push_variable(
+            mut variables,
+            "link".clone(),
+            request.url.clone(),
+        )
+        email_push_variable(
+            mut variables,
+            "url".clone(),
+            request.url.clone(),
+        )
+        match request.new_email {
+            .Some(value) => email_push_variable(
+                mut variables,
+                "newEmail".clone(),
+                value,
+            ),
+            .None => (),
+        }
+        let message: Message = Message.new(
+            "email".clone(),
+            request.recipient.clone(),
+            request.template.clone(),
+            variables,
+        )
+        deliver(message)?
+        let i: u64 = 0u64
+        while i < request.effect_names.len() {
+            EmailEvents.emit(email_delivery_effect_line(
+                request.effect_names[i].clone(),
+                request.clone(),
+            ))
+            i += 1u64
+        }
+    }
+
+    fn hook(kind: str, effect_name: str, user: User) -> () fails { AuthError } {
+        if effect_name.is_empty() {
+            return
+        }
+        EmailEvents.emit(email_hook_effect_line(
+            kind.clone(),
+            effect_name.clone(),
+            user,
+        ))
+    }
+}
+
+priv fn email_delivery_failure_reply() -> Reply {
+    Reply.empty(500u16)
+}
+
+priv fn email_validation_reply(message: str) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR", message)
+}
+
+priv fn email_message_only_reply(status: u16, message: str) -> Reply {
+    Reply.json(status, EmailMessageOnly { message: message.clone() })
+}
+
+priv fn email_error(status: u16, code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, status, code.clone(), message.clone())
+}
+
+priv fn email_auth_base_url(config: Config) -> str {
+    let base: str = join_path(config.base_path.clone(), "/".clone())
+    if base == "/" {
+        config.origin.clone()
+    } else {
+        "${config.origin}${base}"
+    }
+}
+
+priv fn email_verify_url(
+    config: Config,
+    token: str,
+    callback_url: Option<str>,
+) -> str {
+    let callback_encoded: str = match callback_url {
+        .Some(value) => if value.is_empty() {
+            encode_cookie_value("/".clone())
+        } else {
+            encode_cookie_value(value)
+        },
+        .None => encode_cookie_value("/".clone()),
+    }
+    "${email_auth_base_url(config)}/verify-email?token=${token}&callbackURL=${callback_encoded}"
+}
+
+priv fn email_clock_seconds() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns >= 0i64 {
+        ns / 1_000_000_000i64
+    } else {
+        -((-ns + 999_999_999i64) / 1_000_000_000i64)
+    }
+}
+
+/// Create an HS256 verification token mirroring upstream
+/// `createEmailVerificationToken`: lowercased email/updateTo, optional
+/// requestType/userId extras in upstream key order, then iat and exp.
+pub fn create_email_verification_token(
+    secret: str,
+    email: str,
+    update_to: Option<str>,
+    expires_in: u64,
+    request_type: Option<str>,
+    user_id: Option<str>,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    if expires_in == 0u64 || expires_in > MAX_EMAIL_VERIFICATION_EXPIRES_IN_SECONDS {
+        fail email_error(400u16, "invalid_config".clone(), "invalid verification expiry".clone())
+    }
+    let iat: i64 = email_clock_seconds()
+    let exp: i64 = iat + expires_in.to_i64()
+    let claims: str = "{"
+    let first: bool = true
+    first = json_object_entry(
+        mut claims,
+        first,
+        "email".clone(),
+        json_quote(credential_ascii_lower(email)),
+    )
+    match update_to {
+        .Some(value) => {
+            first = json_object_entry(
+                mut claims,
+                first,
+                "updateTo".clone(),
+                json_quote(credential_ascii_lower(value)),
+            )
+        },
+        .None => (),
+    }
+    match request_type {
+        .Some(value) => {
+            first = json_object_entry(
+                mut claims,
+                first,
+                "requestType".clone(),
+                json_quote(value),
+            )
+        },
+        .None => (),
+    }
+    match user_id {
+        .Some(value) => {
+            first = json_object_entry(
+                mut claims,
+                first,
+                "userId".clone(),
+                json_quote(value),
+            )
+        },
+        .None => (),
+    }
+    let iat_text: str = ""
+    std.text.push_i64(mut iat_text, iat)
+    first = json_object_entry(mut claims, first, "iat".clone(), iat_text)
+    let exp_text: str = ""
+    std.text.push_i64(mut exp_text, exp)
+    first = json_object_entry(mut claims, first, "exp".clone(), exp_text)
+    let _ = first
+    claims.push("}")
+    let token: str = jwt_sign(claims, secret)?
+    token
+}
+
+priv fn send_verification_request(
+    config: Config,
+    email: str,
+    update_to: Option<str>,
+    request_type: Option<str>,
+    user_id: Option<str>,
+    expires_in: u64,
+    delivery_user: User,
+    recipient: str,
+    callback_url: Option<str>,
+) -> Result<(), AuthError> needs {
+    EmailServices,
+    std.sys.Clock,
+} {
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(create_email_verification_token(
+            config.keys.current.secret.clone(),
+            email,
+            update_to,
+            expires_in,
+            request_type,
+            user_id,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let url: str = email_verify_url(config.clone(), token.clone(), callback_url)
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "verification".clone(),
+        user: delivery_user.clone(),
+        recipient: recipient.clone(),
+        url: url,
+        token: token,
+        template: config.email_verification.send_verification_template.clone(),
+        effect_names: config.email_verification.verification_effects.clone(),
+        new_email: Option.None,
+    }
+    try {
+        EmailServices.send(request)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn send_change_confirmation_request(
+    config: Config,
+    user: User,
+    new_email: str,
+    callback_url: Option<str>,
+) -> Result<(), AuthError> needs {
+    EmailServices,
+    std.sys.Clock,
+} {
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(create_email_verification_token(
+            config.keys.current.secret.clone(),
+            user.email.clone(),
+            .Some(new_email.clone()),
+            config.email_verification.expires_in_seconds,
+            .Some("change-email-confirmation".clone()),
+            .Some(user.id.clone()),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let url: str = email_verify_url(config.clone(), token.clone(), callback_url)
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "change_email_confirmation".clone(),
+        user: user.clone(),
+        recipient: user.email.clone(),
+        url: url,
+        token: token,
+        template: config.change_email.confirmation_template.clone(),
+        effect_names: config.change_email.confirmation_effects.clone(),
+        new_email: .Some(new_email.clone()),
+    }
+    try {
+        EmailServices.send(request)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn email_send_verification_to_user(
+    config: Config,
+    user: User,
+    callback_url: Option<str>,
+) -> Result<(), AuthError> needs {
+    EmailServices,
+    std.sys.Clock,
+} {
+    send_verification_request(
+        config.clone(),
+        user.email.clone(),
+        Option.None,
+        Option.None,
+        .Some(user.id.clone()),
+        config.email_verification.expires_in_seconds,
+        user.clone(),
+        user.email.clone(),
+        callback_url,
+    )
+}
+
+priv fn append_email_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    let out: Reply = reply
+    let i: u64 = 0u64
+    while i < headers.len() {
+        out = out.with_added_header(
+            headers[i].name.clone(),
+            headers[i].value.clone(),
+        )
+        i += 1u64
+    }
+    out
+}
+
+priv fn email_session_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    let remember: bool = !had_marker
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_result: Result<Vec<Header>, AuthError> = set_session_cache_headers(
+        call,
+        config,
+        session,
+        user,
+        now_ms,
+        !remember,
+        headers.clone(),
+    )
+    let cache_headers: Vec<Header> = match cache_result {
+        .Ok(list) => list,
+        .Err(err) => return Result.Err(err),
+    }
+    let out: Vec<Header> = headers
+    let i: u64 = 0u64
+    while i < cache_headers.len() {
+        out.push(cache_headers[i].clone())
+        i += 1u64
+    }
+    Result.Ok(out)
+}
+
+priv fn email_json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+priv fn email_user_updated_reply(
+    config: Config,
+    status: u16,
+    updated: User,
+) -> Reply needs { sql.Db } fails { AuthError } {
+    let user_json: str = public_user_json_text(config, updated)?
+    email_json_text_reply(
+        status,
+        "{\"status\":true,\"user\":${user_json}}",
+    )
+}
+
+/// Query or trusted-direct-JSON parameter lookup. Duplicate query parameters
+/// become `.Array`, mirroring better-call's query object.
+pub fn email_query_field(call: Call, name: str) -> BodyField {
+    let query: str = call.query.clone()
+    let parts: Vec<str> = if query.is_empty() {
+        Vec.new<str>()
+    } else {
+        query.split("&")
+    }
+    let count: u64 = 0u64
+    let value: str = ""
+    for part in parts {
+        if !part.is_empty() {
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key: str = decode_form(pair[0u64].clone())
+            if key == name {
+                let raw: str = if pair.len() > 1u64 {
+                    pair[1u64].clone()
+                } else {
+                    "".clone()
+                }
+                count += 1u64
+                value = decode_form(raw)
+            }
+        }
+    }
+    if count == 1u64 {
+        return .Text { value: value }
+    }
+    if count > 1u64 {
+        return .Array
+    }
+    if call.context.trusted && !call.input.is_empty() {
+        let parsed: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(call.input.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        match parsed {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if keys[i] == name {
+                        return body_field_from_json(values[i].clone())
+                    }
+                    i += 1u64
+                }
+                .Missing
+            },
+            _ => .Missing,
+        }
+    } else {
+        .Missing
+    }
+}
+
+priv fn email_query_expected_error(
+    mut errors: Vec<str>,
+    name: str,
+    field: BodyField,
+) {
+    errors.push(
+        "[query.${name}] Invalid input: expected string, received ${field_kind(field)}",
+    )
+}
+
+/// Validate send-verification-email body schema.
+pub fn validate_send_verification_fields(
+    body: ParsedBody,
+) -> Option<str> {
+    let email_field: BodyField = body.field("email".clone())
+    let callback_field: BodyField = body.field("callbackURL".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        let kind: str = body.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    match email_field {
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.email] Invalid email address".clone())
+        },
+        other => {
+            errors.push(
+                "[body.email] Invalid input: expected string, received ${field_kind(other)}",
+            )
+        },
+    }
+    match callback_field {
+        .Missing | .Text { .. } => (),
+        other => errors.push(
+            "[body.callbackURL] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+/// Validate change-email body schema.
+pub fn validate_change_email_fields(body: ParsedBody) -> Option<str> {
+    let email_field: BodyField = body.field("newEmail".clone())
+    let callback_field: BodyField = body.field("callbackURL".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        let kind: str = body.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    match email_field {
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.newEmail] Invalid email address".clone())
+        },
+        other => {
+            errors.push(
+                "[body.newEmail] Invalid input: expected string, received ${field_kind(other)}",
+            )
+        },
+    }
+    match callback_field {
+        .Missing | .Text { .. } => (),
+        other => errors.push(
+            "[body.callbackURL] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+/// `POST /send-verification-email`.
+pub fn send_verification_email(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+} {
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    match validate_send_verification_fields(body.clone()) {
+        .Some(message) => return email_validation_reply(message),
+        .None => (),
+    }
+    let email: str = field_text(body.field("email".clone()))
+    let callback_url: Option<str> = optional_field_text(body.field("callbackURL".clone()))
+    let config: Config = call.config.clone()
+    if !config.email_verification.send_verification_email {
+        return credential_error(
+            400u16,
+            "VERIFICATION_EMAIL_NOT_ENABLED".clone(),
+            "Verification email isn't enabled".clone(),
+        )
+    }
+    let session: Option<Session> = optional_session(call.clone())
+    match session {
+        .None => {
+            let start_ns: i64 = std.sys.Clock.wall().ns
+            let normalized_email: str = credential_ascii_lower(email)
+            let user_result: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_email_with_config(
+                    config.clone(),
+                    normalized_email.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let user_opt: Option<User> = match user_result {
+                .Ok(value) => value,
+                .Err(_) => return Reply.empty(500u16),
+            }
+            let error: Option<AuthError> = Option.None
+            match user_opt {
+                .Some(user) => if !user.email_verified {
+                    match email_send_verification_to_user(
+                        config.clone(),
+                        user,
+                        callback_url,
+                    ) {
+                        .Ok(()) => (),
+                        .Err(err) => error = .Some(err),
+                    }
+                } else {
+                    let generated: Result<str, AuthError> = try {
+                        Result.Ok(create_email_verification_token(
+                            config.keys.current.secret.clone(),
+                            normalized_email.clone(),
+                            Option.None,
+                            config.email_verification.expires_in_seconds,
+                            Option.None,
+                            Option.None,
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match generated {
+                        .Ok(_) => (),
+                        .Err(err) => error = .Some(err),
+                    }
+                },
+                .None => {
+                    let generated: Result<str, AuthError> = try {
+                        Result.Ok(create_email_verification_token(
+                            config.keys.current.secret.clone(),
+                            normalized_email.clone(),
+                            Option.None,
+                            config.email_verification.expires_in_seconds,
+                            Option.None,
+                            Option.None,
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match generated {
+                        .Ok(_) => (),
+                        .Err(err) => error = .Some(err),
+                    }
+                },
+            }
+            let elapsed_ms: i64 = (std.sys.Clock.wall().ns - start_ns) / 1_000_000i64
+            if elapsed_ms < 500i64 {
+                std.sys.Clock.sleep(std.time.millis(500i64 - elapsed_ms))
+            }
+            match error {
+                .Some(_) => email_delivery_failure_reply(),
+                .None => Reply.json(200u16, EmailStatusOutput { status: true }),
+            }
+        },
+        .Some(session) => {
+            let user_result: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_id_with_config(
+                    config.clone(),
+                    session.user_id.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let user_opt: Option<User> = match user_result {
+                .Ok(value) => value,
+                .Err(_) => return Reply.empty(500u16),
+            }
+            let user: User = match user_opt {
+                .Some(value) => value,
+                .None => {
+                    return credential_error(
+                        401u16,
+                        "UNAUTHORIZED".clone(),
+                        "Unauthorized".clone(),
+                    )
+                },
+            }
+            if credential_ascii_lower(user.email.clone())
+                != credential_ascii_lower(email.clone())
+            {
+                return credential_error(
+                    400u16,
+                    "EMAIL_MISMATCH".clone(),
+                    "Email mismatch".clone(),
+                )
+            }
+            if user.email_verified {
+                return credential_error(
+                    400u16,
+                    "EMAIL_ALREADY_VERIFIED".clone(),
+                    "Email is already verified".clone(),
+                )
+            }
+            match email_send_verification_to_user(config, user, callback_url) {
+                .Ok(()) => Reply.json(200u16, EmailStatusOutput { status: true }),
+                .Err(_) => email_delivery_failure_reply(),
+            }
+        },
+    }
+}
+
+priv fn email_redirect_on_error(
+    callback_url: Option<str>,
+    code: str,
+    message: str,
+) -> Reply {
+    match callback_url {
+        .Some(value) => if !value.is_empty() {
+            let params: str = "error=${url_search_params_encode(code)}"
+            match append_query_params(value, params) {
+                .Some(location) => Reply.redirect(location, 302u16),
+                .None => Reply.empty(500u16),
+            }
+        } else {
+            error_reply(email_error(401u16, code, message))
+        },
+        .None => error_reply(email_error(401u16, code, message)),
+    }
+}
+
+priv fn email_callback_redirect_or(
+    callback_url: Option<str>,
+    fallback: Reply,
+) -> Reply {
+    match callback_url {
+        .Some(value) => if !value.is_empty() {
+            Reply.redirect(value, 302u16)
+        } else {
+            fallback
+        },
+        .None => fallback,
+    }
+}
+
+priv struct ParsedEmailPayload {
+    pub email: str,
+    pub update_to: Option<str>,
+    pub request_type: Option<str>,
+    pub user_id: Option<str>,
+}
+
+priv fn parse_email_payload(claims_text: str) -> Option<ParsedEmailPayload> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(claims_text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let email: Option<str> = Option.None
+            let update_to: Option<str> = Option.None
+            let request_type: Option<str> = Option.None
+            let user_id: Option<str> = Option.None
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                let value: std.json.Value = values[i].clone()
+                if key == "email" {
+                    match value {
+                        .Str { value: text } => {
+                            if !valid_email(text.clone()) {
+                                return Option.None
+                            }
+                            email = .Some(text)
+                        },
+                        _ => return Option.None,
+                    }
+                } else if key == "updateTo" {
+                    match value {
+                        .Str { value: text } => update_to = .Some(text),
+                        _ => return Option.None,
+                    }
+                } else if key == "requestType" {
+                    match value {
+                        .Str { value: text } => request_type = .Some(text),
+                        _ => return Option.None,
+                    }
+                } else if key == "userId" {
+                    match value {
+                        .Str { value: text } => user_id = .Some(text),
+                        _ => return Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            let email_value: str = match email {
+                .Some(value) => value,
+                .None => return Option.None,
+            }
+            Option.Some(ParsedEmailPayload {
+                email: email_value,
+                update_to: update_to,
+                request_type: request_type,
+                user_id: user_id,
+            })
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn email_hook_all(
+    config: Config,
+    kind: str,
+    effect_names: Vec<str>,
+    user: User,
+) -> Result<(), AuthError> needs { EmailServices } {
+    let i: u64 = 0u64
+    while i < effect_names.len() {
+        let outcome: Result<(), AuthError> = try {
+            EmailServices.hook(kind.clone(), effect_names[i].clone(), user.clone())?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
+        i += 1u64
+    }
+    let _ = config
+    Result.Ok(())
+}
+
+/// `GET /verify-email`.
+pub fn verify_email(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(verify_email_inner(call)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(reply) => reply,
+        .Err(err) => error_reply(err),
+    }
+}
+
+priv fn verify_email_inner(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} fails { AuthError } {
+    let token_field: BodyField = email_query_field(call.clone(), "token".clone())
+    let callback_field: BodyField = email_query_field(call.clone(), "callbackURL".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    match token_field.clone() {
+        .Text { .. } => (),
+        other => email_query_expected_error(mut errors, "token".clone(), other),
+    }
+    match callback_field.clone() {
+        .Missing | .Text { .. } => (),
+        other => email_query_expected_error(mut errors, "callbackURL".clone(), other),
+    }
+    if errors.len() > 0u64 {
+        return email_validation_reply(join_errors(errors))
+    }
+    let token: str = field_text(token_field)
+    let callback_url: Option<str> = optional_field_text(callback_field)
+    validate_query_callback_url(call.clone(), callback_url.clone())?
+
+    let config: Config = call.config.clone()
+    let verified: Result<str, AuthError> = try {
+        Result.Ok(jwt_verify_email(
+            token,
+            config.keys.current.secret.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let claims_text: str = match verified {
+        .Ok(value) => value,
+        .Err(err) => if err.code == "jwt_expired" {
+            return email_redirect_on_error(
+                callback_url,
+                "TOKEN_EXPIRED".clone(),
+                "Token expired".clone(),
+            )
+        } else {
+            return email_redirect_on_error(
+                callback_url,
+                "INVALID_TOKEN".clone(),
+                "Invalid token".clone(),
+            )
+        },
+    }
+    let parsed: ParsedEmailPayload = match parse_email_payload(claims_text) {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    }
+    let parsed_email: str = parsed.email.clone()
+    let update_to_active: bool = match parsed.update_to.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+    if update_to_active {
+        let update_to: str = match parsed.update_to.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let bound_user_id: str = match parsed.user_id.clone() {
+            .Some(value) => if value.is_empty() {
+                return email_redirect_on_error(
+                    callback_url,
+                    "INVALID_TOKEN".clone(),
+                    "Invalid token".clone(),
+                )
+            } else {
+                value
+            },
+            .None => return email_redirect_on_error(
+                callback_url,
+                "INVALID_TOKEN".clone(),
+                "Invalid token".clone(),
+            ),
+        }
+        let bound_opt: Option<User> = find_user_by_id_with_config(
+            config.clone(),
+            bound_user_id.clone(),
+        )?
+        let bound: User = match bound_opt {
+            .Some(value) => value,
+            .None => return email_redirect_on_error(
+                callback_url,
+                "USER_NOT_FOUND".clone(),
+                "User not found".clone(),
+            ),
+        }
+        if credential_ascii_lower(bound.email.clone()) != parsed_email {
+            return email_redirect_on_error(
+                callback_url,
+                "INVALID_TOKEN".clone(),
+                "Invalid token".clone(),
+            )
+        }
+        let session_opt: Option<Session> = optional_session(call.clone())
+        match session_opt.clone() {
+            .Some(session) => if session.user_id != bound.id {
+                return email_redirect_on_error(
+                    callback_url,
+                    "INVALID_USER".clone(),
+                    "Invalid user".clone(),
+                )
+            },
+            .None => (),
+        }
+        let request_type: str = parsed.request_type.clone() ?? "".clone()
+        if request_type == "change-email-confirmation" {
+            let delivery_user: User = User {
+                email: update_to.clone(),
+                ..bound.clone()
+            }
+            if config.email_verification.send_verification_email {
+                let send_result: Result<(), AuthError> = try {
+                    Result.Ok(send_verification_request(
+                        config.clone(),
+                        parsed_email.clone(),
+                        .Some(update_to.clone()),
+                        .Some("change-email-verification".clone()),
+                        .Some(bound.id.clone()),
+                        config.email_verification.expires_in_seconds,
+                        delivery_user,
+                        update_to,
+                        callback_url.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = send_result
+            }
+            let fallback: Reply = Reply.json(200u16, EmailStatusOutput { status: true })
+            return email_callback_redirect_or(callback_url, fallback)
+        }
+        if request_type == "change-email-verification" {
+            let email_verified: bool = bound.email_verified
+            let update_json: str = email_verified_json(update_to.clone(), email_verified)
+            let updated_opt: Option<User> = update_user_with_config(
+                config.clone(),
+                bound.id.clone(),
+                update_json,
+            )?
+            let updated: User = match updated_opt {
+                .Some(value) => value,
+                .None => return email_redirect_on_error(
+                    callback_url,
+                    "USER_NOT_FOUND".clone(),
+                    "User not found".clone(),
+                ),
+            }
+            if email_verified && config.email_verification.after_hook_effects.len() > 0u64 {
+                let hook_result: Result<(), AuthError> = try {
+                    Result.Ok(email_hook_all(
+                        config.clone(),
+                        "after".clone(),
+                        config.email_verification.after_hook_effects.clone(),
+                        updated.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match hook_result {
+                    .Ok(()) => (),
+                    .Err(_) => return Reply.empty(500u16),
+                }
+            }
+            let headers: Vec<Header> = Vec.new<Header>()
+            match session_opt.clone() {
+                .Some(session) => {
+                    let cookie_user: User = User {
+                        email: update_to.clone(),
+                        email_verified: email_verified,
+                        ..bound.clone()
+                    }
+                    let header_result: Result<Vec<Header>, AuthError> = try {
+                        Result.Ok(email_session_headers(
+                            call.clone(),
+                            config.clone(),
+                            session,
+                            cookie_user,
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match header_result {
+                        .Ok(list) => headers = list,
+                        .Err(_) => return Reply.empty(500u16),
+                    }
+                },
+                .None => (),
+            }
+            let fallback_result: Result<Reply, AuthError> = try {
+                Result.Ok(email_user_updated_reply(
+                    config.clone(),
+                    200u16,
+                    updated,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let fallback: Reply = match fallback_result {
+                .Ok(reply) => reply,
+                .Err(_) => return Reply.empty(500u16),
+            }
+            let reply: Reply = email_callback_redirect_or(callback_url, fallback)
+            return append_email_headers(move reply, headers)
+        }
+        // Legacy flow: updates email immediately with emailVerified=false and
+        // sends a fresh default-expiry token bound to the user.
+        let updated_opt: Option<User> = update_user_with_config(
+            config.clone(),
+            bound.id.clone(),
+            email_verified_json(update_to.clone(), false),
+        )?
+        let updated: User = match updated_opt {
+            .Some(value) => value,
+            .None => return email_redirect_on_error(
+                callback_url,
+                "USER_NOT_FOUND".clone(),
+                "User not found".clone(),
+            ),
+        }
+        if config.email_verification.send_verification_email {
+            let send_result: Result<(), AuthError> = try {
+                Result.Ok(send_verification_request(
+                    config.clone(),
+                    update_to.clone(),
+                    Option.None,
+                    Option.None,
+                    .Some(bound.id.clone()),
+                    DEFAULT_EMAIL_VERIFICATION_EXPIRES_IN_SECONDS,
+                    updated.clone(),
+                    updated.email.clone(),
+                    callback_url.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = send_result
+        }
+        let headers: Vec<Header> = Vec.new<Header>()
+        match session_opt {
+            .Some(session) => {
+                let cookie_user: User = User {
+                    email: update_to.clone(),
+                    email_verified: false,
+                    ..bound.clone()
+                }
+                let header_result: Result<Vec<Header>, AuthError> = try {
+                    Result.Ok(email_session_headers(
+                        call.clone(),
+                        config.clone(),
+                        session,
+                        cookie_user,
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match header_result {
+                    .Ok(list) => headers = list,
+                    .Err(_) => return Reply.empty(500u16),
+                }
+            },
+            .None => (),
+        }
+        let fallback_result: Result<Reply, AuthError> = try {
+            Result.Ok(email_user_updated_reply(
+                config.clone(),
+                200u16,
+                updated,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let fallback: Reply = match fallback_result {
+            .Ok(reply) => reply,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let reply: Reply = email_callback_redirect_or(callback_url, fallback)
+        return append_email_headers(move reply, headers)
+    }
+
+    let lookup_email: str = credential_ascii_lower(parsed_email.clone())
+    let user_opt: Option<User> = find_user_by_email_with_config(
+        config.clone(),
+        lookup_email.clone(),
+    )?
+    let user: User = match user_opt {
+        .Some(value) => value,
+        .None => return email_redirect_on_error(
+            callback_url,
+            "USER_NOT_FOUND".clone(),
+            "User not found".clone(),
+        ),
+    }
+    match parsed.user_id.clone() {
+        .Some(value) => if !value.is_empty() && value != user.id {
+            return email_redirect_on_error(
+                callback_url,
+                "INVALID_TOKEN".clone(),
+                "Invalid token".clone(),
+            )
+        },
+        .None => (),
+    }
+    if user.email_verified {
+        let fallback: Reply = email_json_text_reply(
+            200u16,
+            "{\"status\":true,\"user\":null}".clone(),
+        )
+        return email_callback_redirect_or(callback_url, fallback)
+    }
+    if config.email_verification.before_hook_effects.len() > 0u64 {
+        let hook_result: Result<(), AuthError> = try {
+            Result.Ok(email_hook_all(
+                config.clone(),
+                "before".clone(),
+                config.email_verification.before_hook_effects.clone(),
+                user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match hook_result {
+            .Ok(()) => (),
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    let updated_opt: Option<User> = update_user_by_email_with_config(
+        config.clone(),
+        lookup_email.clone(),
+        "{\"emailVerified\":true}".clone(),
+    )?
+    let updated: User = match updated_opt {
+        .Some(value) => value,
+        .None => return email_redirect_on_error(
+            callback_url,
+            "USER_NOT_FOUND".clone(),
+            "User not found".clone(),
+        ),
+    }
+    if config.email_verification.after_hook_effects.len() > 0u64 {
+        let hook_result: Result<(), AuthError> = try {
+            Result.Ok(email_hook_all(
+                config.clone(),
+                "after".clone(),
+                config.email_verification.after_hook_effects.clone(),
+                updated.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match hook_result {
+            .Ok(()) => (),
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    let headers: Vec<Header> = Vec.new<Header>()
+    if config.email_verification.auto_sign_in_after_verification {
+        let current_session: Option<Session> = optional_session(call.clone())
+        let current_user: Option<User> = Option.None
+        match current_session.clone() {
+            .Some(session) => {
+                current_user = find_user_by_id_with_config(
+                    config.clone(),
+                    session.user_id.clone(),
+                )?
+            },
+            .None => (),
+        }
+        let needs_new_session: bool = match current_session.clone() {
+            .Some(_) => match current_user.clone() {
+                .Some(value) => value.email != parsed_email,
+                .None => true,
+            },
+            .None => true,
+        }
+        if needs_new_session {
+            let session_result: Result<Session, AuthError> = try {
+                Result.Ok(issue_session(updated.id.clone(), call.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let session: Session = match session_result {
+                .Ok(value) => value,
+                .Err(_) => {
+                    return error_reply(email_error(
+                        500u16,
+                        "FAILED_TO_CREATE_SESSION".clone(),
+                        "Failed to create session".clone(),
+                    ))
+                },
+            }
+            let cookie_user: User = User {
+                email_verified: true,
+                ..user.clone()
+            }
+            let header_result: Result<Vec<Header>, AuthError> = try {
+                Result.Ok(email_session_headers(
+                    call.clone(),
+                    config.clone(),
+                    session,
+                    cookie_user,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match header_result {
+                .Ok(list) => headers = list,
+                .Err(_) => return Reply.empty(500u16),
+            }
+        } else {
+            let session: Session = match current_session {
+                .Some(value) => value,
+                .None => return Reply.empty(500u16),
+            }
+            let existing_user: User = match current_user {
+                .Some(value) => value,
+                .None => return Reply.empty(500u16),
+            }
+            let cookie_user: User = User {
+                email_verified: true,
+                ..existing_user
+            }
+            let header_result: Result<Vec<Header>, AuthError> = try {
+                Result.Ok(email_session_headers(
+                    call.clone(),
+                    config.clone(),
+                    session,
+                    cookie_user,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match header_result {
+                .Ok(list) => headers = list,
+                .Err(_) => return Reply.empty(500u16),
+            }
+        }
+    }
+    let fallback: Reply = email_json_text_reply(
+        200u16,
+        "{\"status\":true,\"user\":null}".clone(),
+    )
+    let reply: Reply = email_callback_redirect_or(callback_url, fallback)
+    append_email_headers(move reply, headers)
+}
+
+priv fn email_verified_json(email: str, verified: bool) -> str {
+    let out: str = "{\"email\":"
+    out.push(json_quote(email))
+    out.push(",\"emailVerified\":")
+    out.push(if verified { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+/// `POST /change-email` with authoritative Stored session policy.
+pub fn change_email(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(change_email_inner(call)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(reply) => reply,
+        .Err(err) => error_reply(err),
+    }
+}
+
+priv fn change_email_inner(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} fails { AuthError } {
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    match validate_change_email_fields(body.clone()) {
+        .Some(message) => return email_validation_reply(message),
+        .None => (),
+    }
+    let new_email_raw: str = field_text(body.field("newEmail".clone()))
+    let callback_url: Option<str> = optional_field_text(body.field("callbackURL".clone()))
+    let config: Config = call.config.clone()
+    let session: Session = require_session(call.clone(), .Stored)?
+    let user_opt: Option<User> = find_user_by_id_with_config(
+        config.clone(),
+        session.user_id.clone(),
+    )?
+    let session_user: User = match user_opt {
+        .Some(value) => value,
+        .None => fail email_error(
+            401u16,
+            "UNAUTHORIZED".clone(),
+            "Unauthorized".clone(),
+        ),
+    }
+    if !config.change_email.enabled {
+        return credential_error(
+            400u16,
+            "CHANGE_EMAIL_DISABLED".clone(),
+            "Change email is disabled".clone(),
+        )
+    }
+    let new_email: str = credential_ascii_lower(new_email_raw)
+    if new_email == session_user.email {
+        return email_message_only_reply(400u16, "Email is the same".clone())
+    }
+    let can_update_without_verification: bool =
+        !session_user.email_verified
+        && config.change_email.update_email_without_verification
+    let can_send_verification: bool = config.email_verification.send_verification_email
+    let can_send_confirmation: bool =
+        can_send_verification
+        && session_user.email_verified
+        && config.change_email.send_change_email_confirmation
+    if !can_update_without_verification
+        && !can_send_confirmation
+        && !can_send_verification
+    {
+        return email_message_only_reply(
+            400u16,
+            "Verification email isn't enabled".clone(),
+        )
+    }
+    let existing_opt: Option<User> = find_user_by_email_with_config(
+        config.clone(),
+        new_email.clone(),
+    )?
+    match existing_opt {
+        .Some(_) => {
+            let generated: Result<str, AuthError> = try {
+                Result.Ok(create_email_verification_token(
+                    config.keys.current.secret.clone(),
+                    session_user.email.clone(),
+                    .Some(new_email.clone()),
+                    config.email_verification.expires_in_seconds,
+                    Option.None,
+                    .Some(session_user.id.clone()),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match generated {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+            return Reply.json(200u16, EmailStatusOutput { status: true })
+        },
+        .None => (),
+    }
+    if can_update_without_verification {
+        let update_json: str = email_verified_json(new_email.clone(), session_user.email_verified)
+        let updated_opt: Option<User> = update_user_with_config(
+            config.clone(),
+            session_user.id.clone(),
+            update_json,
+        )?
+        match updated_opt {
+            .Some(_) => (),
+            .None => return Reply.empty(500u16),
+        }
+        let cookie_user: User = User {
+            email: new_email.clone(),
+            ..session_user.clone()
+        }
+        let header_result: Result<Vec<Header>, AuthError> = try {
+            Result.Ok(email_session_headers(
+                call.clone(),
+                config.clone(),
+                session.clone(),
+                cookie_user,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let headers: Vec<Header> = match header_result {
+            .Ok(list) => list,
+            .Err(_) => return Reply.empty(500u16),
+        }
+        if can_send_verification {
+            let delivery_user: User = User {
+                email: new_email.clone(),
+                ..session_user.clone()
+            }
+            let send_result: Result<(), AuthError> = try {
+                Result.Ok(send_verification_request(
+                    config.clone(),
+                    new_email.clone(),
+                    Option.None,
+                    Option.None,
+                    .Some(session_user.id.clone()),
+                    config.email_verification.expires_in_seconds,
+                    delivery_user,
+                    new_email.clone(),
+                    callback_url.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = send_result
+        }
+        let reply: Reply = Reply.json(200u16, EmailStatusOutput { status: true })
+        return append_email_headers(move reply, headers)
+    }
+    if can_send_confirmation {
+        let send_result: Result<(), AuthError> = try {
+            Result.Ok(send_change_confirmation_request(
+                config.clone(),
+                session_user.clone(),
+                new_email.clone(),
+                callback_url.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = send_result
+        return Reply.json(200u16, EmailStatusOutput { status: true })
+    }
+    if !can_send_verification {
+        return email_message_only_reply(
+            400u16,
+            "Verification email isn't enabled".clone(),
+        )
+    }
+    let delivery_user: User = User {
+        email: new_email.clone(),
+        ..session_user.clone()
+    }
+    let send_result: Result<(), AuthError> = try {
+        Result.Ok(send_verification_request(
+            config.clone(),
+            session_user.email.clone(),
+            .Some(new_email.clone()),
+            .Some("change-email-verification".clone()),
+            .Some(session_user.id.clone()),
+            config.email_verification.expires_in_seconds,
+            delivery_user,
+            new_email,
+            callback_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = send_result
+    Reply.json(200u16, EmailStatusOutput { status: true })
+}

@@ -304,6 +304,33 @@ priv fn failed_create_user() -> Reply {
     credential_error(422u16, "FAILED_TO_CREATE_USER", "Failed to create user")
 }
 
+priv fn signup_maybe_send_verification(
+    config: Config,
+    user: User,
+    callback_url: Option<str>,
+) -> () needs { EmailServices, std.sys.Clock } {
+    let should_send: bool = match config.email_verification.send_on_sign_up {
+        .Some(value) => value,
+        .None => config.email_password.require_email_verification,
+    }
+    if !should_send || !config.email_verification.send_verification_email {
+        return
+    }
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(email_send_verification_to_user(
+            config,
+            user,
+            callback_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+}
+
 /// Register a user with email and password, mirroring Better Auth's
 /// `POST /sign-up/email`: validate JSON or form-urlencoded input, normalize
 /// the email with lowercase, enforce UTF-16 password length bounds, hash the
@@ -316,15 +343,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     std.sys.Random,
     PasswordKdfBudget,
     CacheSigner,
+    EmailServices,
 } {
     let config: Config = call.config.clone()
-    if !config.features.email_and_password || config.email_password.disable_sign_up {
-        return credential_error(
-            400u16,
-            "EMAIL_PASSWORD_SIGN_UP_DISABLED",
-            "Email and password sign up is not enabled",
-        )
-    }
     let fields: SignUpFields = match parse_credential_body(call.clone()) {
         .Ok(body) => signup_fields(body),
         .Err(reply) => return reply,
@@ -334,6 +355,13 @@ pub fn sign_up_email(call: Call) -> Reply needs {
             return credential_error(400u16, "VALIDATION_ERROR", message)
         },
         .None => (),
+    }
+    if !config.features.email_and_password || config.email_password.disable_sign_up {
+        return credential_error(
+            400u16,
+            "EMAIL_PASSWORD_SIGN_UP_DISABLED",
+            "Email and password sign up is not enabled",
+        )
     }
     let name: str = field_text(fields.name.clone())
     let email: str = field_text(fields.email.clone())
@@ -490,6 +518,11 @@ pub fn sign_up_email(call: Call) -> Reply needs {
             .Ok(value) => value,
             .Err(_) => return failed_create_user(),
         }
+        signup_maybe_send_verification(
+            config.clone(),
+            created_user.clone(),
+            optional_field_text(fields.callback_url.clone()),
+        )
         if has_returned_additional(config.clone(), "user".clone()) {
             let user_json_result: Result<str, AuthError> = try {
                 Result.Ok(public_user_json_with_canonical_extras(
@@ -533,6 +566,11 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(_) => return failed_create_user(),
     }
+    signup_maybe_send_verification(
+        config.clone(),
+        created_pair.0.clone(),
+        optional_field_text(fields.callback_url.clone()),
+    )
     let had_marker: bool = request_has_dont_remember(
         call.clone(),
         config.cookies.clone(),

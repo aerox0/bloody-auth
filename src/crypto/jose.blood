@@ -467,57 +467,73 @@ pub fn jwt_sign(claims: str, secret: str) -> str fails { AuthError } {
     "${signing_input}.${signature}"
 }
 
-/// Verify a compact HS256 JWS (rejecting all other algorithms, malformed
-/// tokens and invalid/expired/nbf-failed claims) and return the claims JSON.
-/// Uses jose's default zero clock tolerance for jwtVerify.
-pub fn jwt_verify(token: str, secret: str) -> str needs { std.sys.Clock } fails { AuthError } {
+priv fn jose_verify_payload(
+    token: str,
+    secret: str,
+) -> Result<(std.json.Value, str), AuthError> {
     if secret.is_empty() {
-        fail jose_invalid_key_ring()
+        return Result.Err(jose_invalid_key_ring())
     }
     if token.is_empty() || token.len > MAX_JWT_TOKEN_BYTES {
-        fail jose_invalid_jwt()
+        return Result.Err(jose_invalid_jwt())
     }
     let parts: Vec<str> = token.split(".")
     if parts.len() != 3u64 {
-        fail jose_invalid_jwt()
+        return Result.Err(jose_invalid_jwt())
     }
     let header_b64: str = parts[0u64].clone()
     let payload_b64: str = parts[1u64].clone()
     let signature_b64: str = parts[2u64].clone()
     if header_b64.is_empty() || payload_b64.is_empty() || signature_b64.is_empty() {
-        fail jose_invalid_jwt()
+        return Result.Err(jose_invalid_jwt())
     }
-    let header_bytes: Vec<u8> = jose_b64url_decode_jwt(header_b64)?
+    let header_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(header_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let header_bytes: Vec<u8> = match header_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
     defer std.crypto.Wipe.wipe_in_place(mut header_bytes)
     let header_text: str = try {
         std.bytes.to_str(header_bytes.view_of())?
     } catch {
-        _ => fail jose_invalid_jwt(),
+        _ => return Result.Err(jose_invalid_jwt()),
     }
     let header_value: std.json.Value = match jose_parse_json(header_text) {
         .Some(value) => value,
-        .None => fail jose_invalid_jwt(),
+        .None => return Result.Err(jose_invalid_jwt()),
     }
     if !(header_value is .Object { .. }) {
-        fail jose_invalid_jwt()
+        return Result.Err(jose_invalid_jwt())
     }
-    match jose_object_str(header_value, "alg") {
+    match jose_object_str(header_value.clone(), "alg") {
         .Some(alg) => {
             if alg != JWT_ALG_HS256 {
-                fail jose_unsupported_algorithm()
+                return Result.Err(jose_unsupported_algorithm())
             }
         },
-        .None => fail jose_invalid_jwt(),
+        .None => return Result.Err(jose_invalid_jwt()),
     }
     if header_value.clone().get_view("crit").is_some()
         || header_value.clone().get_view("b64").is_some()
     {
-        fail jose_unsupported_algorithm()
+        return Result.Err(jose_unsupported_algorithm())
     }
-    let signature: Vec<u8> = jose_b64url_decode_jwt(signature_b64)?
+    let signature_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(signature_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let signature: Vec<u8> = match signature_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
     defer std.crypto.Wipe.wipe_in_place(mut signature)
     if signature.len() != 32u64 {
-        fail jose_jwt_authentication_failed()
+        return Result.Err(jose_jwt_authentication_failed())
     }
     let signing_input: str = "${header_b64}.${payload_b64}"
     let input_bytes: Vec<u8> = std.bytes.of_str(signing_input)
@@ -530,24 +546,92 @@ pub fn jwt_verify(token: str, secret: str) -> str needs { std.sys.Clock } fails 
     )
     defer std.mem.volatile_zero_slice(mut expected)
     if !std.crypto.ct_eq_fixed(signature.view_of(), expected) {
-        fail jose_jwt_authentication_failed()
+        return Result.Err(jose_jwt_authentication_failed())
     }
-    let payload_bytes: Vec<u8> = jose_b64url_decode_jwt(payload_b64)?
+    let payload_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(payload_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let payload_bytes: Vec<u8> = match payload_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
     defer std.crypto.Wipe.wipe_in_place(mut payload_bytes)
     let payload_text: str = try {
         std.bytes.to_str(payload_bytes.view_of())?
     } catch {
-        _ => fail jose_invalid_jwt(),
+        _ => return Result.Err(jose_invalid_jwt()),
     }
-    let payload_value: std.json.Value = match jose_parse_json(payload_text) {
+    let payload_value: std.json.Value = match jose_parse_json(payload_text.clone()) {
         .Some(value) => value,
-        .None => fail jose_jwt_authentication_failed(),
+        .None => return Result.Err(jose_jwt_authentication_failed()),
+    }
+    Result.Ok((payload_value, payload_text))
+}
+
+/// Verify a compact HS256 JWS (rejecting all other algorithms, malformed
+/// tokens and invalid/expired/nbf-failed claims) and return the claims JSON.
+/// Uses jose's default zero clock tolerance for jwtVerify.
+pub fn jwt_verify(token: str, secret: str) -> str needs { std.sys.Clock } fails { AuthError } {
+    let decoded: (std.json.Value, str) = match jose_verify_payload(token, secret) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
     }
     let now: i64 = jose_now_seconds()
-    if !jose_validate_claims(payload_value, now, 0i64) {
+    if !jose_validate_claims(decoded.0.clone(), now, 0i64) {
         fail jose_jwt_authentication_failed()
     }
-    payload_text
+    decoded.1
+}
+
+/// Verify an HS256 email token while distinguishing an expired-but-otherwise
+/// valid token (`jwt_expired`) from any other verification failure, matching
+/// jose's `JWTExpired` vs `JWTClaimValidationFailed`/signature error split in
+/// the pinned email-verification route.
+pub fn jwt_verify_email(
+    token: str,
+    secret: str,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    let decoded: (std.json.Value, str) = match jose_verify_payload(token, secret) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let payload: std.json.Value = decoded.0.clone()
+    if !(payload is .Object { .. }) {
+        fail jose_jwt_authentication_failed()
+    }
+    let now: i64 = jose_now_seconds()
+    let now_f: f64 = now.to_f64()
+    match jose_claim_number(payload.clone(), "iat") {
+        .Some(.Some(_)) => (),
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    match jose_claim_number(payload.clone(), "nbf") {
+        .Some(.Some(nbf)) => {
+            if nbf > now_f {
+                fail jose_jwt_authentication_failed()
+            }
+        },
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    match jose_claim_number(payload, "exp") {
+        .Some(.Some(exp)) => {
+            if exp <= now_f {
+                fail AuthError.new(
+                    .InvalidInput,
+                    401u16,
+                    "jwt_expired",
+                    "JWT expired",
+                )
+            }
+        },
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    decoded.1
 }
 
 /// Encrypt a claims JSON object as a compact JWE using the current key,

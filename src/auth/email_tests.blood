@@ -1,0 +1,583 @@
+namespace bloody_auth
+
+priv const EMAIL_TEST_NOW_SECONDS: i64 = 1767225600i64
+priv const EMAIL_TEST_SECRET: str = "synthetic-email-links-secret-0123456789"
+
+priv layer EmailTestClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { ns.to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv service EmailTestLog {
+    fn record_message(entry: str);
+    fn record_effect(line: str);
+    fn messages() -> Vec<str>;
+    fn effects() -> Vec<str>;
+}
+
+priv layer EmailTestLogMem: EmailTestLog {
+    let messages_store: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let effects_store: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record_message(entry: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(messages_store, |mut xs: Vec<str>| {
+            xs.push(entry.clone())
+        })
+    }
+
+    fn record_effect(line: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(effects_store, |mut xs: Vec<str>| {
+            xs.push(line.clone())
+        })
+    }
+
+    fn messages() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(messages_store, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+
+    fn effects() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(effects_store, |mut xs: Vec<str>| -> Vec<str> {
+            xs.clone()
+        })
+    }
+}
+
+priv layer EmailTestDelivery: Delivery needs { EmailTestLog } {
+    fn deliver(message: Message) -> () fails { AuthError } {
+        EmailTestLog.record_message(
+            "${message.recipient}|${message.template}|${message.variables.len()}",
+        )
+    }
+}
+
+priv layer EmailTestEvents: EmailEvents needs { EmailTestLog } {
+    fn emit(line: str) -> () {
+        EmailTestLog.record_effect(line)
+    }
+}
+
+priv layer EmailTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv fn email_test_templates() -> Vec<DeliveryTemplate> {
+    let templates: Vec<DeliveryTemplate> = Vec.new<DeliveryTemplate>()
+    templates.push(DeliveryTemplate {
+        name: "email.verification".clone(),
+        channel: "email".clone(),
+        body: "Verify {{name}} at {{url:link}} ({{url:token}})".clone(),
+        link: "https://example.test/verify?token={{url:token}}".clone(),
+    })
+    templates.push(DeliveryTemplate {
+        name: "email.change_email_confirmation".clone(),
+        channel: "email".clone(),
+        body: "Confirm {{name}} to {{newEmail}} at {{url:link}}".clone(),
+        link: "https://example.test/confirm?token={{url:token}}&email={{url:newEmail}}".clone(),
+    })
+    templates
+}
+
+priv fn email_test_provider() -> DeliveryProviderSettings {
+    DeliveryProviderSettings {
+        url_env: "SYNTHETIC_DELIVERY_URL".clone(),
+        token_env: "SYNTHETIC_DELIVERY_TOKEN".clone(),
+        timeout_ms: 1000u64,
+        max_response_bytes: 4096u64,
+    }
+}
+
+priv fn email_test_base_config() -> Config {
+    Config {
+        keys: KeyRing.single(EMAIL_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: EMAIL_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        delivery: DeliverySettings {
+            email: .Some(email_test_provider()),
+            templates: email_test_templates(),
+            ..DeliverySettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn email_test_config() -> Config {
+    let base: Config = email_test_base_config()
+    Config {
+        features: Features {
+            email_verification: true,
+            ..base.features.clone()
+        },
+        email_verification: EmailVerificationSettings {
+            enabled: true,
+            expires_in_seconds: 3600u64,
+            send_on_sign_up: .Some(true),
+            send_on_sign_in: true,
+            auto_sign_in_after_verification: true,
+            send_verification_email: true,
+            send_verification_template: "email.verification".clone(),
+            verification_effects: ["email.verification.effect".clone()],
+            before_hook_effects: ["email.verification.before".clone()],
+            after_hook_effects: ["email.verification.after".clone()],
+        },
+        change_email: ChangeEmailSettings {
+            enabled: true,
+            update_email_without_verification: true,
+            send_change_email_confirmation: true,
+            confirmation_template: "email.change_email_confirmation".clone(),
+            confirmation_effects: ["email.change_email_confirmation.effect".clone()],
+        },
+        ..base.clone()
+    }
+}
+
+priv fn email_test_call(
+    config: Config,
+    method: http.Method,
+    path: str,
+    query: str,
+    input: str,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(path.clone()),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: input.clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: method,
+        path: path.clone(),
+        base_path: config.base_path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: input.len,
+        cookie: .None,
+        user_agent: .None,
+        content_type: if input.is_empty() { .None } else { .Some("application/json".clone()) },
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn email_test_user() -> User {
+    User {
+        id: "user-1".clone(),
+        name: "Ada".clone(),
+        email: "ada@example.test".clone(),
+        email_verified: false,
+        image: .None,
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+    }
+}
+
+test "email_verification_token_claims_order_and_expiry" {
+    let token: str = {
+        provide { EmailTestClock(EMAIL_TEST_NOW_SECONDS * 1_000_000_000i64) } {
+            create_email_verification_token(
+                EMAIL_TEST_SECRET.clone(),
+                "User@Example.Test".clone(),
+                .Some("New@Example.Test".clone()),
+                3600u64,
+                .Some("change-email-verification".clone()),
+                .Some("user-1".clone()),
+            )?
+        }
+    }
+    let parts: Vec<str> = token.split(".")
+    assert parts.len() == 3u64
+    let claims: str = {
+        provide { EmailTestClock((EMAIL_TEST_NOW_SECONDS + 10i64) * 1_000_000_000i64) } {
+            jwt_verify_email(token.clone(), EMAIL_TEST_SECRET.clone())?
+        }
+    }
+    assert claims == "{\"email\":\"user@example.test\",\"updateTo\":\"new@example.test\",\"requestType\":\"change-email-verification\",\"userId\":\"user-1\",\"iat\":1767225600,\"exp\":1767229200}"
+
+    let legacy: str = {
+        provide { EmailTestClock(EMAIL_TEST_NOW_SECONDS * 1_000_000_000i64) } {
+            create_email_verification_token(
+                EMAIL_TEST_SECRET.clone(),
+                "user@example.test".clone(),
+                Option.None,
+                60u64,
+                Option.None,
+                .Some("user-1".clone()),
+            )?
+        }
+    }
+    let expired: str = {
+        provide { EmailTestClock((EMAIL_TEST_NOW_SECONDS + 61i64) * 1_000_000_000i64) } {
+            let code: str = try {
+                let _ = jwt_verify_email(legacy.clone(), EMAIL_TEST_SECRET.clone())?
+                "ok".clone()
+            } catch {
+                e => e.code,
+            }
+            code
+        }
+    }
+    assert expired == "jwt_expired"
+    let strict: str = {
+        provide { EmailTestClock((EMAIL_TEST_NOW_SECONDS + 61i64) * 1_000_000_000i64) } {
+            let code: str = try {
+                let _ = jwt_verify(legacy, EMAIL_TEST_SECRET.clone())?
+                "ok".clone()
+            } catch {
+                e => e.code,
+            }
+            code
+        }
+    }
+    assert strict == "jwt_authentication_failed"
+}
+
+test "email_error_page_sanitize_html_customize_redirects_and_validation" {
+    assert email_html_sanitize("<script>alert(\"x\") & 'y'</script>".clone())
+        == "&lt;script&gt;alert(&quot;x&quot;) &amp; &#39;y&#39;&lt;/script&gt;"
+    assert email_html_sanitize("&amp; &lt; &#39; &#x41; &#65; &bogus; &AMP;".clone())
+        == "&amp; &lt; &#39; &#x41; &#65; &amp;bogus; &amp;AMP;"
+    assert email_html_sanitize("&quot; &#xzz;".clone()) == "&quot; &amp;#xzz;"
+
+    let base: Config = email_test_base_config()
+    validate_config(base.clone())?
+    let default_call: Call = email_test_call(
+        base.clone(),
+        .Get,
+        "/api/auth/error".clone(),
+        "error=INVALID_TOKEN".clone(),
+        "".clone(),
+    )
+    let page: Reply = error_page(default_call)
+    assert page.status == 200u16
+    let html: str = std.bytes.to_str(page.body.view_of()) ?? ""
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.contains("INVALID_TOKEN")
+    assert html.contains("font-family: -apple-system, BlinkMacSystemFont")
+    assert html.contains("background: var(--background)")
+    assert html.contains("--radius: 0.625rem")
+    assert html.contains("border-top: 4px solid var(--corner-border)")
+    assert html.contains("linear-gradient(to right, var(--border) 1px")
+
+    let invalid_call: Call = email_test_call(
+        base.clone(),
+        .Get,
+        "/api/auth/error".clone(),
+        "error=bad%21code&error_description=%3Cb%3E%26%22q%22%3C%2Fb%3E".clone(),
+        "".clone(),
+    )
+    let invalid_page: Reply = error_page(invalid_call)
+    let invalid_html: str = std.bytes.to_str(invalid_page.body.view_of()) ?? ""
+    assert invalid_html.contains("UNKNOWN")
+    assert invalid_html.contains("&lt;b&gt;&amp;&quot;q&quot;&lt;/b&gt;")
+    assert !invalid_html.contains("<b>")
+
+    let custom: ErrorPageCustomization = ErrorPageCustomization {
+        background: .Some("#101820".clone()),
+        foreground: .Some("#f5f5f5".clone()),
+        primary: .Some("#00aa88".clone()),
+        primary_foreground: .Some("#ffffff".clone()),
+        muted_foreground: .Some("#999999".clone()),
+        border: .Some("#334455".clone()),
+        destructive: .Some("#cc3344".clone()),
+        title_border: .Some("#abcdef".clone()),
+        title_color: .Some("#ffeedd".clone()),
+        grid_color: .Some("#223344".clone()),
+        card_background: .Some("#1a2430".clone()),
+        corner_border: .Some("#8899aa".clone()),
+        radius_sm: .Some("4px".clone()),
+        radius_md: .Some("6px".clone()),
+        radius_lg: .Some("8px".clone()),
+        text_sm: .Some("0.8rem".clone()),
+        text_2xl: .Some("1.4rem".clone()),
+        text_4xl: .Some("2rem".clone()),
+        text_6xl: .Some("2.5rem".clone()),
+        font_default_family: .Some("Georgia, serif".clone()),
+        font_mono_family: .Some("Menlo, monospace".clone()),
+        disable_title_border: true,
+        disable_corner_decorations: true,
+        disable_background_grid: true,
+    }
+    let custom_config: Config = Config {
+        on_api_error: OnApiErrorSettings {
+            error_url: "".clone(),
+            production: true,
+            customize_default_error_page: .Some(custom.clone()),
+        },
+        ..base.clone()
+    }
+    validate_config(custom_config.clone())?
+    let custom_call: Call = email_test_call(
+        custom_config.clone(),
+        .Get,
+        "/api/auth/error".clone(),
+        "error=abc%27".clone(),
+        "".clone(),
+    )
+    let custom_page: Reply = error_page(custom_call)
+    assert custom_page.status == 200u16
+    let custom_html: str = std.bytes.to_str(custom_page.body.view_of()) ?? ""
+    assert custom_html.contains("#101820")
+    assert custom_html.contains("#ffeedd")
+    assert custom_html.contains("Georgia, serif")
+    assert custom_html.contains("Menlo, monospace")
+    assert custom_html.contains("--radius: 4px")
+    assert custom_html.contains("--text-6xl: 2.5rem")
+    assert custom_html.contains("border: 2px solid transparent")
+    assert custom_html.contains("abc&#39;")
+    assert !custom_html.contains("<!-- Corner decorations -->")
+    assert !custom_html.contains("linear-gradient(to right")
+
+    let production_config: Config = Config {
+        on_api_error: OnApiErrorSettings {
+            error_url: "".clone(),
+            production: true,
+            customize_default_error_page: .None,
+        },
+        ..base.clone()
+    }
+    validate_config(production_config.clone())?
+    let production_call: Call = email_test_call(
+        production_config,
+        .Get,
+        "/api/auth/error".clone(),
+        "error=TOKEN_EXPIRED&error_description=expired+%26+raw".clone(),
+        "".clone(),
+    )
+    let production_reply: Reply = error_page(production_call)
+    assert production_reply.status == 302u16
+    assert production_reply.header("Location".clone()) == .Some("/?error=TOKEN_EXPIRED&error_description=expired+%26+raw".clone())
+
+    let error_url_config: Config = Config {
+        on_api_error: OnApiErrorSettings {
+            error_url: "https://trusted.example.test/error-page?existing=1#frag".clone(),
+            production: false,
+            customize_default_error_page: .None,
+        },
+        ..base.clone()
+    }
+    validate_config(error_url_config.clone())?
+    let error_url_call: Call = email_test_call(
+        error_url_config,
+        .Get,
+        "/api/auth/error".clone(),
+        "error=INVALID_TOKEN&error_description=raw+%26+more".clone(),
+        "".clone(),
+    )
+    let error_url_reply: Reply = error_page(error_url_call)
+    assert error_url_reply.status == 302u16
+    assert error_url_reply.header("Location".clone()) == .Some(
+        "https://trusted.example.test/error-page?existing=1&error=INVALID_TOKEN&error_description=raw+%26+more#frag".clone(),
+    )
+    assert error_url_reply.body.len() == 0u64
+
+    // Startup validation of new settings.
+    let valid: Config = email_test_config()
+    validate_config(valid.clone())?
+
+    let missing_template: Config = Config {
+        email_verification: EmailVerificationSettings {
+            send_verification_template: "missing.template".clone(),
+            ..valid.email_verification.clone()
+        },
+        ..valid.clone()
+    }
+    let missing_template_rejected: bool = try {
+        validate_config(missing_template)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_template_rejected
+
+    let missing_confirmation_template: Config = Config {
+        change_email: ChangeEmailSettings {
+            confirmation_template: "missing.template".clone(),
+            ..valid.change_email.clone()
+        },
+        ..valid.clone()
+    }
+    let missing_confirmation_rejected: bool = try {
+        validate_config(missing_confirmation_template)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_confirmation_rejected
+
+    let invalid_error_url: Config = Config {
+        on_api_error: OnApiErrorSettings {
+            error_url: "not a url".clone(),
+            ..valid.on_api_error.clone()
+        },
+        ..valid.clone()
+    }
+    let invalid_error_url_rejected: bool = try {
+        validate_config(invalid_error_url)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert invalid_error_url_rejected
+
+    let zero_expiry: Config = Config {
+        email_verification: EmailVerificationSettings {
+            expires_in_seconds: 0u64,
+            ..valid.email_verification.clone()
+        },
+        ..valid.clone()
+    }
+    let zero_expiry_rejected: bool = try {
+        validate_config(zero_expiry)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert zero_expiry_rejected
+
+    let disabled_with_options: Config = Config {
+        features: Features {
+            email_verification: false,
+            ..valid.features.clone()
+        },
+        email_verification: EmailVerificationSettings {
+            enabled: false,
+            ..valid.email_verification.clone()
+        },
+        ..valid.clone()
+    }
+    let disabled_rejected: bool = try {
+        validate_config(disabled_with_options)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_rejected
+}
+
+test "email_services_configured_effects_hooks_and_none_refusal" {
+    let config: Config = email_test_config()
+    let user: User = email_test_user()
+    provide {
+        EmailTestLogMem,
+        EmailTestDelivery,
+        EmailTestEvents,
+    } {
+        provide { EmailServices.Configured } {
+            let request: EmailSendRequest = EmailSendRequest {
+                kind: "verification".clone(),
+                user: user.clone(),
+                recipient: user.email.clone(),
+                url: "http://127.0.0.1:4317/api/auth/verify-email?token=synthetic&callbackURL=%2F".clone(),
+                token: "synthetic-token".clone(),
+                template: config.email_verification.send_verification_template.clone(),
+                effect_names: config.email_verification.verification_effects.clone(),
+                new_email: Option.None,
+            }
+            EmailServices.send(request)?
+            let messages: Vec<str> = EmailTestLog.messages()
+            assert messages.len() == 1u64
+            assert messages[0u64].starts_with("ada@example.test|email.verification|")
+            let effects: Vec<str> = EmailTestLog.effects()
+            assert effects.len() == 1u64
+            assert effects[0u64].contains("email.verification.effect")
+            assert effects[0u64].contains("synthetic-token")
+            assert effects[0u64].contains("verify-email?token=synthetic")
+            assert effects[0u64].contains("\"user\":{\"name\":\"Ada\"")
+            EmailServices.hook(
+                "before".clone(),
+                "email.verification.before".clone(),
+                user.clone(),
+            )?
+            let hook_effects: Vec<str> = EmailTestLog.effects()
+            assert hook_effects.len() == 2u64
+            assert hook_effects[1u64].contains("\"kind\":\"hook\"")
+            assert hook_effects[1u64].contains("email.verification.before")
+        }
+    }
+    provide { EmailServices.None } {
+        let request: EmailSendRequest = EmailSendRequest {
+            kind: "verification".clone(),
+            user: user.clone(),
+            recipient: user.email.clone(),
+            url: "https://example.test/verify".clone(),
+            token: "synthetic-token".clone(),
+            template: "email.verification".clone(),
+            effect_names: Vec.new<str>(),
+            new_email: Option.None,
+        }
+        let code: str = try {
+            EmailServices.send(request)?
+            "ok".clone()
+        } catch {
+            e => e.code,
+        }
+        assert code == "delivery_unavailable"
+        EmailServices.hook("after".clone(), "".clone(), user)?
+    }
+}
+
+test "email_error_page_typed_facade_direct_invoke" {
+    let auth: Auth = configure(email_test_base_config())?
+    provide {
+        EmailServices.None,
+        CustomOperations.None,
+        EmailTestDb,
+        IdentityHooks.None,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let output: ErrorPageOutput = api_error_page(
+            auth,
+            TrustedContext.library(),
+            ErrorPageInput {
+                error: .Some("INVALID_TOKEN".clone()),
+                error_description: .Some("bad <value>".clone()),
+            },
+        )?
+        assert output.status == 200u16
+        assert output.content_type == .Some("text/html".clone())
+        assert output.location.is_none()
+        let body: str = output.body ?? ""
+        assert body.contains("INVALID_TOKEN")
+        assert body.contains("bad &lt;value&gt;")
+    }
+}
