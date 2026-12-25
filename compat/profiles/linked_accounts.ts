@@ -298,6 +298,119 @@ export const linkedAccountsValidateThrowProfile: Profile = variant(
   },
 );
 
+export const linkedAccountsValidateCreateUserOAuthProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_validate_create_user_oauth",
+  {
+    options: {
+      user: {
+        validateUserInfo: {
+          action: "create-user",
+          providerId: "github",
+          errorCode: "registration_blocked",
+          errorDescription: "Registration is blocked",
+        },
+      },
+    },
+  },
+);
+
+export const linkedAccountsValidateCreateUserEmailProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_validate_create_user_email",
+  {
+    options: {
+      user: {
+        validateUserInfo: {
+          action: "create-user",
+          providerId: "",
+          errorCode: "email_registration_blocked",
+          errorDescription: "Email registration is blocked",
+        },
+      },
+    },
+  },
+);
+
+export const linkedAccountsValidateCreateUserEmailStrictProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_validate_create_user_email_strict",
+  {
+    options: {
+      emailAndPassword: {
+        autoSignIn: true,
+      },
+      user: {
+        validateUserInfo: {
+          action: "create-user",
+          providerId: "",
+          errorCode: "email_registration_blocked",
+          errorDescription: "Email registration is blocked",
+        },
+      },
+    },
+  },
+);
+
+export const linkedAccountsValidateWildcardProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_validate_wildcard",
+  {
+    options: {
+      user: {
+        validateUserInfo: {
+          action: "",
+          providerId: "",
+          errorCode: "blocked_all",
+          errorDescription: "All provisioning is blocked",
+        },
+      },
+    },
+  },
+);
+
+export const linkedAccountsValidateSignInProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_validate_sign_in",
+  {
+    options: {
+      user: {
+        validateUserInfo: {
+          action: "sign-in",
+          providerId: "github",
+          errorCode: "signin_blocked",
+          errorDescription: "Sign-in is blocked",
+        },
+      },
+    },
+  },
+);
+
+export const linkedAccountsUniqueFieldProfile: Profile = variant(
+  githubProfile,
+  "linked_accounts_unique_field",
+  {
+    options: {
+      account: {
+        accountLinking: {
+          requireLocalEmailVerified: false,
+          trustedProviders: [],
+          allowDifferentEmails: true,
+        },
+        additionalFields: {
+          uniqueField: {
+            type: "string",
+            required: false,
+            input: true,
+            returned: true,
+            unique: true,
+          },
+        },
+      },
+    },
+  },
+);
+
 export const linkedAccountsChunkedCookieProfile: Profile = variant(
   githubProfile,
   "linked_accounts_chunked_cookie",

@@ -99,6 +99,7 @@ struct OAuthAccountData {
 @derive(Eq)
 struct OAuthUserResult {
     pub error_code: Option<str>,
+    pub error_status: Option<u16> = Option.None,
     pub error_description: Option<str>,
     pub session: Option<Session>,
     pub user: Option<User>,
@@ -1317,16 +1318,11 @@ pub fn oauth_project_account_fields(
     profile: Profile,
 ) -> Result<Option<str>, AuthError> {
     match profile.account_fields_error.clone() {
-        .Some(message) => {
-            let text: str = if message.is_empty() {
-                "Failed to get user info".clone()
-            } else {
-                message
-            };
+        .Some(_message) => {
             return Result.Err(oauth_auth_error(
                 400u16,
                 "unable_to_get_user_info".clone(),
-                text,
+                "Failed to get user info".clone(),
             ))
         },
         .None => (),
@@ -1354,7 +1350,7 @@ pub fn oauth_project_account_fields(
 
 /// Evaluate the typed `user.validateUserInfo` policy fixture, mirroring
 /// upstream `assertValidUserInfo` status/code/message behavior.
-pub fn oauth_assert_valid_user_info(
+pub fn validate_user_info_assert(
     config: Config,
     action: str,
     provider_id: str,
@@ -1385,6 +1381,14 @@ pub fn oauth_assert_valid_user_info(
         return Result.Err(oauth_auth_error(403u16, rule.error_code.clone(), message))
     }
     Result.Ok(())
+}
+
+pub fn oauth_assert_valid_user_info(
+    config: Config,
+    action: str,
+    provider_id: str,
+) -> Result<(), AuthError> {
+    validate_user_info_assert(config, action, provider_id)
 }
 
 priv fn oauth_project_user_fields(
@@ -2026,23 +2030,6 @@ priv fn oauth_handle_user_info(
             .None => Option.None,
         }
         if linked is Option.None {
-            match oauth_assert_valid_user_info(
-                config.clone(),
-                "link-account".clone(),
-                provider.id.clone(),
-            ) {
-                .Ok(()) => (),
-                .Err(err) => {
-                    return OAuthUserResult {
-                        error_code: Option.Some(err.code.clone()),
-                        error_description: Option.Some(err.message.clone()),
-                        session: Option.None,
-                        user: Option.None,
-                        is_register: false,
-                        account_headers: mut_account_headers,
-                    }
-                },
-            }
             let trusted: bool = config.account_linking.trusted_providers.contains(provider.id.clone())
             let require_local: bool = config.account_linking.require_local_email_verified
             if (!trusted && !email_verified)
@@ -2058,6 +2045,24 @@ priv fn oauth_handle_user_info(
                     is_register: false,
                     account_headers: mut_account_headers,
                 }
+            }
+            match oauth_assert_valid_user_info(
+                config.clone(),
+                "link-account".clone(),
+                provider.id.clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    return OAuthUserResult {
+                        error_code: Option.Some(err.code.clone()),
+                        error_status: Option.Some(err.status),
+                        error_description: Option.Some(err.message.clone()),
+                        session: Option.None,
+                        user: Option.None,
+                        is_register: false,
+                        account_headers: mut_account_headers,
+                    }
+                },
             }
             let token_pair_result: Result<(Option<str>, Option<str>), AuthError> = try {
                 Result.Ok(oauth_encrypt_account_tokens(config.clone(), account_data.clone())?)
@@ -2367,6 +2372,24 @@ priv fn oauth_handle_user_info(
                 is_register: false,
                 account_headers: mut_account_headers,
             }
+        }
+        match oauth_assert_valid_user_info(
+            config.clone(),
+            "create-user".clone(),
+            provider.id.clone(),
+        ) {
+            .Ok(()) => (),
+            .Err(err) => {
+                return OAuthUserResult {
+                    error_code: Option.Some(err.code.clone()),
+                    error_status: Option.Some(err.status),
+                    error_description: Option.Some(err.message.clone()),
+                    session: Option.None,
+                    user: Option.None,
+                    is_register: false,
+                    account_headers: mut_account_headers,
+                }
+            },
         }
         let additional_result: Result<str, AuthError> = try {
             Result.Ok(oauth_project_user_fields(
@@ -2702,6 +2725,13 @@ pub fn oauth_begin(call: Call) -> Reply needs {
         )
         if result.error_code is Option.Some { .. } {
             let code: str = result.error_code.clone() ?? "".clone()
+            if result.error_status is Option.Some { .. } {
+                return error_reply(oauth_auth_error(
+                    result.error_status ?? 403u16,
+                    code.clone(),
+                    result.error_description.clone() ?? code.clone(),
+                ))
+            }
             if code == "email_not_verified" {
                 return credential_error(
                     403u16,
@@ -2959,7 +2989,6 @@ pub fn oauth_link_state_begin(
 /// initiating session token, then build the provider authorization URL with
 /// linkSocial's scopes/loginHint/additionalParams/redirect controls.
 pub fn oauth_link_state_begin_with_params(
-    call: Call,
     config: Config,
     provider: Provider,
     session: Session,
@@ -3549,11 +3578,16 @@ pub fn oauth_finish(call: Call) -> Reply needs {
     let account_fields: Option<str> = match account_fields_result {
         .Ok(value) => value,
         .Err(err) => {
+            let description: Option<str> = if err.code == "unable_to_get_user_info" {
+                Option.None
+            } else {
+                Option.Some(err.message.clone())
+            };
             return oauth_error_redirect_reply(
                 config.clone(),
                 error_url,
                 err.code.clone(),
-                Option.Some(err.message.clone()),
+                description,
                 state_headers,
             )
         },

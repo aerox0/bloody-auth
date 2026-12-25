@@ -1020,3 +1020,99 @@ test "signup_typed_facade_and_direct_invoke" {
         assert SignupTestTrace.all().len() == 0u64
     }
 }
+
+test "signup_enforces_validate_user_info_create_user" {
+    let base: Config = signup_test_config()
+    let password: str = "synthetic-pass-1".clone()
+    let config: Config = Config {
+        validate_user_info: Option.Some(ValidateUserInfoRule {
+            action: "create-user".clone(),
+            provider_id: "".clone(),
+            error_code: "email_registration_blocked".clone(),
+            error_description: "Email registration is blocked".clone(),
+            throw_message: "".clone(),
+        }),
+        ..base.clone()
+    }
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let blocked: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body("blocked@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert blocked.status == 403u16
+        let blocked_text: str = signup_test_text(blocked)
+        assert blocked_text.contains("\"code\":\"email_registration_blocked\"")
+        assert blocked_text.contains("Email registration is blocked")
+        let blocked_events: Vec<str> = SignupTestTrace.all()
+        assert !blocked_events.contains("sql:user".clone())
+        assert !blocked_events.contains("sql:account".clone())
+        assert !blocked_events.contains("sql:session".clone())
+
+        let wildcard_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "".clone(),
+                provider_id: "".clone(),
+                error_code: "blocked_all".clone(),
+                error_description: "All provisioning is blocked".clone(),
+                throw_message: "".clone(),
+            }),
+            ..base.clone()
+        }
+        let wildcard: Reply = sign_up_email(signup_test_call(
+            wildcard_config,
+            signup_test_json_body("wildcard@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert wildcard.status == 403u16
+        assert signup_test_text(wildcard).contains("\"code\":\"blocked_all\"")
+
+        let throw_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "create-user".clone(),
+                provider_id: "".clone(),
+                error_code: "".clone(),
+                error_description: "".clone(),
+                throw_message: "validator crashed".clone(),
+            }),
+            ..base.clone()
+        }
+        let thrown: Reply = sign_up_email(signup_test_call(
+            throw_config,
+            signup_test_json_body("thrown@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert thrown.status == 403u16
+        let thrown_text: str = signup_test_text(thrown)
+        assert thrown_text.contains("\"code\":\"validation_failed\"")
+        assert thrown_text.contains("User validation failed")
+
+        let link_only_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "link-account".clone(),
+                provider_id: "".clone(),
+                error_code: "link_blocked".clone(),
+                error_description: "Link blocked".clone(),
+                throw_message: "".clone(),
+            }),
+            ..base.clone()
+        }
+        let allowed: Reply = sign_up_email(signup_test_call(
+            link_only_config,
+            signup_test_json_body("allowed@example.test".clone(), "Ada".clone(), password),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert allowed.status == 200u16
+    }
+}

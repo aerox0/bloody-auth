@@ -336,6 +336,55 @@ priv fn signup_maybe_send_verification(
 /// the email with lowercase, enforce UTF-16 password length bounds, hash the
 /// password before any write, persist identity (and session when auto sign-in
 /// applies) atomically, and emit session cookies only after commit.
+priv fn signup_synthetic_success_reply(
+    config: Config,
+    name: str,
+    normalized_email: str,
+    image: Option<str>,
+    additional_fields: str,
+) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let now: str = format_iso_millis(std.sys.Clock.wall())
+    let id_result: Result<str, AuthError> = try {
+        Result.Ok(new_synthetic_id(config.clone(), "user".clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let id: str = match id_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: SignUpUser = synthetic_signup_user(
+        name.clone(),
+        normalized_email.clone(),
+        image.clone(),
+        id,
+        now,
+    );
+    if has_returned_additional(config.clone(), "user".clone()) {
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_synthetic_user_json_with_extras(
+                config.clone(),
+                user.clone(),
+                additional_fields.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        return json_text_reply(
+            200u16,
+            "{\"token\":null,\"user\":${user_json}}",
+        )
+    }
+    Reply.json(
+        200u16,
+        SignUpEmailOutput { token: .None, user: user },
+    )
+}
+
 pub fn sign_up_email(call: Call) -> Reply needs {
     sql.Db,
     IdentityHooks,
@@ -501,6 +550,25 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         image: image.clone(),
         created_at: now.clone(),
         updated_at: now,
+    }
+    match validate_user_info_assert(
+        config.clone(),
+        "create-user".clone(),
+        "".clone(),
+    ) {
+        .Ok(()) => (),
+        .Err(err) => {
+            if generic_duplicate {
+                return signup_synthetic_success_reply(
+                    config.clone(),
+                    name.clone(),
+                    normalized_email.clone(),
+                    image.clone(),
+                    additional_fields.clone(),
+                )
+            }
+            return credential_error(err.status, err.code.clone(), err.message.clone())
+        },
     }
 
     if skip_auto_sign_in {

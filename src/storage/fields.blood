@@ -422,6 +422,12 @@ pub fn valid_model_configs(config: Config) -> bool {
                     return false
                 }
             }
+            if (additional.validator is Option.Some { .. }
+                || additional.transform is Option.Some { .. })
+                && !(additional.field_type is FieldType.String)
+            {
+                return false
+            }
             match additional.transform.clone() {
                 .Some(.Prefix { prefix }) => if prefix.is_empty() {
                     return false
@@ -656,6 +662,23 @@ priv fn apply_field_transform(
     }
 }
 
+priv fn apply_field_transform_missing(
+    transform: Option<FieldTransform>,
+) -> Option<std.json.Value> {
+    match transform {
+        .None => Option.None,
+        .Some(kind) => {
+            let out: str = match kind {
+                .Lowercase => "undefined".clone(),
+                .Uppercase => "UNDEFINED".clone(),
+                .Trim => "undefined".clone(),
+                .Prefix { prefix } => "${prefix}undefined",
+            };
+            Option.Some(std.json.Value.Str { value: out })
+        },
+    }
+}
+
 priv fn validate_value_for_field(
     field: ResolvedField,
     value: std.json.Value,
@@ -883,12 +906,21 @@ priv fn project_fields(
                     }
                     continue
                 }
-                let validated: std.json.Value = match apply_field_validator(
-                    field.clone(),
-                    raw,
-                ) {
-                    .Ok(value) => value,
-                    .Err(err) => return Result.Err(err),
+                // Adapter transforms run after input validation and are not
+                // validated again at persistence time; this also applies to
+                // transformed defaults and missing transformed values.
+                let validated: std.json.Value = if mode is Projection.Persistence
+                    && field.transform is Option.Some { .. }
+                {
+                    raw.clone()
+                } else {
+                    match apply_field_validator(
+                        field.clone(),
+                        raw,
+                    ) {
+                        .Ok(value) => value,
+                        .Err(err) => return Result.Err(err),
+                    }
                 }
                 let typed: std.json.Value = match validate_value_for_field(
                     field.clone(),
@@ -911,10 +943,26 @@ priv fn project_fields(
                         let default_value: std.json.Value = match parse_default_value(field.clone()) {
                             .Ok(value) => value,
                             .Err(err) => return Result.Err(err),
-                        }
-                        first = push_json_field(mut out, first, out_key, default_value)
+                        };
+                        let transformed_default: std.json.Value = apply_field_transform(
+                            field.transform.clone(),
+                            default_value,
+                        );
+                        first = push_json_field(mut out, first, out_key, transformed_default)
                     } else if field.required && !field.default_now {
                         return Result.Err(missing_field(field.canonical.clone()))
+                    } else if !field.default_now {
+                        match apply_field_transform_missing(field.transform.clone()) {
+                            .Some(transformed_missing) => {
+                                first = push_json_field(
+                                    mut out,
+                                    first,
+                                    out_key,
+                                    transformed_missing,
+                                )
+                            },
+                            .None => (),
+                        }
                     }
                 }
             },

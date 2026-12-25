@@ -700,6 +700,16 @@ function validateChangeEmailOptions(options: Record<string, unknown>): void {
         );
       }
     }
+    if (
+      validateUserInfo.action !== undefined &&
+      !["", "create-user", "link-account", "sign-in"].includes(
+        validateUserInfo.action as string,
+      )
+    ) {
+      throw new TypeError(
+        "options.user.validateUserInfo.action is not supported",
+      );
+    }
   }
   const changeEmail = user.changeEmail;
   if (changeEmail !== undefined) {

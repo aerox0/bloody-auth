@@ -32,8 +32,14 @@ import {
   linkedAccountsUntrustedProfile,
   linkedAccountsUpdateFalseProfile,
   linkedAccountsUuidProfile,
+  linkedAccountsValidateCreateUserEmailProfile,
+  linkedAccountsValidateCreateUserEmailStrictProfile,
+  linkedAccountsValidateCreateUserOAuthProfile,
+  linkedAccountsValidateSignInProfile,
   linkedAccountsValidateThrowProfile,
   linkedAccountsValidateUserInfoProfile,
+  linkedAccountsValidateWildcardProfile,
+  linkedAccountsUniqueFieldProfile,
 } from "../profiles/linked_accounts.js";
 
 const CLIENT_ID = "synthetic-linked-accounts-client-id";
@@ -2199,6 +2205,188 @@ describe("linked account fixture provider direct paths", () => {
   });
 });
 
+describe("linked account validateUserInfo actions and coverage gaps", () => {
+  it("enforces create-user, wildcard and sign-in validateUserInfo actions", { timeout: 600_000 }, async () => {
+    await runPair(linkedAccountsValidateCreateUserOAuthProfile, async (s) => {
+      const email = `create-blocked-${randomBytes(6).toString("hex")}@example.test`;
+      const blocked = await oauthSignIn(s, email);
+      expect(blocked.response.status).toBe(302);
+      expect(blocked.location).toContain("error=registration_blocked");
+      expect(blocked.location).toContain("error_description=Registration+is+blocked");
+      expect(await userRows(s)).toHaveLength(0);
+      expect(await accountRows(s)).toHaveLength(0);
+      // Email-password creation does not match the github-scoped rule.
+      await signUpLocal(s, s.a, `allowed-${randomBytes(6).toString("hex")}@example.test`);
+      expect(await userRows(s)).toHaveLength(1);
+    });
+    await runPair(linkedAccountsValidateCreateUserEmailProfile, async (s) => {
+      const email = `email-blocked-${randomBytes(6).toString("hex")}@example.test`;
+      // autoSignIn=false uses the opaque generic-duplicate success shape.
+      const signup = await postJson(s.a, s.profile.origin, "/sign-up/email", {
+        name: "Blocked User",
+        email,
+        password: "Local-pass-1234",
+      });
+      expect(signup.status).toBe(200);
+      const signupBody = (await signup.json()) as { token?: unknown; user?: Record<string, unknown> };
+      expect(signupBody.token).toBeNull();
+      expect(signupBody.user?.email).toBe(email);
+      expect(await userRows(s)).toHaveLength(0);
+      const oauth = await oauthSignIn(s, email);
+      expect(oauth.location).toContain("error=email_registration_blocked");
+      expect(await userRows(s)).toHaveLength(0);
+    });
+    await runPair(linkedAccountsValidateCreateUserEmailStrictProfile, async (s) => {
+      const email = `email-strict-${randomBytes(6).toString("hex")}@example.test`;
+      const signup = await postJson(s.a, s.profile.origin, "/sign-up/email", {
+        name: "Blocked User",
+        email,
+        password: "Local-pass-1234",
+      });
+      expect(signup.status).toBe(403);
+      expect(await signup.json()).toMatchObject({
+        code: "email_registration_blocked",
+        message: "Email registration is blocked",
+      });
+      expect(await userRows(s)).toHaveLength(0);
+    });
+    await runPair(linkedAccountsValidateWildcardProfile, async (s) => {
+      const email = `wildcard-${randomBytes(6).toString("hex")}@example.test`;
+      const signup = await postJson(s.a, s.profile.origin, "/sign-up/email", {
+        name: "Wildcard User",
+        email,
+        password: "Local-pass-1234",
+      });
+      expect(signup.status).toBe(200);
+      expect(((await signup.json()) as { token?: unknown }).token).toBeNull();
+      expect(await userRows(s)).toHaveLength(0);
+      await s.a.direct("oauth.fixture.configure", {
+        profile: { name: "Fixture", email, emailVerified: true, subject: "wildcard-subject" },
+      });
+      const idTokenSignIn = (await s.a.direct("linked.direct.signInSocial", {
+        body: { provider: "fixture", idToken: { token: "valid-token" } },
+      })) as { ok: boolean; status?: number; code?: string; message?: string };
+      expect(idTokenSignIn.ok).toBe(false);
+      expect(idTokenSignIn.status).toBe(403);
+      expect(idTokenSignIn.code).toBe("blocked_all");
+      expect(idTokenSignIn.message).toBe("All provisioning is blocked");
+    });
+    await runPair(linkedAccountsValidateSignInProfile, async (s) => {
+      const email = `signin-blocked-${randomBytes(6).toString("hex")}@example.test`;
+      const first = await oauthSignIn(s, email);
+      expect(first.location).toBe("/done");
+      expect(await userRows(s)).toHaveLength(1);
+      const second = await oauthSignIn(s, email);
+      expect(second.response.status).toBe(302);
+      expect(second.location).toContain("error=signin_blocked");
+      expect(second.location).toContain("error_description=Sign-in+is+blocked");
+    });
+  });
+
+  it("covers link provider/id-token/different-email/linking-failed paths and omitted transforms", { timeout: 600_000 }, async () => {
+    await runPair(linkedAccountsLinkProfile, async (s) => {
+      const email = `link-errors-${randomBytes(6).toString("hex")}@example.test`;
+      const local = await createLocalUser(s, s.a, email);
+      const missingProvider = await postJson(
+        s.a,
+        s.profile.origin,
+        "/link-social",
+        { provider: "not-a-provider", callbackURL: "/linked" },
+        { cookie: local.cookie },
+      );
+      expect(missingProvider.status).toBe(404);
+      expect(await missingProvider.json()).toMatchObject({ code: "PROVIDER_NOT_FOUND" });
+      const unsupportedIdToken = await postJson(
+        s.a,
+        s.profile.origin,
+        "/link-social",
+        { provider: "github", callbackURL: "/linked", idToken: { token: "token" } },
+        { cookie: local.cookie },
+      );
+      expect(unsupportedIdToken.status).toBe(404);
+      expect(await unsupportedIdToken.json()).toMatchObject({ code: "ID_TOKEN_NOT_SUPPORTED" });
+    });
+    await runPair(linkedAccountsFieldsProfile, async (s) => {
+      const email = `different-idtoken-${randomBytes(6).toString("hex")}@example.test`;
+      const local = await createLocalUser(s, s.a, email);
+      await s.a.direct("oauth.fixture.configure", {
+        profile: {
+          name: "Different",
+          email: `other-${randomBytes(6).toString("hex")}@example.test`,
+          emailVerified: true,
+          subject: "different-subject",
+        },
+      });
+      const different = (await s.a.direct("linked.direct.linkSocial", {
+        cookie: local.cookie,
+        body: { provider: "fixture", idToken: { token: "valid-token" } },
+      })) as { ok: boolean; status?: number; code?: string };
+      expect(different.ok).toBe(false);
+      expect(different.status).toBe(401);
+      expect(different.code).toBe("LINKING_DIFFERENT_EMAILS_NOT_ALLOWED");
+
+      // Provider account-field hook throw on ID-token link maps to 500.
+      await s.a.direct("oauth.fixture.configure", {
+        accountFieldsError: "hook exploded",
+        profile: { name: "Hook Throw", email, emailVerified: true, subject: "hook-subject" },
+      });
+      const hookThrow = (await s.a.direct("linked.direct.linkSocial", {
+        cookie: local.cookie,
+        body: { provider: "fixture", idToken: { token: "valid-token" } },
+      })) as { ok: boolean; status?: number; code?: string };
+      expect(hookThrow.ok).toBe(false);
+      expect(hookThrow.status).toBe(500);
+
+      // Omitted transformed fields follow adapter create semantics.
+      const omittedEmail = `omitted-fields-${randomBytes(6).toString("hex")}@example.test`;
+      const omitted = await oauthSignIn(s, omittedEmail, {
+        profile: {
+          login: "omitted",
+          id: 444444,
+          name: "Omitted Fields",
+          email: omittedEmail,
+          blog: undefined,
+          twitter_username: undefined,
+        },
+      });
+      expect(omitted.location).toBe("/done");
+      const p = physicalFor(s.profile);
+      const row = (await accountRows(s)).find(
+        (account) => account[p.account.accountId] === "444444",
+      )!;
+      expect(row["checkedField"]).toBe("undefined");
+      expect(row["prefixedField"]).toBe("prefix:undefined");
+    });
+    await runPair(linkedAccountsUniqueFieldProfile, async (s) => {
+      const email1 = `unique-a-${randomBytes(6).toString("hex")}@example.test`;
+      const email2 = `unique-b-${randomBytes(6).toString("hex")}@example.test`;
+      const user1 = await createLocalUser(s, s.a, email1);
+      const user2 = await createLocalUser(s, s.a, email2);
+      await s.a.direct("oauth.fixture.configure", {
+        accountFields: { uniqueField: "duplicate-value" },
+        profile: { name: "Unique A", email: email1, emailVerified: true, subject: "unique-a" },
+      });
+      const first = (await s.a.direct("linked.direct.linkSocial", {
+        cookie: user1.cookie,
+        body: { provider: "fixture", idToken: { token: "valid-a" } },
+      })) as { ok: boolean };
+      expect(first.ok).toBe(true);
+      await s.a.direct("oauth.fixture.configure", {
+        accountFields: { uniqueField: "duplicate-value" },
+        profile: { name: "Unique B", email: email2, emailVerified: true, subject: "unique-b" },
+      });
+      const second = (await s.a.direct("linked.direct.linkSocial", {
+        cookie: user2.cookie,
+        body: { provider: "fixture", idToken: { token: "valid-b" } },
+      })) as { ok: boolean; status?: number; code?: string; message?: string };
+      expect(second.ok).toBe(false);
+      expect(second.status).toBe(417);
+      expect(second.code).toBe("LINKING_FAILED");
+      expect(second.message).toBe("Account not linked - unable to create account");
+    });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Profile/TOML validation, startup rejection and final registry inventory.
 // ---------------------------------------------------------------------------
@@ -2235,6 +2423,9 @@ describe("linked account profile, startup and registry inventory", () => {
     expect(() =>
       referenceProfile(withUser({ unknownKey: true })),
     ).toThrow(/validateUserInfo/i);
+    expect(() =>
+      referenceProfile(withUser({ action: "delete-user" })),
+    ).toThrow(/action/i);
     const badField = {
       ...base,
       id: "bad-field",
@@ -2296,6 +2487,14 @@ describe("linked account profile, startup and registry inventory", () => {
           ),
           code: "unknown_config_key",
         },
+        {
+          label: "invalid-validate-action",
+          toml: validateBase.replace(
+            'action = "link-account"',
+            'action = "delete-user"',
+          ),
+          code: "invalid_config",
+        },
       ];
       try {
         for (const entry of cases) {
@@ -2346,11 +2545,45 @@ describe("linked account profile, startup and registry inventory", () => {
           output_type: string;
         }>;
         public_types: string[];
+        public_type_defs: Array<{
+          name: string;
+          fields: Array<{ name: string; type_name: string; optional: boolean }>;
+          array: boolean;
+          item_type: string;
+        }>;
         features: string[];
       };
       expect(summary.features).toContain("accounts");
-      expect(summary.public_types).toContain("LinkSocialInput");
+      expect(summary.public_types).toContain("LinkSocialAccountInput");
       expect(summary.public_types).toContain("RefreshTokenOutput");
+      expect(summary.public_types).toContain("AccountSummary");
+      expect(summary.public_types).toContain("AccountRef");
+      const typeDef = (name: string) =>
+        summary.public_type_defs.find((entry) => entry.name === name);
+      const listOutputType = typeDef("ListUserAccountsOutput");
+      expect(listOutputType).toBeDefined();
+      expect(listOutputType!.array).toBe(true);
+      expect(listOutputType!.item_type).toBe("AccountSummary");
+      expect(listOutputType!.fields).toEqual([]);
+      expect(typeDef("AccountSummary")?.fields.map((field) => field.name)).toEqual([
+        "id",
+        "providerId",
+        "createdAt",
+        "updatedAt",
+        "accountId",
+        "userId",
+        "scopes",
+      ]);
+      expect(typeDef("AccountRef")?.fields.map((field) => field.name)).toEqual([
+        "id",
+        "providerId",
+        "accountId",
+      ]);
+      expect(typeDef("AccountInfoOutput")?.fields).toEqual([
+        { name: "user", type_name: "AccountInfoUser", optional: false },
+        { name: "data", type_name: "json", optional: false },
+        { name: "account", type_name: "AccountRef", optional: false },
+      ]);
       const httpOps = summary.operations.filter(
         (op) => op.visibility === "public" && op.path.length > 0,
       );
@@ -2393,22 +2626,22 @@ describe("linked account profile, startup and registry inventory", () => {
           "UNAUTHORIZED",
         ]),
       );
-      const requiredOps: Array<[string, string, string]> = [
-        ["listUserAccounts", "GET", "/list-accounts"],
-        ["linkSocialAccount", "POST", "/link-social"],
-        ["unlinkAccount", "POST", "/unlink-account"],
-        ["accountInfo", "GET", "/account-info"],
-        ["getAccessToken", "POST", "/get-access-token"],
-        ["refreshToken", "POST", "/refresh-token"],
+      const requiredOps: Array<[string, string, string, string, string]> = [
+        ["listUserAccounts", "GET", "/list-accounts", "ListUserAccountsInput", "ListUserAccountsOutput"],
+        ["linkSocialAccount", "POST", "/link-social", "LinkSocialAccountInput", "LinkSocialAccountOutput"],
+        ["unlinkAccount", "POST", "/unlink-account", "UnlinkAccountInput", "UnlinkAccountOutput"],
+        ["accountInfo", "GET", "/account-info", "AccountInfoInput", "AccountInfoOutput"],
+        ["getAccessToken", "POST", "/get-access-token", "GetAccessTokenInput", "GetAccessTokenOutput"],
+        ["refreshToken", "POST", "/refresh-token", "RefreshTokenInput", "RefreshTokenOutput"],
       ];
-      for (const [id, method, path] of requiredOps) {
+      for (const [id, method, path, inputType, outputType] of requiredOps) {
         const op = summary.operations.find((candidate) => candidate.id === id);
         expect(op, id).toBeDefined();
         expect(op!.method).toBe(method);
         expect(op!.path).toBe(path);
         expect(op!.visibility).toBe("public");
-        expect(op!.input_type.length).toBeGreaterThan(0);
-        expect(op!.output_type.length).toBeGreaterThan(0);
+        expect(op!.input_type).toBe(inputType);
+        expect(op!.output_type).toBe(outputType);
       }
       const pinned = JSON.parse(
         await (
@@ -2433,7 +2666,18 @@ describe("linked account profile, startup and registry inventory", () => {
           row.feature === "core" &&
           (row.mode === "http" || row.mode === "library"),
       );
-      expect(new Set(pinnedCore.map((row) => row.operation)).size).toBe(31);
+      const pinnedLogical = new Set(pinnedCore.map((row) => row.operation));
+      expect(pinnedLogical.size).toBe(31);
+      expect(logical).toEqual(pinnedLogical);
+      for (const [bloodId, pinnedName] of alias) {
+        expect(
+          summary.operations.some((op) => op.id === bloodId),
+          `alias key ${bloodId}`,
+        ).toBe(true);
+        expect(pinnedLogical.has(pinnedName), `alias value ${pinnedName}`).toBe(
+          true,
+        );
+      }
       const pinnedHttp = pinnedCore.filter((row) => row.mode === "http");
       expect(new Set(pinnedHttp.map((row) => `${row.method} ${row.path}`))).toEqual(
         pairs,
@@ -2456,6 +2700,23 @@ describe("linked account profile, startup and registry inventory", () => {
         for (const code of row.publicErrors) {
           expect(op!.errors, `${row.operation}:${code}`).toContain(code);
         }
+      }
+      const exactPairs = new Set([
+        "GET /list-accounts",
+        "POST /link-social",
+        "POST /unlink-account",
+        "GET /account-info",
+        "POST /get-access-token",
+        "POST /refresh-token",
+      ]);
+      for (const row of pinnedHttp) {
+        const pair = `${row.method} ${row.path}`;
+        if (!exactPairs.has(pair)) continue;
+        const op = bloodByPair.get(pair);
+        expect(op, pair).toBeDefined();
+        expect([...(op!.errors ?? [])].sort(), pair).toEqual(
+          [...row.publicErrors].sort(),
+        );
       }
     });
   });
