@@ -1,0 +1,193 @@
+namespace bloody_auth_schema
+
+// Standalone schema tool: `check|preview|apply <config.toml>`. It loads the
+// shared settings parser (environment references and validation) without
+// binding any listener or reading stdin. Errors never include database URLs,
+// passwords, secrets or tokens.
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "bloody_auth_schema: usage: check|preview|apply <config.toml>",
+    )
+    1u8
+}
+
+priv fn print_host_error(err: bloody_auth_settings.HostError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_schema: ${err.code}: ${err.message}")
+}
+
+priv fn print_auth_error(err: bloody_auth.AuthError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_schema: ${err.code}: ${err.message}")
+}
+
+priv fn pool_config_for(
+    settings: bloody_auth_settings.Settings,
+) -> Result<sql.pg.PoolConfig, bloody_auth_settings.HostError> {
+    let parsed: pg.Config = try {
+        pg.Config.from_url(settings.database_url.clone())?
+    } catch {
+        _ => return Result.Err(bloody_auth_settings.HostError.new(
+            "invalid_database_url",
+            "invalid database URL",
+        )),
+    }
+    let pg_cfg: pg.Config = pg.Config {
+        connect_timeout_ms: settings.pool.connect_timeout_ms,
+        application_name: "bloody_auth_schema".clone(),
+        ..parsed
+    }
+    let base: sql.pg.PoolConfig = sql.pg.PoolConfig.from_pg(pg_cfg)
+    let ms_ns: u64 = 1_000_000u64
+    Result.Ok(sql.pg.PoolConfig {
+        max_size: settings.pool.max_size,
+        min_idle: settings.pool.min_idle,
+        acquire_timeout_ms: settings.pool.acquire_timeout_ms,
+        idle_ttl_ns: std.u64.saturating_mul(settings.pool.idle_ttl_ms, ms_ns),
+        max_lifetime_ns: std.u64.saturating_mul(settings.pool.max_lifetime_ms, ms_ns),
+        test_on_checkout: settings.pool.test_on_checkout,
+        ..base
+    })
+}
+
+priv fn run_check(expected: bloody_auth.Schema) -> u8 needs { std.sys.Stdio, sql.Db } {
+    let report: bloody_auth.SchemaReport = try {
+        bloody_auth.inspect_schema(expected)?
+    } catch {
+        err => {
+            print_auth_error(err)
+            return 1u8
+        },
+    }
+    if report.accepted {
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("bloody_auth_schema: schema_mismatch")
+    for detail in report.details {
+        std.sys.Stdio.eprintln("drift: ${detail}")
+    }
+    1u8
+}
+
+priv fn run_preview(expected: bloody_auth.Schema) -> u8 needs { std.sys.Stdio, sql.Db } {
+    let statements: Vec<str> = try {
+        bloody_auth.preview(expected)?
+    } catch {
+        err => {
+            print_auth_error(err)
+            return 1u8
+        },
+    }
+    for statement in statements {
+        let line: str = "${statement};\n"
+        let bytes: Vec<u8> = std.bytes.of_str(line)
+        try {
+            std.sys.Stdio.write_out(bytes)?
+        } catch {
+            _ => return 1u8,
+        }
+    }
+    0u8
+}
+
+priv fn run_apply(expected: bloody_auth.Schema) -> u8 needs { std.sys.Stdio, sql.Db } {
+    try {
+        bloody_auth.apply(expected)?
+        0u8
+    } catch {
+        err => {
+            print_auth_error(err)
+            1u8
+        },
+    }
+}
+
+priv fn run_command(command: str, path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
+    let settings: bloody_auth_settings.Settings = try {
+        bloody_auth_settings.load_settings(path)?
+    } catch {
+        err => {
+            print_host_error(err)
+            return 1u8
+        },
+    }
+    let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
+        .Ok(value) => value,
+        .Err(err) => {
+            print_host_error(err)
+            return 1u8
+        },
+    }
+    let outcome: Result<u8, bloody_auth.AuthError> = try {
+        provide { sql.pg.Open(pool_cfg) } {
+            let schema_result: Result<bloody_auth.Schema, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.schema(settings.config.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match schema_result {
+                .Ok(expected) => {
+                    let status: u8 = if command == "check" {
+                        run_check(expected)
+                    } else if command == "preview" {
+                        run_preview(expected)
+                    } else {
+                        run_apply(expected)
+                    }
+                    Result.Ok(status)
+                },
+                .Err(err) => {
+                    print_auth_error(err)
+                    Result.Ok(1u8)
+                },
+            }
+        }
+    } catch {
+        _ => Result.Err(bloody_auth.AuthError.new(
+            .Unavailable,
+            503u16,
+            "database_error",
+            "database operation failed",
+        )),
+    }
+    match outcome {
+        .Ok(status) => status,
+        .Err(err) => {
+            print_auth_error(err)
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command: Option<str> = std.sys.Env.arg(0u64)
+        let path: Option<str> = std.sys.Env.arg(1u64)
+        let extra: Option<str> = std.sys.Env.arg(2u64)
+        match command {
+            .Some(name) => {
+                if name != "check" && name != "preview" && name != "apply" {
+                    usage()
+                } else {
+                    match path {
+                        .Some(config_path) => match extra {
+                            .None => run_command(name, config_path),
+                            .Some(_) => usage(),
+                        },
+                        .None => usage(),
+                    }
+                }
+            },
+            .None => usage(),
+        }
+    }
+}

@@ -1,0 +1,928 @@
+namespace bloody_auth
+
+/// Better Auth JOSE token helpers matching `crypto/jwt.ts`: HS256-only
+/// compact JWS (`jwt_sign`/`jwt_verify`) and compact JWE with `dir` +
+/// `A256CBC-HS512` encoding plus legacy `A256GCM` read support
+/// (`jwe_encode`/`jwe_decode`). Pure Blood, functional interoperability only;
+/// std crypto and these primitives remain unaudited.
+pub const JWT_ALG_HS256: str = "HS256"
+pub const JWE_ALG_DIR: str = "dir"
+pub const JWE_ENC_A256CBC_HS512: str = "A256CBC-HS512"
+pub const JWE_ENC_A256GCM: str = "A256GCM"
+pub const JWE_HKDF_INFO: str = "BetterAuth.js Generated Encryption Key"
+pub const JWE_DEFAULT_EXPIRES_IN_SECONDS: i64 = 3600i64
+pub const JWE_CLOCK_TOLERANCE_SECONDS: i64 = 15i64
+pub const MAX_JOSE_SALT_BYTES: u64 = 1024u64
+pub const MAX_JWT_TOKEN_BYTES: u64 = 2_097_152u64
+pub const MAX_JWT_CLAIMS_BYTES: u64 = 1_048_576u64
+pub const MAX_JWE_TOKEN_BYTES: u64 = 2_097_152u64
+pub const MAX_JWE_CLAIMS_BYTES: u64 = 1_048_576u64
+
+priv fn jose_invalid_key_ring() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_key_ring",
+        "invalid key ring",
+    )
+}
+
+priv fn jose_invalid_jwt() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_jwt",
+        "invalid JWT",
+    )
+}
+
+priv fn jose_invalid_jwe() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_jwe",
+        "invalid JWE",
+    )
+}
+
+priv fn jose_invalid_claims() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_claims",
+        "invalid claims",
+    )
+}
+
+priv fn jose_invalid_salt() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_jose_salt",
+        "invalid JOSE salt",
+    )
+}
+
+priv fn jose_unsupported_algorithm() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        400u16,
+        "unsupported_jose_algorithm",
+        "unsupported JOSE algorithm",
+    )
+}
+
+priv fn jose_jwt_authentication_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "jwt_authentication_failed",
+        "JWT authentication failed",
+    )
+}
+
+priv fn jose_jwe_authentication_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "jwe_authentication_failed",
+        "JWE authentication failed",
+    )
+}
+
+priv fn jose_key_derivation_failed() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "jwe_key_derivation_failed",
+        "JWE key derivation failed",
+    )
+}
+
+priv fn jose_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "jose_random_unavailable",
+        "secure randomness unavailable",
+    )
+}
+
+priv fn jose_validate_salt(salt: str) -> () fails { AuthError } {
+    if salt.is_empty() || salt.len > MAX_JOSE_SALT_BYTES {
+        fail jose_invalid_salt()
+    }
+}
+
+priv fn jose_b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn jose_b64url_decode(text: str) -> Vec<u8> fails { AuthError } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    try {
+        std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?
+    } catch {
+        _ => fail jose_invalid_jwe(),
+    }
+}
+
+priv fn jose_b64url_decode_jwt(text: str) -> Vec<u8> fails { AuthError } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    try {
+        std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?
+    } catch {
+        _ => fail jose_invalid_jwt(),
+    }
+}
+
+priv fn jose_parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn jose_now_seconds() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns >= 0i64 {
+        ns / 1_000_000_000i64
+    } else {
+        -((-ns + 999_999_999i64) / 1_000_000_000i64)
+    }
+}
+
+priv fn jose_i64_text(value: i64) -> str {
+    let text: str = ""
+    std.text.push_i64(mut text, value)
+    text
+}
+
+priv fn jose_object_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.clone().get_view(key) {
+        .Some(view) => match view.as_str_view() {
+            .Some(text) => Option.Some(text.to_owned()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Presence-aware claim number extraction: None when absent, Some(None) when
+/// present but not a JSON number, Some(Some(n)) when numeric.
+priv fn jose_claim_number(
+    payload: std.json.Value,
+    key: str,
+) -> Option<Option<f64>> {
+    match payload.clone().get_view(key) {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            if !(owned is .Number { .. }) {
+                return .Some(.None)
+            }
+            match owned.as_f64() {
+                .Some(number) => .Some(.Some(number)),
+                .None => .Some(.None),
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Mirrors jose `validateClaimsSet` for an object payload: iat must be numeric
+/// when present; nbf must be numeric and <= now + tolerance; exp must be numeric
+/// and > now - tolerance. No required claims or maxTokenAge are configured.
+priv fn jose_validate_claims(
+    payload: std.json.Value,
+    now: i64,
+    tolerance: i64,
+) -> bool {
+    if !(payload is .Object { .. }) {
+        return false
+    }
+    match jose_claim_number(payload, "iat") {
+        .Some(.Some(_)) => (),
+        .Some(.None) => return false,
+        .None => (),
+    }
+    let now_f: f64 = now.to_f64()
+    let tolerance_f: f64 = tolerance.to_f64()
+    match jose_claim_number(payload, "nbf") {
+        .Some(.Some(nbf)) => {
+            if nbf > now_f + tolerance_f {
+                return false
+            }
+        },
+        .Some(.None) => return false,
+        .None => (),
+    }
+    match jose_claim_number(payload, "exp") {
+        .Some(.Some(exp)) => {
+            if exp <= now_f - tolerance_f {
+                return false
+            }
+        },
+        .Some(.None) => return false,
+        .None => (),
+    }
+    true
+}
+
+/// Mirrors jose jwtDecrypt's replicated iss/sub/aud protected-header checks.
+priv fn jose_header_claims_match(
+    header: std.json.Value,
+    payload: std.json.Value,
+) -> bool {
+    let names: Vec<str> = Vec.with_capacity(3u64)
+    names.push("iss")
+    names.push("sub")
+    names.push("aud")
+    let i: u64 = 0u64
+    while i < names.len() {
+        match header.get_view(names[i]) {
+            .Some(header_view) => {
+                let header_value: std.json.Value = header_view.to_owned()
+                match payload.get_view(names[i]) {
+                    .Some(payload_view) => {
+                        let payload_value: std.json.Value = payload_view.to_owned()
+                        if header_value.encode() != payload_value.encode() {
+                            return false
+                        }
+                    },
+                    .None => return false,
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn jose_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail jose_random_unavailable(),
+    }
+    if bytes.len() != n {
+        fail jose_random_unavailable()
+    }
+    bytes
+}
+
+priv fn jose_random_uuid_v4() -> str needs { std.sys.Random } fails { AuthError } {
+    let raw: Vec<u8> = jose_random_bytes(16u64)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    raw[6u64] = (raw[6u64] & 0x0fu8) | 0x40u8
+    raw[8u64] = (raw[8u64] & 0x3fu8) | 0x80u8
+    let hex: str = std.enc.hex_str(raw.view_of())
+    "${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}"
+}
+
+priv fn jose_set_claim(
+    mut keys: Vec<str>,
+    mut values: Vec<std.json.Value>,
+    name: str,
+    value: std.json.Value,
+) {
+    let index: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == name {
+            index = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match index {
+        .Some(at) => values[at] = value.clone(),
+        .None => {
+            keys.push(name.clone())
+            values.push(value.clone())
+        },
+    }
+}
+
+priv fn jose_encode_object(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+) -> str {
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.json.Value.Str { value: keys[i].clone() }.encode())
+        out.push(":")
+        let value: std.json.Value = values[i].clone()
+        out.push(value.encode())
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// Normalize the caller's claims object (last duplicate key wins, first key
+/// order retained like JSON.parse/JSON.stringify) and set iat/exp/jti in the
+/// same order upstream EncryptJWT does: existing properties are overwritten in
+/// place, missing ones appended as iat, exp, jti.
+priv fn jose_merge_claims(
+    claims: str,
+    iat: i64,
+    exp: i64,
+    jti: str,
+) -> str fails { AuthError } {
+    let parsed: std.json.Value = match jose_parse_json(claims) {
+        .Some(value) => value,
+        .None => fail jose_invalid_claims(),
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = Vec.with_capacity(keys.len() + 3u64)
+            let out_values: Vec<std.json.Value> = Vec.with_capacity(values.len() + 3u64)
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                jose_set_claim(
+                    mut out_keys,
+                    mut out_values,
+                    keys[i].clone(),
+                    values[i].clone(),
+                )
+                i += 1u64
+            }
+            jose_set_claim(
+                mut out_keys,
+                mut out_values,
+                "iat",
+                std.json.Value.from_i64(iat),
+            )
+            jose_set_claim(
+                mut out_keys,
+                mut out_values,
+                "exp",
+                std.json.Value.from_i64(exp),
+            )
+            jose_set_claim(
+                mut out_keys,
+                mut out_values,
+                "jti",
+                std.json.Value.Str { value: jti.clone() },
+            )
+            jose_encode_object(out_keys, out_values)
+        },
+        _ => fail jose_invalid_claims(),
+    }
+}
+
+/// Derive the 64-byte Better Auth JWE encryption secret with HKDF-SHA256
+/// (salt = caller salt UTF-8, ikm = secret UTF-8, info = ASCII constant).
+pub fn jwe_derive_key(secret: str, salt: str) -> [u8; 64] fails { AuthError } {
+    if secret.is_empty() {
+        fail jose_invalid_key_ring()
+    }
+    jose_validate_salt(salt)?
+    let salt_bytes: Vec<u8> = std.bytes.of_str(salt)
+    defer std.crypto.Wipe.wipe_in_place(mut salt_bytes)
+    let ikm: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut ikm)
+    let info_bytes: Vec<u8> = std.bytes.of_str(JWE_HKDF_INFO)
+    defer std.crypto.Wipe.wipe_in_place(mut info_bytes)
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(
+        salt_bytes.view_of(),
+        ikm.view_of(),
+    )
+    defer std.mem.volatile_zero_slice(mut prk)
+    let okm: Vec<u8> = try {
+        std.crypto.hkdf_sha256_expand(prk, info_bytes.view_of(), 64u64)?
+    } catch {
+        _ => fail jose_key_derivation_failed(),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut okm)
+    if okm.len() != 64u64 {
+        fail jose_key_derivation_failed()
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out[i] = okm[i]
+        i += 1u64
+    }
+    out
+}
+
+/// RFC 7638 SHA-256 JWK thumbprint of the oct JWK for a derived secret:
+/// base64url(SHA-256(`{"k":"<base64url(secret)>","kty":"oct"}`)).
+pub fn jwe_thumbprint(encryption_secret: [u8]) -> str fails { AuthError } {
+    if encryption_secret.len == 0u64 || encryption_secret.len > 1024u64 {
+        fail jose_invalid_jwe()
+    }
+    let k: str = jose_b64url(encryption_secret)
+    let canonical: str = "{\"k\":\"${k}\",\"kty\":\"oct\"}"
+    let bytes: Vec<u8> = std.bytes.of_str(canonical)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    defer std.mem.volatile_zero_slice(mut digest)
+    jose_b64url(digest)
+}
+
+/// Sign a caller-supplied claims JSON object as a compact HS256 JWS. iat/exp
+/// are caller-supplied; the protected header is exactly `{"alg":"HS256"}`.
+pub fn jwt_sign(claims: str, secret: str) -> str fails { AuthError } {
+    if secret.is_empty() {
+        fail jose_invalid_key_ring()
+    }
+    if claims.len > MAX_JWT_CLAIMS_BYTES {
+        fail jose_invalid_claims()
+    }
+    match jose_parse_json(claims) {
+        .Some(value) => {
+            if !(value is .Object { .. }) {
+                fail jose_invalid_claims()
+            }
+        },
+        .None => fail jose_invalid_claims(),
+    }
+    let header_bytes: Vec<u8> = std.bytes.of_str("{\"alg\":\"HS256\"}")
+    defer std.crypto.Wipe.wipe_in_place(mut header_bytes)
+    let header_b64: str = jose_b64url(header_bytes.view_of())
+    let payload_bytes: Vec<u8> = std.bytes.of_str(claims)
+    defer std.crypto.Wipe.wipe_in_place(mut payload_bytes)
+    let payload_b64: str = jose_b64url(payload_bytes.view_of())
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let input_bytes: Vec<u8> = std.bytes.of_str(signing_input)
+    defer std.crypto.Wipe.wipe_in_place(mut input_bytes)
+    let key_bytes: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key_bytes)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(
+        key_bytes.view_of(),
+        input_bytes.view_of(),
+    )
+    defer std.mem.volatile_zero_slice(mut mac)
+    let signature: str = jose_b64url(mac)
+    "${signing_input}.${signature}"
+}
+
+priv fn jose_verify_payload(
+    token: str,
+    secret: str,
+) -> Result<(std.json.Value, str), AuthError> {
+    if secret.is_empty() {
+        return Result.Err(jose_invalid_key_ring())
+    }
+    if token.is_empty() || token.len > MAX_JWT_TOKEN_BYTES {
+        return Result.Err(jose_invalid_jwt())
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Result.Err(jose_invalid_jwt())
+    }
+    let header_b64: str = parts[0u64].clone()
+    let payload_b64: str = parts[1u64].clone()
+    let signature_b64: str = parts[2u64].clone()
+    if header_b64.is_empty() || payload_b64.is_empty() || signature_b64.is_empty() {
+        return Result.Err(jose_invalid_jwt())
+    }
+    let header_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(header_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let header_bytes: Vec<u8> = match header_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut header_bytes)
+    let header_text: str = try {
+        std.bytes.to_str(header_bytes.view_of())?
+    } catch {
+        _ => return Result.Err(jose_invalid_jwt()),
+    }
+    let header_value: std.json.Value = match jose_parse_json(header_text) {
+        .Some(value) => value,
+        .None => return Result.Err(jose_invalid_jwt()),
+    }
+    if !(header_value is .Object { .. }) {
+        return Result.Err(jose_invalid_jwt())
+    }
+    match jose_object_str(header_value.clone(), "alg") {
+        .Some(alg) => {
+            if alg != JWT_ALG_HS256 {
+                return Result.Err(jose_unsupported_algorithm())
+            }
+        },
+        .None => return Result.Err(jose_invalid_jwt()),
+    }
+    if header_value.clone().get_view("crit").is_some()
+        || header_value.clone().get_view("b64").is_some()
+    {
+        return Result.Err(jose_unsupported_algorithm())
+    }
+    let signature_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(signature_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let signature: Vec<u8> = match signature_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut signature)
+    if signature.len() != 32u64 {
+        return Result.Err(jose_jwt_authentication_failed())
+    }
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let input_bytes: Vec<u8> = std.bytes.of_str(signing_input)
+    defer std.crypto.Wipe.wipe_in_place(mut input_bytes)
+    let key_bytes: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key_bytes)
+    let expected: [u8; 32] = std.crypto.hmac_sha256(
+        key_bytes.view_of(),
+        input_bytes.view_of(),
+    )
+    defer std.mem.volatile_zero_slice(mut expected)
+    if !std.crypto.ct_eq_fixed(signature.view_of(), expected) {
+        return Result.Err(jose_jwt_authentication_failed())
+    }
+    let payload_decoded: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(jose_b64url_decode_jwt(payload_b64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let payload_bytes: Vec<u8> = match payload_decoded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut payload_bytes)
+    let payload_text: str = try {
+        std.bytes.to_str(payload_bytes.view_of())?
+    } catch {
+        _ => return Result.Err(jose_invalid_jwt()),
+    }
+    let payload_value: std.json.Value = match jose_parse_json(payload_text.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(jose_jwt_authentication_failed()),
+    }
+    Result.Ok((payload_value, payload_text))
+}
+
+/// Verify a compact HS256 JWS (rejecting all other algorithms, malformed
+/// tokens and invalid/expired/nbf-failed claims) and return the claims JSON.
+/// Uses jose's default zero clock tolerance for jwtVerify.
+pub fn jwt_verify(token: str, secret: str) -> str needs { std.sys.Clock } fails { AuthError } {
+    let decoded: (std.json.Value, str) = match jose_verify_payload(token, secret) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let now: i64 = jose_now_seconds()
+    if !jose_validate_claims(decoded.0.clone(), now, 0i64) {
+        fail jose_jwt_authentication_failed()
+    }
+    decoded.1
+}
+
+/// Verify an HS256 email token while distinguishing an expired-but-otherwise
+/// valid token (`jwt_expired`) from any other verification failure, matching
+/// jose's `JWTExpired` vs `JWTClaimValidationFailed`/signature error split in
+/// the pinned email-verification route.
+pub fn jwt_verify_email(
+    token: str,
+    secret: str,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    let decoded: (std.json.Value, str) = match jose_verify_payload(token, secret) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let payload: std.json.Value = decoded.0.clone()
+    if !(payload is .Object { .. }) {
+        fail jose_jwt_authentication_failed()
+    }
+    let now: i64 = jose_now_seconds()
+    let now_f: f64 = now.to_f64()
+    match jose_claim_number(payload.clone(), "iat") {
+        .Some(.Some(_)) => (),
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    match jose_claim_number(payload.clone(), "nbf") {
+        .Some(.Some(nbf)) => {
+            if nbf > now_f {
+                fail jose_jwt_authentication_failed()
+            }
+        },
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    match jose_claim_number(payload, "exp") {
+        .Some(.Some(exp)) => {
+            if exp <= now_f {
+                fail AuthError.new(
+                    .InvalidInput,
+                    401u16,
+                    "jwt_expired",
+                    "JWT expired",
+                )
+            }
+        },
+        .Some(.None) => fail jose_jwt_authentication_failed(),
+        .None => (),
+    }
+    decoded.1
+}
+
+/// Encrypt a claims JSON object as a compact JWE using the current key,
+/// HKDF-SHA256 derived secret, RFC 7638 thumbprint kid, `dir` and
+/// A256CBC-HS512. Adds iat, exp (now + 3600) and a random UUID v4 jti like
+/// upstream `symmetricEncodeJWT`.
+pub fn jwe_encode(
+    claims: str,
+    keys: KeyRing,
+    salt: str,
+) -> str needs { std.sys.Random, std.sys.Clock } fails { AuthError } {
+    jwe_encode_with_expires_in(claims, keys, salt, JWE_DEFAULT_EXPIRES_IN_SECONDS)?
+}
+
+/// Encrypt a claims JSON object as a compact JWE with an explicit lifetime in
+/// seconds, matching upstream `symmetricEncodeJWT(payload, secret, salt, expiresIn)`.
+pub fn jwe_encode_with_expires_in(
+    claims: str,
+    keys: KeyRing,
+    salt: str,
+    expires_in_seconds: i64,
+) -> str needs { std.sys.Random, std.sys.Clock } fails { AuthError } {
+    if expires_in_seconds < 0i64 {
+        fail jose_invalid_claims()
+    }
+    validate_envelope_key_ring(keys)?
+    jose_validate_salt(salt)?
+    if claims.len > MAX_JWE_CLAIMS_BYTES {
+        fail jose_invalid_claims()
+    }
+    match jose_parse_json(claims) {
+        .Some(value) => {
+            if !(value is .Object { .. }) {
+                fail jose_invalid_claims()
+            }
+        },
+        .None => fail jose_invalid_claims(),
+    }
+    let now: i64 = jose_now_seconds()
+    if now > std.i64.MAX - expires_in_seconds {
+        fail jose_invalid_claims()
+    }
+    let exp: i64 = now + expires_in_seconds
+    let jti: str = jose_random_uuid_v4()?
+    let payload_json: str = jose_merge_claims(claims, now, exp, jti)?
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload_json)
+    defer std.crypto.Wipe.wipe_in_place(mut payload_bytes)
+    if payload_bytes.len() > MAX_JWE_PLAINTEXT_BYTES {
+        fail jose_invalid_claims()
+    }
+    let encryption_secret: [u8; 64] = jwe_derive_key(keys.current.secret, salt)?
+    defer std.mem.volatile_zero_slice(mut encryption_secret)
+    let kid: str = jwe_thumbprint(encryption_secret)?
+    let header_json: str = "{\"alg\":\"dir\",\"enc\":\"A256CBC-HS512\",\"kid\":\"${kid}\"}"
+    let header_bytes: Vec<u8> = std.bytes.of_str(header_json)
+    defer std.crypto.Wipe.wipe_in_place(mut header_bytes)
+    let header_b64: str = jose_b64url(header_bytes.view_of())
+    let aad_bytes: Vec<u8> = std.bytes.of_str(header_b64)
+    defer std.crypto.Wipe.wipe_in_place(mut aad_bytes)
+    let iv: Vec<u8> = jose_random_bytes(16u64)?
+    defer std.crypto.Wipe.wipe_in_place(mut iv)
+    let (ciphertext, tag): (Vec<u8>, [u8; 32]) = a256cbc_hs512_encrypt(
+        encryption_secret,
+        iv.view_of(),
+        aad_bytes.view_of(),
+        payload_bytes.view_of(),
+    )?
+    defer std.crypto.Wipe.wipe_in_place(mut ciphertext)
+    defer std.mem.volatile_zero_slice(mut tag)
+    let iv_b64: str = jose_b64url(iv.view_of())
+    let ciphertext_b64: str = jose_b64url(ciphertext.view_of())
+    let tag_b64: str = jose_b64url(tag)
+    "${header_b64}..${iv_b64}.${ciphertext_b64}.${tag_b64}"
+}
+
+priv fn jose_derive_key_opt(secret: str, salt: str) -> Option<[u8; 64]> {
+    try {
+        Option.Some(jwe_derive_key(secret, salt)?)
+    } catch {
+        AuthError { .. } => Option.None,
+    }
+}
+
+priv fn jose_thumbprint_opt(encryption_secret: [u8]) -> Option<str> {
+    try {
+        Option.Some(jwe_thumbprint(encryption_secret)?)
+    } catch {
+        AuthError { .. } => Option.None,
+    }
+}
+
+priv fn jose_decrypt_with_key(
+    cek: [u8; 64],
+    enc: str,
+    aad: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+    tag: [u8],
+    header_value: std.json.Value,
+    now: i64,
+) -> Option<str> {
+    let plain: Vec<u8> = if enc == JWE_ENC_A256CBC_HS512 {
+        try {
+            a256cbc_hs512_decrypt(cek, iv, aad, ciphertext, tag)?
+        } catch {
+            AuthError { .. } => return .None,
+        }
+    } else {
+        // Legacy A256GCM used the first 32 bytes of the same HKDF stream.
+        try {
+            a256gcm_decrypt(cek[0u64..32u64], iv, aad, ciphertext, tag)?
+        } catch {
+            AuthError { .. } => return .None,
+        }
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    let text: str = try {
+        std.bytes.to_str(plain.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let payload: std.json.Value = match jose_parse_json(text) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if !jose_validate_claims(payload, now, JWE_CLOCK_TOLERANCE_SECONDS) {
+        return .None
+    }
+    if !jose_header_claims_match(header_value, payload) {
+        return .None
+    }
+    Option.Some(text)
+}
+
+/// Decrypt and validate a compact JWE (`dir` with `A256CBC-HS512` or legacy
+/// `A256GCM`). A present kid only matches the thumbprint of a candidate
+/// derived secret and never falls back; an absent kid tries current, retained
+/// previous keys, then the legacy secret. Uses jose's 15-second clock tolerance.
+pub fn jwe_decode(
+    token: str,
+    keys: KeyRing,
+    salt: str,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    validate_envelope_key_ring(keys)?
+    jose_validate_salt(salt)?
+    if token.is_empty() || token.len > MAX_JWE_TOKEN_BYTES {
+        fail jose_invalid_jwe()
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 5u64 {
+        fail jose_invalid_jwe()
+    }
+    let header_b64: str = parts[0u64].clone()
+    let encrypted_key_b64: str = parts[1u64].clone()
+    let iv_b64: str = parts[2u64].clone()
+    let ciphertext_b64: str = parts[3u64].clone()
+    let tag_b64: str = parts[4u64].clone()
+    if header_b64.is_empty()
+        || !encrypted_key_b64.is_empty()
+        || iv_b64.is_empty()
+        || tag_b64.is_empty()
+    {
+        fail jose_invalid_jwe()
+    }
+    let header_bytes: Vec<u8> = jose_b64url_decode(header_b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut header_bytes)
+    let header_text: str = try {
+        std.bytes.to_str(header_bytes.view_of())?
+    } catch {
+        _ => fail jose_invalid_jwe(),
+    }
+    let header_value: std.json.Value = match jose_parse_json(header_text) {
+        .Some(value) => value,
+        .None => fail jose_invalid_jwe(),
+    }
+    if !(header_value is .Object { .. }) {
+        fail jose_invalid_jwe()
+    }
+    let alg: str = match jose_object_str(header_value, "alg") {
+        .Some(text) => text,
+        .None => fail jose_invalid_jwe(),
+    }
+    if alg != JWE_ALG_DIR {
+        fail jose_unsupported_algorithm()
+    }
+    let enc: str = match jose_object_str(header_value, "enc") {
+        .Some(text) => text,
+        .None => fail jose_invalid_jwe(),
+    }
+    if enc != JWE_ENC_A256CBC_HS512 && enc != JWE_ENC_A256GCM {
+        fail jose_unsupported_algorithm()
+    }
+    if header_value.get_view("crit").is_some()
+        || header_value.get_view("zip").is_some()
+    {
+        fail jose_unsupported_algorithm()
+    }
+    let iv: Vec<u8> = jose_b64url_decode(iv_b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut iv)
+    let ciphertext: Vec<u8> = jose_b64url_decode(ciphertext_b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut ciphertext)
+    let tag: Vec<u8> = jose_b64url_decode(tag_b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut tag)
+    let aad: Vec<u8> = std.bytes.of_str(header_b64)
+    defer std.crypto.Wipe.wipe_in_place(mut aad)
+    let now: i64 = jose_now_seconds()
+
+    let candidates: Vec<str> = Vec.with_capacity(keys.previous.len() + 2u64)
+    candidates.push(keys.current.secret.clone())
+    for entry in keys.previous {
+        candidates.push(entry.secret.clone())
+    }
+    match keys.legacy_secret.clone() {
+        .Some(legacy) => {
+            if !candidates.contains(legacy.clone()) {
+                candidates.push(legacy)
+            }
+        },
+        .None => (),
+    }
+
+    let has_kid: bool = header_value.get_view("kid").is_some()
+    if has_kid {
+        let kid: str = match jose_object_str(header_value, "kid") {
+            .Some(text) => text,
+            .None => fail jose_jwe_authentication_failed(),
+        }
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            match jose_derive_key_opt(candidates[i], salt) {
+                .Some(derived_key) => {
+                    let candidate_key: [u8; 64] = derived_key
+                    let candidate_thumbprint: str = match jose_thumbprint_opt(
+                        candidate_key,
+                    ) {
+                        .Some(value) => value,
+                        .None => {
+                            std.mem.volatile_zero_slice(mut candidate_key)
+                            fail jose_jwe_authentication_failed()
+                        },
+                    }
+                    if candidate_thumbprint == kid {
+                        let result: Option<str> = jose_decrypt_with_key(
+                            candidate_key,
+                            enc,
+                            aad.view_of(),
+                            iv.view_of(),
+                            ciphertext.view_of(),
+                            tag.view_of(),
+                            header_value,
+                            now,
+                        )
+                        std.mem.volatile_zero_slice(mut candidate_key)
+                        match result {
+                            .Some(claims) => return claims,
+                            .None => fail jose_jwe_authentication_failed(),
+                        }
+                    }
+                    std.mem.volatile_zero_slice(mut candidate_key)
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+        fail jose_jwe_authentication_failed()
+    }
+
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        match jose_derive_key_opt(candidates[i], salt) {
+            .Some(derived_key) => {
+                let candidate_key: [u8; 64] = derived_key
+                let result: Option<str> = jose_decrypt_with_key(
+                    candidate_key,
+                    enc,
+                    aad.view_of(),
+                    iv.view_of(),
+                    ciphertext.view_of(),
+                    tag.view_of(),
+                    header_value,
+                    now,
+                )
+                std.mem.volatile_zero_slice(mut candidate_key)
+                match result {
+                    .Some(claims) => return claims,
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    fail jose_jwe_authentication_failed()
+}

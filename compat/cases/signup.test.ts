@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import type { Pool } from "pg";
 import { afterAll, expect, it } from "vitest";
@@ -1013,6 +1014,87 @@ it(
         ]);
       });
     }
+  },
+);
+
+it(
+  "maps session creation failures to FAILED_TO_CREATE_SESSION and storage errors to empty 500",
+  { timeout: 240_000 },
+  async () => {
+    await runPair(signupProfile, async (s) => {
+      const password = "Session-Failure-Pass-1";
+      const suffix = randomBytes(6).toString("hex");
+      const sessionTable = '"session"';
+      const createNullFn = `signup_null_session_${suffix}`;
+      const createNullTrg = `${createNullFn}_trg`;
+      const createThrowFn = `signup_throw_session_${suffix}`;
+      const createThrowTrg = `${createThrowFn}_trg`;
+      try {
+        await s.db.query(
+          `CREATE OR REPLACE FUNCTION "${createNullFn}"() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             RETURN NULL;
+           END
+           $$`,
+        );
+        await s.db.query(
+          `CREATE TRIGGER "${createNullTrg}" BEFORE INSERT ON ${sessionTable}
+           FOR EACH ROW EXECUTE FUNCTION "${createNullFn}"()`,
+        );
+        for (const side of [s.a, s.b]) {
+          const email = `null-session-${randomBytes(4).toString("hex")}@example.test`;
+          const reply = await jsonSignup(side, s.profile, {
+            name: "No Session",
+            email,
+            password,
+          });
+          expect(reply.status, JSON.stringify(reply.body)).toBe(400);
+          expect(reply.contentType).toBe("application/json");
+          expect(reply.cookies).toEqual([]);
+          expect(reply.body).toEqual({
+            message: "Failed to create session",
+            code: "FAILED_TO_CREATE_SESSION",
+          });
+        }
+        let counts = await rowCounts(s.db);
+        expect([counts.users, counts.accounts, counts.sessions]).toEqual([0, 0, 0]);
+        await s.db.query(
+          `DROP TRIGGER IF EXISTS "${createNullTrg}" ON ${sessionTable}`,
+        );
+        await s.db.query(`DROP FUNCTION IF EXISTS public."${createNullFn}"()`);
+
+        await s.db.query(
+          `CREATE OR REPLACE FUNCTION "${createThrowFn}"() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             RAISE EXCEPTION 'synthetic session failure';
+           END
+           $$`,
+        );
+        await s.db.query(
+          `CREATE TRIGGER "${createThrowTrg}" BEFORE INSERT ON ${sessionTable}
+           FOR EACH ROW EXECUTE FUNCTION "${createThrowFn}"()`,
+        );
+        for (const side of [s.a, s.b]) {
+          const email = `throw-session-${randomBytes(4).toString("hex")}@example.test`;
+          const reply = await jsonSignup(side, s.profile, {
+            name: "Throw Session",
+            email,
+            password,
+          });
+          expect(reply.status).toBe(500);
+          expect(reply.body).toBeNull();
+          expect(reply.contentType).toBeNull();
+          expect(reply.cookies).toEqual([]);
+        }
+        counts = await rowCounts(s.db);
+        expect([counts.users, counts.accounts, counts.sessions]).toEqual([0, 0, 0]);
+      } finally {
+        await s.db.query(`DROP TRIGGER IF EXISTS "${createNullTrg}" ON ${sessionTable}`);
+        await s.db.query(`DROP TRIGGER IF EXISTS "${createThrowTrg}" ON ${sessionTable}`);
+        await s.db.query(`DROP FUNCTION IF EXISTS public."${createNullFn}"()`);
+        await s.db.query(`DROP FUNCTION IF EXISTS public."${createThrowFn}"()`);
+      }
+    });
   },
 );
 

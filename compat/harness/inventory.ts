@@ -18,7 +18,7 @@ export type InventoryRow = {
   activation: string;
   schema: Record<string, string>;
   publicErrors: string[];
-  status: "uncovered";
+  status: "uncovered" | "covered";
 };
 
 export type Inventory = {
@@ -3250,6 +3250,47 @@ function rowDisplay(row: InventoryRow): string {
   return `feature=${row.feature} operation=${row.operation} visibility=${row.visibility} method=${row.method} path=${row.path} mode=${row.mode}`;
 }
 
+type CoverageMatrixRow = {
+  feature: string;
+  operation: string;
+  visibility: string;
+  method: string;
+  path: string;
+  mode: string;
+  status: "uncovered" | "covered";
+};
+
+type CoverageMatrix = { rows: CoverageMatrixRow[] };
+
+let coverageStatusesPromise: Promise<Map<string, "uncovered" | "covered">> | null =
+  null;
+
+function loadCoverageStatuses(): Promise<Map<string, "uncovered" | "covered">> {
+  coverageStatusesPromise ??= (async () => {
+    const text = await readFile(
+      join(COMPAT_ROOT, "contracts/coverage-matrix.json"),
+      "utf8",
+    );
+    const matrix = JSON.parse(text) as CoverageMatrix;
+    const statuses = new Map<string, "uncovered" | "covered">();
+    for (const row of matrix.rows) {
+      statuses.set(
+        [
+          row.feature,
+          row.operation,
+          row.visibility,
+          row.method,
+          row.path,
+          row.mode,
+        ].join("\u0000"),
+        row.status,
+      );
+    }
+    return statuses;
+  })();
+  return coverageStatusesPromise;
+}
+
 export async function inventory(root: string): Promise<Inventory> {
   const pinned = await pin(root);
   validatePin(pinned);
@@ -3523,6 +3564,10 @@ export async function inventory(root: string): Promise<Inventory> {
   await validateServerOnlyList(cloneRoot, rows);
 
   rows.sort((a, b) => compareStrings(rowKey(a), rowKey(b)));
+  const coverageStatuses = await loadCoverageStatuses();
+  for (const row of rows) {
+    row.status = coverageStatuses.get(rowKey(row)) ?? "uncovered";
+  }
   return {
     version: pinned.version,
     commit: pinned.commit,

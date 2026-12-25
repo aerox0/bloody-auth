@@ -197,7 +197,11 @@ priv layer SignupTestStore(
                     if mode == 2u64 {
                         fail sql.Error.UniqueViolation
                     }
-                    sql.BatchOut.Exec { changes: 1i64 }
+                    if mode == 5u64 {
+                        sql.BatchOut.Exec { changes: 0i64 }
+                    } else {
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    }
                 } else {
                     fail sql.Error.Internal
                 }
@@ -232,6 +236,22 @@ priv layer SignupTestStore(
         signup_trace_push(events, "after_create".clone())
         signup_trace_push(events, effect.hook.clone())
     }
+
+    fn before_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> IdentityHookDecision {
+        .Continue
+    }
+
+    fn after_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
 }
 
 priv layer SignupTestRandom: std.sys.Random {
@@ -240,6 +260,21 @@ priv layer SignupTestRandom: std.sys.Random {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
         let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
         std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv layer SignupFailingCacheSigner: CacheSigner {
+    fn sign(_call: Call, _data: str, _ttl_seconds: i64) -> str fails { AuthError } {
+        fail AuthError.new(
+            .Internal,
+            500u16,
+            "cache_sign_failed".clone(),
+            "cache sign failed".clone(),
+        )
+    }
+
+    fn verify(_call: Call, _token: str) -> Option<VerifiedCache> {
+        Option.None
     }
 }
 
@@ -321,10 +356,12 @@ test "signup_validation_and_feature_gates" {
     let password: str = "synthetic-pass-1".clone()
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let invalid_json: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -413,13 +450,24 @@ test "signup_validation_and_feature_gates" {
             ..config.clone()
         }
         let disabled: Reply = sign_up_email(signup_test_call(
-            disabled_config,
+            disabled_config.clone(),
             signup_test_json_body(valid_email.clone(), "Ada".clone(), password.clone()),
             .Some("application/json".clone()),
             .None,
         ))
         assert disabled.status == 400u16
         assert signup_test_text(disabled).contains("\"code\":\"EMAIL_PASSWORD_SIGN_UP_DISABLED\"")
+
+        // Schema validation runs before the feature gate, matching upstream.
+        let disabled_invalid: Reply = sign_up_email(signup_test_call(
+            disabled_config,
+            "{\"email\":\"valid@example.test\"}".clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert disabled_invalid.status == 400u16
+        assert signup_test_text(disabled_invalid).contains("\"code\":\"VALIDATION_ERROR\"")
+        assert !signup_test_text(disabled_invalid).contains("EMAIL_PASSWORD_SIGN_UP_DISABLED")
 
         let no_signup_config: Config = Config {
             email_password: EmailPassword {
@@ -457,10 +505,12 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     )
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -496,10 +546,12 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, true, true),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let duplicate_body: str = signup_test_json_body(
             "NO.AUTO@example.test".clone(),
@@ -526,10 +578,12 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     // Existing user row without a credential account stays opaque in generic
     // duplicate mode: synthetic 200 user, null token and no writes.
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, true, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let user_only_body: str = signup_test_json_body(
             "USER.ONLY@example.test".clone(),
@@ -557,10 +611,12 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
     // existing social-only user returns the duplicate code instead of a
     // create failure that would leak account existence.
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, true, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let duplicate_body: str = signup_test_json_body(
             "USER.ONLY@example.test".clone(),
@@ -592,10 +648,12 @@ test "signup_no_auto_sign_in_and_generic_duplicate" {
         ..base.clone()
     }
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             require_config,
@@ -632,10 +690,12 @@ test "signup_auto_sign_in_cookies_and_failures" {
     )
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -662,10 +722,12 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let session_only: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -699,10 +761,12 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(1u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -723,10 +787,12 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(2u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -734,18 +800,46 @@ test "signup_auto_sign_in_cookies_and_failures" {
             .Some("application/json".clone()),
             .None,
         ))
-        assert reply.status == 422u16
+        // A thrown session insert error surfaces as the sanitized empty 500
+        // (matching upstream's uncaught createSession failure), not 422.
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
         assert signup_test_cookies(reply.clone()).len() == 0u64
-        assert signup_test_text(reply).contains("\"code\":\"FAILED_TO_CREATE_USER\"")
         let events: Vec<str> = SignupTestTrace.all()
         assert events[events.len() - 1u64] == "rollback"
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(5u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 400u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let text: str = signup_test_text(reply)
+        assert text.contains("\"code\":\"FAILED_TO_CREATE_SESSION\"")
+        assert text.contains("\"message\":\"Failed to create session\"")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+        assert !events.contains("commit")
+    }
+
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(3u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config.clone(),
@@ -762,10 +856,12 @@ test "signup_auto_sign_in_cookies_and_failures" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         SignupTestStore(4u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let reply: Reply = sign_up_email(signup_test_call(
             config,
@@ -824,6 +920,7 @@ test "signup_mounted_route_policy_and_empty_name" {
     let auth: Auth = configure(config)?
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         DispatchHooks.None,
         CustomOperations.None,
         SignupTestStore(0u64, false, false),
@@ -831,6 +928,7 @@ test "signup_mounted_route_policy_and_empty_name" {
         SignupTestRandom,
         RateLimitMemory.Default,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let body: str = "{\"name\":\"\",\"email\":\"empty-name@example.test\",\"password\":\"synthetic-pass-1\"}".clone()
         let request: str = "POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n\r\n${body}"
@@ -900,11 +998,13 @@ test "signup_typed_facade_and_direct_invoke" {
         == "{\"name\":\"Facade\",\"email\":\"Facade@Example.Test\",\"password\":\"synthetic-pass-1\"}"
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         CustomOperations.None,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let out: SignUpEmailOutput =
             api_signup_email(auth, TrustedContext.library(), input.clone())?
@@ -915,11 +1015,13 @@ test "signup_typed_facade_and_direct_invoke" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         CustomOperations.None,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let direct: Reply = invoke(
             auth,
@@ -941,11 +1043,13 @@ test "signup_typed_facade_and_direct_invoke" {
     }
 
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
         CustomOperations.None,
         SignupTestStore(0u64, false, false),
         SignupTestRandom,
         std.sys.Clock.Fixed,
         PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
     } {
         let rejected: bool = try {
             let _ = api_signup_email(
@@ -959,5 +1063,142 @@ test "signup_typed_facade_and_direct_invoke" {
         }
         assert rejected
         assert SignupTestTrace.all().len() == 0u64
+    }
+}
+
+test "signup_enforces_validate_user_info_create_user" {
+    let base: Config = signup_test_config()
+    let password: str = "synthetic-pass-1".clone()
+    let config: Config = Config {
+        validate_user_info: Option.Some(ValidateUserInfoRule {
+            action: "create-user".clone(),
+            provider_id: "".clone(),
+            error_code: "email_registration_blocked".clone(),
+            error_description: "Email registration is blocked".clone(),
+            throw_message: "".clone(),
+        }),
+        ..base.clone()
+    }
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let blocked: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            signup_test_json_body("blocked@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert blocked.status == 403u16
+        let blocked_text: str = signup_test_text(blocked)
+        assert blocked_text.contains("\"code\":\"email_registration_blocked\"")
+        assert blocked_text.contains("Email registration is blocked")
+        let blocked_events: Vec<str> = SignupTestTrace.all()
+        assert !blocked_events.contains("sql:user".clone())
+        assert !blocked_events.contains("sql:account".clone())
+        assert !blocked_events.contains("sql:session".clone())
+
+        let wildcard_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "".clone(),
+                provider_id: "".clone(),
+                error_code: "blocked_all".clone(),
+                error_description: "All provisioning is blocked".clone(),
+                throw_message: "".clone(),
+            }),
+            ..base.clone()
+        }
+        let wildcard: Reply = sign_up_email(signup_test_call(
+            wildcard_config,
+            signup_test_json_body("wildcard@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert wildcard.status == 403u16
+        assert signup_test_text(wildcard).contains("\"code\":\"blocked_all\"")
+
+        let throw_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "create-user".clone(),
+                provider_id: "".clone(),
+                error_code: "".clone(),
+                error_description: "".clone(),
+                throw_message: "validator crashed".clone(),
+            }),
+            ..base.clone()
+        }
+        let thrown: Reply = sign_up_email(signup_test_call(
+            throw_config,
+            signup_test_json_body("thrown@example.test".clone(), "Ada".clone(), password.clone()),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert thrown.status == 403u16
+        let thrown_text: str = signup_test_text(thrown)
+        assert thrown_text.contains("\"code\":\"validation_failed\"")
+        assert thrown_text.contains("User validation failed")
+
+        let link_only_config: Config = Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "link-account".clone(),
+                provider_id: "".clone(),
+                error_code: "link_blocked".clone(),
+                error_description: "Link blocked".clone(),
+                throw_message: "".clone(),
+            }),
+            ..base.clone()
+        }
+        let allowed: Reply = sign_up_email(signup_test_call(
+            link_only_config,
+            signup_test_json_body("allowed@example.test".clone(), "Ada".clone(), password),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert allowed.status == 200u16
+    }
+}
+
+test "signup_cache_failure_returns_empty_500" {
+    let base: Config = signup_test_config()
+    let config: Config = Config {
+        features: Features {
+            session_cache: true,
+            ..base.features.clone()
+        },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Jwt,
+            ..base.session_cache.clone()
+        },
+        ..base.clone()
+    }
+    let body: str = signup_test_json_body(
+        "cache-failure@example.test".clone(),
+        "Cache Failure".clone(),
+        "synthetic-pass-1".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        SignupFailingCacheSigner,
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events.contains("commit")
     }
 }

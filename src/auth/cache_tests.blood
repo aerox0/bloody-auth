@@ -1,0 +1,1166 @@
+namespace bloody_auth
+
+priv const CACHE_TEST_SECRET: str = "synthetic-cache-unit-secret-0123456789abcdef"
+priv const CACHE_TEST_PREVIOUS: str = "synthetic-cache-previous-secret-0123456789"
+priv const CACHE_TEST_LEGACY: str = "synthetic-cache-legacy-secret-0123456789abcd"
+priv const CACHE_TEST_NOW_MS: i64 = 1_767_225_600_000i64
+
+priv layer CacheTestClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { ns.to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer CacheTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(7u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv layer CacheTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv layer CacheTestAlternateSigner: CacheSigner {
+    fn sign(_call: Call, data: str, _ttl_seconds: i64) -> str fails { AuthError } {
+        "alt:${data}"
+    }
+
+    fn verify(_call: Call, token: str) -> Option<VerifiedCache> {
+        if token.starts_with("alt:") {
+            .Some(VerifiedCache {
+                data: token[4u64..token.len].clone(),
+                expires_at_ms: 9_000_000_000_000i64,
+            })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn cache_test_config(strategy: SessionCacheStrategy) -> Config {
+    Config {
+        keys: KeyRing.single(CACHE_TEST_SECRET),
+        cookies: CookieSettings {
+            secret: CACHE_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            session_cache: true,
+            ..Features.default()
+        },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: strategy,
+            max_age_seconds: 300u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..Config.default()
+    }
+}
+
+priv fn cache_test_call(config: Config, cookie: Option<str>) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: "".clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: http.Method.Get,
+        path: "/api/auth/get-session".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: cookie.clone(),
+        user_agent: .None,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn cache_test_session_json(token: str) -> str {
+    "{\"expiresAt\":\"2099-01-01T00:00:00.000Z\",\"token\":\"${token}\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"ipAddress\":\"198.51.100.7\",\"userAgent\":\"cache-agent\",\"userId\":\"user-1\",\"id\":\"session-1\"}"
+}
+
+priv fn cache_test_user_json() -> str {
+    "{\"name\":\"Cache User\",\"email\":\"cache@example.test\",\"emailVerified\":true,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"id\":\"user-1\"}"
+}
+
+priv fn cache_test_data_json(now_ms: i64, version: str) -> str {
+    cache_session_data_json(
+        cache_test_session_json("token-1".clone()),
+        cache_test_user_json(),
+        now_ms,
+        version,
+    ) ?? ""
+}
+
+priv fn cache_test_cookie_value(header: Header) -> str {
+    let semi: u64 = try {
+        header.value.find(";")?
+    } catch {
+        NotFound {} => header.value.len,
+    }
+    let pair: str = header.value[0u64..semi].clone()
+    let eq: u64 = try {
+        pair.find("=")?
+    } catch {
+        NotFound {} => return "".clone(),
+    }
+    pair[eq + 1u64..pair.len].clone()
+}
+
+test "compact_cache_roundtrip_signature_reserialization_and_dates" {
+    let config: Config = cache_test_config(.Compact)
+    let call: Call = cache_test_call(config.clone(), .None)
+    let data: str = cache_test_data_json(CACHE_TEST_NOW_MS, "1".clone())
+    let expires_at: i64 = CACHE_TEST_NOW_MS + 300_000i64
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        let value: str = encode_session_cache_value(
+            call.clone(),
+            config.clone(),
+            data.clone(),
+            300i64,
+            expires_at,
+        )?
+        assert !value.contains("synthetic-cache-unit-secret")
+        let decoded: DecodedSessionCache = match decode_session_cache_value(
+            call.clone(),
+            config.clone(),
+            value.clone(),
+            CACHE_TEST_NOW_MS,
+        ) {
+            .Some(cache) => cache,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert decoded.session_token == "token-1"
+        assert decoded.version == "1"
+        assert decoded.expires_at_ms == expires_at
+        assert decoded.session_expires_at_ms == 4_070_908_800_000i64
+        assert decoded.session_json.starts_with("{\"id\":\"session-1\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"userId\":\"user-1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\",\"token\":\"token-1\"")
+        assert decoded.user_json.starts_with("{\"id\":\"user-1\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"email\":\"cache@example.test\",\"emailVerified\":true,\"name\":\"Cache User\",\"image\":null}")
+        assert !decoded.session_json.contains("synthetic-cache-unit-secret")
+
+        // Tampering the signature or adding top-level keys rejects.
+        let last: u8 = value.byte(value.len - 1u64)
+        let flipped: str = if last == 65u8 { "B".clone() } else { "A".clone() }
+        let tampered: str = "${value[0u64..value.len - 1u64]}${flipped}"
+        assert decode_session_cache_value(call.clone(), config.clone(), tampered, CACHE_TEST_NOW_MS) is .None
+
+        let raw: Vec<u8> = cache_b64url_decode(value.clone()) ?? Vec.new<u8>()
+        let raw_text: str = std.bytes.to_str(raw.view_of()) ?? ""
+        let extra_text: str = raw_text.replace("{\"session\"".clone(), "{\"extra\":1,\"session\"".clone())
+        let extra_bytes: Vec<u8> = std.bytes.of_str(extra_text)
+        let extra_wire: str = cache_b64url_encode(extra_bytes.view_of())
+        assert decode_session_cache_value(call.clone(), config.clone(), extra_wire, CACHE_TEST_NOW_MS) is .None
+
+        // Whitespace changes fail the exact reserialization check.
+        let spaced_text: str = raw_text.replace(",".clone(), ", ".clone())
+        let spaced_bytes: Vec<u8> = std.bytes.of_str(spaced_text)
+        let spaced_wire: str = cache_b64url_encode(spaced_bytes.view_of())
+        assert decode_session_cache_value(call.clone(), config.clone(), spaced_wire, CACHE_TEST_NOW_MS) is .None
+
+        // Malformed encodings fail closed.
+        for bad in ["", "!!!", "e30", "bm90LWpzb24"] {
+            assert decode_session_cache_value(call.clone(), config.clone(), bad.clone(), CACHE_TEST_NOW_MS) is .None
+        }
+    }
+}
+
+test "compact_payload_schema_defaults_hidden_fields_and_coercion" {
+    let config: Config = Config {
+        models: [
+            ModelConfig {
+                model: "session".clone(),
+                table: "session".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "hidden".clone(),
+                        column: "hidden".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: false,
+                        returned: false,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "publicNote".clone(),
+                        column: "public_note".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            },
+            default_model_config("user", "user"),
+            default_model_config("account", "account"),
+            default_model_config("verification", "verification"),
+            default_model_config("rateLimit", "rateLimit"),
+        ],
+        ..cache_test_config(.Compact)
+    }
+    let now_ms: i64 = CACHE_TEST_NOW_MS
+    let payload: str = "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"userId\":null,\"expiresAt\":\"2099-01-01T00:00:00Z\",\"hidden\":\"secret\",\"publicNote\":\"hello\",\"extra\":{\"a\":1}},\"user\":{\"id\":\"u1\",\"name\":\"Name\",\"email\":\"UPPER@EXAMPLE.TEST\",\"extra\":[1,2]},\"updatedAt\":1.0,\"version\":\"\"}"
+    let decoded: DecodedSessionCache = match cache_parse_payload_text(config.clone(), payload, now_ms, now_ms + 1000i64) {
+        .Some(cache) => cache,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert decoded.version == ""
+    assert decoded.session_token == "t1"
+    assert decoded.session_json.contains("\"userId\":\"null\"")
+    assert decoded.session_json.contains("\"createdAt\":\"2026-01-01T00:00:00.000Z\"")
+    assert decoded.session_json.contains("\"expiresAt\":\"2099-01-01T00:00:00.000Z\"")
+    assert decoded.session_json.contains("\"publicNote\":\"hello\"")
+    assert !decoded.session_json.contains("hidden")
+    assert !decoded.session_json.contains("secret")
+    assert decoded.user_json.contains("\"email\":\"upper@example.test\"")
+    assert decoded.user_json.contains("\"emailVerified\":false")
+    assert decoded.user_json.contains("\"extra\":[1,2]")
+
+    // Required schema fields reject missing/invalid values.
+    let invalid: Vec<str> = [
+        "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\"},\"user\":{\"id\":\"u1\",\"name\":\"n\",\"email\":\"e@x.test\"},\"updatedAt\":1}",
+        "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"userId\":\"u1\",\"expiresAt\":\"bad\"},\"user\":{\"id\":\"u1\",\"name\":\"n\",\"email\":\"e@x.test\"},\"updatedAt\":1}",
+        "{\"session\":{\"id\":\"s1\",\"token\":5,\"userId\":\"u1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\"},\"user\":{\"id\":\"u1\",\"name\":\"n\",\"email\":\"e@x.test\"},\"updatedAt\":1}",
+        "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"userId\":\"u1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\"},\"user\":{\"id\":\"u1\",\"name\":\"n\"},\"updatedAt\":1}",
+        "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"userId\":\"u1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\"},\"user\":{\"id\":\"u1\",\"name\":\"n\",\"email\":\"e@x.test\"},\"updatedAt\":\"1\"}",
+        "{\"session\":{\"id\":\"s1\",\"token\":\"t1\",\"userId\":\"u1\",\"expiresAt\":\"2099-01-01T00:00:00.000Z\"},\"user\":{\"id\":\"u1\",\"name\":\"n\",\"email\":\"e@x.test\"},\"updatedAt\":1,\"version\":null}",
+    ]
+    for bad in invalid {
+        assert cache_parse_payload_text(config.clone(), bad, now_ms, now_ms) is .None
+    }
+}
+
+test "jwt_default_and_custom_signer_invalidation" {
+    let config: Config = cache_test_config(.Jwt)
+    let call: Call = cache_test_call(config.clone(), .None)
+    let data: str = cache_test_data_json(CACHE_TEST_NOW_MS, "1".clone())
+    let expires_at: i64 = CACHE_TEST_NOW_MS + 300_000i64
+    let ns: i64 = CACHE_TEST_NOW_MS * 1_000_000i64
+    let saved_token: str = ""
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock(ns),
+        CacheTestRandom,
+    } {
+        let token: str = encode_session_cache_value(
+            call.clone(),
+            config.clone(),
+            data.clone(),
+            300i64,
+            expires_at,
+        )?
+        saved_token = token.clone()
+        let parts: Vec<str> = token.split(".")
+        assert parts.len() == 3u64
+        let header_bytes: Vec<u8> = cache_b64url_decode(parts[0u64].clone()) ?? Vec.new<u8>()
+        assert (std.bytes.to_str(header_bytes.view_of()) ?? "") == "{\"alg\":\"HS256\"}"
+        let claims: str = jwt_verify(token.clone(), CACHE_TEST_SECRET.clone())?
+        let claims_value: std.json.Value = std.json.Value.parse(claims)?
+        match claims_value {
+            .Object { keys, values } => {
+                let exp_index: u64 = 0u64
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if keys[i] == "exp" {
+                        exp_index = i
+                    }
+                    i += 1u64
+                }
+                assert std.text.show(values[exp_index].as_i64() ?? 0i64) == std.text.show(1_767_225_900i64)
+            },
+            _ => assert false,
+        }
+        let decoded: DecodedSessionCache = match decode_session_cache_value(
+            call.clone(),
+            config.clone(),
+            token.clone(),
+            CACHE_TEST_NOW_MS,
+        ) {
+            .Some(cache) => cache,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert decoded.session_token == "token-1"
+        assert decoded.expires_at_ms == 1_767_225_900_000i64
+
+        // Default signer output is rejected by an alternate signer and vice versa.
+        provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, CacheTestAlternateSigner } {
+            assert decode_session_cache_value(
+                call.clone(),
+                config.clone(),
+                token.clone(),
+                CACHE_TEST_NOW_MS,
+            ) is .None
+            let alternate: str = encode_session_cache_value(
+                call.clone(),
+                config.clone(),
+                data.clone(),
+                300i64,
+                expires_at,
+            )?
+            assert alternate.starts_with("alt:")
+            let alt_decoded: DecodedSessionCache = match decode_session_cache_value(
+                call.clone(),
+                config.clone(),
+                alternate.clone(),
+                CACHE_TEST_NOW_MS,
+            ) {
+                .Some(cache) => cache,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert alt_decoded.session_token == "token-1"
+            assert decode_session_cache_value(
+                call.clone(),
+                config.clone(),
+                alternate,
+                CACHE_TEST_NOW_MS,
+            ) is .Some(_)
+        }
+    }
+    // Advance past exp: default signer rejects expired JWT.
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock((CACHE_TEST_NOW_MS + 301_000i64) * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        assert decode_session_cache_value(
+            call.clone(),
+            config.clone(),
+            saved_token,
+            CACHE_TEST_NOW_MS + 301_000i64,
+        ) is .None
+    }
+}
+
+test "jwe_rotation_retirement_legacy_and_custom_expiry" {
+    let rotated: Config = Config {
+        keys: KeyRing.versioned(
+            KeyEntry { version: 2u64, secret: CACHE_TEST_SECRET.clone() },
+            [KeyEntry { version: 1u64, secret: CACHE_TEST_PREVIOUS.clone() }],
+            .Some(CACHE_TEST_LEGACY.clone()),
+        ),
+        cookies: CookieSettings {
+            secret: CACHE_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features { session_cache: true, ..Features.default() },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Jwe,
+            max_age_seconds: 120u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..Config.default()
+    }
+    let retired: Config = Config {
+        keys: KeyRing.versioned(
+            KeyEntry { version: 2u64, secret: CACHE_TEST_SECRET.clone() },
+            Vec.new<KeyEntry>(),
+            .None,
+        ),
+        cookies: CookieSettings {
+            secret: CACHE_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features { session_cache: true, ..Features.default() },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Jwe,
+            max_age_seconds: 120u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..Config.default()
+    }
+    let call: Call = cache_test_call(rotated.clone(), .None)
+    let data: str = cache_test_data_json(CACHE_TEST_NOW_MS, "1".clone())
+    let expires_at: i64 = CACHE_TEST_NOW_MS + 120_000i64
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        let token: str = encode_session_cache_value(
+            call.clone(),
+            rotated.clone(),
+            data.clone(),
+            120i64,
+            expires_at,
+        )?
+        let decoded: DecodedSessionCache = match decode_session_cache_value(
+            call.clone(),
+            rotated.clone(),
+            token.clone(),
+            CACHE_TEST_NOW_MS,
+        ) {
+            .Some(cache) => cache,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert decoded.session_token == "token-1"
+        let claims: str = jwe_decode(token.clone(), rotated.keys.clone(), SESSION_CACHE_SALT.clone())?
+        let claims_value: std.json.Value = std.json.Value.parse(claims)?
+        match claims_value {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if keys[i] == "exp" {
+                        assert (values[i].as_i64() ?? 0i64) == 1_767_225_720i64
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+
+        let previous_keys: KeyRing = KeyRing.single(CACHE_TEST_PREVIOUS.clone())
+        let previous_token: str = jwe_encode_with_expires_in(
+            data.clone(),
+            previous_keys,
+            SESSION_CACHE_SALT.clone(),
+            120i64,
+        )?
+        let prev_decoded: DecodedSessionCache = match decode_session_cache_value(
+            call.clone(),
+            rotated.clone(),
+            previous_token.clone(),
+            CACHE_TEST_NOW_MS,
+        ) {
+            .Some(cache) => cache,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert prev_decoded.session_token == "token-1"
+        assert decode_session_cache_value(
+            call.clone(),
+            retired.clone(),
+            previous_token.clone(),
+            CACHE_TEST_NOW_MS,
+        ) is .None
+
+        let legacy_token: str = jwe_encode_with_expires_in(
+            data.clone(),
+            KeyRing.single(CACHE_TEST_LEGACY.clone()),
+            SESSION_CACHE_SALT.clone(),
+            120i64,
+        )?
+        assert decode_session_cache_value(
+            call.clone(),
+            rotated.clone(),
+            legacy_token.clone(),
+            CACHE_TEST_NOW_MS,
+        ) is .Some(_)
+        assert decode_session_cache_value(
+            call.clone(),
+            retired,
+            legacy_token,
+            CACHE_TEST_NOW_MS,
+        ) is .None
+    }
+}
+
+test "compact_and_jwt_cache_keys_rotate_only_with_current_secret" {
+    let previous_compact: Config = Config {
+        keys: KeyRing.single(CACHE_TEST_PREVIOUS.clone()),
+        cookies: CookieSettings {
+            secret: CACHE_TEST_PREVIOUS.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features { session_cache: true, ..Features.default() },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Compact,
+            max_age_seconds: 300u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..Config.default()
+    }
+    let current_compact: Config = Config {
+        keys: KeyRing.single(CACHE_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: CACHE_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        ..cache_test_config(.Compact)
+    }
+    let previous_jwt: Config = Config {
+        session_cache: SessionCacheSettings {
+            strategy: .Jwt,
+            ..previous_compact.session_cache.clone()
+        },
+        ..previous_compact.clone()
+    }
+    let current_jwt: Config = Config {
+        session_cache: SessionCacheSettings {
+            strategy: .Jwt,
+            ..current_compact.session_cache.clone()
+        },
+        ..current_compact.clone()
+    }
+    let data: str = cache_test_data_json(CACHE_TEST_NOW_MS, "1".clone())
+    let expires_at: i64 = CACHE_TEST_NOW_MS + 300_000i64
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        let compact_old: str = encode_session_cache_value(
+            cache_test_call(previous_compact.clone(), .None),
+            previous_compact.clone(),
+            data.clone(),
+            300i64,
+            expires_at,
+        )?
+        assert decode_session_cache_value(
+            cache_test_call(previous_compact.clone(), .None),
+            previous_compact,
+            compact_old.clone(),
+            CACHE_TEST_NOW_MS,
+        ) is .Some(_)
+        assert decode_session_cache_value(
+            cache_test_call(current_compact.clone(), .None),
+            current_compact,
+            compact_old,
+            CACHE_TEST_NOW_MS,
+        ) is .None
+
+        let jwt_old: str = encode_session_cache_value(
+            cache_test_call(previous_jwt.clone(), .None),
+            previous_jwt.clone(),
+            data.clone(),
+            300i64,
+            expires_at,
+        )?
+        assert decode_session_cache_value(
+            cache_test_call(previous_jwt.clone(), .None),
+            previous_jwt,
+            jwt_old.clone(),
+            CACHE_TEST_NOW_MS,
+        ) is .Some(_)
+        assert decode_session_cache_value(
+            cache_test_call(current_jwt.clone(), .None),
+            current_jwt,
+            jwt_old,
+            CACHE_TEST_NOW_MS,
+        ) is .None
+    }
+}
+
+test "chunking_ceiling_100_chunks_cleanup_and_cookie_reader" {
+    let config: Config = cache_test_config(.Compact)
+    let settings: CookieSettings = config.cookies.clone()
+    let attrs: CookieAttributes = CookieAttributes {
+        max_age: .Some(300u64),
+        ..settings.session_data_attributes.clone()
+    }
+    let overhead: u64 = serialize_resolved_cookie_header(
+        settings.clone(),
+        "better-auth.session_data.99".clone(),
+        "".clone(),
+        attrs.clone(),
+        .Some(300u64),
+    )?.value.len
+    assert overhead < MAX_COOKIE_SIZE
+    let chunk_size: u64 = MAX_COOKIE_SIZE - overhead
+    let value: str = "a".repeat(chunk_size * 2u64 + 10u64)
+    let call_existing: Call = cache_test_call(
+        config.clone(),
+        .Some("other=keep; better-auth.session_data.0=old0; better-auth.session_data.1=old1; better-auth.session_data.99=old99".clone()),
+    )
+    let headers: Vec<Header> = cache_chunk_cookie_headers(
+        call_existing.clone(),
+        settings.clone(),
+        "better-auth.session_data".clone(),
+        settings.session_data_attributes.clone(),
+        .Some(300u64),
+        value.clone(),
+    )
+    assert headers.len() == 4u64
+    assert headers[0u64].value.starts_with("better-auth.session_data.0=")
+    assert headers[0u64].value.contains("; Max-Age=300; Path=/; HttpOnly; SameSite=Lax")
+    assert headers[0u64].value.len <= MAX_COOKIE_SIZE
+    assert headers[1u64].value.starts_with("better-auth.session_data.1=")
+    assert headers[1u64].value.len <= MAX_COOKIE_SIZE
+    assert headers[2u64].value.starts_with("better-auth.session_data.99=; Max-Age=0")
+    assert headers[3u64].value.starts_with("better-auth.session_data.2=")
+    assert headers[3u64].value.len <= MAX_COOKIE_SIZE
+    assert !headers[0u64].value.contains("old0")
+    // Reader joins chunks sorted by index and prefers a non-empty base.
+    let join_cookie: str = "better-auth.session_data.1=b; better-auth.session_data.0=a; better-auth.session_data.99=z; better-auth.session_data.01=bad; better-auth.session_data.x=bad"
+    let call_join: Call = cache_test_call(config.clone(), .Some(join_cookie))
+    assert get_chunked_session_data(call_join.clone(), settings.clone()) == .Some("abz".clone())
+    let call_base: Call = cache_test_call(
+        config.clone(),
+        .Some("better-auth.session_data=base; better-auth.session_data.0=ignored".clone()),
+    )
+    assert get_chunked_session_data(call_base, settings.clone()) == .Some("base".clone())
+    let call_empty_base: Call = cache_test_call(
+        config.clone(),
+        .Some("better-auth.session_data=; better-auth.session_data.0=a; better-auth.session_data.1=b".clone()),
+    )
+    assert get_chunked_session_data(call_empty_base, settings.clone()) == .Some("ab".clone())
+
+    // Clean expires existing base and chunks.
+    let clean: Vec<Header> = cache_clean_chunk_headers(
+        call_existing.clone(),
+        settings.clone(),
+        "better-auth.session_data".clone(),
+        settings.session_data_attributes.clone(),
+    )
+    assert clean.len() == 3u64
+    for header in clean {
+        assert header.value.contains("; Max-Age=0")
+    }
+
+    // Exactly 100 chunks is accepted; 101 chunks is skipped and only expires.
+    let value100: str = "b".repeat(chunk_size * 100u64)
+    let call_none: Call = cache_test_call(config.clone(), .None)
+    let headers100: Vec<Header> = cache_chunk_cookie_headers(
+        call_none.clone(),
+        settings.clone(),
+        "better-auth.session_data".clone(),
+        settings.session_data_attributes.clone(),
+        .Some(300u64),
+        value100,
+    )
+    assert headers100.len() == 100u64
+    assert headers100[0u64].value.starts_with("better-auth.session_data.0=")
+    assert headers100[99u64].value.starts_with("better-auth.session_data.99=")
+    for header in headers100 {
+        assert header.value.len <= MAX_COOKIE_SIZE
+    }
+    let value101: str = "c".repeat(chunk_size * 101u64)
+    let headers101: Vec<Header> = cache_chunk_cookie_headers(
+        call_existing.clone(),
+        settings.clone(),
+        "better-auth.session_data".clone(),
+        settings.session_data_attributes.clone(),
+        .Some(300u64),
+        value101,
+    )
+    assert headers101.len() == 3u64
+    for header in headers101 {
+        assert header.value.contains("; Max-Age=0")
+    }
+
+    // Non-remembered cache cookies omit Max-Age.
+    let dont_remember_headers: Vec<Header> = cache_chunk_cookie_headers(
+        call_none.clone(),
+        settings.clone(),
+        "better-auth.session_data".clone(),
+        settings.session_data_attributes.clone(),
+        .None,
+        "small".clone(),
+    )
+    assert dont_remember_headers.len() == 1u64
+    assert dont_remember_headers[0u64].value ==
+        "better-auth.session_data=small; Path=/; HttpOnly; SameSite=Lax"
+}
+
+test "account_cookie_salt_roundtrip_chunks_and_corruption" {
+    let config: Config = Config {
+        store_account_cookie: true,
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Jwe,
+            max_age_seconds: 120u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        features: Features { session_cache: true, ..Features.default() },
+        ..cache_test_config(.Jwe)
+    }
+    let call: Call = cache_test_call(config.clone(), .None)
+    let data: str = "{\"userId\":\"user-1\",\"providerId\":\"github\",\"accountId\":\"acct-1\"}"
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        let headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            data.clone(),
+            CACHE_TEST_NOW_MS,
+        )?
+        assert headers.len() == 1u64
+        let header: Header = headers[0u64].clone()
+        assert header.value.starts_with("better-auth.account_data=")
+        assert header.value.contains("; Max-Age=120; Path=/; HttpOnly; SameSite=Lax")
+        let token: str = cache_test_cookie_value(header.clone())
+        let claims: str = jwe_decode(token.clone(), config.keys.clone(), ACCOUNT_CACHE_SALT.clone())?
+        assert claims.contains("\"userId\":\"user-1\"")
+        let wrong_salt: Result<str, AuthError> = try {
+            Result.Ok(jwe_decode(token.clone(), config.keys.clone(), SESSION_CACHE_SALT.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert wrong_salt.is_err()
+        let read_call: Call = cache_test_call(
+            config.clone(),
+            .Some("better-auth.account_data=${token}".clone()),
+        )
+        let decoded: str = match get_account_cookie_value(read_call, config.clone(), CACHE_TEST_NOW_MS) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert decoded.contains("\"userId\":\"user-1\"")
+
+        // Large account data chunks within 4050 bytes and round-trips.
+        let big_data: str = "{\"userId\":\"user-1\",\"payload\":\"${"z".repeat(6000u64)}\"}"
+        let big_headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            big_data,
+            CACHE_TEST_NOW_MS,
+        )?
+        assert big_headers.len() >= 2u64
+        assert big_headers[0u64].value.starts_with("better-auth.account_data.0=")
+        let cookie_header: str = ""
+        for h in big_headers {
+            assert h.value.len <= MAX_COOKIE_SIZE
+            if !cookie_header.is_empty() {
+                cookie_header.push("; ")
+            }
+            let semi: u64 = try { h.value.find(";")? } catch { NotFound {} => h.value.len }
+            cookie_header.push(h.value[0u64..semi].clone())
+        }
+        let big_call: Call = cache_test_call(config.clone(), .Some(cookie_header))
+        let big_decoded: str = match get_account_cookie_value(big_call, config.clone(), CACHE_TEST_NOW_MS) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert big_decoded.contains("zzzzzzzzzzzzzzzz")
+        let corrupt_call: Call = cache_test_call(
+            config.clone(),
+            .Some("better-auth.account_data=not-a-jwe".clone()),
+        )
+        assert get_account_cookie_value(corrupt_call, config.clone(), CACHE_TEST_NOW_MS) is .None
+    }
+}
+
+test "delete_session_cookie_headers_order_chunks_and_pending_removal" {
+    let config: Config = Config {
+        store_account_cookie: true,
+        ..cache_test_config(.Compact)
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let call: Call = cache_test_call(
+        config.clone(),
+        .Some("better-auth.session_data=old; better-auth.session_data.0=old0; better-auth.account_data=old; better-auth.account_data.0=old0".clone()),
+    )
+    let existing: Vec<Header> = [
+        Header {
+            name: "Set-Cookie".clone(),
+            value: "better-auth.session_data=prior; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+        },
+        Header {
+            name: "Set-Cookie".clone(),
+            value: "better-auth.account_data.0=prior; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+        },
+    ].to_vec()
+    let headers: Vec<Header> = delete_session_cookie_into_headers(
+        existing,
+        call,
+        config.clone(),
+        false,
+    )
+    assert headers.len() == 8u64
+    let names: Vec<str> = Vec.new<str>()
+    for h in headers.clone() {
+        assert !h.value.contains("prior")
+        assert h.value.contains("Max-Age=0")
+        let semi: u64 = try { h.value.find("=")? } catch { NotFound {} => 0u64 }
+        names.push(h.value[0u64..semi].clone())
+    }
+    assert names[0u64] == "better-auth.session_token"
+    assert names[1u64] == "better-auth.session_data"
+    assert names[2u64] == "better-auth.account_data"
+    assert names[7u64] == "better-auth.dont_remember"
+    assert names.contains("better-auth.session_data.0".clone())
+    assert names.contains("better-auth.account_data.0".clone())
+    let _ = settings
+}
+
+test "cookie_helpers_malformed_percent_max_length_and_name_derivation" {
+    let secret: str = "synthetic-cookie-helper-secret-0123456789"
+    let raw_token: str = "token%ZZvalue"
+    let mac_input: Vec<u8> = std.bytes.of_str(raw_token.clone())
+    let key: Vec<u8> = std.bytes.of_str(secret.clone())
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), mac_input.view_of())
+    let signature: str = std.enc.base64_str(mac, std.enc.Base64.Standard)
+    let malformed_wire: str = "${raw_token}.${signature}"
+    assert read_signed(malformed_wire, secret.clone()) == .Some(raw_token.clone())
+    assert encode_cookie_value("a b+c/=".clone()) == "a%20b%2Bc%2F%3D"
+    assert encode_cookie_value("token.with.dots-_.~!*'()".clone()) == "token.with.dots-_.~!*'()"
+    let too_long: str = "a".repeat(MAX_COOKIE_VALUE_BYTES + 1u64)
+    assert read_signed(too_long, secret.clone()) is .None
+
+    let base: CookieSettings = CookieSettings {
+        name: "custom.session_token".clone(),
+        dont_remember_name: "custom.dont_remember".clone(),
+        session_data_name: "".clone(),
+        account_data_name: "".clone(),
+        secure_prefix: "".clone(),
+        secret: secret.clone(),
+        ..CookieSettings.default()
+    }
+    assert session_data_raw_name(base.clone()) == "custom.session_data"
+    assert account_data_raw_name(base.clone()) == "custom.account_data"
+    let non_standard: CookieSettings = CookieSettings {
+        name: "custom.session".clone(),
+        ..base.clone()
+    }
+    assert session_data_raw_name(non_standard.clone()) == "custom.session_data"
+    let no_dot: CookieSettings = CookieSettings {
+        name: "opaque".clone(),
+        ..base.clone()
+    }
+    assert session_data_raw_name(no_dot) == "better-auth.session_data"
+    let explicit: CookieSettings = CookieSettings {
+        session_data_name: "explicit.data".clone(),
+        account_data_name: "explicit.account".clone(),
+        ..base
+    }
+    assert session_data_raw_name(explicit.clone()) == "explicit.data"
+    assert account_data_raw_name(explicit) == "explicit.account"
+}
+
+priv fn cache_test_session_row() -> Session {
+    Session {
+        id: "session-1".clone(),
+        expires_at: "2099-01-01T00:00:00.000Z".clone(),
+        token: "token-1".clone(),
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+        ip_address: .Some("198.51.100.7".clone()),
+        user_agent: .Some("cache-agent".clone()),
+        user_id: "user-1".clone(),
+    }
+}
+
+priv fn cache_test_user_row() -> User {
+    User {
+        id: "user-1".clone(),
+        name: "Cache User".clone(),
+        email: "cache@example.test".clone(),
+        email_verified: true,
+        image: .None,
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+    }
+}
+
+priv fn cache_test_cookie_pair(header: Header) -> str {
+    let semi: u64 = try {
+        header.value.find(";")?
+    } catch {
+        NotFound {} => header.value.len,
+    }
+    header.value[0u64..semi].clone()
+}
+
+priv fn cache_test_has_account_header(headers: Vec<Header>) -> bool {
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && (header.value.starts_with("better-auth.account_data=")
+                || header.value.starts_with("better-auth.account_data."))
+        {
+            return true
+        }
+    }
+    false
+}
+
+test "cache_max_age_zero_falls_back_and_pending_account_cookie_is_preserved" {
+    let base: Config = Config {
+        store_account_cookie: true,
+        ..cache_test_config(.Jwe)
+    }
+    let config: Config = Config {
+        cookies: CookieSettings {
+            session_data_attributes: CookieAttributes {
+                max_age: .Some(0u64),
+                ..base.cookies.session_data_attributes.clone()
+            },
+            account_data_attributes: CookieAttributes {
+                max_age: .Some(0u64),
+                ..base.cookies.account_data_attributes.clone()
+            },
+            ..base.cookies.clone()
+        },
+        ..base.clone()
+    }
+    assert cache_cookie_max_age(config.clone(), "session_data".clone()) == 0u64
+    assert cache_cookie_max_age(config.clone(), "account_data".clone()) == 0u64
+
+    let jwt_config: Config = Config {
+        session_cache: SessionCacheSettings {
+            strategy: .Jwt,
+            ..config.session_cache.clone()
+        },
+        ..config.clone()
+    }
+    let call: Call = cache_test_call(config.clone(), .None)
+    let session: Session = cache_test_session_row()
+    let user: User = cache_test_user_row()
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+        CacheTestDb,
+    } {
+        let jwe_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            Vec.new<Header>(),
+        )?
+        assert jwe_headers.len() == 1u64
+        assert jwe_headers[0u64].value.starts_with("better-auth.session_data=")
+        assert jwe_headers[0u64].value.contains("; Max-Age=0;")
+        let jwe_token: str = cache_test_cookie_value(jwe_headers[0u64].clone())
+        let jwe_claims: str =
+            jwe_decode(jwe_token, config.keys.clone(), SESSION_CACHE_SALT.clone())?
+        let jwe_parsed: std.json.Value = std.json.Value.parse(jwe_claims)?
+        match jwe_parsed {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if keys[i] == "exp" {
+                        assert (values[i].as_i64() ?? 0i64) == 1_767_225_900i64
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+
+        let jwt_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            jwt_config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            true,
+            Vec.new<Header>(),
+        )?
+        assert jwt_headers.len() == 1u64
+        assert jwt_headers[0u64].value.starts_with("better-auth.session_data=")
+        assert !jwt_headers[0u64].value.contains("Max-Age")
+
+        let compact_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            cache_test_config(.Compact),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            Vec.new<Header>(),
+        )?
+        assert compact_headers.len() == 1u64
+        assert compact_headers[0u64].value.contains("; Max-Age=300;")
+
+        let account_data: str = "{\"userId\":\"user-1\",\"providerId\":\"github\"}"
+        let account_headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            account_data.clone(),
+            CACHE_TEST_NOW_MS,
+        )?
+        assert account_headers.len() == 1u64
+        assert account_headers[0u64].value.contains("; Max-Age=0;")
+        let zero_token: str = cache_test_cookie_value(account_headers[0u64].clone())
+        let zero_claims: str =
+            jwe_decode(zero_token, config.keys.clone(), ACCOUNT_CACHE_SALT.clone())?
+        let zero_parsed: std.json.Value = std.json.Value.parse(zero_claims)?
+        match zero_parsed {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if keys[i] == "exp" {
+                        assert (values[i].as_i64() ?? 0i64) == 1_767_225_600i64
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+        let account_pair: str = cache_test_cookie_pair(account_headers[0u64].clone())
+        let request_call: Call =
+            cache_test_call(config.clone(), .Some(account_pair.clone()))
+        let pending: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded: Vec<Header> = set_session_cache_headers(
+            request_call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            pending,
+        )?
+        assert guarded.len() == 1u64
+        assert guarded[0u64].value.starts_with("better-auth.session_data=")
+        assert !cache_test_has_account_header(guarded)
+
+        let pending_chunk: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data.0=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded_chunk: Vec<Header> = set_session_cache_headers(
+            request_call,
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            pending_chunk,
+        )?
+        assert guarded_chunk.len() == 1u64
+        assert !cache_test_has_account_header(guarded_chunk)
+
+        let mismatch_data: str = "{\"userId\":\"other-user\",\"providerId\":\"github\"}"
+        let mismatch_headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            mismatch_data,
+            CACHE_TEST_NOW_MS,
+        )?
+        let mismatch_pair: str = cache_test_cookie_pair(mismatch_headers[0u64].clone())
+        let mismatch_call: Call = cache_test_call(config.clone(), .Some(mismatch_pair))
+        let pending_fresh: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded_mismatch: Vec<Header> = set_session_cache_headers(
+            mismatch_call,
+            config,
+            session,
+            user,
+            CACHE_TEST_NOW_MS,
+            false,
+            pending_fresh,
+        )?
+        assert guarded_mismatch.len() == 1u64
+        assert guarded_mismatch[0u64].value.starts_with("better-auth.session_data=")
+        assert !cache_test_has_account_header(guarded_mismatch)
+    }
+}
+
+test "cache_payload_unicode_email_lowercasing" {
+    let user_json: str = "{\"name\":\"Cache User\",\"email\":\"ÜSER@EXAMPLE.TEST\",\"emailVerified\":true,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"id\":\"user-1\"}"
+    let data: str = cache_session_data_json(
+        cache_test_session_json("token-1".clone()),
+        user_json,
+        CACHE_TEST_NOW_MS,
+        "1".clone(),
+    ) ?? ""
+    let parsed: std.json.Value = std.json.Value.parse(data)?
+    let config: Config = cache_test_config(.Compact)
+    let decoded: DecodedSessionCache = match cache_parse_payload_value(
+        config,
+        parsed,
+        CACHE_TEST_NOW_MS,
+        CACHE_TEST_NOW_MS + 300_000i64,
+    ) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert decoded.user_json.contains("\"email\":\"üser@example.test\"")
+}

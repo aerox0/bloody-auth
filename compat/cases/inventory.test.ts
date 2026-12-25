@@ -75,7 +75,7 @@ describe("versioned contract inventory", () => {
     expect(hidden.every((row) => row.mode === "library")).toBe(true);
   });
 
-  it("records provenance, activation, schema, errors and uncovered status for every row", async () => {
+  it("records provenance, activation, schema, errors and covered/uncovered status for every row", async () => {
     const x = await inventory(cloneRoot);
     const keys = new Set<string>();
 
@@ -85,7 +85,7 @@ describe("versioned contract inventory", () => {
       expect(row.activation.length).toBeGreaterThan(0);
       expect(row.schema).toBeTypeOf("object");
       expect(Array.isArray(row.publicErrors)).toBe(true);
-      expect(row.status).toBe("uncovered");
+      expect(["covered", "uncovered"]).toContain(row.status);
       keys.add(
         [row.feature, row.operation, row.visibility, row.method, row.path, row.mode].join(
           "\u0000",
@@ -93,6 +93,133 @@ describe("versioned contract inventory", () => {
       );
     }
     expect(keys.size).toBe(x.rows.length);
+    const coreOperations = x.rows.filter(
+      (row) =>
+        row.feature === "core" &&
+        (row.mode === "http" || row.mode === "library"),
+    );
+    expect(coreOperations).toHaveLength(33);
+    expect(coreOperations.every((row) => row.status === "covered")).toBe(true);
+    expect(
+      x.rows
+        .filter(
+          (row) =>
+            !(
+              row.feature === "core" &&
+              (row.mode === "http" || row.mode === "library")
+            ),
+        )
+        .every((row) => row.status === "uncovered"),
+    ).toBe(true);
+  });
+
+  it("keeps a committed per-row coverage matrix with configs, pairings, hosts and results", async () => {
+    const x = await inventory(cloneRoot);
+    const matrixPath = resolve(compatRoot, "contracts/coverage-matrix.json");
+    const matrix = JSON.parse(await readFile(matrixPath, "utf8")) as {
+      schema: number;
+      plan: string;
+      betterAuth: { version: string; commit: string };
+      claimBoundary: {
+        fixtureOnly: boolean;
+        productionInterop: boolean;
+        securityParity: boolean;
+        sessionAuthority: string;
+        cryptoReview: string;
+      };
+      summary: {
+        totalRows: number;
+        coveredRows: number;
+        uncoveredRows: number;
+        pairings: string[];
+        hosts: string[];
+      };
+      rows: Array<{
+        feature: string;
+        operation: string;
+        visibility: string;
+        method: string;
+        path: string;
+        mode: string;
+        source: string;
+        activation: string;
+        schema: Record<string, string>;
+        publicErrors: string[];
+        status: "covered" | "uncovered";
+        planGate: string;
+        configs: string[];
+        pairings: string[];
+        hosts: string[];
+        cases: string[];
+        results: string;
+        notes: string;
+      }>;
+    };
+    expect(matrix.schema).toBe(1);
+    expect(matrix.plan).toBe("2026-12-23-03-core");
+    expect(matrix.betterAuth).toEqual({
+      version: x.version,
+      commit: x.commit,
+    });
+    expect(matrix.claimBoundary.fixtureOnly).toBe(true);
+    expect(matrix.claimBoundary.productionInterop).toBe(false);
+    expect(matrix.claimBoundary.securityParity).toBe(false);
+    expect(matrix.claimBoundary.sessionAuthority).toMatch(/disableCookieCache|authoritative/i);
+    expect(matrix.claimBoundary.cryptoReview).toMatch(/unaudited|review/i);
+    const allPairings = [
+      "upstream/upstream",
+      "blood/blood:embedded",
+      "blood/blood:standalone",
+      "upstream/blood:embedded",
+      "upstream/blood:standalone",
+      "blood/upstream:embedded",
+      "blood/upstream:standalone",
+    ];
+    const allHosts = ["upstream", "blood:embedded", "blood:standalone"];
+    expect(matrix.summary.pairings).toEqual(allPairings);
+    expect(matrix.summary.hosts).toEqual(allHosts);
+    expect(matrix.summary.totalRows).toBe(x.rows.length);
+    expect(matrix.summary.coveredRows).toBe(33);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 33);
+    const keyOf = (row: {
+      feature: string;
+      operation: string;
+      visibility: string;
+      method: string;
+      path: string;
+      mode: string;
+    }) =>
+      [row.feature, row.operation, row.visibility, row.method, row.path, row.mode].join(
+        "\u0000",
+      );
+    const matrixByKey = new Map(matrix.rows.map((row) => [keyOf(row), row]));
+    expect(matrixByKey.size).toBe(x.rows.length);
+    for (const row of x.rows) {
+      const entry = matrixByKey.get(keyOf(row));
+      expect(entry, keyOf(row)).toBeDefined();
+      expect(entry?.source).toBe(row.source);
+      expect(entry?.activation).toBe(row.activation);
+      expect(entry?.schema).toEqual(row.schema);
+      expect(entry?.publicErrors).toEqual(row.publicErrors);
+      expect(entry?.status).toBe(row.status);
+      if (row.status === "covered") {
+        expect(entry?.planGate).toBe("03");
+        expect(entry?.results).toBe("passed");
+        expect(entry?.configs.length).toBeGreaterThan(0);
+        expect(entry?.cases.length).toBeGreaterThan(0);
+        expect(entry?.pairings).toEqual(allPairings);
+        expect(entry?.hosts).toEqual(allHosts);
+        expect(entry?.notes).toMatch(/Plan 03/);
+      } else {
+        expect(entry?.results).toBe("not-run");
+        expect(entry?.configs).toEqual([]);
+        expect(entry?.pairings).toEqual([]);
+        expect(entry?.hosts).toEqual([]);
+        expect(entry?.cases).toEqual([]);
+        expect(entry?.planGate).not.toBe("03");
+        expect(entry?.notes).toMatch(/uncovered/i);
+      }
+    }
   });
 
   it("inventories companion package subpath and client exports", async () => {

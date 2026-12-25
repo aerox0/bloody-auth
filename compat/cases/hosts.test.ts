@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureBloodHosts } from "../harness/blood.js";
@@ -78,6 +80,7 @@ function startupToml(overrides: {
   plugins?: string[];
   maxHeaderBytes?: number;
   idGeneration?: string;
+  authExtra?: string[];
 }): string {
   const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
   const secretsEnv = overrides.secretsEnv ?? "BETTER_AUTH_SECRETS";
@@ -115,8 +118,9 @@ function startupToml(overrides: {
     `id_generation = ${JSON.stringify(idGeneration)}`,
     "session_expires_in = 604800",
     "max_body_bytes = 1048576",
-    `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
+    `max_header_bytes = ${overrides.maxHeaderBytes ?? 16384}`,
     ...pluginLines,
+    ...(overrides.authExtra ?? []),
     "",
     "[auth.features]",
     "email_and_password = true",
@@ -257,10 +261,10 @@ describe("host startup validation", () => {
   );
 
   it(
-    "rejects configured header caps other than the fixed 8192-byte host cap",
+    "rejects configured header caps other than the fixed 16384-byte host cap",
     { timeout: 120_000 },
     async () => {
-      for (const maxHeaderBytes of [4096, 16384]) {
+      for (const maxHeaderBytes of [4096, 8192, 16385]) {
         const result = await runStartup(
           startupToml({ maxHeaderBytes }),
           startupEnv(),
@@ -268,6 +272,7 @@ describe("host startup validation", () => {
         expect(result.exitCode).not.toBe(0);
         expect(result.exitCode).not.toBeNull();
         expect(result.ready).toBe(false);
+        expect(result.stderr).toContain("header_limit_unsupported");
         expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
         expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
@@ -276,21 +281,335 @@ describe("host startup validation", () => {
   );
 
   it(
-    "rejects unsupported uuid and serial id generation before serving",
+    "accepts the documented 16384-byte header cap past configuration validation",
     { timeout: 120_000 },
     async () => {
-      for (const idGeneration of ["uuid", "serial"]) {
+      const result = await runStartup(
+        startupToml({ maxHeaderBytes: 16384 }),
+        startupEnv(),
+      );
+      expect(result.exitCode).not.toBeNull();
+      expect(result.stderr).not.toContain("header_limit_unsupported");
+      expect(result.stderr).not.toContain("invalid_config");
+      expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+      expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+  );
+
+  it(
+    "accepts uuid, serial and configured id generation past configuration validation",
+    { timeout: 120_000 },
+    async () => {
+      const configuredExtra = [
+        "",
+        "[auth.id_generator]",
+        'kind = "deterministic"',
+        'prefix = "cfg_"',
+        "start = 1",
+      ];
+      for (const idGeneration of ["uuid", "serial", "configured"]) {
         const result = await runStartup(
-          startupToml({ idGeneration }),
+          startupToml({
+            idGeneration,
+            ...(idGeneration === "configured" ? { authExtra: configuredExtra } : {}),
+          }),
           startupEnv(),
         );
         expect(result.exitCode).not.toBe(0);
         expect(result.exitCode).not.toBeNull();
         expect(result.ready).toBe(false);
-        expect(result.stderr.includes("unsupported_id_generation")).toBe(true);
+        expect(result.stderr.includes("unsupported_id_generation")).toBe(false);
+        expect(result.stderr.includes("invalid_config")).toBe(false);
         expect(result.stderr.includes(SYNTHETIC_SECRET)).toBe(false);
         expect(result.stderr.includes(SYNTHETIC_DB_URL)).toBe(false);
         expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
+      }
+    },
+  );
+
+  it(
+    "rejects unknown id generation and invalid mapping configuration before serving",
+    { timeout: 120_000 },
+    async () => {
+      const invalidConfigs: string[] = [
+        startupToml({ idGeneration: "bogus" }),
+        startupToml({ idGeneration: "configured" }),
+        startupToml({
+          idGeneration: "text",
+          authExtra: [
+            "",
+            "[auth.id_generator]",
+            'kind = "deterministic"',
+            'prefix = "cfg_"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "unknown"',
+            'table = "unknown_table"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "bad-table!"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user_two"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.fields]]",
+            'canonical = "notAField"',
+            'column = "other"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "hidden"',
+            'column = "hidden"',
+            'type = "unknown-type"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "hidden"',
+            'column = "hidden"',
+            'type = "string"',
+            'default_json = "{not-json"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "big"',
+            'column = "big"',
+            'type = "string"',
+            "bigint = true",
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "flag"',
+            'column = "flag"',
+            'type = "boolean"',
+            'default_json = "5"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "text"',
+            'column = "text"',
+            'type = "string"',
+            'default_json = "true"',
+          ],
+        }),
+        startupToml({
+          authExtra: [
+            "",
+            "[[auth.models]]",
+            'model = "user"',
+            'table = "user"',
+            "[[auth.models.additional_fields]]",
+            'name = "required"',
+            'column = "required"',
+            'type = "string"',
+            "required = true",
+            'default_json = "null"',
+          ],
+        }),
+      ];
+      for (const configToml of invalidConfigs) {
+        const result = await runStartup(configToml, startupEnv());
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr.includes("invalid_config")).toBe(true);
+        expect(result.stderr.includes(SYNTHETIC_SECRET)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_DB_URL)).toBe(false);
+        expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
+      }
+    },
+  );
+
+  it(
+    "rejects delivery URLs with userinfo, fragments, bad hosts or invalid ports",
+    { timeout: 120_000 },
+    async () => {
+      const authExtra = [
+        "",
+        "[auth.delivery]",
+        "",
+        "[auth.delivery.email]",
+        'url_env = "BLOOD_TEST_INVALID_DELIVERY_URL"',
+        'token_env = "BLOOD_TEST_INVALID_DELIVERY_TOKEN"',
+        "",
+        "[[auth.delivery.templates]]",
+        'name = "synthetic.template"',
+        'channel = "email"',
+        'body = "Verify {{name}}"',
+        'link = "https://example.test/verify?token={{url:token}}"',
+      ];
+      const urls = [
+        "https://user:pass@delivery.example.test/hook",
+        "https://delivery.example.test/hook#frag",
+        "https://-bad.example.test/hook",
+        "https://delivery..example.test/hook",
+        "https://delivery.example.test:0/hook",
+        "https://delivery.example.test:99999/hook",
+      ];
+      for (const url of urls) {
+        const result = await runStartup(
+          startupToml({ authExtra }),
+          startupEnv({
+            BLOOD_TEST_INVALID_DELIVERY_URL: url,
+            BLOOD_TEST_INVALID_DELIVERY_TOKEN: "synthetic-delivery-token-0123456789",
+          }),
+        );
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr).toContain("invalid_delivery_config");
+        expect(result.stderr).not.toContain(url);
+        expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+        expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+        expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+      }
+    },
+  );
+
+  it(
+    "rejects probe-only hook/effect fixtures on standalone startup",
+    { timeout: 120_000 },
+    async () => {
+      const deliveryExtra = [
+        "",
+        "[auth.delivery]",
+        "allow_private_ips = false",
+        "",
+        "[auth.delivery.email]",
+        'url_env = "BLOOD_TEST_VALID_DELIVERY_URL"',
+        'token_env = "BLOOD_TEST_VALID_DELIVERY_TOKEN"',
+        "",
+        "[[auth.delivery.templates]]",
+        'name = "synthetic.template"',
+        'channel = "email"',
+        'body = "Verify {{name}}"',
+        'link = "https://example.test/verify?token={{url:token}}"',
+      ];
+      const cases: string[][] = [
+        [
+          "",
+          "[auth.verification_hooks]",
+          "[[auth.verification_hooks.create_before]]",
+          'name = "synthetic.hook"',
+        ],
+        [
+          "",
+          "[auth.identity_hooks]",
+          'after_create = ["synthetic.hook"]',
+        ],
+        [
+          "",
+          "[auth.email_verification]",
+          'before_hook_effects = ["synthetic.hook"]',
+        ],
+        [
+          "",
+          "[auth.change_email]",
+          "send_change_email_confirmation = true",
+          'confirmation_template = "synthetic.template"',
+          'confirmation_effects = ["synthetic.hook"]',
+          ...deliveryExtra,
+        ],
+        [
+          "",
+          "[auth.user_delete]",
+          "enabled = true",
+          "send_delete_account_verification = true",
+          'template = "synthetic.template"',
+          'effects = ["synthetic.hook"]',
+          ...deliveryExtra,
+        ],
+        [
+          "",
+          "[auth.delivery]",
+          "allow_private_ips = false",
+          "",
+          "[auth.delivery.email]",
+          'url_env = "BLOOD_TEST_VALID_DELIVERY_URL"',
+          'token_env = "BLOOD_TEST_VALID_DELIVERY_TOKEN"',
+          "",
+          "[[auth.delivery.templates]]",
+          'name = "synthetic.template"',
+          'channel = "email"',
+          'body = "Verify {{name}}"',
+          'link = "https://example.test/verify?token={{url:token}}"',
+          "",
+          "[[auth.delivery.effects]]",
+          'name = "synthetic.hook"',
+          'channel = "email"',
+          'template = "synthetic.template"',
+        ],
+      ];
+      for (const authExtra of cases) {
+        const result = await runStartup(
+          startupToml({ authExtra }),
+          startupEnv({
+            BLOOD_TEST_VALID_DELIVERY_URL: "https://delivery.example.test/hook",
+            BLOOD_TEST_VALID_DELIVERY_TOKEN:
+              "synthetic-delivery-token-0123456789",
+          }),
+        );
+        expect(result.exitCode).not.toBe(0);
+        expect(result.exitCode).not.toBeNull();
+        expect(result.ready).toBe(false);
+        expect(result.stderr).toContain("probe_only_config");
+        expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+        expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+        expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
       }
     },
   );
@@ -377,6 +696,145 @@ async function waitForExit(
   }
   return result;
 }
+
+async function waitForStandaloneReady(
+  child: ReturnType<typeof spawn>,
+  timeoutMs: number,
+): Promise<{ url: string; readyUrl: string }> {
+  return await new Promise<{ url: string; readyUrl: string }>((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Timed out waiting for standalone host readiness"));
+    }, timeoutMs);
+    const finish = (): void => {
+      settled = true;
+      clearTimeout(timer);
+    };
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8192);
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      const lines = stdout.split("\n");
+      stdout = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as {
+            kind?: string;
+            url?: string;
+            readyUrl?: string;
+          };
+          if (
+            parsed.kind === "ready" &&
+            typeof parsed.url === "string" &&
+            typeof parsed.readyUrl === "string" &&
+            !settled
+          ) {
+            finish();
+            resolve({ url: parsed.url, readyUrl: parsed.readyUrl });
+            return;
+          }
+        } catch {
+          // Ignore non-JSON output.
+        }
+      }
+    });
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      finish();
+      reject(
+        new Error(
+          `Standalone host exited before ready (code ${String(code)}, signal ${String(signal)}): ${stderr.trim()}`,
+        ),
+      );
+    });
+  });
+}
+
+describe("standalone host shutdown", () => {
+  it(
+    "reports 503 not-ready on /ready while draining and skips IPC reload",
+    { timeout: 120_000 },
+    async () => {
+      const hosts = await ensureBloodHosts();
+      await withDatabase(async (url) => {
+        await migrateReference(defaultProfile, url);
+        await mkdir("/tmp/opencode", { recursive: true });
+        const directory = await mkdtemp("/tmp/opencode/bloody-auth-drain-");
+        const configPath = join(directory, "config.toml");
+        await writeFile(configPath, startupToml({}), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        const child = spawn(hosts.server, ["serve", configPath], {
+          cwd: process.cwd(),
+          env: startupEnv({ DATABASE_URL: url }),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let socket: ReturnType<typeof createConnection> | null = null;
+        try {
+          const ready = await waitForStandaloneReady(child, 15_000);
+          const initial = await fetch(ready.readyUrl);
+          expect(initial.status).toBe(200);
+          expect(await initial.json()).toEqual({ ready: true });
+
+          const publicUrl = new URL(ready.url);
+          socket = createConnection({
+            host: "127.0.0.1",
+            port: Number(publicUrl.port),
+          });
+          await once(socket, "connect");
+          // Hold an incomplete request open so graceful drain remains active
+          // while /ready is polled.
+          socket.write(
+            "POST /api/auth/sign-up/email HTTP/1.1\r\n" +
+              "Host: 127.0.0.1\r\n" +
+              "Content-Type: application/json\r\n" +
+              "Content-Length: 100\r\n\r\n{",
+          );
+          await new Promise((resolve) => setTimeout(resolve, 150));
+
+          const started = Date.now();
+          child.kill("SIGTERM");
+          let notReady: { status: number; body: unknown } | null = null;
+          while (Date.now() - started < 3_000) {
+            try {
+              const response = await fetch(ready.readyUrl);
+              if (response.status === 503) {
+                notReady = { status: response.status, body: await response.json() };
+                break;
+              }
+              await response.text();
+            } catch {
+              // The readiness listener may close after the drain finishes.
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          expect(notReady).toEqual({ status: 503, body: { ready: false } });
+
+          socket.destroy();
+          socket = null;
+          const result = await waitForExit(child, 8_000);
+          expect(result.timedOut).toBe(false);
+          expect(result.code).toBe(0);
+        } finally {
+          if (socket) socket.destroy();
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+            await waitForExit(child, 2_000);
+          }
+          await rm(directory, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+});
 
 describe("embedded host shutdown", () => {
   it(

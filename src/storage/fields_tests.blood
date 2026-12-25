@@ -1,0 +1,783 @@
+namespace bloody_auth
+
+priv fn fields_test_config(generation: IdGeneration) -> Config {
+    let secret: str = "synthetic-fields-test-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        id_generation: generation,
+        ..Config.default()
+    }
+}
+
+priv fn fields_renamed_models() -> Vec<ModelConfig> {
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "app_user".clone(),
+                fields: [
+                    FieldMapping { canonical: "name".clone(), column: "full_name".clone() },
+                    FieldMapping { canonical: "email".clone(), column: "email_address".clone() },
+                    FieldMapping { canonical: "emailVerified".clone(), column: "email_verified".clone() },
+                    FieldMapping { canonical: "image".clone(), column: "avatar_url".clone() },
+                    FieldMapping { canonical: "createdAt".clone(), column: "created_at".clone() },
+                    FieldMapping { canonical: "updatedAt".clone(), column: "updated_at".clone() },
+                ],
+                additional_fields: [
+                    AdditionalField {
+                        name: "internal".clone(),
+                        column: "internal_note".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"hidden-default\"".clone(),
+                        input: false,
+                        returned: false,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "publicNote".clone(),
+                        column: "public_note".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: true,
+                    },
+                    AdditionalField {
+                        name: "flags".clone(),
+                        column: "flag_list".clone(),
+                        field_type: .StringArray,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "score".clone(),
+                        column: "score_value".clone(),
+                        field_type: .Integer,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    models
+}
+
+test "fields_project_input_validates_types_defaults_and_permissions" {
+    let config: Config = fields_test_config(.Text)
+    let input: str = project("{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":true,\"unknown\":\"drop\"}", "user", .Input)?
+    assert input.contains("\"emailVerified\":false")
+    assert input.contains("\"name\":\"Ada\"")
+    assert !input.contains("unknown")
+
+    let bad_type: bool = try {
+        let _ = project("{\"name\":7,\"email\":\"ada@example.test\"}", "user", .Input)?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR"
+    }
+    assert bad_type
+
+    let missing: bool = try {
+        let _ = project("{\"name\":\"Ada\"}", "user", .Input)?
+        false
+    } catch {
+        e => e.code == "MISSING_FIELD"
+    }
+    assert missing
+
+    let config: Config = Config {
+        models: fields_renamed_models(),
+        ..config
+    }
+    let extras: str = project_additional_input(
+        "{\"publicNote\":\"hello\",\"flags\":[\"a\",\"b\"],\"score\":7,\"unknown\":\"drop\"}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert extras.contains("\"publicNote\":\"hello\"")
+    assert extras.contains("\"internal\":\"hidden-default\"")
+    assert extras.contains("\"flags\":[\"a\",\"b\"]")
+    assert extras.contains("\"score\":7")
+    assert !extras.contains("unknown")
+
+    let bad_array: bool = try {
+        let _ = project_additional_input("{\"flags\":[\"a\",3]}", "user".clone(), config.clone())?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR"
+    }
+    assert bad_array
+
+    let overridden: str = project_additional_input(
+        "{\"internal\":\"override\"}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert overridden.contains("\"internal\":\"hidden-default\"")
+    assert !overridden.contains("override")
+
+    let forbidden: bool = try {
+        let _ = project_update(
+            "{\"internal\":\"override\"}",
+            "user".clone(),
+            config.clone(),
+        )?
+        false
+    } catch {
+        e => e.code == "FIELD_NOT_ALLOWED"
+    }
+    assert forbidden
+
+    let update: str = project_update(
+        "{\"publicNote\":\"updated\"}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert update == "{\"publicNote\":\"updated\"}"
+}
+
+test "fields_project_persistence_output_renames_hidden_and_unknown" {
+    let config: Config = Config {
+        models: fields_renamed_models(),
+        ..fields_test_config(.Serial)
+    }
+    let canonical: str = "{\"id\":\"1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"internal\":\"hidden-default\",\"publicNote\":\"hello\",\"flags\":[\"a\"],\"score\":3,\"legacy\":\"keep\"}"
+    let persistence: str = project_persistence(canonical.clone(), "user".clone(), config.clone())?
+    assert persistence.contains("\"full_name\":\"Ada\"")
+    assert persistence.contains("\"email_address\":\"ada@example.test\"")
+    assert persistence.contains("\"internal_note\":\"hidden-default\"")
+    assert persistence.contains("\"public_note\":\"hello\"")
+    assert persistence.contains("\"legacy\":\"keep\"")
+    assert !persistence.contains("\"name\"")
+
+    let physical: str = "{\"id\":12,\"full_name\":\"Ada\",\"email_address\":\"ada@example.test\",\"email_verified\":false,\"avatar_url\":null,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"internal_note\":\"hidden-default\",\"public_note\":\"hello\",\"flag_list\":[\"a\"],\"score_value\":3,\"app_unknown\":\"keep\"}"
+    let output: str = project_output(physical, "user".clone(), config.clone())?
+    assert output.contains("\"id\":\"12\"")
+    assert output.contains("\"name\":\"Ada\"")
+    assert output.contains("\"publicNote\":\"hello\"")
+    assert output.contains("\"flags\":[\"a\"]")
+    assert output.contains("\"score\":3")
+    assert output.contains("\"createdAt\":\"2026-01-01T00:00:00.000Z\"")
+    assert !output.contains("internal")
+    assert !output.contains("app_unknown")
+    assert !output.contains("full_name")
+
+    let session_config: Config = Config {
+        id_generation: .Serial,
+        ..fields_test_config(.Serial)
+    }
+    let session_output: str = project_output(
+        "{\"id\":7,\"expiresAt\":\"2026-01-01T01:00:00Z\",\"token\":\"tok\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"ipAddress\":null,\"userAgent\":null,\"userId\":12}",
+        "session".clone(),
+        session_config.clone(),
+    )?
+    assert session_output.contains("\"id\":\"7\"")
+    assert session_output.contains("\"userId\":\"12\"")
+}
+
+test "fields_build_insert_update_and_where_binding_are_supplied_only" {
+    let config: Config = Config {
+        models: fields_renamed_models(),
+        ..fields_test_config(.Serial)
+    }
+    let row: str = "{\"id\":\"1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"internal\":\"hidden-default\",\"publicNote\":\"hello\"}"
+    let (insert_sql, insert_params) = build_insert(config.clone(), "user".clone(), row, false)?
+    assert insert_sql.starts_with("INSERT INTO \"app_user\"")
+    assert !insert_sql.contains("\"id\"")
+    assert insert_sql.contains("\"full_name\"")
+    assert insert_params.len() == 8u64
+    let (insert_with_id, _) = build_insert(config.clone(), "user".clone(), row, true)?
+    assert insert_with_id.contains("\"id\"")
+
+    let supplied: str = project_update("{\"publicNote\":\"changed\"}", "user".clone(), config.clone())?
+    let bind: sql.Val = bind_field_text(config.clone(), "user".clone(), "id".clone(), "12".clone())?
+    let (update_sql, update_params) = build_update(
+        config.clone(),
+        "user".clone(),
+        supplied,
+        "id".clone(),
+        bind,
+    )?
+    assert update_sql.starts_with("UPDATE \"app_user\" SET \"public_note\" = ? WHERE \"id\" = ?")
+    assert update_params.len() == 2u64
+    assert !update_sql.contains("internal")
+    assert !update_sql.contains("full_name")
+
+    let id_bind: sql.Val = bind_field_text(config.clone(), "session".clone(), "userId".clone(), "12".clone())?
+    match id_bind {
+        .Int(value) => assert value == 12i64,
+        _ => assert false,
+    }
+    let bad_bind: bool = try {
+        let _ = bind_field_text(config.clone(), "session".clone(), "userId".clone(), "nope".clone())?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR"
+    }
+    assert bad_bind
+}
+
+test "fields_validate_model_mappings" {
+    let base: Config = fields_test_config(.Text)
+    assert valid_model_configs(base.clone())
+    let renamed: Config = Config {
+        models: fields_renamed_models(),
+        ..base.clone()
+    }
+    assert valid_model_configs(renamed)
+    let bad_default: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < bad_default.len() {
+        if bad_default[i].model == "user" {
+            bad_default[i] = ModelConfig {
+                additional_fields: [AdditionalField {
+                    name: "bad".clone(),
+                    column: "bad".clone(),
+                    field_type: .String,
+                    required: false,
+                    has_default: true,
+                    default_json: "{".clone(),
+                    input: true,
+                    returned: true,
+                    unique: false,
+                    index: false,
+                }],
+                ..default_model_config("user", "user")
+            }
+        }
+        i += 1u64
+    }
+    let invalid: Config = Config {
+        models: bad_default,
+        ..base
+    }
+    assert !valid_model_configs(invalid)
+}
+
+test "fields_project_supported_additional_field_types" {
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "user".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "active".clone(),
+                        column: "active_flag".clone(),
+                        field_type: .Boolean,
+                        required: false,
+                        has_default: true,
+                        default_json: "true".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "seenAt".clone(),
+                        column: "seen_at".clone(),
+                        field_type: .Date,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "meta".clone(),
+                        column: "meta_json".clone(),
+                        field_type: .Json,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "scores".clone(),
+                        column: "score_list".clone(),
+                        field_type: .NumberArray,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "big".clone(),
+                        column: "big_number".clone(),
+                        field_type: .BigInt,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    let config: Config = Config {
+        models: models,
+        ..fields_test_config(.Text)
+    }
+    let extras: str = project_additional_input(
+        "{\"seenAt\":\"2026-01-01T00:00:00Z\",\"meta\":{\"a\":[1,true]},\"scores\":[1,2],\"big\":42}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert extras.contains("\"active\":true")
+    assert extras.contains("\"seenAt\":\"2026-01-01T00:00:00Z\"")
+    assert extras.contains("\"meta\":{\"a\":[1,true]}")
+    assert extras.contains("\"scores\":[1,2]")
+    assert extras.contains("\"big\":42")
+
+    let bad_date: bool = try {
+        let _ = project_additional_input("{\"seenAt\":\"not-a-date\"}", "user".clone(), config.clone())?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR"
+    }
+    assert bad_date
+
+    let output: str = project_output(
+        "{\"id\":\"u1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"active_flag\":true,\"seen_at\":\"2026-01-01T00:00:00Z\",\"meta_json\":{\"a\":[1,true]},\"score_list\":[1,2],\"big_number\":42}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert output.contains("\"active\":true")
+    assert output.contains("\"seenAt\":\"2026-01-01T00:00:00.000Z\"")
+    assert output.contains("\"meta\":{\"a\":[1,true]}")
+    assert output.contains("\"scores\":[1,2]")
+    assert output.contains("\"big\":42")
+
+    let (insert_sql, params) = build_insert(
+        config.clone(),
+        "user".clone(),
+        "{\"id\":\"u1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"active\":true,\"meta\":{\"a\":1},\"scores\":[1,2],\"big\":42}",
+        true,
+    )?
+    assert insert_sql.contains("\"active_flag\"")
+    assert insert_sql.contains("\"meta_json\"")
+    assert params.len() == 11u64
+}
+
+priv layer FieldsConfiguredIdDb(ids: Vec<str>): sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            sql.BatchKind.Query => {
+                let cols: Vec<str> = Vec.new<str>()
+                cols.push("id".clone())
+                let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                for id in ids {
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text(id.clone()))
+                    items.push(sql.Record { vals: vals })
+                }
+                sql.BatchOut.Rows {
+                    rows: sql.Rows { columns: cols, items: items },
+                }
+            },
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "fields_configured_deterministic_id_uses_max_existing_suffix" {
+    let config: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..fields_test_config(.Configured)
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, FieldsConfiguredIdDb(Vec.new<str>()), std.sys.Random.Fixed } {
+        assert max_configured_id_suffix(config.clone(), "session".clone(), "cfg_".clone())? is .None
+        let fresh: str = configured_id(config.clone(), "session".clone())?
+        assert fresh == "cfg_session-1"
+    }
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        FieldsConfiguredIdDb([
+            "cfg_session-1".clone(),
+            "cfg_session-2".clone(),
+            "cfg_account-9".clone(),
+            "other-id".clone(),
+        ]),
+        std.sys.Random.Fixed,
+    } {
+        let suffix: Option<u64> =
+            max_configured_id_suffix(config.clone(), "session".clone(), "cfg_".clone())?
+        assert suffix is .Some(2u64)
+        let next: str = configured_id(config.clone(), "session".clone())?
+        assert next == "cfg_session-3"
+        let account_next: str = configured_id(config.clone(), "account".clone())?
+        assert account_next == "cfg_account-10"
+    }
+}
+
+test "fields_provider_account_projection_validates_filters_and_transforms_once" {
+    let config: Config = Config {
+        models: [
+            default_model_config("user", "user"),
+            default_model_config("session", "session"),
+            ModelConfig {
+                model: "account".clone(),
+                table: "account".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "someAccountField".clone(),
+                        column: "some_account_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "serverOwnedField".clone(),
+                        column: "server_owned_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: false,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "checkedField".clone(),
+                        column: "checked_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.Some(.Email),
+                        transform: Option.Some(.Lowercase),
+                    },
+                    AdditionalField {
+                        name: "prefixedField".clone(),
+                        column: "prefixed_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.Some(.Prefix { prefix: "prefix:".clone() }),
+                    },
+                    AdditionalField {
+                        name: "defaultedField".clone(),
+                        column: "defaulted_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"Default@Example.com\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.Some(.Lowercase),
+                    },
+                ],
+            },
+            default_model_config("verification", "verification"),
+        ],
+        ..fields_test_config(.Text)
+    }
+    let projected: str = project_provider_fields(
+        "{\"providerId\":\"attacker\",\"accountId\":\"attacker\",\"unknown\":\"x\",\"serverOwnedField\":\"owned\",\"someAccountField\":\"kept\",\"checkedField\":\"Mixed.Case@Example.com\",\"prefixedField\":\"value\"}".clone(),
+        "account".clone(),
+        config.clone(),
+    )?
+    assert projected.contains("\"someAccountField\":\"kept\"")
+    assert projected.contains("\"checkedField\":\"Mixed.Case@Example.com\"")
+    assert !projected.contains("providerId")
+    assert !projected.contains("accountId")
+    assert !projected.contains("unknown")
+    assert !projected.contains("serverOwnedField")
+
+    let invalid: bool = try {
+        let _ = project_provider_fields(
+            "{\"checkedField\":\"not-an-email\"}".clone(),
+            "account".clone(),
+            config.clone(),
+        )?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR" && e.status == 400u16
+    }
+    assert invalid
+
+    let transformed: str = project_additional_update(
+        "{\"checkedField\":\"Mixed.Case@Example.com\",\"prefixedField\":\"value\"}".clone(),
+        "account".clone(),
+        config.clone(),
+    )?
+    assert transformed.contains("\"checkedField\":\"mixed.case@example.com\"")
+    assert transformed.contains("\"prefixedField\":\"prefix:value\"")
+    assert !transformed.contains("prefix:prefix:")
+
+    let create_row: str = project_create_row(
+        "{\"id\":\"a1\",\"accountId\":\"u1\",\"providerId\":\"credential\",\"userId\":\"u1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}".clone(),
+        "account".clone(),
+        config.clone(),
+    )?
+    assert create_row.contains("\"checkedField\":\"undefined\"")
+    assert create_row.contains("\"prefixedField\":\"prefix:undefined\"")
+    assert create_row.contains("\"defaultedField\":\"default@example.com\"")
+    let (insert_sql, insert_params) = build_insert(
+        config.clone(),
+        "account".clone(),
+        create_row,
+        true,
+    )?
+    assert insert_sql.contains("checked_field")
+    assert insert_sql.contains("prefixed_field")
+    assert insert_sql.contains("defaulted_field")
+    assert insert_params.len() >= 9u64
+}
+
+test "fields_input_false_defaulted_transform_applies_for_supplied_falsy_and_absent" {
+    let base: Config = fields_test_config(.Text)
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "user".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "hiddenDefault".clone(),
+                        column: "hidden_default".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"MiXeD-Default\"".clone(),
+                        input: false,
+                        returned: false,
+                        unique: false,
+                        index: false,
+                        transform: Option.Some(.Lowercase),
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    let config: Config = Config {
+        models: models,
+        ..base
+    }
+    for payload in [
+        "{\"hiddenDefault\":\"\"}".clone(),
+        "{\"hiddenDefault\":null}".clone(),
+        "{\"hiddenDefault\":false}".clone(),
+        "{\"hiddenDefault\":0}".clone(),
+        "{\"hiddenDefault\":\"forged\"}".clone(),
+        "{}".clone(),
+    ] {
+        let projected: str = project_additional_input(
+            payload.clone(),
+            "user".clone(),
+            config.clone(),
+        )?
+        assert projected == "{\"hiddenDefault\":\"mixed-default\"}"
+    }
+    let falsy_update: str = project_additional_update(
+        "{\"hiddenDefault\":\"\"}".clone(),
+        "user".clone(),
+        config.clone(),
+    )?
+    assert falsy_update == "{}"
+    let forbidden: bool = try {
+        let _ = project_additional_update(
+            "{\"hiddenDefault\":\"forged\"}".clone(),
+            "user".clone(),
+            config.clone(),
+        )?
+        false
+    } catch {
+        e => e.code == "FIELD_NOT_ALLOWED"
+    }
+    assert forbidden
+}
+
+test "fields_coerce_record_update_row_matches_pg_record_coercion" {
+    let base: Config = fields_test_config(.Text)
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "user".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "note".clone(),
+                        column: "note".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "flag".clone(),
+                        column: "flag".clone(),
+                        field_type: .Boolean,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "count".clone(),
+                        column: "count".clone(),
+                        field_type: .Integer,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "hidden".clone(),
+                        column: "hidden".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: false,
+                        returned: false,
+                        unique: false,
+                        index: false,
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "checked".clone(),
+                        column: "checked".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.Some(.Email),
+                        transform: Option.None,
+                    },
+                    AdditionalField {
+                        name: "tags".clone(),
+                        column: "tags".clone(),
+                        field_type: .Json,
+                        required: false,
+                        has_default: false,
+                        default_json: "null".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.None,
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    let config: Config = Config {
+        models: models,
+        ..base
+    }
+    let coerced: str = coerce_record_update_row(
+        "{\"note\":7,\"flag\":\"yes\",\"count\":\"42\",\"hidden\":\"x\",\"checked\":7,\"tags\":{\"a\":1},\"unknown\":true,\"nullNote\":null}".clone(),
+        "user".clone(),
+        config.clone(),
+        false,
+    )?
+    assert coerced == "{\"note\":\"7\",\"flag\":true,\"count\":42,\"hidden\":\"x\",\"checked\":7,\"tags\":{\"a\":1},\"unknown\":true,\"nullNote\":null}"
+    let additional_only: str = coerce_record_update_row(
+        "{\"name\":7,\"note\":true,\"flag\":0,\"count\":5}".clone(),
+        "user".clone(),
+        config.clone(),
+        true,
+    )?
+    assert additional_only == "{\"name\":7,\"note\":\"true\",\"flag\":false,\"count\":5}"
+}

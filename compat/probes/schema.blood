@@ -6,6 +6,34 @@ priv struct SchemaFailure {
 }
 
 @derive(std.Json)
+priv struct SchemaFieldMappingRequest {
+    canonical: str,
+    column: str,
+}
+
+@derive(std.Json)
+priv struct SchemaAdditionalFieldRequest {
+    name: str,
+    column: str,
+    fieldType: str,
+    required: bool,
+    input: bool,
+    returned: bool,
+    unique: bool,
+    index: bool,
+    bigint: bool,
+    defaultJson: str,
+}
+
+@derive(std.Json)
+priv struct SchemaModelRequest {
+    model: str,
+    table: str,
+    fields: Vec<SchemaFieldMappingRequest>,
+    additionalFields: Vec<SchemaAdditionalFieldRequest>,
+}
+
+@derive(std.Json)
 priv struct SchemaRequest {
     name: str,
     operation: str,
@@ -18,6 +46,11 @@ priv struct SchemaRequest {
     secondaryStore: str,
     schemaName: str,
     idGeneration: str,
+    idGeneratorKind: str,
+    idGeneratorPrefix: str,
+    idGeneratorStart: u64,
+    rateLimitStorage: str,
+    models: Vec<SchemaModelRequest>,
 }
 
 @derive(std.Json)
@@ -63,9 +96,88 @@ priv fn parse_id_generation(text: str) -> bloody_auth.IdGeneration fails { Schem
         .Uuid
     } else if text == "serial" {
         .Serial
+    } else if text == "configured" {
+        .Configured
     } else {
         fail SchemaFailure { msg: "unknown id generation" }
     }
+}
+
+priv fn parse_field_type(text: str) -> bloody_auth.FieldType fails { SchemaFailure } {
+    if text == "string" {
+        .String
+    } else if text == "number" {
+        .Integer
+    } else if text == "boolean" {
+        .Boolean
+    } else if text == "date" {
+        .Date
+    } else if text == "json" {
+        .Json
+    } else if text == "string[]" {
+        .StringArray
+    } else if text == "number[]" {
+        .NumberArray
+    } else {
+        fail SchemaFailure { msg: "unknown additional field type" }
+    }
+}
+
+priv fn build_models(
+    requested: Vec<SchemaModelRequest>,
+) -> Vec<bloody_auth.ModelConfig> fails { SchemaFailure } {
+    let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
+    for request in requested {
+        let fields: Vec<bloody_auth.FieldMapping> = Vec.new<bloody_auth.FieldMapping>()
+        for field in request.fields {
+            fields.push(bloody_auth.FieldMapping {
+                canonical: field.canonical.clone(),
+                column: field.column.clone(),
+            })
+        }
+        let additional: Vec<bloody_auth.AdditionalField> = Vec.new<bloody_auth.AdditionalField>()
+        for field in request.additionalFields {
+            let raw_type: bloody_auth.FieldType = parse_field_type(field.fieldType.clone())?
+            let resolved_type: bloody_auth.FieldType =
+                if field.bigint && (raw_type is bloody_auth.FieldType.Integer) {
+                    .BigInt
+                } else {
+                    raw_type
+                }
+            let has_default: bool = !field.defaultJson.is_empty()
+            additional.push(bloody_auth.AdditionalField {
+                name: field.name.clone(),
+                column: field.column.clone(),
+                field_type: resolved_type,
+                required: field.required,
+                has_default: has_default,
+                default_json: field.defaultJson.clone(),
+                input: field.input,
+                returned: field.returned,
+                unique: field.unique,
+                index: field.index,
+            })
+        }
+        let parsed: bloody_auth.ModelConfig = bloody_auth.ModelConfig {
+            model: request.model.clone(),
+            table: request.table.clone(),
+            fields: fields,
+            additional_fields: additional,
+        }
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < models.len() {
+            if models[i].model == request.model {
+                found = .Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(index) => models[index] = parsed,
+            .None => models.push(parsed),
+        }
+    }
+    models
 }
 
 priv fn build_config(request: SchemaRequest) -> bloody_auth.Config fails { SchemaFailure } {
@@ -77,6 +189,31 @@ priv fn build_config(request: SchemaRequest) -> bloody_auth.Config fails { Schem
         secret: request.secret.clone(),
         ..bloody_auth.CookieSettings.default()
     }
+    let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
+        if request.idGeneratorKind.is_empty() {
+            Option.None
+        } else {
+            let kind: bloody_auth.ConfiguredIdKind =
+                if request.idGeneratorKind == "deterministic" {
+                    .Deterministic
+                } else if request.idGeneratorKind == "prefixed" {
+                    .Prefixed
+                } else {
+                    fail SchemaFailure { msg: "unknown id generator kind" }
+                }
+            Option.Some(bloody_auth.ConfiguredIdGenerator {
+                kind: kind,
+                prefix: request.idGeneratorPrefix.clone(),
+                start: request.idGeneratorStart,
+            })
+        }
+    let models: Vec<bloody_auth.ModelConfig> = build_models(request.models.clone())?
+    let rate_limit_storage: bloody_auth.RateLimitStorage =
+        if request.rateLimitStorage == "database" {
+            .Database
+        } else {
+            .Memory
+        }
     let config: bloody_auth.Config = bloody_auth.Config {
         origin: request.origin.clone(),
         base_path: request.basePath.clone(),
@@ -85,6 +222,12 @@ priv fn build_config(request: SchemaRequest) -> bloody_auth.Config fails { Schem
         authority: authority,
         schema_name: request.schemaName.clone(),
         id_generation: id_generation,
+        id_generator: id_generator,
+        models: models,
+        limits: bloody_auth.Limits {
+            rate_limit_storage: rate_limit_storage,
+            ..bloody_auth.Limits.default()
+        },
         ..bloody_auth.Config.default()
     }
     bloody_auth.Config.with_session_expires_in(config, request.sessionExpiresIn)
@@ -133,18 +276,14 @@ priv fn check_against_database(
             },
         }
     } else {
-        let rejected: bool = try {
+        let code: str = try {
             bloody_auth.check_schema(expected)?
-            false
+            "schema_mismatch".clone()
         } catch {
-            e => e.code == "schema_mismatch"
+            e => e.code.clone()
         }
-        if !rejected {
-            result.accepted = false
-            result.errorCode = "schema_check_inconsistent".clone()
-        } else {
-            result.errorCode = "schema_mismatch".clone()
-        }
+        result.accepted = false
+        result.errorCode = code
     }
     result
 }

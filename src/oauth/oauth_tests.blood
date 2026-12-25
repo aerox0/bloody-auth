@@ -1,0 +1,1110 @@
+namespace bloody_auth
+
+priv fn oauth_test_provider(options: ProviderOptions) -> Provider {
+    Provider {
+        id: "github".clone(),
+        name: "GitHub".clone(),
+        kind: .GitHub,
+        options: options.clone(),
+    }
+}
+
+priv fn oauth_test_options() -> ProviderOptions {
+    ProviderOptions {
+        client_id: "synthetic-client-id".clone(),
+        client_secret: "synthetic-client-secret".clone(),
+        ..ProviderOptions.default()
+    }
+}
+
+priv fn oauth_test_github_config(secret: str) -> Config {
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv layer OAuthTestFailDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv fn oauth_test_begin_call(config: Config, body: str) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/sign-in/social".clone()),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: body.clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/social".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: body.len,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+test "oauth_pkce_standard_vector_and_random_shapes" {
+    // RFC 7636 Appendix B verifier/challenge vector.
+    assert pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone())
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    provide { std.sys.Random.Fixed } {
+        let verifier: str = oauth_random_string(128u64)?
+        let state: str = oauth_random_string(32u64)?
+        assert verifier.len == 128u64
+        assert state.len == 32u64
+        let i: u64 = 0u64
+        while i < verifier.len {
+            let b: u8 = verifier.byte(i)
+            let ok: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || b == 45u8
+                || b == 95u8
+            assert ok
+            i += 1u64
+        }
+    }
+    assert oauth_decode_cookie_value("%24ba%241%24abc".clone()) == "$$ba$$1$$abc"
+    assert oauth_decode_cookie_value("%ZZ".clone()) == "%ZZ"
+    let config: Config = oauth_test_github_config("synthetic-oauth-test-secret".clone())
+    assert oauth_default_error_url(config.clone()) == "http://127.0.0.1/api/auth/error"
+    let custom: Config = Config {
+        on_api_error: OnApiErrorSettings {
+            error_url: "/custom".clone(),
+            ..config.clone().on_api_error
+        },
+        ..config
+    }
+    assert oauth_default_error_url(custom) == "/custom"
+}
+
+test "oauth_provider_types_and_github_authorize_url" {
+    let options: ProviderOptions = ProviderOptions {
+        scopes: ["gist".clone()],
+        prompt: Option.Some("consent".clone()),
+        authorization_endpoint: Option.Some(
+            "https://github.example.test/authorize?existing=1&state=old".clone(),
+        ),
+        user_field_mappings: [OAuthFieldMapping {
+            source: "company".clone(),
+            target: "company".clone(),
+        }],
+        ..oauth_test_options()
+    }
+    let provider: Provider = oauth_test_provider(options)
+    assert provider.id == "github"
+    assert provider.name == "GitHub"
+    let input: Authorization = Authorization {
+        state: "synthetic-state".clone(),
+        code_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone(),
+        scopes: ["repo".clone()],
+        redirect_uri: "https://app.example.test/api/auth/callback/github".clone(),
+        login_hint: Option.Some("octo".clone()),
+        additional_params: [
+            KeyValue { key: "allow_signup".clone(), value: "false".clone() },
+            KeyValue { key: "state".clone(), value: "forged".clone() },
+            KeyValue { key: "client_id".clone(), value: "forged".clone() },
+            KeyValue { key: "redirect_uri".clone(), value: "forged".clone() },
+            KeyValue { key: "response_type".clone(), value: "token".clone() },
+            KeyValue { key: "code_challenge".clone(), value: "forged".clone() },
+            KeyValue { key: "code_challenge_method".clone(), value: "plain".clone() },
+            KeyValue { key: "nonce".clone(), value: "forged".clone() },
+            KeyValue { key: "scope".clone(), value: "forged".clone() },
+        ],
+        id_token_nonce: Option.None,
+        display: Option.None,
+    };
+    let url: str = github_authorize(provider.clone(), input)?
+    let parsed: std.url.Url = std.url.parse(url.clone())?
+    let href: str = parsed.href()
+    assert href.starts_with("https://github.example.test/authorize?")
+    assert href.contains("existing=1")
+    assert href.contains("response_type=code")
+    assert href.contains("client_id=synthetic-client-id")
+    assert href.contains("state=synthetic-state")
+    assert href.contains("scope=read%3Auser+user%3Aemail+gist+repo")
+    assert href.contains("redirect_uri=https%3A%2F%2Fapp.example.test%2Fapi%2Fauth%2Fcallback%2Fgithub")
+    assert href.contains("login_hint=octo")
+    assert href.contains("prompt=consent")
+    assert href.contains("code_challenge_method=S256")
+    assert href.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert href.contains("allow_signup=false")
+    assert !href.contains("forged")
+    assert !href.contains("state=old")
+
+    let scoped: ProviderOptions = ProviderOptions {
+        disable_default_scope: true,
+        scopes: ["gist".clone()],
+        ..oauth_test_options()
+    }
+    let scoped_url: str = github_authorize(
+        oauth_test_provider(scoped),
+        Authorization {
+            state: "s".clone(),
+            code_verifier: "v".clone(),
+            scopes: ["repo".clone()],
+            redirect_uri: "https://app.example.test/cb".clone(),
+            login_hint: Option.None,
+            additional_params: Vec.new<KeyValue>(),
+            id_token_nonce: Option.None,
+            display: Option.None,
+        },
+    )?
+    assert scoped_url.contains("scope=gist+repo")
+    assert scoped_url.starts_with("https://github.com/login/oauth/authorize?")
+    let no_client: ProviderOptions = ProviderOptions {
+        client_id: "".clone(),
+        ..oauth_test_options()
+    }
+    let rejected: bool = try {
+        let _ = github_authorize(
+            oauth_test_provider(no_client),
+            Authorization {
+                state: "s".clone(),
+                code_verifier: "v".clone(),
+                scopes: Vec.new<str>(),
+                redirect_uri: "https://app.example.test/cb".clone(),
+                login_hint: Option.None,
+                additional_params: Vec.new<KeyValue>(),
+                id_token_nonce: Option.None,
+                display: Option.None,
+            },
+        )?
+        false
+    } catch {
+        e => e.code == "oauth_invalid_config"
+    }
+    assert rejected
+    assert github_js_string(Option.None) == "undefined"
+    assert github_js_string(Option.Some(std.json.Value.Null)) == "null"
+    assert github_js_string(Option.Some(std.json.Value.Str { value: "x".clone() })) == "x"
+    assert github_js_string(Option.Some(std.json.Value.Bool { value: true })) == "true"
+    assert github_js_string(Option.Some(std.json.Value.Number {
+        value: std.json.Number { text: "583231".clone() },
+    })) == "583231"
+    assert github_js_string(Option.Some(std.json.Value.List {
+        items: {
+            let xs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            xs.push(std.json.Value.Str { value: "a".clone() })
+            xs.push(std.json.Value.Str { value: "b".clone() })
+            xs
+        },
+    })) == "a,b"
+    assert github_js_string(Option.Some(std.json.Value.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    })) == "[object Object]"
+    assert github_valid_subject("583231".clone())
+    assert !github_valid_subject("".clone())
+    assert !github_valid_subject("   ".clone())
+    assert !github_valid_subject("undefined".clone())
+    assert !github_valid_subject("null".clone())
+}
+
+priv fn oauth_stub_json_route(
+    method: http.Method,
+    path: str,
+    status: u16,
+    body: str,
+) -> http.StubRoute {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Type".clone(), "application/json".clone()) ?? ()
+    http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        status,
+        headers,
+        std.bytes.of_str(body),
+    )
+}
+
+priv fn oauth_stub_config() -> http.ClientStubConfig {
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    config = config.with_route(oauth_stub_json_route(
+        .Post,
+        "/login/oauth/access_token".clone(),
+        200u16,
+        "{\"access_token\":\"gho_synthetic_token\",\"token_type\":\"bearer\",\"refresh_token\":\"ghr_synthetic_refresh\",\"scope\":\"read:user,user:email\",\"expires_in\":3600}".clone(),
+    ))
+    config = config.with_route(oauth_stub_json_route(
+        .Get,
+        "/user".clone(),
+        200u16,
+        "{\"login\":\"octocat\",\"id\":583231,\"name\":\"The Octocat\",\"avatar_url\":\"https://avatars.example.test/u/583231\",\"email\":null,\"company\":\"Octo Corp\",\"twitter_username\":\"octo_tw\"}".clone(),
+    ))
+    config = config.with_route(oauth_stub_json_route(
+        .Get,
+        "/user/emails".clone(),
+        200u16,
+        "[{\"email\":\"octocat@example.test\",\"primary\":true,\"verified\":true},{\"email\":\"second@example.test\",\"primary\":false,\"verified\":false}]".clone(),
+    ))
+    config
+}
+
+test "github_exchange_profile_refresh_and_redirect_refusal" {
+    let options: ProviderOptions = ProviderOptions {
+        user_field_mappings: [OAuthFieldMapping {
+            source: "company".clone(),
+            target: "company".clone(),
+        }],
+        account_field_mappings: [OAuthFieldMapping {
+            source: "twitter_username".clone(),
+            target: "accountTier".clone(),
+        }],
+        ..oauth_test_options()
+    }
+    let provider: Provider = oauth_test_provider(options.clone())
+    provide { http.Client.Stub(oauth_stub_config()) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = github_exchange(
+                provider.clone(),
+                Exchange {
+                    code: "synthetic-code".clone(),
+                    code_verifier: Option.Some("synthetic-verifier".clone()),
+                    redirect_uri: "https://app.example.test/api/auth/callback/github".clone(),
+                    device_id: Option.None,
+                },
+            )?
+            assert tokens.access_token == Option.Some("gho_synthetic_token".clone())
+            assert tokens.refresh_token == Option.Some("ghr_synthetic_refresh".clone())
+            assert tokens.token_type == Option.Some("bearer".clone())
+            assert tokens.scopes.len() == 1u64
+            assert tokens.scopes[0u64] == "read:user,user:email"
+            assert tokens.access_token_expires_at == Option.Some("1970-01-01T01:00:00.000Z".clone())
+            assert tokens.raw_json.contains("access_token")
+
+            let profile: Profile = github_profile(provider.clone(), tokens.clone())?
+            assert profile.name == "The Octocat"
+            assert profile.email == Option.Some("octocat@example.test".clone())
+            assert profile.email_verified
+            assert profile.image == Option.Some("https://avatars.example.test/u/583231".clone())
+            assert profile.account_subject == "583231"
+            assert profile.data_json.contains("\"email\":\"octocat@example.test\"")
+            assert profile.user_fields_json.contains("\"company\":\"Octo Corp\"")
+            assert profile.account_fields_json.contains("\"accountTier\":\"octo_tw\"")
+
+            let refreshed: Tokens = github_refresh(provider.clone(), "ghr_synthetic_refresh".clone())?
+            assert refreshed.access_token == Option.Some("gho_synthetic_token".clone())
+
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert requests.len() == 4u64
+            assert requests[0u64].method is http.Method.Post
+            assert requests[0u64].url == "https://github.com/login/oauth/access_token"
+            match requests[0u64].body {
+                .Text { data } => {
+                    assert data.contains("grant_type=authorization_code")
+                    assert data.contains("code=synthetic-code")
+                    assert data.contains("code_verifier=synthetic-verifier")
+                    assert data.contains("redirect_uri=https%3A%2F%2Fapp.example.test%2Fapi%2Fauth%2Fcallback%2Fgithub")
+                    assert data.contains("client_id=synthetic-client-id")
+                    assert data.contains("client_secret=synthetic-client-secret")
+                },
+                _ => assert false,
+            }
+            assert requests[0u64].headers.get("accept".clone()) == Option.Some("application/json".clone())
+            assert requests[0u64].headers.get("content-type".clone())
+                == Option.Some("application/x-www-form-urlencoded".clone())
+            assert requests[1u64].headers.get("authorization".clone())
+                == Option.Some("Bearer gho_synthetic_token".clone())
+            assert requests[1u64].headers.get("user-agent".clone())
+                == Option.Some("better-auth".clone())
+            assert requests[2u64].url == "https://api.github.com/user/emails"
+            assert requests[3u64].method is http.Method.Post
+            assert requests[3u64].url == "https://github.com/login/oauth/access_token"
+            match requests[3u64].body {
+                .Text { data } => {
+                    assert data.contains("grant_type=refresh_token")
+                    assert data.contains("refresh_token=ghr_synthetic_refresh")
+                },
+                _ => assert false,
+            }
+        }
+    }
+
+    // Token redirect is refused without following.
+    let redirect_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let redirect_headers: http.ClientHeaders = http.ClientHeaders.new()
+    redirect_headers.set("Location".clone(), "https://evil.example.test/".clone()) ?? ()
+    redirect_config = redirect_config.with_route(http.StubRoute.ok(
+        .Post,
+        http.StubMatch.Exact { path: "/login/oauth/access_token".clone() },
+        302u16,
+        redirect_headers,
+        Vec.new<u8>(),
+    ))
+    provide { http.Client.Stub(redirect_config) } {
+        provide { std.sys.Clock.Fixed } {
+            let rejected: bool = try {
+                let _ = github_exchange(
+                    provider.clone(),
+                    Exchange {
+                        code: "c".clone(),
+                        code_verifier: Option.Some("v".clone()),
+                        redirect_uri: "https://app.example.test/cb".clone(),
+                        device_id: Option.None,
+                    },
+                )?
+                false
+            } catch {
+                e => e.code == "oauth_redirect_refused"
+            }
+            assert rejected
+        }
+    }
+
+    // Provider error payload maps to oauth_provider_error.
+    let error_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    error_config = error_config.with_route(oauth_stub_json_route(
+        .Post,
+        "/login/oauth/access_token".clone(),
+        200u16,
+        "{\"error\":\"bad_verification_code\",\"error_description\":\"bad code\"}".clone(),
+    ))
+    provide { http.Client.Stub(error_config) } {
+        provide { std.sys.Clock.Fixed } {
+            let rejected: bool = try {
+                let _ = github_exchange(
+                    provider.clone(),
+                    Exchange {
+                        code: "c".clone(),
+                        code_verifier: Option.Some("v".clone()),
+                        redirect_uri: "https://app.example.test/cb".clone(),
+                        device_id: Option.None,
+                    },
+                )?
+                false
+            } catch {
+                e => e.code == "oauth_provider_error"
+            }
+            assert rejected
+        }
+    }
+
+    // Form-encoded token response and unverified/missing email mappings.
+    let form_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let form_headers: http.ClientHeaders = http.ClientHeaders.new()
+    form_headers.set(
+        "Content-Type".clone(),
+        "application/x-www-form-urlencoded".clone(),
+    ) ?? ()
+    form_config = form_config.with_route(http.StubRoute.ok(
+        .Post,
+        http.StubMatch.Exact { path: "/login/oauth/access_token".clone() },
+        200u16,
+        form_headers,
+        std.bytes.of_str("access_token=form_token&token_type=bearer&scope=read%3Auser+user%3Aemail&expires_in=60".clone()),
+    ))
+    form_config = form_config.with_route(oauth_stub_json_route(
+        .Get,
+        "/user".clone(),
+        200u16,
+        "{\"login\":\"octocat\",\"id\":583231,\"name\":\"\",\"email\":\"unverified@example.test\"}".clone(),
+    ))
+    form_config = form_config.with_route(oauth_stub_json_route(
+        .Get,
+        "/user/emails".clone(),
+        200u16,
+        "[{\"email\":\"unverified@example.test\",\"primary\":true,\"verified\":false}]".clone(),
+    ))
+    provide { http.Client.Stub(form_config) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = github_exchange(
+                provider.clone(),
+                Exchange {
+                    code: "c".clone(),
+                    code_verifier: Option.Some("v".clone()),
+                    redirect_uri: "https://app.example.test/cb".clone(),
+                    device_id: Option.None,
+                },
+            )?
+            assert tokens.access_token == Option.Some("form_token".clone())
+            assert tokens.scopes.len() == 2u64
+            assert tokens.scopes[0u64] == "read:user"
+            assert tokens.scopes[1u64] == "user:email"
+            let profile: Profile = github_profile(provider.clone(), tokens)?
+            assert profile.name == "octocat"
+            assert profile.email == Option.Some("unverified@example.test".clone())
+            assert !profile.email_verified
+        }
+    }
+}
+
+priv layer OAuthCustomProviderService: OAuthProviderService {
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+        "https://custom.example.test/authorize?state=${input.state}&client_id=${provider.options.client_id}".clone()
+    }
+
+    fn exchange(_provider: Provider, input: Exchange) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("custom-${input.code}".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn profile(_provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        Profile {
+            name: "Custom".clone(),
+            email: Option.Some("custom@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: match tokens.access_token.clone() {
+                .Some(value) => value,
+                .None => "".clone(),
+            },
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+
+    fn refresh(_provider: Provider, token: str) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("refreshed-${token}".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        Profile {
+            name: "Custom".clone(),
+            email: Option.Some("custom@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: "custom-userinfo".clone(),
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+
+    fn verify_id(_provider: Provider, input: IdToken) -> Profile fails { AuthError } {
+        Profile {
+            name: "ID Token".clone(),
+            email: Option.Some("idtoken@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: "id-${input.token}".clone(),
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+}
+
+test "oauth_provider_service_dispatch_custom_and_config_selection" {
+    let custom: Provider = Provider {
+        id: "custom".clone(),
+        name: "Custom".clone(),
+        kind: .Custom,
+        options: ProviderOptions {
+            client_id: "custom-client".clone(),
+            supports_id_token: true,
+            issuer: Option.Some("https://issuer.example.test".clone()),
+            requires_id_token_nonce: true,
+            ..ProviderOptions.default()
+        },
+    }
+    provide { OAuthCustomProviderService } {
+        let url: str = custom.authorize(Authorization {
+            state: "state-1".clone(),
+            code_verifier: "v".clone(),
+            scopes: Vec.new<str>(),
+            redirect_uri: "https://app.example.test/cb".clone(),
+            login_hint: Option.None,
+            additional_params: Vec.new<KeyValue>(),
+            id_token_nonce: Option.Some("nonce-1".clone()),
+            display: Option.None,
+        })?
+        assert url == "https://custom.example.test/authorize?state=state-1&client_id=custom-client"
+        let tokens: Tokens = custom.exchange(Exchange {
+            code: "abc".clone(),
+            code_verifier: Option.None,
+            redirect_uri: "https://app.example.test/cb".clone(),
+            device_id: Option.None,
+        })?
+        assert tokens.access_token == Option.Some("custom-abc".clone())
+        let profile: Profile = custom.profile(tokens)?
+        assert profile.account_subject == "custom-abc"
+        let refreshed: Tokens = custom.refresh("r".clone())?
+        assert refreshed.access_token == Option.Some("refreshed-r".clone())
+        let id_profile: Profile = custom.verify_id(IdToken {
+            token: "jwt".clone(),
+            nonce: Option.Some("n".clone()),
+            access_token: Option.None,
+            refresh_token: Option.None,
+            expires_at: Option.None,
+            user_json: Option.None,
+        })?
+        assert id_profile.account_subject == "id-jwt"
+    }
+    let unavailable: bool = provide { OAuthProviderService.None } {
+        try {
+            let _ = custom.exchange(Exchange {
+                code: "x".clone(),
+                code_verifier: Option.None,
+                redirect_uri: "https://app.example.test/cb".clone(),
+                device_id: Option.None,
+            })?
+            false
+        } catch {
+            e => e.code == "oauth_provider_unavailable"
+        }
+    }
+    assert unavailable
+    let unsupported: bool = provide { http.Client.Stub(http.ClientStubConfig.empty()), OAuthProviderService.Default, OAuthCustomProvider.None, std.sys.Clock.Fixed } {
+        try {
+            let _ = custom.authorize(Authorization {
+                state: "s".clone(),
+                code_verifier: "v".clone(),
+                scopes: Vec.new<str>(),
+                redirect_uri: "https://app.example.test/cb".clone(),
+                login_hint: Option.None,
+                additional_params: Vec.new<KeyValue>(),
+                id_token_nonce: Option.None,
+                display: Option.None,
+            })?
+            false
+        } catch {
+            e => e.code == "unsupported_provider"
+        }
+    }
+    assert unsupported
+    let secret: str = "synthetic-oauth-config-secret-0123456789".clone()
+    let base: Config = oauth_test_github_config(secret)
+    assert configured_provider(base.clone(), "github".clone()) is Option.None
+    let github_cfg: GitHubProviderConfig = GitHubProviderConfig {
+        client_id: "client".clone(),
+        client_secret: "secret".clone(),
+        ..GitHubProviderConfig.default()
+    }
+    let configured: Config = Config {
+        oauth: OAuthSettings { github: Option.Some(github_cfg) },
+        ..base
+    }
+    validate_config(configured.clone())?
+    let factory_provider: Provider = github(configured.clone())
+    assert factory_provider.kind is ProviderKind.GitHub
+    assert factory_provider.options.client_id == "client"
+    assert factory_provider.options.authorization_endpoint
+        == Option.Some("https://github.com/login/oauth/authorize".clone())
+    let provider: Provider = match configured_provider(configured.clone(), "github".clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            provider_placeholder()
+        },
+    }
+    assert provider.kind is ProviderKind.GitHub
+    assert provider.options.client_id == "client"
+    assert provider.options.authorization_endpoint
+        == Option.Some("https://github.com/login/oauth/authorize".clone())
+    assert configured_provider(configured.clone(), "google".clone()) is Option.None
+    assert configured_provider(configured.clone(), "not-a-provider".clone()) is Option.None
+    let default_provider: Provider = github(oauth_test_github_config("synthetic-oauth-test-secret".clone()))
+    assert default_provider.kind is ProviderKind.GitHub
+    assert default_provider.options.client_id.is_empty()
+    assert default_provider.options.authorization_endpoint
+        == Option.Some("https://github.com/login/oauth/authorize".clone())
+}
+
+priv fn provider_placeholder() -> Provider {
+    Provider {
+        id: "none".clone(),
+        name: "None".clone(),
+        kind: .Custom,
+        options: ProviderOptions.default(),
+    }
+}
+
+test "oauth_and_account_config_validation_rejects_unsafe_values" {
+    let secret: str = "synthetic-oauth-validate-secret-0123456789".clone()
+    let base: Config = oauth_test_github_config(secret)
+    let good_github: GitHubProviderConfig = GitHubProviderConfig {
+        client_id: "client".clone(),
+        client_secret: "secret".clone(),
+        ..GitHubProviderConfig.default()
+    }
+    let good: Config = Config {
+        oauth: OAuthSettings { github: Option.Some(good_github.clone()) },
+        ..base.clone()
+    }
+    validate_config(good.clone())?
+    let cases: Vec<Config> = Vec.new<Config>()
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                client_id: "".clone(),
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                client_secret: "".clone(),
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                token_endpoint: "http://insecure.example.test/token".clone(),
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                scopes: ["bad scope".clone()],
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                prompt: Option.Some("bogus".clone()),
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                issuer: Option.Some("not-a-url".clone()),
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                user_field_mappings: [OAuthFieldMapping {
+                    source: "bad source".clone(),
+                    target: "ok".clone(),
+                }],
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                timeout_ms: 0u64,
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                max_response_bytes: 0u64,
+                ..good_github.clone()
+            }),
+        },
+        ..base.clone()
+    })
+    cases.push(Config {
+        account_linking: AccountLinkingSettings {
+            trusted_providers: ["bad provider".clone()],
+            ..AccountLinkingSettings.default()
+        },
+        ..base.clone()
+    })
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let rejected: bool = try {
+            validate_config(cases[i].clone())?
+            false
+        } catch {
+            e => e.code == "invalid_config"
+        }
+        assert rejected
+        i += 1u64
+    }
+}
+
+test "vendor_http_client_respects_caller_user_agent_header" {
+    let url: http.Url = http.parse_url("https://example.test/path".clone())?
+    let custom: str = http.format_request_head(
+        http.Method.Get,
+        url.clone(),
+        "*/*".clone(),
+        "User-Agent: custom-agent\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert custom.contains("User-Agent: custom-agent")
+    assert !custom.contains("User-Agent: blood")
+    let mixed: str = http.format_request_head(
+        http.Method.Get,
+        url.clone(),
+        "*/*".clone(),
+        "uSeR-aGeNt: mixed-agent\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert mixed.contains("uSeR-aGeNt: mixed-agent")
+    assert !mixed.contains("User-Agent: blood")
+    let defaulted: str = http.format_request_head(
+        http.Method.Get,
+        url,
+        "*/*".clone(),
+        "X-Test: 1\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert defaulted.contains("User-Agent: blood")
+    assert defaulted.contains("X-Test: 1")
+}
+
+test "oauth_begin_unknown_provider_returns_404_without_enum_validation" {
+    let config: Config = oauth_test_github_config(
+        "synthetic-oauth-unknown-provider-secret-0123456789".clone(),
+    )
+    let call: Call = oauth_test_begin_call(
+        config,
+        "{\"provider\":\"not-a-provider\",\"callbackURL\":\"/done\"}".clone(),
+    )
+    let reply: Reply = provide {
+        OAuthTestFailDb,
+        bloody_auth.IdentityHooks.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bloody_auth.CacheSigner.Default,
+        bloody_auth.EmailServices.None,
+        OAuthProviderService.None,
+        bloody_auth.OAuthContext.None,
+    } {
+        oauth_begin(call)
+    }
+    assert reply.status == 404u16
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    assert text.contains("PROVIDER_NOT_FOUND")
+    assert text.contains("Provider not found")
+}
+
+test "oauth_begin_storage_failure_maps_to_state_generation_error_shape" {
+    let secret: str = "synthetic-oauth-state-failure-secret-0123456789".clone()
+    let base: Config = oauth_test_github_config(secret)
+    let github_cfg: GitHubProviderConfig = GitHubProviderConfig {
+        client_id: "client".clone(),
+        client_secret: "secret".clone(),
+        ..GitHubProviderConfig.default()
+    }
+    let config: Config = Config {
+        oauth: OAuthSettings { github: Option.Some(github_cfg) },
+        ..base
+    }
+    let call: Call = oauth_test_begin_call(
+        config,
+        "{\"provider\":\"github\",\"callbackURL\":\"/done\"}".clone(),
+    )
+    let reply: Reply = provide {
+        OAuthTestFailDb,
+        bloody_auth.IdentityHooks.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bloody_auth.CacheSigner.Default,
+        bloody_auth.EmailServices.None,
+        OAuthProviderService.None,
+        bloody_auth.OAuthContext.None,
+    } {
+        oauth_begin(call)
+    }
+    assert reply.status == 500u16
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    assert text == "{\"message\":\"Unable to create verification\"}"
+    assert !text.contains("cause")
+}
+
+test "oauth_validate_user_info_and_account_field_projection" {
+    let base: Config = Config.default()
+    let rule: ValidateUserInfoRule = ValidateUserInfoRule {
+        action: "link-account".clone(),
+        provider_id: "github".clone(),
+        error_code: "domain_blocked".clone(),
+        error_description: "This email domain is not allowed".clone(),
+        throw_message: "".clone(),
+    }
+    let config: Config = Config {
+        validate_user_info: Option.Some(rule.clone()),
+        ..base.clone()
+    }
+    assert oauth_assert_valid_user_info(config.clone(), "sign-in".clone(), "github".clone()) is .Ok(())
+    assert oauth_assert_valid_user_info(config.clone(), "link-account".clone(), "other".clone()) is .Ok(())
+    let blocked: bool = try {
+        let _ = oauth_assert_valid_user_info(config.clone(), "link-account".clone(), "github".clone())?
+        false
+    } catch {
+        e => e.status == 403u16 && e.code == "domain_blocked" && e.message == "This email domain is not allowed"
+    }
+    assert blocked
+    let thrown_config: Config = Config {
+        validate_user_info: Option.Some(ValidateUserInfoRule {
+            throw_message: "validator crashed".clone(),
+            ..rule.clone()
+        }),
+        ..base.clone()
+    }
+    let thrown: bool = try {
+        let _ = oauth_assert_valid_user_info(thrown_config, "link-account".clone(), "github".clone())?
+        false
+    } catch {
+        e => e.status == 403u16 && e.code == "validation_failed" && e.message == "User validation failed"
+    }
+    assert thrown
+
+    let account_config: Config = Config {
+        models: [
+            default_model_config("user", "user"),
+            default_model_config("session", "session"),
+            ModelConfig {
+                model: "account".clone(),
+                table: "account".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "someAccountField".clone(),
+                        column: "some_account_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "serverOwnedField".clone(),
+                        column: "server_owned_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: false,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            },
+            default_model_config("verification", "verification"),
+        ],
+        ..base.clone()
+    }
+    let profile: Profile = Profile {
+        name: "Fixture".clone(),
+        email: Option.Some("fixture@example.test".clone()),
+        image: Option.None,
+        email_verified: true,
+        data_json: "{}".clone(),
+        account_subject: "fixture-subject".clone(),
+        user_fields_json: "{}".clone(),
+        account_fields_json: "{\"providerId\":\"attacker\",\"accountId\":\"attacker\",\"unknown\":\"x\",\"serverOwnedField\":\"ignored\",\"someAccountField\":\"kept\"}".clone(),
+    }
+    let projected: Option<str> = oauth_project_account_fields(account_config.clone(), profile.clone())?
+    assert projected is Option.Some
+    let text: str = projected ?? ""
+    assert text.contains("\"someAccountField\":\"kept\"")
+    assert !text.contains("providerId")
+    assert !text.contains("accountId")
+    assert !text.contains("unknown")
+    assert !text.contains("serverOwnedField")
+    let error_profile: Profile = Profile {
+        account_fields_error: Option.Some("Failed to get user info".clone()),
+        ..profile
+    }
+    let failed: bool = try {
+        let _ = oauth_project_account_fields(account_config, error_profile)?
+        false
+    } catch {
+        e => e.code == "unable_to_get_user_info"
+    }
+    assert failed
+}
+
+test "oauth_decrypt_token_handles_plain_and_encrypted_rotation" {
+    let plain_config: Config = Config {
+        encrypt_oauth_tokens: false,
+        ..Config.default()
+    }
+    assert oauth_decrypt_token(plain_config, "raw-token".clone())? == "raw-token"
+    let secret_old: str = "synthetic-old-oauth-token-secret-0123456789"
+    let secret_new: str = "synthetic-new-oauth-token-secret-0123456789"
+    let old_config: Config = Config {
+        encrypt_oauth_tokens: true,
+        keys: KeyRing {
+            current: KeyEntry { version: 1u64, secret: secret_old.clone() },
+            previous: Vec.new<KeyEntry>(),
+            legacy_secret: Option.None,
+            versioned: true,
+        },
+        ..Config.default()
+    }
+    let sealed: str = provide { std.sys.Random.Fixed } {
+        seal("raw-token".clone(), old_config.keys.clone())?
+    }
+    let rotated_config: Config = Config {
+        encrypt_oauth_tokens: true,
+        keys: KeyRing {
+            current: KeyEntry { version: 2u64, secret: secret_new.clone() },
+            previous: [KeyEntry { version: 1u64, secret: secret_old.clone() }],
+            legacy_secret: Option.None,
+            versioned: true,
+        },
+        ..Config.default()
+    }
+    assert oauth_decrypt_token(old_config, sealed.clone())? == "raw-token"
+    assert oauth_decrypt_token(rotated_config, sealed)? == "raw-token"
+}
+
+test "validate_user_info_actions_and_config_validation" {
+    let base: Config = Config.default()
+    let create_rule: ValidateUserInfoRule = ValidateUserInfoRule {
+        action: "create-user".clone(),
+        provider_id: "github".clone(),
+        error_code: "registration_blocked".clone(),
+        error_description: "Registration is blocked".clone(),
+        throw_message: "".clone(),
+    }
+    let create_config: Config = Config {
+        validate_user_info: Option.Some(create_rule.clone()),
+        ..base.clone()
+    }
+    let blocked_create: bool = try {
+        let _ = validate_user_info_assert(
+            create_config.clone(),
+            "create-user".clone(),
+            "github".clone(),
+        )?
+        false
+    } catch {
+        e => e.status == 403u16 && e.code == "registration_blocked" && e.message == "Registration is blocked"
+    }
+    assert blocked_create
+    assert validate_user_info_assert(create_config.clone(), "create-user".clone(), "".clone()) is .Ok(())
+    assert validate_user_info_assert(create_config.clone(), "sign-in".clone(), "github".clone()) is .Ok(())
+    let wildcard_config: Config = Config {
+        validate_user_info: Option.Some(ValidateUserInfoRule {
+            action: "".clone(),
+            provider_id: "".clone(),
+            error_code: "blocked_all".clone(),
+            error_description: "All provisioning is blocked".clone(),
+            throw_message: "".clone(),
+        }),
+        ..base.clone()
+    }
+    for action in ["create-user".clone(), "link-account".clone(), "sign-in".clone()] {
+        let blocked: bool = try {
+            let _ = validate_user_info_assert(
+                wildcard_config.clone(),
+                action.clone(),
+                "".clone(),
+            )?
+            false
+        } catch {
+            e => e.status == 403u16 && e.code == "blocked_all"
+        }
+        assert blocked
+    }
+
+    let secret: str = "synthetic-validate-config-secret-0123456789".clone()
+    let valid_base: Config = Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..base.clone()
+    }
+    validate_config(valid_base.clone())?
+    for action in ["create-user".clone(), "link-account".clone(), "sign-in".clone(), "".clone()] {
+        validate_config(Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: action.clone(),
+                ..create_rule.clone()
+            }),
+            ..valid_base.clone()
+        })?
+    }
+    let invalid_action_rejected: bool = try {
+        validate_config(Config {
+            validate_user_info: Option.Some(ValidateUserInfoRule {
+                action: "delete-user".clone(),
+                ..create_rule.clone()
+            }),
+            ..valid_base.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert invalid_action_rejected
+}

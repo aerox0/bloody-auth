@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash, hkdfSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -14,6 +15,12 @@ import {
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
+import {
+  DeliveryFixtureError,
+  deliverProfileMessage,
+  runReferenceDelivery,
+  runReferenceDeliveryTransaction,
+} from "./delivery.js";
 import { currentResourceOwner } from "./ownership.js";
 import {
   assertLoopbackPostgresUrl,
@@ -115,17 +122,30 @@ export async function startReference(
   const cloneRoot = await pinnedCloneRoot();
   const config = referenceProfile(profile);
 
+  const workerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    BLOODY_REFERENCE_WORKER: "1",
+    NODE_ENV: config.nodeEnv ?? "test",
+  };
+  delete workerEnv.BETTER_AUTH_SECRET;
+  delete workerEnv.BETTER_AUTH_SECRETS;
+  delete workerEnv.AUTH_SECRET;
+  // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
+  // otherwise force upstream isTest() behavior in production profiles.
+  delete workerEnv.TEST;
+  if (config.oauth?.trustRootsEnv) {
+    const caPath = process.env[config.oauth.trustRootsEnv];
+    if (caPath && caPath.length > 0) {
+      workerEnv.NODE_EXTRA_CA_CERTS = caPath;
+    }
+  }
   const child = spawn(
     process.execPath,
     [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"],
     {
       cwd: COMPAT_ROOT,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
-      env: {
-        ...process.env,
-        BLOODY_REFERENCE_WORKER: "1",
-        NODE_ENV: "test",
-      },
+      env: workerEnv,
     },
   );
 
@@ -369,6 +389,1894 @@ type WorkerConfig = {
   cloneRoot: string;
 };
 
+type ReferenceEnvelopeKey =
+  | string
+  | {
+      keys: Map<number, string>;
+      currentVersion: number;
+      legacySecret?: string;
+    };
+
+type ReferenceEnvelopeCrypto = {
+  symmetricEncrypt(options: { key: unknown; data: string }): Promise<string>;
+  symmetricDecrypt(options: { key: unknown; data: string }): Promise<string>;
+};
+
+type ReferenceCryptoModule = ReferenceEnvelopeCrypto & {
+  signJWT(
+    payload: Record<string, unknown>,
+    secret: string,
+    expiresIn?: number,
+  ): Promise<string>;
+  verifyJWT(
+    token: string,
+    secret: string,
+  ): Promise<Record<string, unknown> | null>;
+  symmetricEncodeJWT(
+    payload: Record<string, unknown>,
+    secret: unknown,
+    salt: string,
+    expiresIn?: number,
+  ): Promise<string>;
+  symmetricDecodeJWT(
+    token: string,
+    secret: unknown,
+    salt: string,
+  ): Promise<Record<string, unknown> | null>;
+};
+
+type ReferenceCookiesModule = {
+  getCookies(options: Record<string, unknown>): {
+    accountData: { name: string; attributes: Record<string, unknown> };
+    sessionData: { name: string; attributes: Record<string, unknown> };
+  };
+  decodeCookieCache(
+    ctx: Record<string, unknown>,
+    value: string,
+  ): Promise<{ session: Record<string, unknown>; expiresAt: number } | null>;
+  setAccountCookie(
+    ctx: Record<string, unknown>,
+    accountData: Record<string, unknown>,
+  ): Promise<void>;
+  getAccountCookie(ctx: Record<string, unknown>): Promise<unknown>;
+};
+
+type ReferenceBetterCallModule = {
+  serializeCookie(
+    name: string,
+    value: string,
+    options: Record<string, unknown>,
+  ): string;
+  parseCookies(header: string): Map<string, string>;
+};
+
+type ReferenceJoseModule = {
+  SignJWT: new (payload: Record<string, unknown>) => {
+    setProtectedHeader(header: Record<string, unknown>): {
+      sign(key: Uint8Array): Promise<string>;
+    };
+  };
+  jwtVerify(
+    token: string,
+    key: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Record<string, unknown> }>;
+  jwtDecrypt(
+    token: string,
+    key: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Record<string, unknown> }>;
+  decodeProtectedHeader(token: string): Record<string, unknown>;
+  calculateJwkThumbprint(
+    jwk: Record<string, unknown>,
+    hash?: string,
+  ): Promise<string>;
+  base64url: { encode(bytes: Uint8Array): string };
+};
+
+type ReferencePurposeCrypto = {
+  derivePurposeKey(secret: unknown, purpose: string): unknown;
+};
+
+const ENVELOPE_PURPOSES = new Set([
+  "oauth-state-cookie",
+  "oauth-proxy-state",
+  "oauth-proxy-package",
+  "oauth-proxy-profile",
+  "oauth-link-session-token",
+]);
+
+const MAX_ENVELOPE_LENGTH = 2_097_264;
+const MAX_ENVELOPE_HEX_LENGTH = 2_097_232;
+const MIN_MANAGED_HEX_LENGTH = 80;
+const U64_MAX = 18_446_744_073_709_551_615n;
+const BETTER_AUTH_DEFAULT_SECRET =
+  "better-auth-secret-12345678901234567890";
+
+function referenceEnvelopeKey(
+  keys: ReferenceProfile["keys"],
+): ReferenceEnvelopeKey {
+  if (keys.version === undefined) {
+    return keys.secret;
+  }
+  const map = new Map<number, string>();
+  map.set(keys.version, keys.secret);
+  for (const entry of keys.previous ?? []) {
+    map.set(entry.version, entry.secret);
+  }
+  const config: {
+    keys: Map<number, string>;
+    currentVersion: number;
+    legacySecret?: string;
+  } = {
+    keys: map,
+    currentVersion: keys.version,
+  };
+  if (
+    keys.legacySecret !== undefined &&
+    keys.legacySecret !== BETTER_AUTH_DEFAULT_SECRET
+  ) {
+    config.legacySecret = keys.legacySecret;
+  }
+  return config;
+}
+
+function envelopeFixtureError(name: string): Error {
+  const messages: Record<string, string> = {
+    invalid_envelope_input: "invalid envelope input",
+    invalid_envelope: "invalid sealed value",
+    unknown_key_version: "sealed value uses an unknown key version",
+    missing_legacy_secret:
+      "legacy sealed value has no configured legacy secret",
+    envelope_authentication_failed: "sealed value authentication failed",
+    invalid_purpose: "unsupported encryption purpose",
+    envelope_operation_failed: "envelope operation failed",
+  };
+  const error = new Error(messages[name] ?? "envelope operation failed");
+  error.name = name;
+  return error;
+}
+
+function envelopeInputString(
+  input: Record<string, unknown>,
+  key: string,
+): string {
+  const value = input[key];
+  if (typeof value !== "string") {
+    const error = new Error(`envelope field ${key} must be a string`);
+    error.name = "Error";
+    throw error;
+  }
+  return value;
+}
+
+function validManagedHex(value: string): boolean {
+  return (
+    value.length >= MIN_MANAGED_HEX_LENGTH &&
+    value.length <= MAX_ENVELOPE_HEX_LENGTH &&
+    value.length % 2 === 0 &&
+    /^[0-9a-fA-F]+$/.test(value)
+  );
+}
+
+function strictEnvelopeVersion(
+  value: string,
+): { version: number; ciphertext: string } | "invalid" {
+  const rest = value.slice("$ba$".length);
+  const separator = rest.indexOf("$");
+  if (separator < 0) return "invalid";
+  const versionText = rest.slice(0, separator);
+  if (
+    versionText.length === 0 ||
+    versionText.length > 20 ||
+    !/^[0-9]+$/.test(versionText)
+  ) {
+    return "invalid";
+  }
+  let versionValue: bigint;
+  try {
+    versionValue = BigInt(versionText);
+  } catch {
+    return "invalid";
+  }
+  if (versionValue > U64_MAX) return "invalid";
+  return {
+    version: Number(versionValue),
+    ciphertext: rest.slice(separator + 1),
+  };
+}
+
+async function openReferenceEnvelope(
+  keyConfig: ReferenceEnvelopeKey,
+  value: string,
+  crypto: ReferenceEnvelopeCrypto,
+): Promise<string> {
+  if (value.length === 0 || value.length > MAX_ENVELOPE_LENGTH) {
+    throw envelopeFixtureError("invalid_envelope");
+  }
+  if (value.startsWith("$ba$")) {
+    if (typeof keyConfig === "string") {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    const envelope = strictEnvelopeVersion(value);
+    if (envelope === "invalid") {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    if (!validManagedHex(envelope.ciphertext)) {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    if (!keyConfig.keys.has(envelope.version)) {
+      throw envelopeFixtureError("unknown_key_version");
+    }
+    try {
+      return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+    } catch {
+      throw envelopeFixtureError("envelope_authentication_failed");
+    }
+  }
+  if (typeof keyConfig === "string") {
+    if (!validManagedHex(value)) {
+      throw envelopeFixtureError("invalid_envelope");
+    }
+    try {
+      return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+    } catch {
+      throw envelopeFixtureError("envelope_authentication_failed");
+    }
+  }
+  if (!keyConfig.legacySecret) {
+    throw envelopeFixtureError("missing_legacy_secret");
+  }
+  if (!validManagedHex(value)) {
+    throw envelopeFixtureError("invalid_envelope");
+  }
+  try {
+    return await crypto.symmetricDecrypt({ key: keyConfig, data: value });
+  } catch {
+    throw envelopeFixtureError("envelope_authentication_failed");
+  }
+}
+
+async function runEnvelopeDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  crypto: ReferenceEnvelopeCrypto,
+  purposeCrypto: ReferencePurposeCrypto,
+): Promise<unknown> {
+  const keyConfig = referenceEnvelopeKey(profile.keys);
+  if (operation === "seal") {
+    const plain = envelopeInputString(input, "plain");
+    try {
+      return await crypto.symmetricEncrypt({ key: keyConfig, data: plain });
+    } catch {
+      throw envelopeFixtureError("envelope_operation_failed");
+    }
+  }
+  if (operation === "openSealed") {
+    const value = envelopeInputString(input, "value");
+    return await openReferenceEnvelope(keyConfig, value, crypto);
+  }
+  if (operation === "sealPurpose" || operation === "openPurpose") {
+    const purpose = envelopeInputString(input, "purpose");
+    if (!ENVELOPE_PURPOSES.has(purpose)) {
+      throw envelopeFixtureError("invalid_purpose");
+    }
+    const derived = purposeCrypto.derivePurposeKey(
+      keyConfig,
+      purpose,
+    ) as ReferenceEnvelopeKey;
+    if (operation === "sealPurpose") {
+      const plain = envelopeInputString(input, "plain");
+      try {
+        return await crypto.symmetricEncrypt({ key: derived, data: plain });
+      } catch {
+        throw envelopeFixtureError("envelope_operation_failed");
+      }
+    }
+    const value = envelopeInputString(input, "value");
+    return await openReferenceEnvelope(derived, value, crypto);
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
+type ReferenceVerificationRow = Record<string, unknown>;
+
+type ReferenceInternalAdapter = {
+  createVerificationValue(
+    data: Record<string, unknown>,
+  ): Promise<ReferenceVerificationRow | null>;
+  findVerificationValue(
+    identifier: string,
+  ): Promise<ReferenceVerificationRow | null>;
+  consumeVerificationValue(
+    identifier: string,
+  ): Promise<ReferenceVerificationRow | null>;
+};
+
+function isoTimestampValue(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string") {
+    const parsed = new Date(value);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : "";
+  }
+  return "";
+}
+
+function sanitizeVerificationRow(
+  row: ReferenceVerificationRow,
+): {
+  id: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+} {
+  return {
+    id: typeof row.id === "string" ? row.id : String(row.id ?? ""),
+    expiresAt: isoTimestampValue(row.expiresAt),
+    createdAt: isoTimestampValue(row.createdAt),
+    updatedAt: isoTimestampValue(row.updatedAt),
+  };
+}
+
+function verificationView(
+  row: ReferenceVerificationRow | null,
+): ReturnType<typeof sanitizeVerificationRow> | null {
+  return row ? sanitizeVerificationRow(row) : null;
+}
+
+function requiredVerificationString(
+  input: Record<string, unknown>,
+  key: string,
+): string {
+  const value = input[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`verification requires string field ${key}`);
+  }
+  return value;
+}
+
+function optionalVerificationDate(
+  input: Record<string, unknown>,
+  key: string,
+): Date | undefined {
+  if (
+    !Object.prototype.hasOwnProperty.call(input, key) ||
+    input[key] === undefined ||
+    input[key] === null
+  ) {
+    return undefined;
+  }
+  const value = input[key];
+  if (typeof value !== "string") {
+    throw new Error(`verification field ${key} must be a string`);
+  }
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) {
+    throw new Error(`verification field ${key} must be a valid date`);
+  }
+  return parsed;
+}
+
+function verificationHookData(row: unknown): {
+  verification: ReturnType<typeof sanitizeVerificationRow>;
+} {
+  return {
+    verification: sanitizeVerificationRow(isRecord(row) ? row : {}),
+  };
+}
+
+const JWE_HKDF_INFO = Buffer.from(
+  "BetterAuth.js Generated Encryption Key",
+  "ascii",
+);
+const JOSE_DEFAULT_SALT = "better-auth-session";
+const MAX_JOSE_SALT_BYTES = 1024;
+const JOSE_ERROR_MESSAGES: Record<string, string> = {
+  invalid_key_ring: "invalid key ring",
+  invalid_jwt: "invalid JWT",
+  invalid_jwe: "invalid JWE",
+  invalid_claims: "invalid claims",
+  invalid_jose_salt: "invalid JOSE salt",
+  unsupported_jose_algorithm: "unsupported JOSE algorithm",
+  jwt_authentication_failed: "JWT authentication failed",
+  jwe_authentication_failed: "JWE authentication failed",
+  jwe_key_derivation_failed: "JWE key derivation failed",
+  jose_random_unavailable: "secure randomness unavailable",
+};
+
+function joseReferenceError(code: string): Error {
+  const error = new Error(JOSE_ERROR_MESSAGES[code] ?? "JOSE operation failed");
+  error.name = code;
+  return error;
+}
+
+function joseInputString(
+  input: Record<string, unknown>,
+  key: string,
+  required: boolean,
+): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) {
+    if (required) {
+      const error = new Error(`jose requires field ${key}`);
+      error.name = "Error";
+      throw error;
+    }
+    return undefined;
+  }
+  const value = input[key];
+  if (value === null && !required) return undefined;
+  if (typeof value !== "string") {
+    const error = new Error(`jose field ${key} must be a string`);
+    error.name = "Error";
+    throw error;
+  }
+  return value;
+}
+
+function joseInputClaims(input: Record<string, unknown>): string {
+  if (!Object.prototype.hasOwnProperty.call(input, "claims") || input.claims === undefined) {
+    const error = new Error("jose requires field claims");
+    error.name = "Error";
+    throw error;
+  }
+  const value = input.claims;
+  if (typeof value === "string") return value;
+  if (isRecord(value)) return JSON.stringify(value);
+  const error = new Error("jose field claims must be a string or object");
+  error.name = "Error";
+  throw error;
+}
+
+function joseParseClaimsObject(claimsText: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(claimsText);
+  } catch {
+    throw joseReferenceError("invalid_claims");
+  }
+  if (!isRecord(parsed)) throw joseReferenceError("invalid_claims");
+  return parsed;
+}
+
+function joseInputSecret(
+  profile: ReferenceProfile,
+  input: Record<string, unknown>,
+): string {
+  const override = joseInputString(input, "secret", false);
+  if (override !== undefined) {
+    if (override.length === 0) throw joseReferenceError("invalid_key_ring");
+    return override;
+  }
+  return profile.keys.secret;
+}
+
+function joseInputSalt(input: Record<string, unknown>): string {
+  const value = joseInputString(input, "salt", false);
+  const salt = value ?? JOSE_DEFAULT_SALT;
+  if (salt.length === 0 || Buffer.byteLength(salt, "utf8") > MAX_JOSE_SALT_BYTES) {
+    throw joseReferenceError("invalid_jose_salt");
+  }
+  return salt;
+}
+
+function joseKeyCandidates(
+  keys: ReferenceProfile["keys"],
+): string[] {
+  if (keys.version === undefined) return [keys.secret];
+  const values: string[] = [keys.secret];
+  for (const entry of keys.previous ?? []) {
+    values.push(entry.secret);
+  }
+  if (
+    keys.legacySecret !== undefined &&
+    keys.legacySecret !== BETTER_AUTH_DEFAULT_SECRET &&
+    !values.includes(keys.legacySecret)
+  ) {
+    values.push(keys.legacySecret);
+  }
+  return values;
+}
+
+function deriveJoseEncryptionSecret(secret: string, salt: string): Buffer {
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      Buffer.from(secret, "utf8"),
+      Buffer.from(salt, "utf8"),
+      JWE_HKDF_INFO,
+      64,
+    ),
+  );
+}
+
+async function joseLegacyGcmDecode(
+  profile: ReferenceProfile,
+  token: string,
+  salt: string,
+  jose: ReferenceJoseModule,
+): Promise<Record<string, unknown> | null> {
+  let header: Record<string, unknown>;
+  try {
+    header = jose.decodeProtectedHeader(token);
+  } catch {
+    return null;
+  }
+  if (header.alg !== "dir" || header.enc !== "A256GCM") return null;
+  const hasKid = header.kid !== undefined;
+  const candidates = joseKeyCandidates(profile.keys);
+  const opts = {
+    clockTolerance: 15,
+    keyManagementAlgorithms: ["dir"],
+    contentEncryptionAlgorithms: ["A256GCM"],
+  };
+  if (hasKid) {
+    if (typeof header.kid !== "string") return null;
+    for (const secret of candidates) {
+      const derived = deriveJoseEncryptionSecret(secret, salt);
+      const thumbprint = await jose.calculateJwkThumbprint(
+        { kty: "oct", k: jose.base64url.encode(derived) },
+        "sha256",
+      );
+      if (thumbprint === header.kid) {
+        try {
+          const decrypted = await jose.jwtDecrypt(
+            token,
+            new Uint8Array(derived.subarray(0, 32)),
+            opts,
+          );
+          return decrypted.payload;
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+  for (const secret of candidates) {
+    const derived = deriveJoseEncryptionSecret(secret, salt);
+    try {
+      const decrypted = await jose.jwtDecrypt(
+        token,
+        new Uint8Array(derived.subarray(0, 32)),
+        opts,
+      );
+      return decrypted.payload;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function referenceErrorLocation(error: Record<string, unknown>): string | undefined {
+  const headers = error.headers;
+  if (headers instanceof Headers) {
+    return headers.get("location") ?? headers.get("Location") ?? undefined;
+  }
+  if (isRecord(headers)) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === "location" && typeof value === "string") {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+async function runReferenceEmailDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const callbackURL =
+    typeof input.callbackURL === "string" ? input.callbackURL : undefined;
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "email.direct.send") {
+    if (typeof input.email !== "string") {
+      throw new Error("email direct send requires email");
+    }
+    methodName = "sendVerificationEmail";
+    args = {
+      body: {
+        email: input.email,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "email.direct.verify") {
+    if (typeof input.token !== "string") {
+      throw new Error("email direct verify requires token");
+    }
+    methodName = "verifyEmail";
+    args = {
+      query: {
+        token: input.token,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "email.direct.change") {
+    if (typeof input.newEmail !== "string") {
+      throw new Error("email direct change requires newEmail");
+    }
+    methodName = "changeEmail";
+    args = {
+      body: {
+        newEmail: input.newEmail,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    return { ok: true, value: value === undefined ? null : value };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
+async function runReferenceUserDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  let methodName: string;
+  let args: Record<string, unknown>;
+  const directBody = Object.prototype.hasOwnProperty.call(input, "body")
+    ? input.body
+    : {};
+  const parseAdditionalJson = (): Record<string, unknown> => {
+    if (typeof input.additionalJson !== "string") return {};
+    const parsed = JSON.parse(input.additionalJson) as unknown;
+    if (!isRecord(parsed)) {
+      throw new Error("additionalJson must be an object");
+    }
+    return parsed;
+  };
+  if (operation === "user.direct.update") {
+    methodName = "updateUser";
+    args = {
+      body: directBody,
+      headers,
+    };
+  } else if (operation === "user.direct.updateSession") {
+    methodName = "updateSession";
+    args = {
+      body: directBody,
+      headers,
+    };
+  } else if (operation === "user.direct.delete") {
+    methodName = "deleteUser";
+    args = {
+      body: directBody,
+      headers,
+    };
+  } else if (operation === "user.direct.deleteCallback") {
+    methodName = "deleteUserCallback";
+    args = {
+      query: isRecord(input.query) ? input.query : {},
+      headers,
+    };
+  } else if (operation === "user.facade.update") {
+    const body: Record<string, unknown> = {};
+    if (typeof input.name === "string") body.name = input.name;
+    if (typeof input.image === "string") body.image = input.image;
+    if (input.clearImage === true) body.image = null;
+    if (typeof input.additionalJson === "string") {
+      Object.assign(body, parseAdditionalJson());
+    }
+    methodName = "updateUser";
+    args = { body, headers };
+  } else if (operation === "user.facade.updateSession") {
+    methodName = "updateSession";
+    args = { body: parseAdditionalJson(), headers };
+  } else if (operation === "user.facade.deleteCallback") {
+    methodName = "deleteUserCallback";
+    args = {
+      query: isRecord(input.query) ? input.query : {},
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  const includeHeaders = input.returnHeaders === true;
+  if (includeHeaders) args.returnHeaders = true;
+  const referenceSetCookiePairs = (value: unknown): Array<[string, string]> => {
+    if (!(value instanceof Headers)) return [];
+    const pairs: Array<[string, string]> = [];
+    const getSetCookie = (value as Headers & { getSetCookie?: () => string[] })
+      .getSetCookie;
+    if (typeof getSetCookie === "function") {
+      for (const cookie of getSetCookie.call(value)) {
+        pairs.push(["set-cookie", cookie]);
+      }
+    } else {
+      const combined = value.get("set-cookie");
+      if (combined) pairs.push(["set-cookie", combined]);
+    }
+    return pairs;
+  };
+  try {
+    const raw = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    if (includeHeaders && isRecord(raw) && "response" in raw) {
+      const responseValue =
+        raw.response === undefined ? null : raw.response;
+      return {
+        ok: true,
+        value: responseValue,
+        headers: referenceSetCookiePairs(raw.headers),
+      };
+    }
+    const value = raw;
+    return { ok: true, value: value === undefined ? null : value };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
+async function runReferenceResetDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "reset.direct.request") {
+    if (typeof input.email !== "string") {
+      throw new Error("reset direct request requires email");
+    }
+    const redirectTo =
+      typeof input.redirectTo === "string" ? input.redirectTo : undefined;
+    methodName = "requestPasswordReset";
+    args = {
+      body: {
+        email: input.email,
+        ...(redirectTo !== undefined ? { redirectTo } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "reset.direct.callback") {
+    const token = typeof input.token === "string" ? input.token : "";
+    const callbackURL =
+      typeof input.callbackURL === "string" ? input.callbackURL : "";
+    methodName = "requestPasswordResetCallback";
+    args = {
+      params: { token },
+      query: { callbackURL },
+      headers,
+    };
+  } else if (operation === "reset.direct.password") {
+    if (typeof input.newPassword !== "string") {
+      throw new Error("reset direct password requires newPassword");
+    }
+    const token = typeof input.token === "string" ? input.token : undefined;
+    methodName = "resetPassword";
+    args = {
+      body: {
+        newPassword: input.newPassword,
+        ...(token !== undefined ? { token } : {}),
+      },
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    return {
+      ok: true,
+      value: value === undefined ? null : value,
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
+async function runReferenceCredentialDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  fixtureCookie: string | undefined,
+): Promise<unknown> {
+  let cookie: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, "cookie")) {
+    cookie =
+      typeof input.cookie === "string" && input.cookie.length > 0
+        ? input.cookie
+        : undefined;
+  } else {
+    cookie = fixtureCookie;
+  }
+  const headers = new Headers();
+  if (cookie !== undefined) headers.set("cookie", cookie);
+  let body: unknown;
+  if (Object.prototype.hasOwnProperty.call(input, "body")) {
+    body = input.body;
+  } else {
+    const { cookie: _cookie, ...rest } = input;
+    body = rest;
+  }
+  const method = authApi[operation];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, { body, headers });
+    return value === undefined ? null : value;
+  } catch (error) {
+    if (!isRecord(error)) {
+      return { error: { status: 500, code: "", message: "" } };
+    }
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : undefined;
+    if (statusCode === undefined) {
+      // Non-APIError throws (for example malformed stored password records)
+      // surface as an empty sanitized 500, matching better-call's router.
+      return { error: { status: 500, code: "", message: "" } };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { error: { status: statusCode, code, message } };
+  }
+}
+
+async function runReferenceJoseDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  crypto: ReferenceCryptoModule,
+  jose: ReferenceJoseModule,
+): Promise<unknown> {
+  if (operation === "jwtSign") {
+    const claimsText = joseInputClaims(input);
+    const payload = joseParseClaimsObject(claimsText);
+    const secret = joseInputSecret(profile, input);
+    try {
+      const jwt = await new jose.SignJWT(payload)
+        .setProtectedHeader({ alg: "HS256" })
+        .sign(new TextEncoder().encode(secret));
+      return jwt;
+    } catch {
+      throw joseReferenceError("invalid_claims");
+    }
+  }
+  if (operation === "jwtVerify") {
+    const token = joseInputString(input, "token", true) ?? "";
+    const secret = joseInputSecret(profile, input);
+    try {
+      const verified = await jose.jwtVerify(
+        token,
+        new TextEncoder().encode(secret),
+        { algorithms: ["HS256"] },
+      );
+      return JSON.stringify(verified.payload);
+    } catch {
+      return null;
+    }
+  }
+  if (operation === "jweEncode") {
+    const claimsText = joseInputClaims(input);
+    const payload = joseParseClaimsObject(claimsText);
+    const salt = joseInputSalt(input);
+    const keyConfig = referenceEnvelopeKey(profile.keys);
+    try {
+      return await crypto.symmetricEncodeJWT(payload, keyConfig, salt, 3600);
+    } catch {
+      throw joseReferenceError("invalid_claims");
+    }
+  }
+  if (operation === "jweDecode") {
+    const token = joseInputString(input, "token", true) ?? "";
+    const salt = joseInputSalt(input);
+    if (token.length === 0) return null;
+    let header: Record<string, unknown>;
+    try {
+      header = jose.decodeProtectedHeader(token);
+    } catch {
+      return null;
+    }
+    if (header.enc === "A256GCM") {
+      try {
+        const payload = await joseLegacyGcmDecode(
+          profile,
+          token,
+          salt,
+          jose,
+        );
+        return payload ? JSON.stringify(payload) : null;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const keyConfig = referenceEnvelopeKey(profile.keys);
+      const payload = await crypto.symmetricDecodeJWT(token, keyConfig, salt);
+      return payload ? JSON.stringify(payload) : null;
+    } catch {
+      return null;
+    }
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
+function referenceCookieContext(
+  profile: ReferenceProfile,
+  cookiesModule: ReferenceCookiesModule,
+  betterCall: ReferenceBetterCallModule,
+  cookieHeader: string | undefined,
+  outHeaders: string[] | null,
+): {
+  ctx: Record<string, unknown>;
+  options: Record<string, unknown>;
+  authCookies: ReturnType<ReferenceCookiesModule["getCookies"]>;
+} {
+  const options = referenceAuthOptions(profile, {});
+  const authCookies = cookiesModule.getCookies(options);
+  const headers = new Headers();
+  if (cookieHeader !== undefined && cookieHeader.length > 0) {
+    headers.set("cookie", cookieHeader);
+  }
+  const ctx: Record<string, unknown> = {
+    headers,
+    context: {
+      options,
+      authCookies,
+      secretConfig: referenceEnvelopeKey(profile.keys),
+      secret: profile.keys.secret,
+      logger: { warn() {}, debug() {}, error() {} },
+    },
+    getCookie(name: string): string | null {
+      const parsed = betterCall.parseCookies(headers.get("cookie") ?? "");
+      return parsed.get(name) ?? null;
+    },
+  };
+  if (outHeaders !== null) {
+    ctx.setCookie = (
+      name: string,
+      value: string,
+      attributes: Record<string, unknown>,
+    ): string => {
+      const serialized = betterCall.serializeCookie(name, value, attributes);
+      outHeaders.push(serialized);
+      return serialized;
+    };
+  }
+  return { ctx, options, authCookies };
+}
+
+async function runReferenceSessionCacheDirect(
+  profile: ReferenceProfile,
+  operation: string,
+  input: Record<string, unknown>,
+  cookiesModule: ReferenceCookiesModule,
+  betterCall: ReferenceBetterCallModule,
+): Promise<unknown> {
+  if (operation === "sessionCache.decode") {
+    const value = joseInputString(input, "value", true) ?? "";
+    const options = referenceAuthOptions(profile, {});
+    const decoded = await cookiesModule.decodeCookieCache(
+      {
+        context: {
+          options,
+          secretConfig: referenceEnvelopeKey(profile.keys),
+          secret: profile.keys.secret,
+          sessionConfig: {},
+        },
+      },
+      value,
+    );
+    if (!decoded) return null;
+    const payload = decoded.session as Record<string, unknown>;
+    return {
+      session: payload.session,
+      user: payload.user,
+      expiresAt: decoded.expiresAt,
+      version: payload.version,
+    };
+  }
+  if (operation === "accountCookie.set") {
+    if (!isRecord(input.data)) {
+      throw new Error("accountCookie.set requires data");
+    }
+    const cookie = joseInputString(input, "cookie", false);
+    const outHeaders: string[] = [];
+    const { ctx } = referenceCookieContext(
+      profile,
+      cookiesModule,
+      betterCall,
+      cookie,
+      outHeaders,
+    );
+    await cookiesModule.setAccountCookie(ctx, input.data);
+    return { headers: outHeaders };
+  }
+  if (operation === "accountCookie.get") {
+    const cookie = joseInputString(input, "cookie", true) ?? "";
+    const { ctx } = referenceCookieContext(
+      profile,
+      cookiesModule,
+      betterCall,
+      cookie,
+      null,
+    );
+    const account = await cookiesModule.getAccountCookie(ctx);
+    return account ?? null;
+  }
+  throw new Error(`Unknown direct operation: ${operation}`);
+}
+
+function referenceHeaderPairs(headers: unknown): Array<[string, string]> {
+  if (!(headers instanceof Headers)) {
+    if (!isRecord(headers)) return [];
+    const pairs: Array<[string, string]> = [];
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value === "string") {
+        pairs.push([name.toLowerCase(), value]);
+      } else if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (typeof entry === "string") {
+            pairs.push([name.toLowerCase(), entry]);
+          }
+        }
+      }
+    }
+    return pairs;
+  }
+  const pairs: Array<[string, string]> = [];
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] })
+    .getSetCookie;
+  for (const [name, value] of headers.entries()) {
+    if (name.toLowerCase() === "set-cookie") continue;
+    pairs.push([name.toLowerCase(), value]);
+  }
+  if (typeof getSetCookie === "function") {
+    for (const cookie of getSetCookie.call(headers)) {
+      pairs.push(["set-cookie", cookie]);
+    }
+  } else {
+    const combined = headers.get("set-cookie");
+    if (combined) pairs.push(["set-cookie", combined]);
+  }
+  return pairs;
+}
+
+function referenceOAuthEnvelope(
+  raw: unknown,
+  includeHeaders: boolean,
+): unknown {
+  if (includeHeaders && isRecord(raw) && "response" in raw) {
+    return {
+      ok: true,
+      value: raw.response === undefined ? null : raw.response,
+      headers: referenceHeaderPairs(raw.headers),
+    };
+  }
+  return { ok: true, value: raw === undefined ? null : raw };
+}
+
+function referenceOAuthError(
+  error: unknown,
+  includeHeaders = false,
+): unknown {
+  if (!isRecord(error)) throw error;
+  const statusCode =
+    typeof error.statusCode === "number"
+      ? error.statusCode
+      : error.status === "FOUND"
+        ? 302
+        : undefined;
+  if (statusCode === undefined) throw error;
+  if (statusCode >= 300 && statusCode < 400) {
+    const location = referenceErrorLocation(error);
+    if (location !== undefined) {
+      if (includeHeaders) {
+        return {
+          ok: true,
+          redirect: true,
+          location,
+          headers: referenceHeaderPairs(error.headers),
+        };
+      }
+      return { ok: true, redirect: true, location };
+    }
+  }
+  const body = isRecord(error.body) ? error.body : {};
+  const code = typeof body.code === "string" ? body.code : "";
+  const message =
+    typeof body.message === "string"
+      ? body.message
+      : typeof error.message === "string"
+        ? error.message
+        : "";
+  return { ok: false, status: statusCode, code, message };
+}
+
+async function runReferenceOAuthDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  getState: () => unknown,
+): Promise<unknown> {
+  if (operation === "oauth.direct.state") {
+    return getState() ?? null;
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const includeHeaders = input.returnHeaders === true;
+  if (operation === "oauth.direct.begin") {
+    const body = isRecord(input.body) ? input.body : {};
+    const method = authApi.signInSocial;
+    if (typeof method !== "function") {
+      throw new Error("Reference signInSocial API is unavailable");
+    }
+    const args: Record<string, unknown> = { body, headers };
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      const mapped = referenceOAuthError(error, includeHeaders);
+      return mapped;
+    }
+  }
+  if (operation === "oauth.direct.linkBegin") {
+    const method = authApi.linkSocialAccount;
+    if (typeof method !== "function") {
+      throw new Error("Reference linkSocialAccount API is unavailable");
+    }
+    const body = {
+      provider: "github",
+      callbackURL:
+        typeof input.callbackURL === "string" ? input.callbackURL : "/done",
+    };
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, { body, headers, returnHeaders: true });
+      return referenceOAuthEnvelope(raw, true);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (operation === "oauth.direct.callback") {
+    const method = authApi.callbackOAuth;
+    if (typeof method !== "function") {
+      throw new Error("Reference callbackOAuth API is unavailable");
+    }
+    const id = typeof input.id === "string" ? input.id : "github";
+    const requestedMethod =
+      typeof input.method === "string" ? input.method.toUpperCase() : "GET";
+    const args: Record<string, unknown> = {
+      params: { id },
+      headers,
+    };
+    const query: Record<string, unknown> = isRecord(input.query)
+      ? { ...input.query }
+      : {};
+    if (isRecord(input.query) === false && requestedMethod === "GET") {
+      for (const [key, value] of Object.entries(input)) {
+        if (
+          key === "id" ||
+          key === "method" ||
+          key === "returnHeaders" ||
+          key === "cookie" ||
+          key === "body" ||
+          key === "query"
+        ) {
+          continue;
+        }
+        query[key] = value;
+      }
+    }
+    if (Object.keys(query).length > 0) args.query = query;
+    if (isRecord(input.body)) args.body = input.body;
+    if (requestedMethod === "POST") args.method = "POST";
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (
+    operation === "oauth.facade.callback" ||
+    operation === "oauth.facade.callbackPost" ||
+    operation === "oauth.facade.finish"
+  ) {
+    const method = authApi.callbackOAuth;
+    if (typeof method !== "function") {
+      throw new Error("Reference callbackOAuth API is unavailable");
+    }
+    const id = typeof input.id === "string" ? input.id : "github";
+    const fields: Record<string, unknown> = {};
+    for (const key of [
+      "code",
+      "error",
+      "device_id",
+      "error_description",
+      "state",
+      "user",
+      "iss",
+    ]) {
+      if (typeof input[key] === "string") fields[key] = input[key];
+    }
+    const args: Record<string, unknown> = {
+      params: { id },
+      headers,
+    };
+    if (operation === "oauth.facade.callbackPost") {
+      args.method = "POST";
+      if (Object.keys(fields).length > 0) args.body = fields;
+    } else if (Object.keys(fields).length > 0) {
+      args.query = fields;
+    }
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (operation === "oauth.facade.begin") {
+    const body = isRecord(input.body) ? input.body : {};
+    const method = authApi.signInSocial;
+    if (typeof method !== "function") {
+      throw new Error("Reference signInSocial API is unavailable");
+    }
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, { body, headers });
+      return { ok: true, value: raw === undefined ? null : raw };
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  throw new Error(`Unknown OAuth direct operation: ${operation}`);
+}
+
+
+function fixtureEmailValidator(): Record<string, unknown> {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "bloody-fixture",
+      validate(value: unknown): unknown {
+        if (
+          typeof value !== "string" ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+        ) {
+          return { issues: [{ message: "Invalid email address" }] };
+        }
+        return { value };
+      },
+    },
+  };
+}
+
+function translateAdditionalFieldFixtures(
+  raw: unknown,
+): unknown {
+  if (!isRecord(raw)) return raw;
+  const out: Record<string, unknown> = { ...raw };
+  for (const [name, value] of Object.entries(raw)) {
+    if (!isRecord(value)) continue;
+    const next: Record<string, unknown> = { ...value };
+    if (isRecord(value.validator)) {
+      if (value.validator.kind !== "email") {
+        throw new Error(`Unsupported validator fixture for ${name}`);
+      }
+      next.validator = { input: fixtureEmailValidator() };
+    }
+    if (isRecord(value.transform)) {
+      const kind = value.transform.kind;
+      if (kind === "lowercase") {
+        next.transform = { input: (v: unknown) => String(v).toLowerCase() };
+      } else if (kind === "uppercase") {
+        next.transform = { input: (v: unknown) => String(v).toUpperCase() };
+      } else if (kind === "trim") {
+        next.transform = { input: (v: unknown) => String(v).trim() };
+      } else if (kind === "prefix") {
+        const prefix =
+          typeof value.transform.prefix === "string"
+            ? value.transform.prefix
+            : "";
+        if (prefix.length === 0) {
+          throw new Error(`Missing prefix for ${name} transform fixture`);
+        }
+        next.transform = { input: (v: unknown) => `${prefix}${String(v)}` };
+      } else {
+        throw new Error(`Unsupported transform fixture for ${name}`);
+      }
+    }
+    out[name] = next;
+  }
+  return out;
+}
+
+function applyReferenceOptionFixtures(
+  options: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...options };
+  if (isRecord(options.user)) {
+    const user: Record<string, unknown> = { ...options.user };
+    if (isRecord(user.validateUserInfo)) {
+      const fixture = user.validateUserInfo;
+      const action =
+        typeof fixture.action === "string" ? fixture.action : "";
+      const providerId =
+        typeof fixture.providerId === "string" ? fixture.providerId : "";
+      const errorCode =
+        typeof fixture.errorCode === "string" ? fixture.errorCode : "";
+      const errorDescription =
+        typeof fixture.errorDescription === "string"
+          ? fixture.errorDescription
+          : "";
+      const throwMessage =
+        typeof fixture.throwMessage === "string" ? fixture.throwMessage : "";
+      user.validateUserInfo = async (data: unknown): Promise<unknown> => {
+        const source = isRecord(data) && isRecord(data.source)
+          ? data.source
+          : {};
+        const sourceAction =
+          typeof source.action === "string" ? source.action : "";
+        const oauth = isRecord(source.oauth) ? source.oauth : {};
+        const sourceProvider =
+          typeof oauth.providerId === "string" ? oauth.providerId : "";
+        if (action.length > 0 && sourceAction !== action) return undefined;
+        if (providerId.length > 0 && sourceProvider !== providerId) {
+          return undefined;
+        }
+        if (throwMessage.length > 0) {
+          throw new Error(throwMessage);
+        }
+        if (errorCode.length > 0) {
+          return {
+            error: errorCode,
+            errorDescription:
+              errorDescription.length > 0 ? errorDescription : undefined,
+          };
+        }
+        return undefined;
+      };
+    }
+    if (user.additionalFields !== undefined) {
+      user.additionalFields = translateAdditionalFieldFixtures(
+        user.additionalFields,
+      );
+    }
+    out.user = user;
+  }
+  if (isRecord(options.account)) {
+    const account: Record<string, unknown> = { ...options.account };
+    if (account.additionalFields !== undefined) {
+      account.additionalFields = translateAdditionalFieldFixtures(
+        account.additionalFields,
+      );
+    }
+    out.account = account;
+  }
+  return out;
+}
+
+
+type ReferenceFixtureConfig = {
+  id: string;
+  supportsIdToken: boolean;
+  requiresIdTokenNonce: boolean;
+  supportsRefresh: boolean;
+  supportsUserInfo: boolean;
+  verifyMode: string;
+  validTokens: string[];
+  expectedNonce: string;
+  profile: {
+    name: string;
+    email: string;
+    image: string;
+    emailVerified: boolean;
+    subject: string;
+    data: Record<string, unknown>;
+  };
+  userFields: Record<string, unknown>;
+  accountFields: Record<string, unknown> | undefined;
+  accountFieldsError: string;
+  userInfoNull: boolean;
+  refreshMode: string;
+  refreshAccessToken: string;
+  refreshRefreshToken: string;
+  refreshIdToken: string;
+  refreshExpiresIn: number;
+  exchangeAccessToken: string;
+  exchangeRefreshToken: string;
+  exchangeIdToken: string;
+  exchangeExpiresIn: number;
+  lastTokens?: unknown;
+  lastProfile?: unknown;
+};
+
+function parseReferenceFixtureConfig(input: Record<string, unknown>): ReferenceFixtureConfig {
+  const profileRaw = isRecord(input.profile) ? input.profile : {};
+  const subject =
+    typeof profileRaw.subject === "string" ? profileRaw.subject : "fixture-subject";
+  const data = isRecord(profileRaw.data)
+    ? { ...profileRaw.data, sub: subject }
+    : { sub: subject };
+  const str = (key: string, fallback: string): string =>
+    typeof input[key] === "string" ? (input[key] as string) : fallback;
+  const bool = (key: string, fallback: boolean): boolean =>
+    typeof input[key] === "boolean" ? (input[key] as boolean) : fallback;
+  const num = (key: string, fallback: number): number =>
+    typeof input[key] === "number" ? (input[key] as number) : fallback;
+  let accountFields: Record<string, unknown> | undefined;
+  if (isRecord(input.accountFields)) {
+    accountFields = { ...input.accountFields };
+  } else if (typeof input.accountFieldsJson === "string") {
+    try {
+      const parsed = JSON.parse(input.accountFieldsJson);
+      if (isRecord(parsed)) accountFields = parsed;
+    } catch {
+      accountFields = undefined;
+    }
+  }
+  const userFields = isRecord(input.userFields) ? { ...input.userFields } : {};
+  return {
+    id: str("id", "fixture"),
+    supportsIdToken: bool("supportsIdToken", true),
+    requiresIdTokenNonce: bool("requiresIdTokenNonce", false),
+    supportsRefresh: bool("supportsRefresh", true),
+    supportsUserInfo: bool("supportsUserInfo", true),
+    verifyMode: str("verifyMode", "accept"),
+    validTokens: Array.isArray(input.validTokens)
+      ? input.validTokens.filter((v): v is string => typeof v === "string")
+      : [],
+    expectedNonce: str("expectedNonce", ""),
+    profile: {
+      name: typeof profileRaw.name === "string" ? profileRaw.name : "Fixture User",
+      email: typeof profileRaw.email === "string" ? profileRaw.email : "",
+      image: typeof profileRaw.image === "string" ? profileRaw.image : "",
+      emailVerified:
+        typeof profileRaw.emailVerified === "boolean"
+          ? profileRaw.emailVerified
+          : true,
+      subject,
+      data,
+    },
+    userFields,
+    accountFields,
+    accountFieldsError: str("accountFieldsError", ""),
+    userInfoNull: bool("userInfoNull", false),
+    refreshMode: str("refreshMode", "rotate"),
+    refreshAccessToken: str("refreshAccessToken", "fixture-refreshed-access-token"),
+    refreshRefreshToken: str("refreshRefreshToken", "fixture-refreshed-refresh-token"),
+    refreshIdToken: str("refreshIdToken", "fixture-refreshed-id-token"),
+    refreshExpiresIn: num("refreshExpiresIn", 3600),
+    exchangeAccessToken: str("exchangeAccessToken", "fixture-access-token"),
+    exchangeRefreshToken: str("exchangeRefreshToken", "fixture-refresh-token"),
+    exchangeIdToken: str("exchangeIdToken", "fixture-id-token"),
+    exchangeExpiresIn: num("exchangeExpiresIn", 3600),
+  };
+}
+
+function referenceFixtureTokens(
+  config: ReferenceFixtureConfig,
+  mode: "exchange" | "refresh",
+): Record<string, unknown> {
+  const expiresIn =
+    mode === "exchange" ? config.exchangeExpiresIn : config.refreshExpiresIn;
+  const accessToken =
+    mode === "exchange"
+      ? config.exchangeAccessToken
+      : config.refreshAccessToken;
+  const refreshRaw =
+    mode === "exchange"
+      ? config.exchangeRefreshToken
+      : config.refreshMode === "no_rotate"
+        ? ""
+        : config.refreshRefreshToken;
+  const idTokenRaw =
+    mode === "exchange"
+      ? config.supportsIdToken
+        ? config.exchangeIdToken
+        : ""
+      : config.refreshIdToken;
+  return {
+    tokenType: "bearer",
+    accessToken,
+    refreshToken: refreshRaw.length > 0 ? refreshRaw : undefined,
+    accessTokenExpiresAt:
+      expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000) : undefined,
+    refreshTokenExpiresAt: undefined,
+    scopes: [],
+    idToken: idTokenRaw.length > 0 ? idTokenRaw : undefined,
+  };
+}
+
+function referenceFixtureUserInfo(config: ReferenceFixtureConfig): Record<string, unknown> {
+  return {
+    user: {
+      name: config.profile.name,
+      email: config.profile.email.length > 0 ? config.profile.email : undefined,
+      image: config.profile.image.length > 0 ? config.profile.image : undefined,
+      emailVerified: config.profile.emailVerified,
+      ...config.userFields,
+    },
+    data: config.profile.data,
+  };
+}
+
+function buildReferenceFixtureProvider(config: ReferenceFixtureConfig): Record<string, unknown> {
+  const provider: Record<string, unknown> = {
+    id: config.id,
+    name: "Fixture",
+    accountSubject: ({ profile }: { profile?: Record<string, unknown> }) =>
+      profile && typeof profile.sub === "string"
+        ? profile.sub
+        : config.profile.subject,
+    requiresIdTokenNonce: config.requiresIdTokenNonce,
+    createAuthorizationURL(data: {
+      state: string;
+      codeVerifier?: string;
+      redirectURI: string;
+      scopes?: string[];
+      loginHint?: string;
+      idTokenNonce?: string;
+      additionalParams?: Record<string, string>;
+    }): URL {
+      const url = new URL("https://fixture.example.test/authorize");
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("client_id", `${config.id}-client`);
+      url.searchParams.set("redirect_uri", data.redirectURI);
+      url.searchParams.set("state", data.state);
+      url.searchParams.set(
+        "code_challenge",
+        createHash("sha256").update(data.codeVerifier ?? "").digest("base64url"),
+      );
+      url.searchParams.set("code_challenge_method", "S256");
+      if (data.scopes && data.scopes.length > 0) {
+        url.searchParams.set("scope", data.scopes.join(" "));
+      }
+      if (data.loginHint) url.searchParams.set("login_hint", data.loginHint);
+      if (data.idTokenNonce) url.searchParams.set("nonce", data.idTokenNonce);
+      for (const [key, value] of Object.entries(data.additionalParams ?? {})) {
+        url.searchParams.set(key, value);
+      }
+      return url;
+    },
+    async validateAuthorizationCode() {
+      return referenceFixtureTokens(config, "exchange");
+    },
+    ...(config.supportsRefresh
+      ? {
+          async refreshAccessToken() {
+            if (config.refreshMode === "fail" || config.refreshMode === "error_200") {
+              throw new Error("provider refresh failed");
+            }
+            return referenceFixtureTokens(config, "refresh");
+          },
+        }
+      : {}),
+    async getUserInfo(tokens: unknown) {
+      config.lastTokens = tokens ?? null;
+      if (config.userInfoNull) return null;
+      const info = referenceFixtureUserInfo(config);
+      config.lastProfile = isRecord(info) ? info.user ?? null : null;
+      return info;
+    },
+    async getUserInfoFromIdToken(idToken: string) {
+      config.lastTokens = { idToken };
+      if (config.userInfoNull) return null;
+      const info = referenceFixtureUserInfo(config);
+      config.lastProfile = isRecord(info) ? info.user ?? null : null;
+      return info;
+    },
+    disableImplicitSignUp: false,
+    disableSignUp: false,
+    options: {
+      clientId: `${config.id}-client`,
+      clientSecret: "fixture-secret",
+      verifyIdToken: async (token: string, nonce?: string) => {
+        if (config.verifyMode === "reject") return false;
+        if (config.validTokens.length > 0 && !config.validTokens.includes(token)) {
+          return false;
+        }
+        if (config.expectedNonce.length > 0 && nonce !== config.expectedNonce) {
+          return false;
+        }
+        return true;
+      },
+      getAccountFields: async (tokens: unknown, userInfo: unknown) => {
+        config.lastTokens = tokens ?? null;
+        config.lastProfile = userInfo ?? null;
+        if (config.accountFieldsError.length > 0) {
+          throw new Error(config.accountFieldsError);
+        }
+        return config.accountFields;
+      },
+    },
+  };
+  return provider;
+}
+
+async function installReferenceFixtureProvider(
+  authContext: Record<string, unknown>,
+  config: ReferenceFixtureConfig,
+): Promise<void> {
+  const list = authContext.socialProviders;
+  if (!Array.isArray(list)) {
+    throw new Error("Reference socialProviders is unavailable");
+  }
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i];
+    if (isRecord(entry) && entry.id === config.id) list.splice(i, 1);
+  }
+  list.push(buildReferenceFixtureProvider(config));
+}
+
+
+function referenceRegistryInventory(
+  authApi: Record<string, unknown>,
+): Record<string, unknown> {
+  const operations: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(authApi)) {
+    if (typeof value !== "function") continue;
+    const fn = value as unknown as {
+      path?: unknown;
+      options?: { method?: unknown };
+    };
+    if (typeof fn.path !== "string" || fn.path.length === 0) continue;
+    const method =
+      typeof fn.options?.method === "string"
+        ? fn.options.method.toUpperCase()
+        : "POST";
+    const pair = `${method} ${fn.path}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    const visibility = key === "setPassword" ? "private" : "public";
+    operations.push({
+      id: key,
+      method,
+      path: fn.path,
+      visibility,
+      policy: "public",
+      errors: [],
+      input_type: "",
+      output_type: "",
+    });
+  }
+  return {
+    operations,
+    public_types: [],
+    features: [],
+  };
+}
+
+async function runReferenceLinkedDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  operation = operation.replace("linked.facade.", "linked.direct.");
+  const headers = new Headers();
+  const hasCookie =
+    typeof input.cookie === "string" && input.cookie.length > 0;
+  if (hasCookie) {
+    headers.set("cookie", input.cookie as string);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  let query: Record<string, unknown> = isRecord(input.query) ? { ...input.query } : {};
+  if (operation === "linked.direct.callback" && !isRecord(input.query)) {
+    for (const key of ["code", "error", "error_description", "state", "user", "iss", "device_id"]) {
+      if (typeof input[key] === "string") query[key] = input[key];
+    }
+  }
+  const withHeaders = (args: Record<string, unknown>): Record<string, unknown> =>
+    hasCookie ? { ...args, headers } : args;
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "linked.direct.linkSocial") {
+    methodName = "linkSocialAccount";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.signInSocial") {
+    methodName = "signInSocial";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.getAccessToken") {
+    methodName = "getAccessToken";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.refreshToken") {
+    methodName = "refreshToken";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.unlinkAccount") {
+    methodName = "unlinkAccount";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.listAccounts") {
+    methodName = "listUserAccounts";
+    args = withHeaders({});
+  } else if (operation === "linked.direct.accountInfo") {
+    methodName = "accountInfo";
+    args = withHeaders({ query });
+  } else if (operation === "linked.direct.callback") {
+    methodName = "callbackOAuth";
+    const id = typeof input.id === "string" ? input.id : "fixture";
+    args = withHeaders({ params: { id }, query });
+  } else {
+    throw new Error(`Unknown linked direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  args.returnHeaders = true;
+  try {
+    const raw = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    if (isRecord(raw) && "response" in raw) {
+      const value = raw.response === undefined ? null : raw.response;
+      return {
+        ok: true,
+        status: 200,
+        value,
+        headers: referenceHeaderPairs(raw.headers),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      value: raw === undefined ? null : raw,
+      headers: [],
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : 500;
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error) ?? "";
+      return {
+        ok: true,
+        redirect: true,
+        status: statusCode,
+        location,
+        headers: errorHeaders,
+      };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    return {
+      ok: false,
+      status: statusCode,
+      code: typeof errorBody.code === "string" ? errorBody.code : "",
+      message:
+        typeof errorBody.message === "string"
+          ? errorBody.message
+          : typeof error.message === "string"
+            ? error.message
+            : "",
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -376,7 +2284,18 @@ async function runReferenceWorker(): Promise<void> {
   let pool: Pool | null = null;
   let server: Server | null = null;
   let authApi: Record<string, unknown> | null = null;
+  let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
+  let activeProfile: ReferenceProfile | null = null;
+  let envelopeCrypto: ReferenceCryptoModule | null = null;
+  let purposeCrypto: ReferencePurposeCrypto | null = null;
+  let joseModule: ReferenceJoseModule | null = null;
+  let cookiesModule: ReferenceCookiesModule | null = null;
+  let betterCallModule: ReferenceBetterCallModule | null = null;
+  let credentialFixtureCookie: string | undefined;
+  let authContextRef: Record<string, unknown> | null = null;
+  let referenceFixtureConfig: ReferenceFixtureConfig | null = null;
+  let lastOAuthState: unknown = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -420,6 +2339,7 @@ async function runReferenceWorker(): Promise<void> {
             cloneRoot: message.cloneRoot,
           };
           schema = workerConfig.profile.schema;
+          activeProfile = workerConfig.profile;
           const cloneRequire = createRequire(
             resolve(
               workerConfig.cloneRoot,
@@ -432,8 +2352,37 @@ async function runReferenceWorker(): Promise<void> {
             betterAuth: (options: Record<string, unknown>) => {
               api: Record<string, unknown>;
               handler: unknown;
+              $context?: Promise<{
+                internalAdapter?: ReferenceInternalAdapter;
+                socialProviders?: unknown[];
+              }>;
             };
           };
+          const cryptoEntry = cloneRequire.resolve("better-auth/crypto");
+          const cryptoModule = (await import(
+            pathToFileURL(cryptoEntry).href
+          )) as ReferenceCryptoModule;
+          const purposePath = resolve(dirname(cryptoEntry), "purpose.mjs");
+          const purposeModule = (await import(
+            pathToFileURL(purposePath).href
+          )) as ReferencePurposeCrypto;
+          const joseEntry = cloneRequire.resolve("jose");
+          const joseLoaded = (await import(
+            pathToFileURL(joseEntry).href
+          )) as ReferenceJoseModule;
+          const cookiesEntry = cloneRequire.resolve("better-auth/cookies");
+          const cookiesLoaded = (await import(
+            pathToFileURL(cookiesEntry).href
+          )) as ReferenceCookiesModule;
+          const betterCallEntry = cloneRequire.resolve("better-call");
+          const betterCallLoaded = (await import(
+            pathToFileURL(betterCallEntry).href
+          )) as ReferenceBetterCallModule;
+          envelopeCrypto = cryptoModule;
+          purposeCrypto = purposeModule;
+          joseModule = joseLoaded;
+          cookiesModule = cookiesLoaded;
+          betterCallModule = betterCallLoaded;
           const { toNodeHandler } = (await import(
             pathToFileURL(cloneRequire.resolve("better-auth/node")).href
           )) as {
@@ -451,9 +2400,8 @@ async function runReferenceWorker(): Promise<void> {
             workerConfig.profile.schema,
             cloneRequire,
           );
-          const options = referenceAuthOptions(
-            workerConfig.profile,
-            database,
+          const options = applyReferenceOptionFixtures(
+            referenceAuthOptions(workerConfig.profile, database),
           );
           const effects = workerConfig.profile.effects;
           const hookFixtures: ProfileHookFixture[] = Array.isArray(
@@ -467,70 +2415,353 @@ async function runReferenceWorker(): Promise<void> {
             ? [...effects.deliveries]
             : [];
           if (hookFixtures.length > 0) {
+            const userHookFixtures: Array<{ name: string }> = [];
+            const verificationFixtures: ProfileHookFixture[] = [];
             for (const fixture of hookFixtures) {
               if (
                 !isRecord(fixture) ||
-                fixture.hook !== "user.create.after" ||
+                typeof fixture.hook !== "string" ||
                 typeof fixture.name !== "string" ||
                 fixture.name.length === 0
               ) {
+                throw new Error("Unsupported hook fixture");
+              }
+              if (fixture.hook === "user.create.after") {
+                userHookFixtures.push({ name: fixture.name });
+              } else if (fixture.hook.startsWith("verification.")) {
+                verificationFixtures.push(fixture);
+              } else if (
+                fixture.hook === "emailVerification.before" ||
+                fixture.hook === "emailVerification.after"
+              ) {
+                // Attached to options.emailVerification below.
+              } else if (fixture.hook === "onPasswordReset") {
+                // Attached to options.emailAndPassword below.
+              } else if (
+                fixture.hook === "user.delete.before" ||
+                fixture.hook === "user.delete.after"
+              ) {
+                // Attached to options.user.deleteUser below.
+              } else {
                 throw new Error("Unsupported hook fixture");
               }
             }
             const databaseHooks = isRecord(options.databaseHooks)
               ? { ...options.databaseHooks }
               : {};
-            const userHooks = isRecord(databaseHooks.user)
-              ? { ...databaseHooks.user }
-              : {};
-            const createHooks = isRecord(userHooks.create)
-              ? { ...userHooks.create }
-              : {};
-            createHooks.after = async (user: unknown) => {
-              for (const fixture of hookFixtures) {
-                send({
-                  type: "effect",
-                  effect: {
-                    kind: "hook",
-                    name: fixture.name,
-                    data: { user },
-                  },
-                });
+            if (userHookFixtures.length > 0) {
+              const userHooks = isRecord(databaseHooks.user)
+                ? { ...databaseHooks.user }
+                : {};
+              const createHooks = isRecord(userHooks.create)
+                ? { ...userHooks.create }
+                : {};
+              createHooks.after = async (user: unknown) => {
+                for (const fixture of userHookFixtures) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+              userHooks.create = createHooks;
+              databaseHooks.user = userHooks;
+            }
+            if (verificationFixtures.length > 0) {
+              const verificationHooks = isRecord(databaseHooks.verification)
+                ? { ...databaseHooks.verification }
+                : {};
+              const createHooks = isRecord(verificationHooks.create)
+                ? { ...verificationHooks.create }
+                : {};
+              const createBefore = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.create.before",
+              );
+              if (createBefore.length > 0) {
+                createHooks.before = async (verification: unknown) => {
+                  if (isRecord(verification)) {
+                    for (const fixture of createBefore) {
+                      if (
+                        "vetoValue" in fixture &&
+                        fixture.vetoValue !== undefined &&
+                        verification.value === fixture.vetoValue
+                      ) {
+                        return false;
+                      }
+                    }
+                  }
+                  return { data: verification };
+                };
               }
-            };
-            userHooks.create = createHooks;
-            databaseHooks.user = userHooks;
+              const createAfter = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.create.after",
+              );
+              if (createAfter.length > 0) {
+                createHooks.after = async (verification: unknown) => {
+                  for (const fixture of createAfter) {
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(verification),
+                      },
+                    });
+                  }
+                };
+              }
+              if (Object.keys(createHooks).length > 0) {
+                verificationHooks.create = createHooks;
+              }
+              const deleteHooks = isRecord(verificationHooks.delete)
+                ? { ...verificationHooks.delete }
+                : {};
+              const deleteBefore = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.delete.before",
+              );
+              if (deleteBefore.length > 0) {
+                deleteHooks.before = async (verification: unknown) => {
+                  if (isRecord(verification)) {
+                    for (const fixture of deleteBefore) {
+                      if (
+                        "vetoValue" in fixture &&
+                        fixture.vetoValue !== undefined &&
+                        verification.value === fixture.vetoValue
+                      ) {
+                        return false;
+                      }
+                    }
+                  }
+                  return true;
+                };
+              }
+              const deleteAfter = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.delete.after",
+              );
+              if (deleteAfter.length > 0) {
+                deleteHooks.after = async (verification: unknown) => {
+                  for (const fixture of deleteAfter) {
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(verification),
+                      },
+                    });
+                  }
+                };
+              }
+              if (Object.keys(deleteHooks).length > 0) {
+                verificationHooks.delete = deleteHooks;
+              }
+              databaseHooks.verification = verificationHooks;
+            }
             options.databaseHooks = databaseHooks;
           }
-          if (deliveryFixtures.length > 0) {
-            for (const fixture of deliveryFixtures) {
-              if (
-                !isRecord(fixture) ||
-                fixture.delivery !== "emailVerification" ||
-                typeof fixture.name !== "string" ||
-                fixture.name.length === 0 ||
-                fixture.channel !== "email"
-              ) {
-                throw new Error("Unsupported delivery fixture");
-              }
+          const emailVerificationFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "emailVerification",
+          );
+          const changeEmailConfirmationFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "changeEmailConfirmation",
+          );
+          const resetPasswordFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "resetPassword",
+          );
+          const deleteAccountFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "deleteAccountVerification",
+          );
+          for (const fixture of deliveryFixtures) {
+            if (
+              !isRecord(fixture) ||
+              (fixture.delivery !== "emailVerification" &&
+                fixture.delivery !== "changeEmailConfirmation" &&
+                fixture.delivery !== "resetPassword" &&
+                fixture.delivery !== "deleteAccountVerification" &&
+                fixture.delivery !== "delivery") ||
+              typeof fixture.name !== "string" ||
+              fixture.name.length === 0 ||
+              (fixture.channel !== "email" && fixture.channel !== "sms")
+            ) {
+              throw new Error("Unsupported delivery fixture");
             }
+            if (
+              (fixture.delivery === "emailVerification" ||
+                fixture.delivery === "changeEmailConfirmation" ||
+                fixture.delivery === "resetPassword" ||
+                fixture.delivery === "deleteAccountVerification") &&
+              fixture.channel !== "email"
+            ) {
+              throw new Error("Unsupported delivery fixture");
+            }
+            if (
+              fixture.delivery === "delivery" &&
+              (typeof fixture.template !== "string" ||
+                fixture.template.length === 0)
+            ) {
+              throw new Error("Unsupported delivery fixture");
+            }
+          }
+          const beforeVerificationHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "emailVerification.before",
+          );
+          const afterVerificationHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "emailVerification.after",
+          );
+          if (
+            emailVerificationFixtures.length > 0 ||
+            beforeVerificationHooks.length > 0 ||
+            afterVerificationHooks.length > 0
+          ) {
             const emailVerification = isRecord(options.emailVerification)
               ? { ...options.emailVerification }
               : {};
-            emailVerification.sendVerificationEmail = async (
+            if (beforeVerificationHooks.length > 0) {
+              emailVerification.beforeEmailVerification = async (
+                user: unknown,
+              ) => {
+                for (const fixture of beforeVerificationHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (afterVerificationHooks.length > 0) {
+              emailVerification.afterEmailVerification = async (
+                user: unknown,
+              ) => {
+                for (const fixture of afterVerificationHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (emailVerificationFixtures.length > 0) {
+              emailVerification.sendVerificationEmail = async (
+                data: unknown,
+              ) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error("Invalid email verification fixture payload");
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (emailVerificationFixtures[0] as { template?: string })
+                    .template ?? "email.verification";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of emailVerificationFixtures) {
+                  if (fixture.delivery !== "emailVerification") continue;
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            options.emailVerification = emailVerification;
+          }
+          if (changeEmailConfirmationFixtures.length > 0) {
+            const userOptions = isRecord(options.user)
+              ? { ...options.user }
+              : {};
+            const changeEmail = isRecord(userOptions.changeEmail)
+              ? { ...userOptions.changeEmail }
+              : {};
+            changeEmail.sendChangeEmailConfirmation = async (
               data: unknown,
             ) => {
               if (
                 !isRecord(data) ||
                 typeof data.url !== "string" ||
                 typeof data.token !== "string" ||
+                typeof data.newEmail !== "string" ||
                 !isRecord(data.user)
               ) {
-                throw new Error("Invalid email verification fixture payload");
+                throw new Error(
+                  "Invalid change-email confirmation fixture payload",
+                );
               }
               const target =
                 typeof data.user.email === "string" ? data.user.email : "";
-              for (const fixture of deliveryFixtures) {
+              const template =
+                (changeEmailConfirmationFixtures[0] as { template?: string })
+                  .template ?? "email.change_email_confirmation";
+              if (workerConfig.profile.delivery !== undefined) {
+                await deliverProfileMessage(
+                  workerConfig.profile,
+                  {
+                    channel: "email",
+                    recipient: target,
+                    template,
+                    variables: {
+                      name:
+                        typeof data.user.name === "string"
+                          ? data.user.name
+                          : "",
+                      email: target,
+                      token: data.token,
+                      link: data.url,
+                      url: data.url,
+                      newEmail: data.newEmail,
+                    },
+                  },
+                  process.env,
+                );
+              }
+              for (const fixture of changeEmailConfirmationFixtures) {
+                if (fixture.delivery !== "changeEmailConfirmation") continue;
                 send({
                   type: "effect",
                   effect: {
@@ -539,15 +2770,418 @@ async function runReferenceWorker(): Promise<void> {
                     channel: fixture.channel,
                     target,
                     url: data.url,
-                    data: { token: data.token, user: data.user },
+                    data: {
+                      token: data.token,
+                      user: data.user,
+                      newEmail: data.newEmail,
+                    },
                   },
                 });
               }
             };
-            options.emailVerification = emailVerification;
+            userOptions.changeEmail = changeEmail;
+            options.user = userOptions;
+          }
+          const beforeDeleteHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "user.delete.before",
+          );
+          const afterDeleteHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "user.delete.after",
+          );
+          if (
+            beforeDeleteHooks.length > 0 ||
+            afterDeleteHooks.length > 0 ||
+            deleteAccountFixtures.length > 0
+          ) {
+            const userOptions = isRecord(options.user)
+              ? { ...options.user }
+              : {};
+            const deleteUser = isRecord(userOptions.deleteUser)
+              ? { ...userOptions.deleteUser }
+              : {};
+            const matchesVeto = (
+              fixture: ProfileHookFixture,
+              user: unknown,
+            ): boolean => {
+              if (
+                !("vetoValue" in fixture) ||
+                fixture.vetoValue === undefined ||
+                !isRecord(user)
+              ) {
+                return false;
+              }
+              return (
+                user.id === fixture.vetoValue ||
+                user.email === fixture.vetoValue
+              );
+            };
+            const deleteBlocked = (): Error => {
+              const failure = new Error("Deletion blocked");
+              failure.name = "APIError";
+              return Object.assign(failure, {
+                status: "BAD_REQUEST",
+                statusCode: 400,
+                body: { message: "Deletion blocked", code: "DELETE_BLOCKED" },
+                headers: {},
+              });
+            };
+            if (beforeDeleteHooks.length > 0) {
+              deleteUser.beforeDelete = async (user: unknown) => {
+                for (const fixture of beforeDeleteHooks) {
+                  if (matchesVeto(fixture, user)) throw deleteBlocked();
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (afterDeleteHooks.length > 0) {
+              deleteUser.afterDelete = async (user: unknown) => {
+                for (const fixture of afterDeleteHooks) {
+                  if (matchesVeto(fixture, user)) throw deleteBlocked();
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (deleteAccountFixtures.length > 0) {
+              deleteUser.sendDeleteAccountVerification = async (
+                data: unknown,
+              ) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error(
+                    "Invalid delete-account verification fixture payload",
+                  );
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (deleteAccountFixtures[0] as { template?: string })
+                    .template ?? "email.delete_account";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of deleteAccountFixtures) {
+                  if (
+                    fixture.delivery !== "deleteAccountVerification"
+                  ) {
+                    continue;
+                  }
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            userOptions.deleteUser = deleteUser;
+            options.user = userOptions;
+          }
+          const passwordResetHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "onPasswordReset",
+          );
+          if (resetPasswordFixtures.length > 0 || passwordResetHooks.length > 0) {
+            const emailAndPassword = isRecord(options.emailAndPassword)
+              ? { ...options.emailAndPassword }
+              : {};
+            if (resetPasswordFixtures.length > 0) {
+              emailAndPassword.sendResetPassword = async (data: unknown) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error("Invalid reset-password fixture payload");
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (resetPasswordFixtures[0] as { template?: string })
+                    .template ?? "email.reset_password";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of resetPasswordFixtures) {
+                  if (fixture.delivery !== "resetPassword") continue;
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            if (passwordResetHooks.length > 0) {
+              emailAndPassword.onPasswordReset = async (data: unknown) => {
+                if (!isRecord(data) || !isRecord(data.user)) {
+                  throw new Error("Invalid onPasswordReset fixture payload");
+                }
+                for (const fixture of passwordResetHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            options.emailAndPassword = emailAndPassword;
+          }
+          const oauthConfig = workerConfig.profile.oauth;
+          if (oauthConfig) {
+            const envValue = (name: string, label: string): string => {
+              const value = process.env[name];
+              if (!value || value.length === 0) {
+                throw new Error(`Missing environment variable for ${label}`);
+              }
+              return value;
+            };
+            const githubConfig = oauthConfig.github;
+            if (githubConfig) {
+              const providerOptions: Record<string, unknown> = {
+                clientId: envValue(githubConfig.clientIdEnv, "oauth client id"),
+                clientSecret: envValue(
+                  githubConfig.clientSecretEnv,
+                  "oauth client secret",
+                ),
+                disableDefaultScope: githubConfig.disableDefaultScope ?? false,
+                scope: githubConfig.scope ?? [],
+                disableImplicitSignUp: githubConfig.disableImplicitSignUp ?? false,
+                disableSignUp: githubConfig.disableSignUp ?? false,
+                requireEmailVerification:
+                  githubConfig.requireEmailVerification ?? false,
+                overrideUserInfoOnSignIn:
+                  githubConfig.overrideUserInfoOnSignIn ?? false,
+              };
+              if (githubConfig.authorizationEndpointEnv) {
+                providerOptions.authorizationEndpoint = envValue(
+                  githubConfig.authorizationEndpointEnv,
+                  "oauth authorization endpoint",
+                );
+              }
+              if (githubConfig.prompt) providerOptions.prompt = githubConfig.prompt;
+              if (githubConfig.issuer) providerOptions.issuer = githubConfig.issuer;
+              if (githubConfig.requiresIdTokenNonce) {
+                providerOptions.requiresIdTokenNonce = true;
+              }
+              const userMappings = githubConfig.userFieldMappings ?? [];
+              const accountMappings = githubConfig.accountFieldMappings ?? [];
+              if (userMappings.length > 0 || accountMappings.length > 0) {
+                providerOptions.mapProfileToUser = (profile: unknown) => {
+                  const out: Record<string, unknown> = {};
+                  if (isRecord(profile)) {
+                    for (const mapping of userMappings) {
+                      if (profile[mapping.source] !== undefined) {
+                        out[mapping.target] = profile[mapping.source];
+                      }
+                    }
+                    for (const mapping of accountMappings) {
+                      if (
+                        profile[mapping.source] !== undefined &&
+                        out[mapping.source] === undefined
+                      ) {
+                        out[mapping.source] = profile[mapping.source];
+                      }
+                    }
+                  }
+                  return out;
+                };
+                providerOptions.getAccountFields = async (
+                  _tokens: unknown,
+                  userInfo: unknown,
+                ) => {
+                  const out: Record<string, unknown> = {};
+                  if (isRecord(userInfo)) {
+                    for (const mapping of accountMappings) {
+                      if (userInfo[mapping.source] !== undefined) {
+                        out[mapping.target] = userInfo[mapping.source];
+                      }
+                    }
+                  }
+                  return Object.keys(out).length > 0 ? out : undefined;
+                };
+              }
+              options.socialProviders = { github: providerOptions };
+              // Test-only fetch routing: keep pinned github.ts endpoints and
+              // behavior while directing requests to the controlled peer.
+              const originalFetch = globalThis.fetch.bind(globalThis);
+              const tokenEndpoint = githubConfig.tokenEndpointEnv
+                ? envValue(githubConfig.tokenEndpointEnv, "oauth token endpoint")
+                : undefined;
+              const userEndpoint = githubConfig.userEndpointEnv
+                ? envValue(githubConfig.userEndpointEnv, "oauth user endpoint")
+                : undefined;
+              const emailsEndpoint = githubConfig.emailsEndpointEnv
+                ? envValue(githubConfig.emailsEndpointEnv, "oauth emails endpoint")
+                : undefined;
+              const rewrites: Array<[string, string]> = [];
+              if (tokenEndpoint) {
+                rewrites.push([
+                  "https://github.com/login/oauth/access_token",
+                  tokenEndpoint,
+                ]);
+              }
+              if (emailsEndpoint) {
+                rewrites.push(["https://api.github.com/user/emails", emailsEndpoint]);
+              }
+              if (userEndpoint) {
+                rewrites.push(["https://api.github.com/user", userEndpoint]);
+              }
+              if (rewrites.length > 0) {
+                globalThis.fetch = ((
+                  input: string | URL | Request,
+                  init?: RequestInit,
+                ): Promise<Response> => {
+                  const rawUrl =
+                    typeof input === "string"
+                      ? input
+                      : input instanceof URL
+                        ? input.href
+                        : input.url;
+                  let target = rawUrl;
+                  for (const [from, to] of rewrites) {
+                    if (
+                      rawUrl === from ||
+                      rawUrl.startsWith(`${from}?`) ||
+                      rawUrl.startsWith(`${from}/`)
+                    ) {
+                      target = `${to}${rawUrl.slice(from.length)}`;
+                      break;
+                    }
+                  }
+                  if (target !== rawUrl) {
+                    return originalFetch(target, init);
+                  }
+                  return originalFetch(input, init);
+                }) as typeof fetch;
+              }
+            }
+            const apiEntry = resolve(
+              dirname(cloneRequire.resolve("better-auth")),
+              "api/index.mjs",
+            );
+            const apiModule = (await import(pathToFileURL(apiEntry).href)) as {
+              createAuthMiddleware: (fn: (ctx: any) => unknown) => unknown;
+              addOAuthServerContext?: (values: Record<string, unknown>) => Promise<void>;
+              getOAuthState?: () => Promise<unknown>;
+            };
+            const before = apiModule.createAuthMiddleware(async (ctx: any) => {
+              if (
+                ctx?.path === "/sign-in/social" &&
+                oauthConfig.serverContext &&
+                apiModule.addOAuthServerContext
+              ) {
+                await apiModule.addOAuthServerContext(oauthConfig.serverContext);
+              }
+            });
+            const after = apiModule.createAuthMiddleware(async (ctx: any) => {
+              if (
+                typeof ctx?.path === "string" &&
+                (ctx.path === "/callback/:id" || ctx.path.startsWith("/callback/")) &&
+                apiModule.getOAuthState
+              ) {
+                const state = await apiModule.getOAuthState();
+                if (state) lastOAuthState = state;
+              }
+            });
+            const existingHooks = isRecord(options.hooks) ? options.hooks : {};
+            options.hooks = { ...existingHooks, before, after };
           }
           const auth = betterAuth(options);
           authApi = auth.api;
+          const authContext = await auth.$context;
+          if (
+            oauthConfig?.github &&
+            authContext?.socialProviders &&
+            Array.isArray(authContext.socialProviders)
+          ) {
+            for (const provider of authContext.socialProviders as Array<
+              Record<string, unknown>
+            >) {
+              if (provider.id === "github") {
+                if (oauthConfig.github.issuer) {
+                  provider.issuer = oauthConfig.github.issuer;
+                }
+                if (oauthConfig.github.requiresIdTokenNonce) {
+                  provider.requiresIdTokenNonce = true;
+                }
+              }
+            }
+          }
+          if (!authContext?.internalAdapter) {
+            throw new Error("Reference internal adapter is unavailable");
+          }
+          authContextRef = authContext as unknown as Record<string, unknown>;
+          internalAdapter = authContext.internalAdapter;
           const handler = toNodeHandler(auth);
           server = createServer((request, response) => {
             Promise.resolve(handler(request, response)).catch(() => {
@@ -613,6 +3247,265 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("fixture.fail requires a string message");
             }
             throw new Error(message.input.message);
+          } else if (
+            message.operation === "delivery.deliver" ||
+            message.operation === "delivery.transaction"
+          ) {
+            if (!activeProfile) {
+              throw new Error("Reference peer is not initialized");
+            }
+            const emitEffect = (effect: unknown): void => {
+              send({ type: "effect", effect });
+            };
+            try {
+              if (message.operation === "delivery.deliver") {
+                value = await runReferenceDelivery(
+                  activeProfile,
+                  message.input,
+                  process.env,
+                  emitEffect,
+                );
+              } else {
+                if (!pool) {
+                  throw new Error("Reference peer is not initialized");
+                }
+                value = await runReferenceDeliveryTransaction(
+                  activeProfile,
+                  message.input,
+                  pool,
+                  process.env,
+                  emitEffect,
+                );
+              }
+            } catch (error) {
+              if (error instanceof DeliveryFixtureError) {
+                const failure = new Error(error.message);
+                failure.name = error.code;
+                throw failure;
+              }
+              const failure = new Error("delivery request failed");
+              failure.name = "delivery_failed";
+              throw failure;
+            }
+          } else if (
+            message.operation === "sessionCache.decode" ||
+            message.operation === "accountCookie.set" ||
+            message.operation === "accountCookie.get"
+          ) {
+            if (!activeProfile || !cookiesModule || !betterCallModule) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceSessionCacheDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              cookiesModule,
+              betterCallModule,
+            );
+          } else if (
+            message.operation === "jwtSign" ||
+            message.operation === "jwtVerify" ||
+            message.operation === "jweEncode" ||
+            message.operation === "jweDecode"
+          ) {
+            if (!activeProfile || !envelopeCrypto || !joseModule) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceJoseDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              envelopeCrypto,
+              joseModule,
+            );
+          } else if (
+            message.operation === "seal" ||
+            message.operation === "openSealed" ||
+            message.operation === "sealPurpose" ||
+            message.operation === "openPurpose"
+          ) {
+            if (
+              !activeProfile ||
+              !envelopeCrypto ||
+              !purposeCrypto
+            ) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runEnvelopeDirect(
+              activeProfile,
+              message.operation,
+              message.input,
+              envelopeCrypto,
+              purposeCrypto,
+            );
+          } else if (
+            message.operation === "saveVerification" ||
+            message.operation === "findVerification" ||
+            message.operation === "consumeVerification"
+          ) {
+            if (!internalAdapter) {
+              throw new Error("Reference peer is not initialized");
+            }
+            const input = message.input;
+            if (message.operation === "saveVerification") {
+              const identifier = requiredVerificationString(input, "identifier");
+              const valueText = requiredVerificationString(input, "value");
+              const expiresAt = optionalVerificationDate(input, "expiresAt");
+              if (!expiresAt) {
+                throw new Error("verification requires string field expiresAt");
+              }
+              const data: Record<string, unknown> = {
+                identifier,
+                value: valueText,
+                expiresAt,
+              };
+              if (input.id !== undefined) {
+                if (typeof input.id !== "string") {
+                  throw new Error("verification field id must be a string");
+                }
+                if (input.id.length > 0) data.id = input.id;
+              }
+              const createdAt = optionalVerificationDate(input, "createdAt");
+              if (createdAt) data.createdAt = createdAt;
+              const updatedAt = optionalVerificationDate(input, "updatedAt");
+              if (updatedAt) data.updatedAt = updatedAt;
+              let row: ReferenceVerificationRow | null;
+              try {
+                row =
+                  await internalAdapter.createVerificationValue(data);
+              } catch {
+                throw new Error("verification operation failed");
+              }
+              value = verificationView(row);
+            } else {
+              const identifier = requiredVerificationString(input, "identifier");
+              let row: ReferenceVerificationRow | null;
+              try {
+                row =
+                  message.operation === "findVerification"
+                    ? await internalAdapter.findVerificationValue(identifier)
+                    : await internalAdapter.consumeVerificationValue(
+                        identifier,
+                      );
+              } catch {
+                throw new Error("verification operation failed");
+              }
+              value = verificationView(row);
+            }
+          } else if (
+            message.operation === "email.direct.send" ||
+            message.operation === "email.direct.verify" ||
+            message.operation === "email.direct.change"
+          ) {
+            value = await runReferenceEmailDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            message.operation === "reset.direct.request" ||
+            message.operation === "reset.direct.callback" ||
+            message.operation === "reset.direct.password"
+          ) {
+            value = await runReferenceResetDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            message.operation === "user.direct.update" ||
+            message.operation === "user.direct.updateSession" ||
+            message.operation === "user.direct.delete" ||
+            message.operation === "user.direct.deleteCallback" ||
+            message.operation === "user.facade.update" ||
+            message.operation === "user.facade.updateSession" ||
+            message.operation === "user.facade.deleteCallback"
+          ) {
+            value = await runReferenceUserDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (message.operation === "oauth.fixture.last") {
+            value = {
+              tokens:
+                referenceFixtureConfig?.lastTokens ?? null,
+              profile:
+                referenceFixtureConfig?.lastProfile ?? null,
+            };
+          } else if (message.operation === "registry.inventory") {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = referenceRegistryInventory(authApi);
+          } else if (message.operation === "oauth.fixture.configure") {
+            if (!authContextRef) {
+              throw new Error("Reference auth context is unavailable");
+            }
+            referenceFixtureConfig = parseReferenceFixtureConfig(message.input);
+            await installReferenceFixtureProvider(
+              authContextRef,
+              referenceFixtureConfig,
+            );
+            value = { ok: true };
+          } else if (
+            message.operation === "linked.direct.linkSocial" ||
+            message.operation === "linked.direct.signInSocial" ||
+            message.operation === "linked.direct.callback" ||
+            message.operation === "linked.direct.getAccessToken" ||
+            message.operation === "linked.direct.refreshToken" ||
+            message.operation === "linked.direct.accountInfo" ||
+            message.operation === "linked.direct.listAccounts" ||
+            message.operation === "linked.direct.unlinkAccount" ||
+            message.operation === "linked.facade.listAccounts" ||
+            message.operation === "linked.facade.linkSocial" ||
+            message.operation === "linked.facade.unlinkAccount" ||
+            message.operation === "linked.facade.accountInfo" ||
+            message.operation === "linked.facade.getAccessToken" ||
+            message.operation === "linked.facade.refreshToken"
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceLinkedDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            message.operation === "oauth.direct.state" ||
+            message.operation === "oauth.direct.begin" ||
+            message.operation === "oauth.direct.callback" ||
+            message.operation === "oauth.direct.linkBegin" ||
+            message.operation === "oauth.facade.begin" ||
+            message.operation === "oauth.facade.callback" ||
+            message.operation === "oauth.facade.callbackPost" ||
+            message.operation === "oauth.facade.finish"
+          ) {
+            value = await runReferenceOAuthDirect(
+              authApi,
+              message.operation,
+              message.input,
+              () => lastOAuthState,
+            );
+          } else if (message.operation === "credentials.fixture") {
+            credentialFixtureCookie =
+              typeof message.input.cookie === "string" &&
+              message.input.cookie.length > 0
+                ? message.input.cookie
+                : undefined;
+            value = { status: true };
+          } else if (
+            message.operation === "setPassword" ||
+            message.operation === "verifyPassword" ||
+            message.operation === "changePassword"
+          ) {
+            value = await runReferenceCredentialDirect(
+              authApi,
+              message.operation,
+              message.input,
+              credentialFixtureCookie,
+            );
           } else {
             if (
               !Object.prototype.hasOwnProperty.call(

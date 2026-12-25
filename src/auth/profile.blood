@@ -1,0 +1,525 @@
+namespace bloody_auth
+
+@derive(std.Json, Eq)
+priv struct ProfileMessageOnly {
+    pub message: str,
+}
+
+priv fn profile_message_only(status: u16, message: str) -> Reply {
+    Reply.json(status, ProfileMessageOnly { message: message.clone() })
+}
+
+priv fn profile_push_pair(
+    mut keys: Vec<str>,
+    mut values: Vec<std.json.Value>,
+    key: str,
+    value: std.json.Value,
+) {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(index) => values[index] = value.clone(),
+        .None => {
+            keys.push(key.clone())
+            values.push(value.clone())
+        },
+    }
+}
+
+priv fn profile_parse_json_object(
+    call: Call,
+) -> Result<(Vec<str>, Vec<std.json.Value>), Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected record, received ${body.root_kind}",
+        ))
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out_keys: Vec<str> = Vec.new<str>()
+            let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                profile_push_pair(
+                    mut out_keys,
+                    mut out_values,
+                    keys[i].clone(),
+                    values[i].clone(),
+                )
+                i += 1u64
+            }
+            Result.Ok((out_keys, out_values))
+        },
+        _ => Result.Err(credential_error(
+            400u16,
+            "BAD_REQUEST".clone(),
+            "Invalid JSON in request body".clone(),
+        )),
+    }
+}
+
+priv fn profile_pairs_find(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            found = .Some(values[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn profile_pairs_json(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    skip_name: bool,
+    skip_image: bool,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        if !(skip_name && key == "name") && !(skip_image && key == "image") {
+            first = json_object_entry(
+                mut out,
+                first,
+                key,
+                values[i].clone().encode(),
+            )
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn profile_merge_headers(
+    first_headers: Vec<Header>,
+    second_headers: Vec<Header>,
+) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in first_headers {
+        out.push(header.clone())
+    }
+    for header in second_headers {
+        out.push(header.clone())
+    }
+    out
+}
+
+/// `POST /update-user`: requires a session, validates the record body, rejects
+/// email updates, applies returned additional user fields through Task 3.1
+/// projections, updates the user row and reissues session cookies. When the
+/// backing row is missing (cached session on a revoked row) upstream falls
+/// back to merging the supplied fields onto the cached session user.
+pub fn update_user_route(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> =
+        profile_parse_json_object(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let (lifecycle, middleware_headers): (LifecycleSession, Vec<Header>) =
+        match lifecycle_require_session(call.clone(), .Session) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        }
+    let session: LifecycleSession = lifecycle
+    match profile_pairs_find(keys.clone(), values.clone(), "email".clone()) {
+        .Some(value) => if json_truthy(value) {
+            return lifecycle_append_headers(
+                credential_error(
+                    400u16,
+                    "EMAIL_CAN_NOT_BE_UPDATED".clone(),
+                    "Email can not be updated".clone(),
+                ),
+                middleware_headers,
+            )
+        },
+        .None => (),
+    }
+    let name_value: Option<std.json.Value> =
+        profile_pairs_find(keys.clone(), values.clone(), "name".clone())
+    let image_value: Option<std.json.Value> =
+        profile_pairs_find(keys.clone(), values.clone(), "image".clone())
+    let rest_json: str = profile_pairs_json(
+        keys.clone(),
+        values.clone(),
+        true,
+        true,
+    )
+    let coerced_rest_result: Result<str, AuthError> = try {
+        Result.Ok(coerce_record_update_row(
+            rest_json,
+            "user".clone(),
+            config.clone(),
+            true,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let coerced_rest: str = match coerced_rest_result {
+        .Ok(value) => value,
+        .Err(err) => return lifecycle_append_headers(
+            credential_error(400u16, err.code.clone(), err.message.clone()),
+            middleware_headers,
+        ),
+    };
+    let additional_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_update(
+            coerced_rest,
+            "user".clone(),
+            config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let additional_fields: str = match additional_result {
+        .Ok(value) => value,
+        .Err(err) => return lifecycle_append_headers(
+            credential_error(400u16, err.code.clone(), err.message.clone()),
+            middleware_headers,
+        ),
+    }
+    let has_name: bool = name_value is Option.Some { .. }
+    let has_image: bool = image_value is Option.Some { .. }
+    if !has_name && !has_image && additional_fields == "{}" {
+        return lifecycle_append_headers(
+            profile_message_only(400u16, "No fields to update".clone()),
+            middleware_headers,
+        )
+    }
+    let base_json: str = "{"
+    let base_first: bool = true
+    match name_value.clone() {
+        .Some(value) => {
+            base_first = json_object_entry(
+                mut base_json,
+                base_first,
+                "name".clone(),
+                value.encode(),
+            )
+        },
+        .None => (),
+    }
+    match image_value.clone() {
+        .Some(value) => {
+            base_first = json_object_entry(
+                mut base_json,
+                base_first,
+                "image".clone(),
+                value.encode(),
+            )
+        },
+        .None => (),
+    }
+    let _ = base_first
+    base_json.push("}")
+    let coerced_base_result: Result<str, AuthError> = try {
+        Result.Ok(coerce_record_update_row(
+            base_json.clone(),
+            "user".clone(),
+            config.clone(),
+            false,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let base_json: str = match coerced_base_result {
+        .Ok(value) => value,
+        .Err(err) => return lifecycle_append_headers(
+            credential_error(400u16, err.code.clone(), err.message.clone()),
+            middleware_headers,
+        ),
+    };
+    let update_json: str = if base_json == "{}" {
+        additional_fields.clone()
+    } else if additional_fields == "{}" {
+        base_json
+    } else {
+        let merged_result: Result<str, AuthError> = try {
+            Result.Ok(merge_json_objects(base_json.clone(), additional_fields.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match merged_result {
+            .Ok(value) => value,
+            .Err(err) => return lifecycle_append_headers(
+                error_reply(err),
+                middleware_headers,
+            ),
+        }
+    }
+    let update_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(update_user_with_config(
+            config.clone(),
+            session.user.id.clone(),
+            update_json.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let updated_opt: Option<User> = match update_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    }
+    let cookie_headers_result: Result<Vec<Header>, AuthError> = match updated_opt.clone() {
+        .Some(updated_user) => try {
+            Result.Ok(lifecycle_session_cookie_headers(
+                call.clone(),
+                config.clone(),
+                session.session.clone(),
+                updated_user,
+                Option.None,
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        },
+        .None => {
+            let merged_result: Result<str, AuthError> = try {
+                Result.Ok(merge_json_objects(
+                    session.user_json.clone(),
+                    update_json.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            let merged: str = match merged_result {
+                .Ok(value) => value,
+                .Err(_) => return lifecycle_append_headers(
+                    Reply.empty(500u16),
+                    middleware_headers,
+                ),
+            };
+            let public_result: Result<str, AuthError> = try {
+                Result.Ok(lifecycle_public_user_json_from_canonical(
+                    config.clone(),
+                    merged,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            let public_user_json: str = match public_result {
+                .Ok(value) => value,
+                .Err(_) => return lifecycle_append_headers(
+                    Reply.empty(500u16),
+                    middleware_headers,
+                ),
+            };
+            try {
+                Result.Ok(lifecycle_session_cookie_headers(
+                    call.clone(),
+                    config.clone(),
+                    session.session.clone(),
+                    session.user.clone(),
+                    Option.Some(session.session_json.clone()),
+                    Option.Some(public_user_json),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            }
+        },
+    };
+    let cookie_headers: Vec<Header> = match cookie_headers_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    }
+    let headers: Vec<Header> = profile_merge_headers(
+        middleware_headers,
+        cookie_headers,
+    )
+    lifecycle_append_headers(
+        Reply.json(200u16, UpdateUserOutput { status: true }),
+        headers,
+    )
+}
+
+/// `POST /update-session`: requires a session, validates additional session
+/// fields, updates the session row by token with a refreshed `updatedAt`, fails
+/// closed with expired cookies when the backing row is missing in PostgreSQL,
+/// and reissues session cookies plus the parsed session output.
+pub fn update_session_route(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> =
+        profile_parse_json_object(call.clone())
+    let (keys, values) = match parsed {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    };
+    let (lifecycle, middleware_headers): (LifecycleSession, Vec<Header>) =
+        match lifecycle_require_session(call.clone(), .Session) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        }
+    let session: LifecycleSession = lifecycle
+    let body_json: str = profile_pairs_json(
+        keys.clone(),
+        values.clone(),
+        false,
+        false,
+    )
+    let coerced_body_result: Result<str, AuthError> = try {
+        Result.Ok(coerce_record_update_row(
+            body_json,
+            "session".clone(),
+            config.clone(),
+            true,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let coerced_body: str = match coerced_body_result {
+        .Ok(value) => value,
+        .Err(err) => return lifecycle_append_headers(
+            credential_error(400u16, err.code.clone(), err.message.clone()),
+            middleware_headers,
+        ),
+    };
+    let additional_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_update(
+            coerced_body,
+            "session".clone(),
+            config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let additional_fields: str = match additional_result {
+        .Ok(value) => value,
+        .Err(err) => return lifecycle_append_headers(
+            credential_error(400u16, err.code.clone(), err.message.clone()),
+            middleware_headers,
+        ),
+    }
+    if additional_fields == "{}" {
+        return lifecycle_append_headers(
+            profile_message_only(400u16, "No fields to update".clone()),
+            middleware_headers,
+        )
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let stamp_json: str = "{\"updatedAt\":${json_quote(now_text)}}"
+    let update_json_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(additional_fields.clone(), stamp_json)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let update_json: str = match update_json_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    }
+    let update_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(update_session_by_token_with_config(
+            config.clone(),
+            session.session.token.clone(),
+            update_json,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let updated_opt: Option<Session> = match update_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    };
+    let updated: Session = match updated_opt {
+        .Some(value) => value,
+        .None => {
+            let expired: Vec<Header> = delete_session_cookie_into_headers(
+                middleware_headers,
+                call.clone(),
+                config.clone(),
+                false,
+            )
+            return lifecycle_error_with_headers(
+                401u16,
+                "FAILED_TO_GET_SESSION".clone(),
+                "Failed to get session".clone(),
+                expired,
+            )
+        },
+    };
+    let session_text_result: Result<str, AuthError> = try {
+        Result.Ok(session_json_text(config.clone(), updated.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let session_text: str = match session_text_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    };
+    let cookie_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(lifecycle_session_cookie_headers(
+            call.clone(),
+            config.clone(),
+            updated.clone(),
+            session.user.clone(),
+            Option.Some(session_text.clone()),
+            Option.Some(session.user_json.clone()),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let cookie_headers: Vec<Header> = match cookie_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    }
+    let headers: Vec<Header> = profile_merge_headers(
+        middleware_headers,
+        cookie_headers,
+    )
+    let body: str = "{\"session\":${session_text}}"
+    lifecycle_json_reply_with_headers(200u16, body, headers)
+}

@@ -1,0 +1,1106 @@
+namespace bloody_auth
+
+priv service VerificationTestTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv fn verification_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn verification_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(
+        entries,
+        |mut xs: Vec<str>| -> Vec<str> { xs.clone() },
+    )
+}
+
+priv fn verification_test_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn verification_test_rows(row: Verification) -> sql.BatchOut {
+    let cols: Vec<str> = Vec.with_capacity<str>(6u64)
+    cols.push("id".clone())
+    cols.push("identifier".clone())
+    cols.push("value".clone())
+    cols.push("expiresAt".clone())
+    cols.push("createdAt".clone())
+    cols.push("updatedAt".clone())
+    let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(6u64)
+    vals.push(sql.text(row.id.clone()))
+    vals.push(sql.text(row.identifier.clone()))
+    vals.push(sql.text(row.value.clone()))
+    vals.push(sql.text(row.expires_at.clone()))
+    vals.push(sql.text(row.created_at.clone()))
+    vals.push(sql.text(row.updated_at.clone()))
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(1u64)
+    items.push(sql.Record { vals: vals })
+    sql.BatchOut.Rows {
+        rows: sql.Rows { columns: cols, items: items },
+    }
+}
+
+priv fn verification_test_empty_rows() -> sql.BatchOut {
+    sql.BatchOut.Rows {
+        rows: sql.Rows {
+            columns: Vec.new<str>(),
+            items: Vec.new<sql.Record>(),
+        },
+    }
+}
+
+/// Test double for verification storage: records SQL/events and returns the
+/// configured row for lookups/claims. Hooks and SQL transaction boundaries are
+/// exercised without a database connection.
+priv layer VerificationTestDb(
+    row: Option<Verification>,
+    veto_create: bool,
+    veto_delete: bool,
+    insert_changes: i64,
+    delete_returns_row: bool,
+): sql.Db, VerificationHooks, VerificationTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        verification_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        verification_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        verification_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        verification_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("INSERT INTO") {
+                    verification_trace_push(events, "sql:insert".clone())
+                    sql.BatchOut.Exec { changes: insert_changes }
+                } else if s.starts_with("DELETE FROM") {
+                    verification_trace_push(events, "sql:delete".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.starts_with("SELECT") {
+                    verification_trace_push(events, "sql:query".clone())
+                    match row.clone() {
+                        .Some(value) => verification_test_rows(value),
+                        .None => verification_test_empty_rows(),
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                if s.starts_with("DELETE FROM") {
+                    verification_trace_push(events, "sql:claim".clone())
+                    if delete_returns_row {
+                        match row.clone() {
+                            .Some(value) => verification_test_rows(value),
+                            .None => verification_test_empty_rows(),
+                        }
+                    } else {
+                        verification_test_empty_rows()
+                    }
+                } else if s.starts_with("INSERT INTO") {
+                    verification_trace_push(events, "sql:insert-returning".clone())
+                    let cols: Vec<str> = Vec.with_capacity<str>(1u64)
+                    cols.push("id".clone())
+                    let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(1u64)
+                    vals.push(sql.text("generated-verification-id".clone()))
+                    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(1u64)
+                    items.push(sql.Record { vals: vals })
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        verification_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn create_before(_row: Verification) -> VerificationHookDecision {
+        verification_trace_push(events, "before_create".clone())
+        if veto_create { .Veto } else { .Continue }
+    }
+
+    fn create_after(effect: VerificationEffect) -> () {
+        verification_trace_push(events, "after_create".clone())
+        verification_trace_push(events, effect.hook.clone())
+    }
+
+    fn delete_before(_row: Verification) -> VerificationHookDecision {
+        verification_trace_push(events, "before_delete".clone())
+        if veto_delete { .Veto } else { .Continue }
+    }
+
+    fn delete_after(effect: VerificationEffect) -> () {
+        verification_trace_push(events, "after_delete".clone())
+        verification_trace_push(events, effect.hook.clone())
+    }
+}
+
+priv layer VerificationTestClock(ms: i64): std.sys.Clock {
+    fn now() -> u64 { ms.to_u64() * 1_000_000u64 }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: ms * 1_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer VerificationTestRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn verification_test_base_config() -> Config {
+    let secret: str = "synthetic-verification-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn verification_test_config(
+    mode: VerificationIdentifierMode,
+    salt: str,
+    overrides: Vec<VerificationIdentifierOverride>,
+) -> Config {
+    let base: Config = verification_test_base_config()
+    Config {
+        verification: VerificationSettings {
+            store_in_database: true,
+            disable_cleanup: false,
+            identifier_mode: mode,
+            identifier_salt: salt.clone(),
+            identifier_overrides: overrides.clone(),
+        },
+        ..base
+    }
+}
+
+priv fn verification_test_mapped_config() -> Config {
+    let base: Config = verification_test_config(.Plain, "".clone(), Vec.new<VerificationIdentifierOverride>())
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in base.models {
+        if entry.model == "verification" {
+            let fields: Vec<FieldMapping> = Vec.with_capacity<FieldMapping>(5u64)
+            fields.push(FieldMapping {
+                canonical: "identifier".clone(),
+                column: "identifier_value".clone(),
+            })
+            fields.push(FieldMapping {
+                canonical: "value".clone(),
+                column: "stored_value".clone(),
+            })
+            fields.push(FieldMapping {
+                canonical: "expiresAt".clone(),
+                column: "expires_at".clone(),
+            })
+            fields.push(FieldMapping {
+                canonical: "createdAt".clone(),
+                column: "created_at".clone(),
+            })
+            fields.push(FieldMapping {
+                canonical: "updatedAt".clone(),
+                column: "updated_at".clone(),
+            })
+            let additional: Vec<AdditionalField> = Vec.with_capacity<AdditionalField>(1u64)
+            additional.push(AdditionalField {
+                name: "verificationInternal".clone(),
+                column: "verification_internal".clone(),
+                field_type: .String,
+                required: false,
+                has_default: true,
+                default_json: "\"ver-hidden\"".clone(),
+                input: false,
+                returned: false,
+                unique: false,
+                index: false,
+            })
+            models.push(ModelConfig {
+                model: "verification".clone(),
+                table: "app_verification".clone(),
+                fields: fields,
+                additional_fields: additional,
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    Config {
+        schema_name: "auth_alt".clone(),
+        models: models,
+        ..base
+    }
+}
+
+priv fn verification_test_row(
+    id: str,
+    identifier: str,
+    value: str,
+    expires_at: str,
+    created_at: str,
+) -> Verification {
+    Verification {
+        id: id.clone(),
+        identifier: identifier.clone(),
+        value: value.clone(),
+        expires_at: expires_at.clone(),
+        created_at: created_at.clone(),
+        updated_at: created_at.clone(),
+    }
+}
+
+test "verification_identifier_processing_matches_upstream_vectors" {
+    let plain: Config = verification_test_config(.Plain, "".clone(), Vec.new<VerificationIdentifierOverride>())
+    assert process_verification_identifier(plain, "reset-password:my-token-123".clone()) == "reset-password:my-token-123"
+
+    let hashed: Config = verification_test_config(.Hashed, "".clone(), Vec.new<VerificationIdentifierOverride>())
+    assert process_verification_identifier(hashed.clone(), "reset-password:my-token-123".clone()) == "9h1R6RWKumpn0VWtY6hCVYxSgnuvt2X1th9uYrQIw18"
+    assert process_verification_identifier(hashed.clone(), "legacy:abc".clone()) == "zmUQ20Mlh6TwGXgoR5RrDzOtn2OAlE-1z0tnFN4rFMI"
+
+    let custom: Config = verification_test_config(.CustomSha256Hex, "synthetic-salt".clone(), Vec.new<VerificationIdentifierOverride>())
+    assert process_verification_identifier(custom, "custom-prefix:abc".clone()) == "ab56456b8c330283f22301a63d93086fab68d91465324d5842dd2800d199ca94"
+
+    let overrides: Vec<VerificationIdentifierOverride> = Vec.with_capacity<VerificationIdentifierOverride>(2u64)
+    overrides.push(VerificationIdentifierOverride {
+        prefix: "plain-prefix:".clone(),
+        mode: .Plain,
+        salt: "".clone(),
+    })
+    overrides.push(VerificationIdentifierOverride {
+        prefix: "custom-prefix:".clone(),
+        mode: .CustomSha256Hex,
+        salt: "synthetic-salt".clone(),
+    })
+    let mixed: Config = verification_test_config(.Hashed, "".clone(), overrides)
+    assert process_verification_identifier(mixed.clone(), "plain-prefix:abc".clone()) == "plain-prefix:abc"
+    assert process_verification_identifier(mixed.clone(), "custom-prefix:abc".clone()) == "ab56456b8c330283f22301a63d93086fab68d91465324d5842dd2800d199ca94"
+    assert process_verification_identifier(mixed, "reset-password:my-token-123".clone()) == "9h1R6RWKumpn0VWtY6hCVYxSgnuvt2X1th9uYrQIw18"
+}
+
+test "verification_config_validation_rejects_unsupported_modes" {
+    let base: Config = verification_test_base_config()
+    validate_config(base.clone())?
+
+    let secondary_only: Config = Config {
+        verification: VerificationSettings {
+            store_in_database: false,
+            ..VerificationSettings.default()
+        },
+        ..base.clone()
+    }
+    let secondary_rejected: bool = try {
+        validate_config(secondary_only)?
+        false
+    } catch {
+        e => e.code == "unsupported_feature"
+    }
+    assert secondary_rejected
+
+    let empty_salt: Config = Config {
+        verification: VerificationSettings {
+            identifier_mode: .CustomSha256Hex,
+            identifier_salt: "".clone(),
+            ..VerificationSettings.default()
+        },
+        ..base.clone()
+    }
+    let empty_salt_rejected: bool = try {
+        validate_config(empty_salt)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert empty_salt_rejected
+
+    let empty_prefix_overrides: Vec<VerificationIdentifierOverride> =
+        Vec.with_capacity<VerificationIdentifierOverride>(1u64)
+    empty_prefix_overrides.push(VerificationIdentifierOverride {
+        prefix: "".clone(),
+        mode: .Plain,
+        salt: "".clone(),
+    })
+    let empty_prefix: Config = Config {
+        verification: VerificationSettings {
+            identifier_overrides: empty_prefix_overrides,
+            ..VerificationSettings.default()
+        },
+        ..base.clone()
+    }
+    let empty_prefix_rejected: bool = try {
+        validate_config(empty_prefix)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert empty_prefix_rejected
+
+    let duplicate_overrides: Vec<VerificationIdentifierOverride> =
+        Vec.with_capacity<VerificationIdentifierOverride>(2u64)
+    duplicate_overrides.push(VerificationIdentifierOverride {
+        prefix: "dup:".clone(),
+        mode: .Plain,
+        salt: "".clone(),
+    })
+    duplicate_overrides.push(VerificationIdentifierOverride {
+        prefix: "dup:".clone(),
+        mode: .Hashed,
+        salt: "".clone(),
+    })
+    let duplicate: Config = Config {
+        verification: VerificationSettings {
+            identifier_overrides: duplicate_overrides,
+            ..VerificationSettings.default()
+        },
+        ..base.clone()
+    }
+    let duplicate_rejected: bool = try {
+        validate_config(duplicate)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert duplicate_rejected
+
+    let custom_override_salt: Vec<VerificationIdentifierOverride> =
+        Vec.with_capacity<VerificationIdentifierOverride>(1u64)
+    custom_override_salt.push(VerificationIdentifierOverride {
+        prefix: "custom:".clone(),
+        mode: .CustomSha256Hex,
+        salt: "".clone(),
+    })
+    let missing_override_salt: Config = Config {
+        verification: VerificationSettings {
+            identifier_overrides: custom_override_salt,
+            ..VerificationSettings.default()
+        },
+        ..base.clone()
+    }
+    let missing_override_salt_rejected: bool = try {
+        validate_config(missing_override_salt)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_override_salt_rejected
+
+    let valid_overrides: Vec<VerificationIdentifierOverride> =
+        Vec.with_capacity<VerificationIdentifierOverride>(1u64)
+    valid_overrides.push(VerificationIdentifierOverride {
+        prefix: "custom:".clone(),
+        mode: .CustomSha256Hex,
+        salt: "synthetic-salt".clone(),
+    })
+    let valid: Config = Config {
+        verification: VerificationSettings {
+            identifier_mode: .CustomSha256Hex,
+            identifier_salt: "synthetic-salt".clone(),
+            identifier_overrides: valid_overrides,
+            ..VerificationSettings.default()
+        },
+        ..base
+    }
+    validate_config(valid)?
+}
+
+test "verification_cleanup_throttles_per_host_for_sixty_seconds" {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, VerificationCleanup.Default } {
+        assert VerificationCleanup.claim_sweep(1_000i64)
+        assert !VerificationCleanup.claim_sweep(1_000i64)
+        assert !VerificationCleanup.claim_sweep(60_999i64)
+        assert VerificationCleanup.claim_sweep(61_000i64)
+        assert !VerificationCleanup.claim_sweep(120_999i64)
+        assert VerificationCleanup.claim_sweep(121_000i64)
+    }
+}
+
+test "verification_save_uses_mapped_schema_binding_defaults_and_hooks" {
+    let config: Config = verification_test_mapped_config()
+    let row: Verification = verification_test_row(
+        "ver-row-1".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.None, false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+        VerificationTestRandom,
+    } {
+        let saved: Verification = match save_verification_with_config(config.clone(), row.clone())? {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert saved.id == "ver-row-1"
+        assert verification_test_events_eq(
+            VerificationTestTrace.all(),
+            [
+                "begin",
+                "before_create",
+                "sql:insert",
+                "commit",
+                "after_create",
+                "verification.create.after",
+            ],
+        )
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        assert sqls.len() == 1u64
+        assert sqls[0].contains("\"auth_alt\".\"app_verification\"")
+        assert sqls[0].contains("\"identifier_value\"")
+        assert sqls[0].contains("\"stored_value\"")
+        assert sqls[0].contains("\"verification_internal\"")
+        assert !sqls[0].contains("synthetic-identifier")
+        assert !sqls[0].contains("synthetic-value")
+    }
+}
+
+test "verification_save_honors_explicit_uuid_and_serial_ids" {
+    let base: Config = verification_test_base_config()
+    let serial: Config = Config {
+        id_generation: .Serial,
+        ..base.clone()
+    }
+    let serial_row: Verification = verification_test_row(
+        "7".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.None, false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+        VerificationTestRandom,
+    } {
+        let saved: Verification = match save_verification_with_config(serial.clone(), serial_row.clone())? {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert saved.id == "7"
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        assert sqls.len() == 1u64
+        assert sqls[0].contains("\"id\"")
+    }
+    let uuid: Config = Config {
+        id_generation: .Uuid,
+        ..base
+    }
+    let uuid_row: Verification = verification_test_row(
+        "11111111-1111-4111-8111-111111111111".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.None, false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+        VerificationTestRandom,
+    } {
+        let saved: Verification = match save_verification_with_config(uuid.clone(), uuid_row.clone())? {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert saved.id == "11111111-1111-4111-8111-111111111111"
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        assert sqls.len() == 1u64
+        assert sqls[0].contains("\"id\"")
+    }
+}
+
+test "verification_save_veto_and_failure_emit_no_after_effect" {
+    let config: Config = verification_test_base_config()
+    let row: Verification = verification_test_row(
+        "ver-row-veto".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.None, true, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+        VerificationTestRandom,
+    } {
+        let vetoed: Option<Verification> = save_verification_with_config(config.clone(), row.clone())?
+        assert vetoed.is_none()
+        assert verification_test_events_eq(
+            VerificationTestTrace.all(),
+            ["begin", "before_create", "commit"],
+        )
+        assert VerificationTestTrace.sqls().len() == 0u64
+    }
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.None, false, false, 0i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+        VerificationTestRandom,
+    } {
+        let failed: bool = try {
+            let _ = save_verification_with_config(config.clone(), row.clone())?
+            false
+        } catch {
+            e => e.code == "storage_error" && e.status == 500u16
+        }
+        assert failed
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("rollback".clone())
+        assert !events.contains("after_create".clone())
+    }
+}
+
+test "verification_consume_transaction_hooks_and_expiry_gate" {
+    let config: Config = verification_test_base_config()
+    let valid_row: Verification = verification_test_row(
+        "ver-row-valid".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(valid_row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let consumed: Verification = match consume_verification_with_config(config.clone(), "synthetic-identifier".clone())? {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert consumed.id == "ver-row-valid"
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("before_delete".clone())
+        assert events.contains("sql:delete".clone())
+        assert events.contains("sql:claim".clone())
+        assert events.contains("after_delete".clone())
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        let sibling_sql: str = sqls[1].clone()
+        assert sibling_sql.contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sibling_sql.contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" < ?")
+        assert sibling_sql.contains("\"id\" <> ?")
+        let claim_sql: str = sqls[2].clone()
+        assert claim_sql.starts_with("DELETE FROM \"verification\"")
+        assert claim_sql.contains("RETURNING")
+    }
+    // Expired latest: still claimed/deleted, delete.after fires once, null returned.
+    let expired_row: Verification = verification_test_row(
+        "ver-row-expired".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2025-12-31T23:59:59.999Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(expired_row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let consumed: Option<Verification> = consume_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        assert consumed.is_none()
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("sql:claim".clone())
+        assert events.contains("after_delete".clone())
+        let after_count: u64 = events.filter { e => e == "after_delete" }.len()
+        assert after_count == 1u64
+    }
+    // Strict `<` expiry boundary: a row expiring exactly now is still valid.
+    let boundary_row: Verification = verification_test_row(
+        "ver-row-boundary".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+        "2025-12-31T23:59:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(boundary_row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let consumed: Verification = match consume_verification_with_config(config.clone(), "synthetic-identifier".clone())? {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert consumed.id == "ver-row-boundary"
+    }
+    // Delete veto aborts the whole consume with no delete SQL and no after hook.
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(valid_row.clone()), false, true, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let consumed: Option<Verification> = consume_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        assert consumed.is_none()
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("before_delete".clone())
+        assert !events.contains("sql:delete".clone())
+        assert !events.contains("sql:claim".clone())
+        assert !events.contains("after_delete".clone())
+    }
+    // Racing loser claims nothing and fires no after hook.
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(valid_row.clone()), false, false, 1i64, false),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let consumed: Option<Verification> = consume_verification_with_config(config, "synthetic-identifier".clone())?
+        assert consumed.is_none()
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("sql:claim".clone())
+        assert !events.contains("after_delete".clone())
+    }
+}
+
+priv layer VerificationCleanupNever: VerificationCleanup {
+    fn claim_sweep(_now_ms: i64) -> bool { false }
+}
+
+priv layer VerificationExpiredSiblingDb: sql.Db, VerificationHooks, VerificationTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        verification_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        verification_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        verification_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        verification_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("DELETE FROM") {
+                    verification_trace_push(events, "sql:delete-all".clone())
+                    sql.BatchOut.Exec { changes: 2i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.starts_with("SELECT") {
+                    if s.contains("ORDER BY \"createdAt\" ASC") {
+                        verification_trace_push(events, "sql:query-upto".clone())
+                        let older: Verification = verification_test_row(
+                            "ver-older".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2026-01-01T00:05:00.000Z".clone(),
+                            "2025-12-31T23:58:00.000Z".clone(),
+                        )
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.000Z".clone(),
+                        )
+                        let cols: Vec<str> = Vec.with_capacity<str>(6u64)
+                        cols.push("id".clone())
+                        cols.push("identifier".clone())
+                        cols.push("value".clone())
+                        cols.push("expiresAt".clone())
+                        cols.push("createdAt".clone())
+                        cols.push("updatedAt".clone())
+                        let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(2u64)
+                        for row in [older.clone(), newer.clone()] {
+                            let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(6u64)
+                            vals.push(sql.text(row.id.clone()))
+                            vals.push(sql.text(row.identifier.clone()))
+                            vals.push(sql.text(row.value.clone()))
+                            vals.push(sql.text(row.expires_at.clone()))
+                            vals.push(sql.text(row.created_at.clone()))
+                            vals.push(sql.text(row.updated_at.clone()))
+                            items.push(sql.Record { vals: vals })
+                        }
+                        sql.BatchOut.Rows { rows: sql.Rows { columns: cols, items: items } }
+                    } else {
+                        verification_trace_push(events, "sql:query-latest".clone())
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.000Z".clone(),
+                        )
+                        verification_test_rows(newer)
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        verification_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+
+    fn delete_before(_row: Verification) -> VerificationHookDecision {
+        verification_trace_push(events, "before_delete".clone())
+        .Continue
+    }
+
+    fn delete_after(effect: VerificationEffect) -> () {
+        verification_trace_push(events, "after_delete".clone())
+        verification_trace_push(events, effect.row.id.clone())
+    }
+}
+
+test "verification_claim_defers_delete_after_until_caller_commits" {
+    let config: Config = verification_test_base_config()
+    let row: Verification = verification_test_row(
+        "ver-row-claimed".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2026-01-01T00:05:00.000Z".clone(),
+        "2026-01-01T00:00:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let claimed_opt: Option<Verification> =
+            claim_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        let claimed: Verification = match claimed_opt {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert claimed.id == "ver-row-claimed"
+        let before_emit: Vec<str> = VerificationTestTrace.all()
+        assert before_emit.contains("sql:claim".clone())
+        assert !before_emit.contains("after_delete".clone())
+        emit_verification_delete_after(claimed)
+        let after_emit: Vec<str> = VerificationTestTrace.all()
+        let after_count: u64 = after_emit.filter { e => e == "after_delete" }.len()
+        assert after_count == 1u64
+    }
+}
+
+test "verification_find_expired_latest_purges_older_siblings" {
+    let config: Config = verification_test_base_config()
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationExpiredSiblingDb,
+        VerificationCleanupNever,
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let found_opt: Option<Verification> =
+            find_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        let found: Verification = match found_opt {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert found.id == "ver-newer"
+        let events: Vec<str> = VerificationTestTrace.all()
+        let before_count: u64 = events.filter { e => e == "before_delete" }.len()
+        let after_count: u64 = events.filter { e => e == "after_delete" }.len()
+        assert before_count == 2u64
+        assert after_count == 2u64
+        assert events.contains("ver-older".clone())
+        assert events.contains("ver-newer".clone())
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        assert sqls.len() == 3u64
+        assert sqls[1].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[1].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
+        assert sqls[1].contains("ORDER BY \"createdAt\" ASC")
+        assert !sqls[1].contains("LIMIT")
+        assert sqls[2].starts_with("DELETE FROM \"verification\"")
+        assert sqls[2].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[2].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
+        assert !sqls[2].contains("\"expiresAt\"")
+    }
+}
+
+priv layer VerificationSweepExpiredDb: sql.Db, VerificationHooks, VerificationTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        verification_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        verification_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        verification_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        verification_trace_push(statements, s.clone())
+        for param in params {
+            match param {
+                .Text(value) => verification_trace_push(events, "param:${value}".clone()),
+                _ => (),
+            }
+        }
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("DELETE FROM") {
+                    if s.contains("\"expiresAt\"") {
+                        verification_trace_push(events, "sql:delete-expired".clone())
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    } else {
+                        verification_trace_push(events, "sql:delete-upto".clone())
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.starts_with("SELECT") {
+                    if s.contains("ORDER BY \"createdAt\" DESC") {
+                        verification_trace_push(events, "sql:query-latest".clone())
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.123456Z".clone(),
+                        )
+                        verification_test_rows(newer)
+                    } else if s.contains("\"expiresAt\" < CAST(? AS timestamptz)") {
+                        verification_trace_push(events, "sql:query-expired".clone())
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.123456Z".clone(),
+                        )
+                        verification_test_rows(newer)
+                    } else if s.contains("ORDER BY \"createdAt\" ASC") {
+                        verification_trace_push(events, "sql:query-upto".clone())
+                        // The expired newest row was already swept; only the
+                        // older valid sibling remains to be purged.
+                        let older: Verification = verification_test_row(
+                            "ver-older".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2026-01-01T00:05:00.000Z".clone(),
+                            "2025-12-31T23:58:00.000000Z".clone(),
+                        )
+                        verification_test_rows(older)
+                    } else {
+                        fail sql.Error.Internal
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        verification_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+
+    fn delete_before(_row: Verification) -> VerificationHookDecision {
+        verification_trace_push(events, "before_delete".clone())
+        .Continue
+    }
+
+    fn delete_after(effect: VerificationEffect) -> () {
+        verification_trace_push(events, "after_delete".clone())
+        verification_trace_push(events, effect.row.id.clone())
+    }
+}
+
+test "verification_sweep_tick_purges_older_valid_sibling_after_expired_latest" {
+    let config: Config = verification_test_base_config()
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationSweepExpiredDb,
+        VerificationCleanup.Default,
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let found_opt: Option<Verification> =
+            find_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        let found: Verification = match found_opt {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert found.id == "ver-newer"
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("sql:query-expired".clone())
+        assert events.contains("sql:delete-expired".clone())
+        assert events.contains("sql:query-upto".clone())
+        assert events.contains("sql:delete-upto".clone())
+        let after_count: u64 = events.filter { e => e == "after_delete" }.len()
+        assert after_count == 2u64
+        assert events.contains("ver-newer".clone())
+        assert events.contains("ver-older".clone())
+        // Full-precision microsecond timestamps and id tie-breaks are bound
+        // without millisecond truncation.
+        assert events.contains("param:2025-12-31T23:59:00.123456Z".clone())
+        assert events.contains("param:ver-newer".clone())
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        let upto_index: u64 = 3u64
+        assert sqls.len() == 5u64
+        assert sqls[upto_index].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[upto_index].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
+    }
+}
+
+test "verification_claim_result_reports_expired_row_for_after_commit_hook" {
+    let config: Config = verification_test_base_config()
+    let row: Verification = verification_test_row(
+        "ver-row-expired".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2025-12-31T23:59:59.000Z".clone(),
+        "2025-12-31T23:58:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let claim: VerificationClaim = claim_verification_with_config_result(
+            config.clone(),
+            "synthetic-identifier".clone(),
+        )?
+        assert claim.expired
+        match claim.row {
+            .Some(claimed) => assert claimed.id == "ver-row-expired",
+            .None => assert false,
+        }
+        let live: Option<Verification> =
+            claim_verification_with_config(config, "synthetic-identifier".clone())?
+        assert live.is_none()
+    }
+}

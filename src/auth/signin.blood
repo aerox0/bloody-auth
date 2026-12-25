@@ -109,6 +109,8 @@ pub fn sign_in_email(call: Call) -> Reply needs {
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
 } {
     let fields: SignInFields = match parse_credential_body(call.clone()) {
         .Ok(body) => signin_fields(body),
@@ -146,7 +148,10 @@ pub fn sign_in_email(call: Call) -> Reply needs {
     }
 
     let normalized_email: str = credential_ascii_lower(email.clone())
-    let existing: Option<Identity> = match try_find_identity(normalized_email) {
+    let existing: Option<Identity> = match try_find_identity_with_config(
+        config.clone(),
+        normalized_email,
+    ) {
         .Ok(value) => value,
         .Err(_) => return Reply.empty(500u16),
     }
@@ -201,6 +206,24 @@ pub fn sign_in_email(call: Call) -> Reply needs {
     }
 
     if config.email_password.require_email_verification && !identity.user.email_verified {
+        if !config.email_verification.send_verification_email {
+            return credential_error(403u16, "EMAIL_NOT_VERIFIED", "Email not verified")
+        }
+        if config.email_verification.send_on_sign_in {
+            let outcome: Result<(), AuthError> = try {
+                Result.Ok(email_send_verification_to_user(
+                    config.clone(),
+                    identity.user.clone(),
+                    callback_url.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match outcome {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        }
         return credential_error(403u16, "EMAIL_NOT_VERIFIED", "Email not verified")
     }
 
@@ -210,12 +233,18 @@ pub fn sign_in_email(call: Call) -> Reply needs {
         remember,
     ) {
         .Ok(value) => value,
-        .Err(_) => {
-            return credential_error(
-                401u16,
-                "FAILED_TO_CREATE_SESSION",
-                "Failed to create session",
-            )
+        // Upstream maps a null/vetoed createSession to 401
+        // FAILED_TO_CREATE_SESSION; thrown adapter errors are unhandled and
+        // surface as an empty 500 response.
+        .Err(err) => {
+            if err.code == "session_not_created" {
+                return credential_error(
+                    401u16,
+                    "FAILED_TO_CREATE_SESSION",
+                    "Failed to create session",
+                )
+            }
+            return Reply.empty(500u16)
         },
     }
 
@@ -227,29 +256,76 @@ pub fn sign_in_email(call: Call) -> Reply needs {
         remember,
         had_marker,
     )
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms: i64 = now_ts.ns / 1_000_000i64
+    let cache_outcome: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(set_session_cache_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            identity.user.clone(),
+            now_ms,
+            !remember,
+            headers.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match cache_outcome {
+        .Ok(list) => {
+            let ci: u64 = 0u64
+            while ci < list.len() {
+                headers.push(list[ci].clone())
+                ci += 1u64
+            }
+        },
+        .Err(_) => return Reply.empty(500u16),
+    }
     let redirect: bool = match callback_url.clone() {
         .Some(value) => !value.is_empty(),
         .None => false,
     }
-    let user: SignUpUser = public_user_json_from_user(identity.user.clone())
-    let out: Reply = match callback_url.clone() {
-        .Some(value) => Reply.json(
-            200u16,
-            SignInEmailRedirectOutput {
-                redirect: redirect,
-                token: session.token.clone(),
-                url: value,
-                user: user,
-            },
-        ),
-        .None => Reply.json(
-            200u16,
-            SignInEmailNoRedirectOutput {
-                redirect: false,
-                token: session.token.clone(),
-                user: user,
-            },
-        ),
+    let out: Reply = if has_returned_additional(config.clone(), "user".clone()) {
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_text(config.clone(), identity.user.clone())?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        }
+        match callback_url.clone() {
+            .Some(value) => json_text_reply(
+                200u16,
+                "{\"redirect\":${bool_json(redirect)},\"token\":${json_quote(session.token.clone())},\"url\":${json_quote(value)},\"user\":${user_json}}",
+            ),
+            .None => json_text_reply(
+                200u16,
+                "{\"redirect\":false,\"token\":${json_quote(session.token.clone())},\"user\":${user_json}}",
+            ),
+        }
+    } else {
+        let user: SignUpUser = public_user_json_from_user(identity.user.clone())
+        match callback_url.clone() {
+            .Some(value) => Reply.json(
+                200u16,
+                SignInEmailRedirectOutput {
+                    redirect: redirect,
+                    token: session.token.clone(),
+                    url: value,
+                    user: user,
+                },
+            ),
+            .None => Reply.json(
+                200u16,
+                SignInEmailNoRedirectOutput {
+                    redirect: false,
+                    token: session.token.clone(),
+                    user: user,
+                },
+            ),
+        }
     }
     for h in headers {
         out = out.with_added_header(h.name.clone(), h.value.clone())

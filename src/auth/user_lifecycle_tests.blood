@@ -1,0 +1,676 @@
+namespace bloody_auth
+
+priv service LifecycleTestTrace {
+    fn record(name: str);
+    fn all() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv fn lifecycle_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn lifecycle_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(entries, |mut xs: Vec<str>| -> Vec<str> {
+        xs.clone()
+    })
+}
+
+priv fn lifecycle_events_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv layer LifecycleTestRandom(data: Vec<u8>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        if data.len() == 0u64 {
+            return out
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out.push(data[i % data.len()])
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn lifecycle_test_config() -> Config {
+    let secret: str = "synthetic-lifecycle-unit-secret-0123456789"
+    let models: Vec<ModelConfig> = default_model_configs()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model == "session" {
+            models[i] = ModelConfig {
+                model: "session".clone(),
+                table: "session".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "theme".clone(),
+                        column: "theme".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"light\"".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            }
+        }
+        if models[i].model == "user" {
+            models[i] = ModelConfig {
+                model: "user".clone(),
+                table: "user".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "publicNote".clone(),
+                        column: "publicNote".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "internal".clone(),
+                        column: "internal".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: true,
+                        default_json: "\"internal-default\"".clone(),
+                        input: false,
+                        returned: false,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "active".clone(),
+                        column: "active".clone(),
+                        field_type: .Boolean,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            }
+        }
+        i += 1u64
+    }
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        models: models,
+        ..Config.default()
+    }
+}
+
+priv fn lifecycle_test_session_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    for name in [
+        "id".clone(),
+        "expiresAt".clone(),
+        "token".clone(),
+        "createdAt".clone(),
+        "updatedAt".clone(),
+        "ipAddress".clone(),
+        "userAgent".clone(),
+        "userId".clone(),
+    ] {
+        cols.push(name.clone())
+    }
+    cols
+}
+
+priv fn lifecycle_test_user_columns() -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    for name in [
+        "id".clone(),
+        "name".clone(),
+        "email".clone(),
+        "emailVerified".clone(),
+        "image".clone(),
+        "createdAt".clone(),
+        "updatedAt".clone(),
+    ] {
+        cols.push(name.clone())
+    }
+    cols
+}
+
+/// Fake storage covering deleteUser cascade/rollback and session update SQL.
+/// Modes: 0 delete success, 1 delete user driver failure, 2 skipped user delete,
+/// 3 session update row present, 4 session update row missing.
+priv layer LifecycleTestDb(
+    mode: u64,
+    session_present: bool,
+): sql.Db, LifecycleTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        lifecycle_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        lifecycle_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        lifecycle_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        lifecycle_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("DELETE FROM \"session\"") {
+                    lifecycle_trace_push(events, "sql:session".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.starts_with("DELETE FROM \"account\"") {
+                    lifecycle_trace_push(events, "sql:account".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.starts_with("DELETE FROM \"user\"") {
+                    lifecycle_trace_push(events, "sql:user".clone())
+                    if mode == 1u64 {
+                        fail sql.Error.Internal
+                    }
+                    if mode == 2u64 {
+                        sql.BatchOut.Exec { changes: 0i64 }
+                    } else {
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.contains("FROM \"user\"") {
+                    lifecycle_trace_push(events, "sql:query_user".clone())
+                    let cols: Vec<str> = lifecycle_test_user_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if mode == 2u64 {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("user-1".clone()))
+                        vals.push(sql.text("Ada".clone()))
+                        vals.push(sql.text("ada@example.test".clone()))
+                        vals.push(sql.bool(false))
+                        vals.push(sql.null())
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                if s.starts_with("UPDATE \"session\"") {
+                    lifecycle_trace_push(events, "sql:update_session".clone())
+                    let cols: Vec<str> = lifecycle_test_session_columns()
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if session_present {
+                        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                        vals.push(sql.text("session-1".clone()))
+                        vals.push(sql.text("2026-01-01T01:00:00.000Z".clone()))
+                        vals.push(sql.text("token-1".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+                        vals.push(sql.text("2026-01-01T00:00:05.000Z".clone()))
+                        vals.push(sql.null())
+                        vals.push(sql.null())
+                        vals.push(sql.text("user-1".clone()))
+                        items.push(sql.Record { vals: vals })
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        lifecycle_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        lifecycle_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        lifecycle_trace_push(events, "rollback".clone())
+        ()
+    }
+}
+
+test "user_lifecycle_additional_update_projection" {
+    let config: Config = lifecycle_test_config()
+    let update: str = project_additional_update(
+        "{\"publicNote\":\"hello\",\"unknown\":\"drop\",\"email\":\"x@example.test\"}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert update == "{\"publicNote\":\"hello\"}"
+
+    // No defaults are injected on update; falsy input:false values are ignored.
+    let falsy: str = project_additional_update(
+        "{\"internal\":\"\"}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert falsy == "{}"
+
+    // Nullable additional fields accept null and count as supplied.
+    let null_note: str = project_additional_update(
+        "{\"publicNote\":null}",
+        "user".clone(),
+        config.clone(),
+    )?
+    assert null_note == "{\"publicNote\":null}"
+
+    let forbidden: bool = try {
+        let _ = project_additional_update(
+            "{\"internal\":\"forged\"}",
+            "user".clone(),
+            config.clone(),
+        )?
+        false
+    } catch {
+        e => e.code == "FIELD_NOT_ALLOWED" && e.message == "internal is not allowed to be set"
+    }
+    assert forbidden
+
+    let invalid: bool = try {
+        let _ = project_additional_update(
+            "{\"active\":\"not-bool\"}",
+            "user".clone(),
+            config.clone(),
+        )?
+        false
+    } catch {
+        e => e.code == "VALIDATION_ERROR"
+    }
+    assert invalid
+
+    // JavaScript truthiness: empty arrays/objects are truthy for input:false
+    // rejection, while null/false/0/"" remain falsy.
+    for payload in [
+        "{\"internal\":[]}".clone(),
+        "{\"internal\":{}}".clone(),
+    ] {
+        let rejected: bool = try {
+            let _ = project_additional_update(
+                payload.clone(),
+                "user".clone(),
+                config.clone(),
+            )?
+            false
+        } catch {
+            e => e.code == "FIELD_NOT_ALLOWED"
+        }
+        assert rejected
+    }
+    for payload in [
+        "{\"internal\":null}".clone(),
+        "{\"internal\":false}".clone(),
+        "{\"internal\":0}".clone(),
+        "{\"internal\":\"\"}".clone(),
+    ] {
+        let ignored: str = project_additional_update(
+            payload.clone(),
+            "user".clone(),
+            config.clone(),
+        )?
+        assert ignored == "{}"
+    }
+    assert json_truthy(std.json.Value.parse("[]".clone())?)
+    assert json_truthy(std.json.Value.parse("{}".clone())?)
+    assert !json_truthy(std.json.Value.parse("null".clone())?)
+    assert !json_truthy(std.json.Value.parse("false".clone())?)
+    assert !json_truthy(std.json.Value.parse("0".clone())?)
+    assert !json_truthy(std.json.Value.parse("\"\"".clone())?)
+}
+
+test "user_lifecycle_delete_token_shape_and_expiry" {
+    let defaults: UserDeleteSettings = UserDeleteSettings.default()
+    assert effective_delete_token_expires_in(defaults.clone()) == 86400u64
+    let zero: UserDeleteSettings = UserDeleteSettings {
+        delete_token_expires_in_seconds: 0u64,
+        ..defaults.clone()
+    }
+    assert effective_delete_token_expires_in(zero) == 86400u64
+    let configured: UserDeleteSettings = UserDeleteSettings {
+        delete_token_expires_in_seconds: 120u64,
+        ..defaults.clone()
+    }
+    assert effective_delete_token_expires_in(configured) == 120u64
+
+    // Bytes 252 are rejected (252 % 36 would be '0'); 251 maps to 'z'.
+    provide { LifecycleTestRandom([252u8, 251u8]) } {
+        let token: str = new_delete_account_token()?
+        assert token.len == 32u64
+        assert token == "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    }
+}
+
+test "user_lifecycle_delete_user_cascade_and_rollback" {
+    let config: Config = lifecycle_test_config()
+
+    provide { LifecycleTestDb(0u64, false) } {
+        delete_user_with_config(config.clone(), "user-1".clone())?
+        let events: Vec<str> = LifecycleTestTrace.all()
+        assert lifecycle_events_eq(events, [
+            "begin".clone(),
+            "sql:session".clone(),
+            "sql:account".clone(),
+            "sql:user".clone(),
+            "sql:query_user".clone(),
+            "commit".clone(),
+        ])
+    }
+
+    provide { LifecycleTestDb(1u64, false) } {
+        let failure: Option<AuthError> = try {
+            delete_user_with_config(config.clone(), "user-1".clone())?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        let err: AuthError = match failure {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert err.status == 500u16
+        assert err.code == "storage_error"
+        let events: Vec<str> = LifecycleTestTrace.all()
+        assert lifecycle_events_eq(events, [
+            "begin".clone(),
+            "sql:session".clone(),
+            "sql:account".clone(),
+            "sql:user".clone(),
+            "rollback".clone(),
+        ])
+    }
+
+    provide { LifecycleTestDb(2u64, false) } {
+        let failure: Option<AuthError> = try {
+            delete_user_with_config(config.clone(), "user-1".clone())?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        let err: AuthError = match failure {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert err.status == 400u16
+        assert err.code == "FAILED_TO_DELETE_USER"
+        let events: Vec<str> = LifecycleTestTrace.all()
+        assert lifecycle_events_eq(events, [
+            "begin".clone(),
+            "sql:session".clone(),
+            "sql:account".clone(),
+            "sql:user".clone(),
+            "sql:query_user".clone(),
+            "rollback".clone(),
+        ])
+    }
+}
+
+test "user_lifecycle_update_session_sql_and_missing_row" {
+    let config: Config = lifecycle_test_config()
+    let update_json: str = "{\"theme\":\"dark\",\"updatedAt\":\"2000-01-01T00:00:00.000Z\"}"
+
+    provide { LifecycleTestDb(3u64, true), std.sys.Clock.Fixed } {
+        let updated: Option<Session> = update_session_by_token_with_config(
+            config.clone(),
+            "token-1".clone(),
+            update_json.clone(),
+        )?
+        let session: Session = match updated {
+            .Some(value) => value,
+            .None => Session {
+                id: "".clone(),
+                expires_at: "".clone(),
+                token: "".clone(),
+                created_at: "".clone(),
+                updated_at: "".clone(),
+                ip_address: Option.None,
+                user_agent: Option.None,
+                user_id: "".clone(),
+            },
+        };
+        assert session.id == "session-1"
+        assert session.user_id == "user-1"
+        let sqls: Vec<str> = LifecycleTestTrace.sqls()
+        assert sqls.len() == 1u64
+        assert sqls[0u64].starts_with("UPDATE \"session\" SET ")
+        assert sqls[0u64].contains("\"theme\" = ?")
+        assert sqls[0u64].contains("\"updatedAt\" = ?")
+        assert sqls[0u64].contains("WHERE \"token\" = ? RETURNING")
+        let events: Vec<str> = LifecycleTestTrace.all()
+        assert events.len() == 1u64
+        assert events[0u64] == "sql:update_session"
+    }
+
+    provide { LifecycleTestDb(4u64, false), std.sys.Clock.Fixed } {
+        let missing: Option<Session> = update_session_by_token_with_config(
+            config.clone(),
+            "token-1".clone(),
+            update_json.clone(),
+        )?
+        assert missing is .None
+    }
+
+    // A caller-supplied updatedAt is preserved and validated instead of being
+    // silently discarded.
+    provide { LifecycleTestDb(3u64, true), std.sys.Clock.Fixed } {
+        let failure: Option<AuthError> = try {
+            let _ = update_session_by_token_with_config(
+                config.clone(),
+                "token-1".clone(),
+                "{\"theme\":\"dark\",\"updatedAt\":\"not-a-date\"}".clone(),
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let err: AuthError = match failure {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert err.code == "VALIDATION_ERROR"
+    }
+}
+
+test "user_lifecycle_typed_facades_and_direct_context_errors" {
+    let base: Config = lifecycle_test_config()
+    let config: Config = Config {
+        user_delete: UserDeleteSettings {
+            enabled: true,
+            ..UserDeleteSettings.default()
+        },
+        ..base
+    }
+    let auth: Auth = configure(config)?
+    provide {
+        EmailServices.None,
+        OAuthProviderService.None,
+        OAuthContext.None,
+        CustomOperations.None,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        LifecycleTestDb(0u64, false),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let callback_error: Option<AuthError> = try {
+            let _ = api_delete_user_callback(
+                auth.clone(),
+                TrustedContext.library(),
+                DeleteUserCallbackInput {
+                    token: "synthetic-token".clone(),
+                    callback_url: Option.None,
+                },
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let callback_err: AuthError = match callback_error {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert callback_err.status == 404u16
+        assert callback_err.code == "FAILED_TO_GET_USER_INFO"
+
+        let update_error: Option<AuthError> = try {
+            let _ = api_update_user(
+                auth.clone(),
+                TrustedContext.library(),
+                UpdateUserInput {
+                    name: .Some("No Principal".clone()),
+                    image: Option.None,
+                    clear_image: Option.None,
+                    additional_json: Option.None,
+                },
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let update_err: AuthError = match update_error {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert update_err.status == 401u16
+        assert update_err.code == "unauthenticated"
+
+        let session_error: Option<AuthError> = try {
+            let _ = api_update_session(
+                auth.clone(),
+                TrustedContext.library(),
+                UpdateSessionInput {
+                    additional_json: .Some("{\"theme\":\"dark\"}".clone()),
+                },
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let session_err: AuthError = match session_error {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert session_err.status == 401u16
+        assert session_err.code == "unauthenticated"
+
+        let delete_error: Option<AuthError> = try {
+            let _ = api_delete_user(
+                auth.clone(),
+                TrustedContext.library(),
+                DeleteUserInput {
+                    callback_url: Option.None,
+                    password: Option.None,
+                    token: Option.None,
+                },
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let delete_err: AuthError = match delete_error {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert delete_err.status == 401u16
+        assert delete_err.code == "unauthenticated"
+
+        let bad_json_error: Option<AuthError> = try {
+            let _ = api_update_user(
+                auth.clone(),
+                TrustedContext.library(),
+                UpdateUserInput {
+                    name: Option.None,
+                    image: Option.None,
+                    clear_image: Option.None,
+                    additional_json: .Some("{bad".clone()),
+                },
+            )?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        };
+        let bad_json_err: AuthError = match bad_json_error {
+            .Some(value) => value,
+            .None => fail AuthError.new(.Internal, 500u16, "test".clone(), "expected failure".clone()),
+        };
+        assert bad_json_err.status == 400u16
+        assert bad_json_err.code == "VALIDATION_ERROR"
+    }
+}
+
+test "user_lifecycle_public_user_json_filters_hidden_additional_fields" {
+    let config: Config = lifecycle_test_config()
+    let public_json: str = lifecycle_public_user_json_from_canonical(
+        config.clone(),
+        "{\"id\":\"user-1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"publicNote\":\"note\",\"internal\":\"secret\"}",
+    )?
+    assert public_json.contains("\"name\":\"Ada\"")
+    assert public_json.contains("\"publicNote\":\"note\"")
+    assert !public_json.contains("internal")
+    assert !public_json.contains("secret")
+}

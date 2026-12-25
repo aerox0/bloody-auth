@@ -1,0 +1,2009 @@
+namespace bloody_auth
+
+/// Cookie-cache constants matching Better Auth `cookies/{index,session-store}.ts`.
+pub const MAX_COOKIE_SIZE: u64 = 4050u64
+pub const MAX_COOKIE_CHUNKS: u64 = 100u64
+pub const SESSION_CACHE_SALT: str = "better-auth-session"
+pub const ACCOUNT_CACHE_SALT: str = "better-auth-account"
+pub const SESSION_CACHE_DEFAULT_TTL_SECONDS: u64 = 300u64
+pub const SESSION_CACHE_COMPACT_DONT_REMEMBER_TTL_SECONDS: u64 = 60u64
+pub const MAX_SESSION_CACHE_VALUE_BYTES: u64 = 1_048_576u64
+
+/// Result returned by a configured `CacheSigner.verify`.
+@derive(Eq)
+pub struct VerifiedCache {
+    pub data: str,
+    pub expires_at_ms: i64,
+}
+
+/// Typed Blood service equivalent of upstream `sessionConfig.cookieCacheSigner`.
+/// The default layer signs/verifies the JWT strategy with the current secret;
+/// hosts/tests may provide another layer to simulate a signer change.
+pub service CacheSigner {
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError };
+    fn verify(call: Call, token: str) -> Option<VerifiedCache>;
+}
+
+/// Default JWT cookie-cache signer matching upstream `signSecretJWT` /
+/// `verifySecretJWT` with the current secret.
+pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
+        match cache_default_jwt_sign(call, data, ttl_seconds) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> {
+        cache_default_jwt_verify(call, token)
+    }
+}
+
+@derive(Eq)
+priv struct CacheChunk {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq)
+pub struct DecodedSessionCache {
+    pub session_json: str,
+    pub user_json: str,
+    pub session_token: str,
+    pub session_expires_at_ms: i64,
+    pub version: str,
+    pub expires_at_ms: i64,
+}
+
+priv fn cache_invalid_payload() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_session_cache",
+        "invalid session cache payload",
+    )
+}
+
+priv fn cache_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn cache_iso_from_ms(ms: i64) -> str {
+    format_iso_millis(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn cache_make_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let kbuf: buf<str> = std.buf.new<str>()
+    let vbuf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        std.buf.push(mut kbuf, keys[i].clone())
+        std.buf.push(mut vbuf, values[i].clone())
+        i += 1u64
+    }
+    .Object { keys: kbuf, values: vbuf }
+}
+
+priv fn cache_make_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let ibuf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        std.buf.push(mut ibuf, items[i].clone())
+        i += 1u64
+    }
+    .List { items: ibuf }
+}
+
+priv fn cache_keys_vec(keys: buf<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(keys[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Encode a cookie value with JavaScript `encodeURIComponent` semantics.
+pub fn cache_cookie_encode(value: str) -> str {
+    encode_cookie_value(value)
+}
+
+pub fn cache_b64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+/// Permissive base64 decoder matching `@better-auth/utils` `base64Url.decode`:
+/// stops at `=`, accepts either standard or URL-safe alphabet depending on
+/// whether `-`/`_` appears, and discards trailing partial bits.
+pub fn cache_b64url_decode(text: str) -> Option<Vec<u8>> {
+    if text.len > MAX_SESSION_CACHE_VALUE_BYTES {
+        return .None
+    }
+    let url_safe: bool = text.contains("-") || text.contains("_")
+    let out: Vec<u8> = Vec.new<u8>()
+    let buffer: u64 = 0u64
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let ch: u8 = text.byte(i)
+        if ch == 61u8 {
+            break
+        }
+        let value: Option<u64> = if ch >= 65u8 && ch <= 90u8 {
+            .Some((ch - 65u8).to_u64())
+        } else if ch >= 97u8 && ch <= 122u8 {
+            .Some((ch - 97u8).to_u64() + 26u64)
+        } else if ch >= 48u8 && ch <= 57u8 {
+            .Some((ch - 48u8).to_u64() + 52u64)
+        } else if url_safe && ch == 45u8 {
+            .Some(62u64)
+        } else if url_safe && ch == 95u8 {
+            .Some(63u64)
+        } else if !url_safe && ch == 43u8 {
+            .Some(62u64)
+        } else if !url_safe && ch == 47u8 {
+            .Some(63u64)
+        } else {
+            .None
+        }
+        let six: u64 = match value {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        buffer = ((buffer << 6u64) | six) & 0xffff_ffff_ffff_ffffu64
+        bits = bits + 6u64
+        if bits >= 8u64 {
+            bits = bits - 8u64
+            let byte: u8 = ((buffer >> bits) & 255u64).to_u8()
+            out.push(byte)
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn cache_hmac_sha256(secret: str, message: str) -> [u8; 32] {
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let msg: Vec<u8> = std.bytes.of_str(message)
+    defer std.crypto.Wipe.wipe_in_place(mut msg)
+    std.crypto.hmac_sha256(key.view_of(), msg.view_of())
+}
+
+priv fn cache_hmac_b64url(secret: str, message: str) -> str {
+    let mac: [u8; 32] = cache_hmac_sha256(secret.clone(), message)
+    cache_b64url_encode(mac)
+}
+
+priv fn cache_try_decode_percent(text: str) -> str {
+    if !text.contains("%") {
+        return text.clone()
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.percent_decode_bytes(raw.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match decoded {
+        .Ok(bytes) => std.bytes.to_str(bytes.view_of()) ?? text.clone(),
+        .Err(_) => text.clone(),
+    }
+}
+
+/// JavaScript `JSON.stringify`-compatible number formatting for cache wire
+/// equality checks. Cache payloads use integer timestamps; non-canonical forms
+/// (`1.0`, `1e3`, `-0`) normalize to the JSON.stringify form.
+pub fn cache_js_number_text(raw: str) -> str {
+    if raw == "-0" {
+        return "0".clone()
+    }
+    let has_fraction_or_exp: bool = raw.contains(".")
+        || raw.contains("e")
+        || raw.contains("E")
+    if !has_fraction_or_exp {
+        return raw.clone()
+    }
+    let parsed: Result<f64, std.Malformed> = try {
+        Result.Ok(std.num.parse_f64(raw.clone())?)
+    } catch {
+        _ => return raw.clone(),
+    }
+    let value: f64 = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return raw.clone(),
+    }
+    if !value.is_finite() {
+        return "null".clone()
+    }
+    let encoded: str = std.json.encode(value)
+    if encoded.ends_with(".0") {
+        let trimmed: str = encoded[0u64..encoded.len - 2u64].clone()
+        if trimmed == "-0" {
+            return "0".clone()
+        }
+        return trimmed
+    }
+    encoded
+}
+
+/// Canonical JSON serialization preserving object key order and normalizing
+/// numbers like JavaScript `JSON.stringify`.
+pub fn cache_json_encode_value(value: std.json.Value) -> str {
+    match value {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => cache_js_number_text(value.text.clone()),
+        .Str { value } => json_quote(value),
+        .List { items } => {
+            let out: str = "["
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(cache_json_encode_value(items[i].clone()))
+                i += 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(json_quote(keys[i].clone()))
+                out.push(":")
+                out.push(cache_json_encode_value(values[i].clone()))
+                i += 1u64
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn cache_iso_date_match(text: str) -> bool {
+    let n: u64 = text.len
+    if n < 20u64 {
+        return false
+    }
+    if text.byte(4u64) != 45u8
+        || text.byte(7u64) != 45u8
+        || text.byte(10u64) != 84u8
+        || text.byte(13u64) != 58u8
+        || text.byte(16u64) != 58u8
+        || text.byte(n - 1u64) != 90u8
+    {
+        return false
+    }
+    let digit_positions: [u64; 14] = [
+        0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64, 11u64, 12u64, 14u64,
+        15u64, 17u64, 18u64,
+    ]
+    let i: u64 = 0u64
+    while i < digit_positions.len() {
+        let b: u8 = text.byte(digit_positions[i])
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    if n == 20u64 {
+        return true
+    }
+    if text.byte(19u64) != 46u8 {
+        return false
+    }
+    let j: u64 = 20u64
+    while j < n - 1u64 {
+        let b: u8 = text.byte(j)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn cache_revive_date(text: str) -> Option<str> {
+    if !cache_iso_date_match(text.clone()) {
+        return .None
+    }
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(ts) => .Some(format_iso_millis(ts)),
+        .None => .None,
+    }
+}
+
+/// Recursively normalize objects (last duplicate key wins, first key position
+/// retained like `JSON.parse`) and revive ISO date strings to canonical
+/// millisecond ISO strings like `safeJSONParse` + `JSON.stringify`.
+pub fn cache_revive_value(value: std.json.Value) -> std.json.Value {
+    match value.clone() {
+        .Str { value: text } => match cache_revive_date(text.clone()) {
+            .Some(normalized) => .Str { value: normalized },
+            .None => .Str { value: text },
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let li: u64 = 0u64
+            while li < items.len() {
+                std.buf.push(mut out, cache_revive_value(items[li].clone()))
+                li += 1u64
+            }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                let revived: std.json.Value = cache_revive_value(values[i].clone())
+                let found: Option<u64> = cache_obj_index(out_keys.clone(), key.clone())
+                match found {
+                    .Some(at) => std.buf.set(mut out_values, at, revived),
+                    .None => {
+                        std.buf.push(mut out_keys, key)
+                        std.buf.push(mut out_values, revived)
+                    },
+                }
+                i += 1u64
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        other => other,
+    }
+}
+
+priv fn cache_obj_index(keys: buf<str>, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == name {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn cache_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => match cache_obj_index(keys, name) {
+            .Some(at) => if at < values.len() {
+                .Some(values[at].clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn cache_is_date_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value } => cache_revive_date(value.clone()) is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn cache_is_iso_millis(value: str) -> bool {
+    match cache_revive_date(value.clone()) {
+        .Some(normalized) => normalized == value,
+        .None => false,
+    }
+}
+
+priv fn cache_value_is_null_or_string(value: std.json.Value) -> bool {
+    value is .Null || value is .Str { .. }
+}
+
+priv fn cache_coerce_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Number { value: number } => cache_js_number_text(number.text.clone()),
+        .Bool { value: flag } => if flag { "true".clone() } else { "false".clone() },
+        .Null => "null".clone(),
+        .Object { .. } => "[object Object]".clone(),
+        .List { items } => {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                match items[i].clone() {
+                    .Null => (),
+                    other => out.push(cache_coerce_string(other)),
+                }
+                i += 1u64
+            }
+            out
+        },
+    }
+}
+
+priv fn cache_hidden_field_names(config: Config, model: str) -> Vec<str> {
+    let hidden: Vec<str> = Vec.new<str>()
+    match resolved_model(config, model) {
+        .Some(resolved) => {
+            for field in resolved.fields {
+                if !field.core && !field.returned {
+                    hidden.push(field.canonical.clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    hidden
+}
+
+priv fn cache_contains_name(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cache_is_known_session_key(name: str) -> bool {
+    name == "id"
+        || name == "createdAt"
+        || name == "updatedAt"
+        || name == "userId"
+        || name == "expiresAt"
+        || name == "token"
+        || name == "ipAddress"
+        || name == "userAgent"
+}
+
+priv fn cache_is_known_user_key(name: str) -> bool {
+    name == "id"
+        || name == "createdAt"
+        || name == "updatedAt"
+        || name == "email"
+        || name == "emailVerified"
+        || name == "name"
+        || name == "image"
+}
+
+priv fn cache_push_field(
+    mut out: str,
+    first: bool,
+    name: str,
+    value: std.json.Value,
+) -> bool {
+    if !first {
+        out.push(",")
+    }
+    out.push(json_quote(name))
+    out.push(":")
+    out.push(cache_json_encode_value(value))
+    false
+}
+
+priv fn cache_number_i64(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Number { value: number } => match value.as_i64() {
+            .Some(integer) => .Some(integer),
+            .None => {
+                let parsed: Result<f64, std.Malformed> = try {
+                    Result.Ok(std.num.parse_f64(number.text.clone())?)
+                } catch {
+                    _ => return .None,
+                }
+                match parsed {
+                    .Ok(float_value) => if float_value.is_finite() {
+                        .Some(float_value.to_i64())
+                    } else {
+                        .None
+                    },
+                    .Err(_) => .None,
+                }
+            },
+        },
+        _ => .None,
+    }
+}
+
+/// Parse and validate a cookie-cache payload value (the `sessionData` object)
+/// matching upstream `parseCookieCachePayload` schema behavior, returning
+/// output-ready session/user JSON in upstream schema key order.
+pub fn cache_parse_payload_value(
+    config: Config,
+    value: std.json.Value,
+    now_ms: i64,
+    expires_at_ms: i64,
+) -> Option<DecodedSessionCache> {
+    let revived: std.json.Value = cache_revive_value(value)
+    if !(revived is .Object { .. }) {
+        return .None
+    }
+    let session_value: std.json.Value = match cache_obj_get(revived.clone(), "session".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let user_value: std.json.Value = match cache_obj_get(revived.clone(), "user".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(session_value is .Object { .. }) || !(user_value is .Object { .. }) {
+        return .None
+    }
+    match cache_obj_get(revived.clone(), "updatedAt".clone()) {
+        .Some(v) => if !(v is .Number { .. }) {
+            return .None
+        },
+        .None => return .None,
+    }
+    let version: str = match cache_obj_get(revived.clone(), "version".clone()) {
+        .Some(v) => match v {
+            .Str { value: text } => text,
+            _ => return .None,
+        },
+        .None => "1".clone(),
+    }
+
+    let session_obj: std.json.Value = session_value.clone()
+    let session_keys: Vec<str> = match session_obj.clone() {
+        .Object { keys, .. } => cache_keys_vec(keys),
+        _ => return .None,
+    }
+    let session_id: str = match cache_obj_get(session_obj.clone(), "id".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let session_token: str = match cache_obj_get(session_obj.clone(), "token".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let expires_value: std.json.Value = match cache_obj_get(session_obj.clone(), "expiresAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    if !cache_is_date_value(expires_value.clone()) {
+        return .None
+    }
+    let session_expires_text: str = match expires_value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let session_expires_ms: i64 = match session_timestamp_ms(session_expires_text.clone()) {
+        .Some(ms) => ms,
+        .None => return .None,
+    }
+    let created_value: std.json.Value = match cache_obj_get(session_obj.clone(), "createdAt".clone()) {
+        .Some(v) => v,
+        .None => .Str { value: cache_iso_from_ms(now_ms) },
+    };
+    if !cache_is_date_value(created_value.clone()) {
+        return .None
+    }
+    let created_text: str = match created_value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let updated_value: std.json.Value = match cache_obj_get(session_obj.clone(), "updatedAt".clone()) {
+        .Some(v) => v,
+        .None => .Str { value: cache_iso_from_ms(now_ms) },
+    };
+    if !cache_is_date_value(updated_value.clone()) {
+        return .None
+    }
+    let updated_text: str = match updated_value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let user_id: str = match cache_obj_get(session_obj.clone(), "userId".clone()) {
+        .Some(v) => cache_coerce_string(v),
+        .None => return .None,
+    }
+    let ip_present: bool = session_keys.contains("ipAddress".clone())
+    let ip_value: std.json.Value = cache_obj_get(session_obj.clone(), "ipAddress".clone()) ?? .Null
+    if ip_present && !cache_value_is_null_or_string(ip_value.clone()) {
+        return .None
+    }
+    let ua_present: bool = session_keys.contains("userAgent".clone())
+    let ua_value: std.json.Value = cache_obj_get(session_obj.clone(), "userAgent".clone()) ?? .Null
+    if ua_present && !cache_value_is_null_or_string(ua_value.clone()) {
+        return .None
+    }
+    let hidden_session: Vec<str> = cache_hidden_field_names(config.clone(), "session".clone())
+    let session_json: str = "{"
+    let first: bool = true
+    first = cache_push_field(mut session_json, first, "id".clone(), .Str { value: session_id })
+    first = cache_push_field(mut session_json, first, "createdAt".clone(), .Str { value: created_text })
+    first = cache_push_field(mut session_json, first, "updatedAt".clone(), .Str { value: updated_text })
+    first = cache_push_field(mut session_json, first, "userId".clone(), .Str { value: user_id })
+    first = cache_push_field(mut session_json, first, "expiresAt".clone(), .Str { value: session_expires_text.clone() })
+    first = cache_push_field(mut session_json, first, "token".clone(), .Str { value: session_token.clone() })
+    if ip_present {
+        first = cache_push_field(mut session_json, first, "ipAddress".clone(), ip_value)
+    }
+    if ua_present {
+        first = cache_push_field(mut session_json, first, "userAgent".clone(), ua_value)
+    }
+    let si: u64 = 0u64
+    while si < session_keys.len() {
+        let key: str = session_keys[si].clone()
+        if !cache_is_known_session_key(key.clone())
+            && !cache_contains_name(hidden_session.clone(), key.clone())
+        {
+            let extra_value: std.json.Value = cache_obj_get(session_obj.clone(), key.clone()) ?? .Null
+            first = cache_push_field(mut session_json, first, key, extra_value)
+        }
+        si += 1u64
+    }
+    session_json.push("}")
+
+    let user_obj: std.json.Value = user_value.clone()
+    let user_keys: Vec<str> = match user_obj.clone() {
+        .Object { keys, .. } => cache_keys_vec(keys),
+        _ => return .None,
+    }
+    let user_id_value: str = match cache_obj_get(user_obj.clone(), "id".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let user_email_raw: str = match cache_obj_get(user_obj.clone(), "email".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let user_email: str = credential_unicode_lower(user_email_raw)
+    let user_name: str = match cache_obj_get(user_obj.clone(), "name".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let email_verified: std.json.Value = match cache_obj_get(user_obj.clone(), "emailVerified".clone()) {
+        .Some(.Bool { value }) => .Bool { value: value },
+        .Some(_) => return .None,
+        .None => .Bool { value: false },
+    }
+    let user_created_value: std.json.Value = match cache_obj_get(user_obj.clone(), "createdAt".clone()) {
+        .Some(v) => v,
+        .None => .Str { value: cache_iso_from_ms(now_ms) },
+    };
+    if !cache_is_date_value(user_created_value.clone()) {
+        return .None
+    }
+    let user_created_text: str = match user_created_value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let user_updated_value: std.json.Value = match cache_obj_get(user_obj.clone(), "updatedAt".clone()) {
+        .Some(v) => v,
+        .None => .Str { value: cache_iso_from_ms(now_ms) },
+    };
+    if !cache_is_date_value(user_updated_value.clone()) {
+        return .None
+    }
+    let user_updated_text: str = match user_updated_value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let image_present: bool = user_keys.contains("image".clone())
+    let image_value: std.json.Value = cache_obj_get(user_obj.clone(), "image".clone()) ?? .Null
+    if image_present && !cache_value_is_null_or_string(image_value.clone()) {
+        return .None
+    }
+    let hidden_user: Vec<str> = cache_hidden_field_names(config.clone(), "user".clone())
+    let user_json: str = "{"
+    let ufirst: bool = true
+    ufirst = cache_push_field(mut user_json, ufirst, "id".clone(), .Str { value: user_id_value })
+    ufirst = cache_push_field(mut user_json, ufirst, "createdAt".clone(), .Str { value: user_created_text })
+    ufirst = cache_push_field(mut user_json, ufirst, "updatedAt".clone(), .Str { value: user_updated_text })
+    ufirst = cache_push_field(mut user_json, ufirst, "email".clone(), .Str { value: user_email })
+    ufirst = cache_push_field(mut user_json, ufirst, "emailVerified".clone(), email_verified)
+    ufirst = cache_push_field(mut user_json, ufirst, "name".clone(), .Str { value: user_name })
+    if image_present {
+        ufirst = cache_push_field(mut user_json, ufirst, "image".clone(), image_value)
+    }
+    let ui: u64 = 0u64
+    while ui < user_keys.len() {
+        let key: str = user_keys[ui].clone()
+        if !cache_is_known_user_key(key.clone())
+            && !cache_contains_name(hidden_user.clone(), key.clone())
+        {
+            let extra_value: std.json.Value = cache_obj_get(user_obj.clone(), key.clone()) ?? .Null
+            ufirst = cache_push_field(mut user_json, ufirst, key, extra_value)
+        }
+        ui += 1u64
+    }
+    user_json.push("}")
+
+    .Some(DecodedSessionCache {
+        session_json: session_json,
+        user_json: user_json,
+        session_token: session_token,
+        session_expires_at_ms: session_expires_ms,
+        version: version,
+        expires_at_ms: expires_at_ms,
+    })
+}
+
+pub fn cache_parse_payload_text(
+    config: Config,
+    text: str,
+    now_ms: i64,
+    expires_at_ms: i64,
+) -> Option<DecodedSessionCache> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(value) => cache_parse_payload_value(config, value, now_ms, expires_at_ms),
+        .Err(_) => .None,
+    }
+}
+
+/// Normalize a session/user payload JSON string (preserving key order,
+/// reviving dates and canonicalizing numbers) for encoding/signing.
+pub fn cache_normalize_json_object(text: str) -> Option<str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(value) => {
+            if !(value is .Object { .. }) {
+                return .None
+            }
+            let revived: std.json.Value = cache_revive_value(value)
+            .Some(cache_json_encode_value(revived))
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn cache_session_data_json(
+    session_json: str,
+    user_json: str,
+    updated_at_ms: i64,
+    version: str,
+) -> Option<str> {
+    let session_norm: str = match cache_normalize_json_object(session_json) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let user_norm: str = match cache_normalize_json_object(user_json) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated: str = std.text.show(updated_at_ms)
+    let version_text: str = if version.is_empty() { "1".clone() } else { version }
+    .Some(
+        "{\"session\":${session_norm},\"user\":${user_norm},\"updatedAt\":${updated},\"version\":${json_quote(version_text)}}",
+    )
+}
+
+priv fn cache_effective_version(config: Config) -> str {
+    let version: str = config.session_cache.version.clone()
+    if version.is_empty() {
+        "1".clone()
+    } else {
+        version
+    }
+}
+
+/// Build the canonical `sessionData` JSON object for one session/user pair.
+pub fn build_session_cache_payload(
+    config: Config,
+    session: Session,
+    user: User,
+    now_ms: i64,
+) -> Result<str, AuthError> needs { sql.Db } {
+    let session_text: str = try {
+        session_json_text(config.clone(), session)?
+    } catch {
+        err => return Result.Err(err),
+    }
+    let user_text: str = try {
+        public_user_json_text(config.clone(), user)?
+    } catch {
+        err => return Result.Err(err),
+    }
+    match cache_session_data_json(
+        session_text,
+        user_text,
+        now_ms,
+        cache_effective_version(config),
+    ) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(cache_invalid_payload()),
+    }
+}
+
+/// Default JWT cookie-cache signer (`signSecretJWT` equivalent).
+pub fn cache_default_jwt_sign(
+    call: Call,
+    data: str,
+    ttl_seconds: i64,
+) -> Result<str, AuthError> needs { std.sys.Clock } {
+    if ttl_seconds <= 0i64 {
+        return Result.Err(cache_invalid_payload())
+    }
+    let normalized: str = match cache_normalize_json_object(data) {
+        .Some(v) => v,
+        .None => return Result.Err(cache_invalid_payload()),
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(normalized)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => return Result.Err(cache_invalid_payload()),
+    }
+    let now_seconds: i64 = cache_now_ms() / 1000i64
+    if now_seconds > std.i64.MAX - ttl_seconds {
+        return Result.Err(cache_invalid_payload())
+    }
+    let exp: i64 = now_seconds + ttl_seconds
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match parsed {
+        .Object { keys: src_keys, values: src_values } => {
+            let i: u64 = 0u64
+            while i < src_keys.len() && i < src_values.len() {
+                let key: str = src_keys[i].clone()
+                if key != "iat" && key != "exp" {
+                    keys.push(key)
+                    values.push(src_values[i].clone())
+                }
+                i += 1u64
+            }
+        },
+        _ => return Result.Err(cache_invalid_payload()),
+    }
+    keys.push("iat".clone())
+    values.push(std.json.Value.from_i64(now_seconds))
+    keys.push("exp".clone())
+    values.push(std.json.Value.from_i64(exp))
+    let claims: str = cache_json_encode_value(cache_make_object(keys, values))
+    let secret: str = call.config.keys.current.secret.clone()
+    try {
+        Result.Ok(jwt_sign(claims, secret)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+/// Default JWT cookie-cache verifier (`verifySecretJWT` equivalent).
+pub fn cache_default_jwt_verify(
+    call: Call,
+    token: str,
+) -> Option<VerifiedCache> needs { std.sys.Clock } {
+    let secret: str = call.config.keys.current.secret.clone()
+    let claims: str = try {
+        jwt_verify(token.clone(), secret)?
+    } catch {
+        _ => return .None,
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(claims.clone())?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => cache_revive_value(v),
+        .None => return .None,
+    }
+    let now_ms: i64 = cache_now_ms()
+    let expires_at_ms: i64 = match cache_obj_get(parsed.clone(), "exp".clone()) {
+        .Some(exp_value) => match cache_number_i64(exp_value) {
+            .Some(seconds) => if seconds > 0i64 {
+                seconds * 1000i64
+            } else {
+                now_ms
+            },
+            .None => now_ms,
+        },
+        .None => now_ms,
+    }
+    .Some(VerifiedCache {
+        data: claims,
+        expires_at_ms: expires_at_ms,
+    })
+}
+
+/// Encode the session cache payload for one strategy. `ttl_seconds` is the
+/// strategy-specific lifetime computed by the caller.
+pub fn encode_session_cache_value(
+    call: Call,
+    config: Config,
+    data_json: str,
+    ttl_seconds: i64,
+    expires_at_ms: i64,
+) -> Result<str, AuthError> needs { CacheSigner, std.sys.Clock, std.sys.Random } {
+    match config.session_cache.strategy {
+        .Compact => {
+            let normalized: str = match cache_normalize_json_object(data_json) {
+                .Some(v) => v,
+                .None => return Result.Err(cache_invalid_payload()),
+            };
+            let prefix: str = normalized[0u64..normalized.len - 1u64].clone()
+            let expires_text: str = std.text.show(expires_at_ms)
+            let signed_payload: str = "${prefix},\"expiresAt\":${expires_text}}"
+            let signature: str = cache_hmac_b64url(
+                config.keys.current.secret.clone(),
+                signed_payload,
+            )
+            let wire_json: str =
+                "{\"session\":${normalized},\"expiresAt\":${expires_text},\"signature\":${json_quote(signature)}}"
+            let bytes: Vec<u8> = std.bytes.of_str(wire_json)
+            Result.Ok(cache_b64url_encode(bytes.view_of()))
+        },
+        .Jwt => {
+            let normalized: str = match cache_normalize_json_object(data_json) {
+                .Some(v) => v,
+                .None => return Result.Err(cache_invalid_payload()),
+            }
+            try {
+                Result.Ok(CacheSigner.sign(call, normalized, ttl_seconds)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+        .Jwe => {
+            let normalized: str = match cache_normalize_json_object(data_json) {
+                .Some(v) => v,
+                .None => return Result.Err(cache_invalid_payload()),
+            }
+            try {
+                Result.Ok(jwe_encode_with_expires_in(
+                    normalized,
+                    config.keys.clone(),
+                    SESSION_CACHE_SALT.clone(),
+                    ttl_seconds,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    }
+}
+
+/// Decode and validate one cache token for the configured strategy.
+pub fn decode_session_cache_value(
+    call: Call,
+    config: Config,
+    value: str,
+    now_ms: i64,
+) -> Option<DecodedSessionCache> needs { CacheSigner, std.sys.Clock } {
+    if value.is_empty() || value.len > MAX_SESSION_CACHE_VALUE_BYTES {
+        return .None
+    }
+    match config.session_cache.strategy {
+        .Compact => {
+            let decoded_bytes: Vec<u8> = match cache_b64url_decode(value) {
+                .Some(bytes) => bytes,
+                .None => return .None,
+            }
+            let text_opt: Result<str, std.Malformed> = try {
+                Result.Ok(std.bytes.to_str(decoded_bytes.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let text: str = match text_opt {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            let parsed_raw_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(text.clone())?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+            }
+            let parsed_raw: std.json.Value = match parsed_raw_opt {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let parsed: std.json.Value = cache_revive_value(parsed_raw)
+            let session_value: std.json.Value = match cache_obj_get(parsed.clone(), "session".clone()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if !(session_value is .Object { .. }) {
+                return .None
+            }
+            let expires_value: std.json.Value = match cache_obj_get(parsed.clone(), "expiresAt".clone()) {
+                .Some(v) => v,
+                .None => return .None,
+            };
+            if !(expires_value is .Number { .. }) {
+                return .None
+            }
+            let signature: str = match cache_obj_get(parsed.clone(), "signature".clone()) {
+                .Some(.Str { value }) => value,
+                _ => return .None,
+            }
+            // Re-serialize in compact schema key order and require exact text
+            // equality, matching verifyCompactCookieCache.
+            let reserialized: str = cache_json_encode_value(cache_make_object(
+                ["session".clone(), "expiresAt".clone(), "signature".clone()].to_vec(),
+                [session_value.clone(), expires_value.clone(), .Str { value: signature.clone() }].to_vec(),
+            ))
+            if reserialized != text {
+                return .None
+            }
+            let expires_ms: i64 = match cache_number_i64(expires_value.clone()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let session_keys: Vec<str> = match session_value.clone() {
+                .Object { keys, .. } => cache_keys_vec(keys),
+                _ => return .None,
+            }
+            let signed_keys: Vec<str> = Vec.new<str>()
+            let signed_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let found_expires: bool = false
+            let i: u64 = 0u64
+            while i < session_keys.len() {
+                let key: str = session_keys[i].clone()
+                if key == "expiresAt" {
+                    found_expires = true
+                    signed_keys.push(key)
+                    signed_values.push(expires_value.clone())
+                } else {
+                    let v: std.json.Value = cache_obj_get(session_value.clone(), key.clone()) ?? .Null
+                    signed_keys.push(key)
+                    signed_values.push(v)
+                }
+                i += 1u64
+            }
+            if !found_expires {
+                signed_keys.push("expiresAt".clone())
+                signed_values.push(expires_value.clone())
+            }
+            let signed_payload: str = cache_json_encode_value(cache_make_object(signed_keys, signed_values))
+            let expected_mac: [u8; 32] = cache_hmac_sha256(
+                config.keys.current.secret.clone(),
+                signed_payload,
+            )
+            let signature_bytes: Vec<u8> = match cache_b64url_decode(signature) {
+                .Some(bytes) => bytes,
+                .None => return .None,
+            }
+            if signature_bytes.len() != 32u64 {
+                return .None
+            }
+            if !std.crypto.ct_eq(signature_bytes.view_of(), expected_mac) {
+                return .None
+            }
+            cache_parse_payload_value(config, session_value, now_ms, expires_ms)
+        },
+        .Jwt => {
+            let verified: VerifiedCache = match CacheSigner.verify(call, value.clone()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            cache_parse_payload_text(config, verified.data, now_ms, verified.expires_at_ms)
+        },
+        .Jwe => {
+            let claims: str = try {
+                jwe_decode(value.clone(), config.keys.clone(), SESSION_CACHE_SALT.clone())?
+            } catch {
+                _ => return .None,
+            }
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(claims)?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+            }
+            let parsed: std.json.Value = match parsed_opt {
+                .Some(v) => cache_revive_value(v),
+                .None => return .None,
+            }
+            let expires_at_ms: i64 = match cache_obj_get(parsed.clone(), "exp".clone()) {
+                .Some(exp_value) => match cache_number_i64(exp_value) {
+                    .Some(seconds) => if seconds > 0i64 {
+                        seconds * 1000i64
+                    } else {
+                        now_ms
+                    },
+                    .None => now_ms,
+                },
+                .None => now_ms,
+            }
+            cache_parse_payload_value(config, parsed, now_ms, expires_at_ms)
+        },
+    }
+}
+
+pub fn cache_cookie_max_age(config: Config, cookie: str) -> u64 {
+    let attrs: CookieAttributes = if cookie == "session_data" {
+        config.cookies.session_data_attributes.clone()
+    } else {
+        config.cookies.account_data_attributes.clone()
+    }
+    let fallback: u64 = if config.session_cache.max_age_seconds > 0u64 {
+        config.session_cache.max_age_seconds
+    } else {
+        SESSION_CACHE_DEFAULT_TTL_SECONDS
+    }
+    match attrs.max_age {
+        .Some(age) => age,
+        .None => fallback,
+    }
+}
+
+priv fn cache_attrs_with_max_age(
+    attributes: CookieAttributes,
+    max_age: Option<u64>,
+) -> CookieAttributes {
+    CookieAttributes {
+        max_age: max_age,
+        ..attributes.clone()
+    }
+}
+
+priv fn cache_wire_name(settings: CookieSettings, raw_name: str) -> str {
+    "${settings.secure_prefix}${raw_name}"
+}
+
+pub fn cookie_wire_name(settings: CookieSettings, raw_name: str) -> str {
+    cache_wire_name(settings, raw_name)
+}
+
+pub fn clean_session_data_chunk_headers(
+    call: Call,
+    settings: CookieSettings,
+) -> Vec<Header> {
+    cache_clean_chunk_headers(
+        call,
+        settings.clone(),
+        cache_wire_name(settings.clone(), session_data_raw_name(settings.clone())),
+        settings.session_data_attributes.clone(),
+    )
+}
+
+priv fn cache_trim_ows(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end {
+        let b: u8 = text.byte(start)
+        if b != 32u8 && b != 9u8 {
+            break
+        }
+        start += 1u64
+    }
+    while end > start {
+        let b: u8 = text.byte(end - 1u64)
+        if b != 32u8 && b != 9u8 {
+            break
+        }
+        end -= 1u64
+    }
+    text[start..end].clone()
+}
+
+priv fn cache_cookie_name_valid(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        let allowed: bool = b == 0x21u8
+            || (b >= 0x23u8 && b <= 0x27u8)
+            || b == 0x2au8
+            || b == 0x2bu8
+            || b == 0x2du8
+            || b == 0x2eu8
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || (b >= 0x41u8 && b <= 0x5au8)
+            || b == 0x5eu8
+            || b == 0x5fu8
+            || b == 0x60u8
+            || (b >= 0x61u8 && b <= 0x7au8)
+            || b == 0x7cu8
+            || b == 0x7eu8
+        if !allowed {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cache_cookie_value_valid(value: str) -> bool {
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let allowed: bool = b == 0x20u8
+            || b == 0x21u8
+            || (b >= 0x23u8 && b <= 0x3au8)
+            || (b >= 0x3cu8 && b <= 0x5bu8)
+            || (b >= 0x5du8 && b <= 0x7eu8)
+        if !allowed {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cache_unquote_value(value: str) -> str {
+    if value.len >= 2u64
+        && value.byte(0u64) == 34u8
+        && value.byte(value.len - 1u64) == 34u8
+    {
+        value[1u64..value.len - 1u64].clone()
+    } else {
+        value.clone()
+    }
+}
+
+/// Better Auth `cookies/cookie-utils.ts#parseCookies`: trims OWS, validates
+/// cookie name/value octets, unquotes, decodes percent with raw fallback, and
+/// last duplicate wins while retaining first insertion position.
+pub fn cache_parse_cookie_header(wire: str) -> Vec<CacheChunk> {
+    let out: Vec<CacheChunk> = Vec.new<CacheChunk>()
+    if wire.len < 2u64 {
+        return out
+    }
+    for part in wire.split(";") {
+        let eq: u64 = try {
+            part.find("=")?
+        } catch {
+            NotFound {} => continue,
+        }
+        let key: str = cache_trim_ows(part[0u64..eq].clone())
+        let val_raw: str = cache_trim_ows(part[eq + 1u64..part.len].clone())
+        let val: str = cache_unquote_value(val_raw)
+        if !cache_cookie_name_valid(key.clone()) || !cache_cookie_value_valid(val.clone()) {
+            continue
+        }
+        let decoded: str = cache_try_decode_percent(val)
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].name == key {
+                found = .Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(at) => out[at].value = decoded,
+            .None => out.push(CacheChunk { name: key, value: decoded }),
+        }
+    }
+    out
+}
+
+/// Better-call `parseCookies` semantics used by `ctx.getCookie`: first matching
+/// key wins, JS trim, unquote when the value starts with `"`, percent decode
+/// with raw fallback.
+priv fn cache_better_call_cookie(wire: str, name: str) -> Option<str> {
+    if wire.is_empty() {
+        return .None
+    }
+    let index: u64 = 0u64
+    while index < wire.len {
+        let eq: u64 = try {
+            wire.find_from("=".clone(), index)?
+        } catch {
+            NotFound {} => break,
+        }
+        let end: u64 = try {
+            wire.find_from(";".clone(), index)?
+        } catch {
+            NotFound {} => wire.len
+        }
+        if end < eq {
+            // Find the semicolon before eq; mirror better-call's skip.
+            let before: str = wire[0u64..eq].clone()
+            let last: u64 = try {
+                before.rfind(";")?
+            } catch {
+                std.NotFound { .. } => 0u64,
+            }
+            index = last + 1u64
+            continue
+        }
+        let key: str = wire[index..eq].clone().trim().clone()
+        if key == name {
+            let val: str = wire[eq + 1u64..end].clone().trim().clone()
+            if val.len >= 1u64 && val.byte(0u64) == 34u8 {
+                if val.len >= 2u64 {
+                    val = val[1u64..val.len - 1u64].clone()
+                } else {
+                    val = "".clone()
+                }
+            }
+            return .Some(cache_try_decode_percent(val))
+        }
+        index = end + 1u64
+    }
+    .None
+}
+
+priv fn cache_parse_chunk_index(cookie_name: str, name: str) -> Option<u64> {
+    let prefix: str = "${cookie_name}."
+    if !name.starts_with(prefix.clone()) {
+        return .None
+    }
+    let suffix: str = name[prefix.len..name.len].clone()
+    if suffix.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < suffix.len {
+        let b: u8 = suffix.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if suffix.len > 1u64 && suffix.byte(0u64) == 48u8 {
+        return .None
+    }
+    if suffix.len > 16u64 {
+        return .None
+    }
+    let parsed: u64 = try {
+        std.num.parse_u64(suffix.clone())?
+    } catch {
+        _ => return .None,
+    }
+    if parsed > 9_007_199_254_740_991u64 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+pub fn cache_read_existing_chunks(call: Call, wire_name: str) -> Vec<CacheChunk> {
+    let out: Vec<CacheChunk> = Vec.new<CacheChunk>()
+    match call.cookie.clone() {
+        .None => (),
+        .Some(wire) => {
+            for entry in cache_parse_cookie_header(wire) {
+                if entry.name == wire_name
+                    || cache_parse_chunk_index(wire_name.clone(), entry.name.clone()) is .Some(_)
+                {
+                    out.push(entry.clone())
+                }
+            }
+        },
+    }
+    out
+}
+
+/// `getChunkedCookie` equivalent: prefer the non-empty base cookie (better-call
+/// first-match parsing), otherwise join strict numbered chunks sorted by index.
+pub fn get_chunked_cookie_value(
+    call: Call,
+    wire_name: str,
+) -> Option<str> {
+    match call.cookie.clone() {
+        .None => .None,
+        .Some(wire) => {
+            match cache_better_call_cookie(wire.clone(), wire_name.clone()) {
+                .Some(base) => if !base.is_empty() {
+                    return .Some(base)
+                },
+                .None => (),
+            }
+            let chunks: Vec<CacheChunk> = Vec.new<CacheChunk>()
+            let indexes: Vec<u64> = Vec.new<u64>()
+            for entry in cache_parse_cookie_header(wire) {
+                match cache_parse_chunk_index(wire_name.clone(), entry.name.clone()) {
+                    .Some(idx) => {
+                        chunks.push(entry.clone())
+                        indexes.push(idx)
+                    },
+                    .None => (),
+                }
+            }
+            if chunks.is_empty() {
+                return .None
+            }
+            // Stable insertion sort by index (indexes unique per cookie name).
+            let i: u64 = 1u64
+            while i < chunks.len() {
+                let j: u64 = i
+                while j > 0u64 && indexes[j - 1u64] > indexes[j] {
+                    let tmp_idx: u64 = indexes[j - 1u64]
+                    indexes[j - 1u64] = indexes[j]
+                    indexes[j] = tmp_idx
+                    let tmp_chunk: CacheChunk = chunks[j - 1u64].clone()
+                    chunks[j - 1u64] = chunks[j].clone()
+                    chunks[j] = tmp_chunk
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            let joined: str = ""
+            for chunk in chunks {
+                joined.push(chunk.value)
+            }
+            .Some(joined)
+        },
+    }
+}
+
+pub fn get_chunked_session_data(call: Call, settings: CookieSettings) -> Option<str> {
+    get_chunked_cookie_value(call, cache_wire_name(settings.clone(), session_data_raw_name(settings)))
+}
+
+pub fn get_chunked_account_data(call: Call, settings: CookieSettings) -> Option<str> {
+    get_chunked_cookie_value(call, cache_wire_name(settings.clone(), account_data_raw_name(settings)))
+}
+
+/// Expire every existing chunk (including the base cookie when present) using
+/// the configured attributes and `Max-Age=0`.
+pub fn cache_clean_chunk_headers(
+    call: Call,
+    settings: CookieSettings,
+    wire_name: str,
+    attributes: CookieAttributes,
+) -> Vec<Header> {
+    let headers: Vec<Header> = Vec.new<Header>()
+    let expired_attrs: CookieAttributes = cache_attrs_with_max_age(attributes, .Some(0u64))
+    for chunk in cache_read_existing_chunks(call, wire_name.clone()) {
+        let header: Result<Header, AuthError> = try {
+            Result.Ok(serialize_resolved_cookie_header(
+                settings.clone(),
+                chunk.name.clone(),
+                "".clone(),
+                expired_attrs.clone(),
+                .Some(0u64),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match header {
+            .Ok(h) => headers.push(h),
+            .Err(_) => (),
+        }
+    }
+    headers
+}
+
+/// Remove pending `Set-Cookie` headers for a cookie and its chunks, then append
+/// its expired base header (upstream `expireCookie`).
+pub fn cache_expire_cookie_into_headers(
+    headers: Vec<Header>,
+    settings: CookieSettings,
+    raw_cookie_name: str,
+    attributes: CookieAttributes,
+) -> Vec<Header> {
+    let wire_name: str = cache_wire_name(settings.clone(), raw_cookie_name)
+    let exact_prefix: str = "${wire_name}="
+    let chunk_prefix: str = "${wire_name}."
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        let remove: bool = header.name.eq_ignore_ascii_case("set-cookie")
+            && (header.value.starts_with(exact_prefix.clone())
+                || header.value.starts_with(chunk_prefix.clone()))
+        if !remove {
+            out.push(header.clone())
+        }
+    }
+    let expired_attrs: CookieAttributes = cache_attrs_with_max_age(attributes, .Some(0u64))
+    let header_result: Result<Header, AuthError> = try {
+        Result.Ok(serialize_resolved_cookie_header(
+            settings,
+            wire_name,
+            "".clone(),
+            expired_attrs,
+            .Some(0u64),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match header_result {
+        .Ok(header) => out.push(header.clone()),
+        .Err(_) => (),
+    }
+    out
+}
+
+/// Chunk one cookie value exactly like upstream `storeFactory.chunk`: expire
+/// existing base/chunks, split against the worst-case `.99` overhead measured
+/// with the real serializer, skip when more than 100 chunks are needed, and
+/// replace same-name entries in place.
+pub fn cache_chunk_cookie_headers(
+    call: Call,
+    settings: CookieSettings,
+    raw_cookie_name: str,
+    attributes: CookieAttributes,
+    max_age: Option<u64>,
+    value: str,
+) -> Vec<Header> {
+    let wire_name: str = cache_wire_name(settings.clone(), raw_cookie_name)
+    let attrs: CookieAttributes = cache_attrs_with_max_age(attributes.clone(), max_age)
+    let existing: Vec<CacheChunk> = cache_read_existing_chunks(call.clone(), wire_name.clone())
+    let out: Vec<Header> = Vec.new<Header>()
+    let names: Vec<str> = Vec.new<str>()
+    let expired_attrs: CookieAttributes = cache_attrs_with_max_age(attributes.clone(), .Some(0u64))
+    for chunk in existing {
+        let header_result: Result<Header, AuthError> = try {
+            Result.Ok(serialize_resolved_cookie_header(
+                settings.clone(),
+                chunk.name.clone(),
+                "".clone(),
+                expired_attrs.clone(),
+                .Some(0u64),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match header_result {
+            .Ok(header) => {
+                out.push(header.clone())
+                names.push(chunk.name.clone())
+            },
+            .Err(_) => (),
+        }
+    }
+    let worst_name: str = "${wire_name}.${MAX_COOKIE_CHUNKS - 1u64}"
+    let overhead_result: Result<Header, AuthError> = try {
+        Result.Ok(serialize_resolved_cookie_header(
+            settings.clone(),
+            worst_name,
+            "".clone(),
+            attrs.clone(),
+            max_age,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let overhead: u64 = match overhead_result {
+        .Ok(header) => header.value.len,
+        .Err(_) => return out,
+    }
+    if overhead >= MAX_COOKIE_SIZE {
+        return out
+    }
+    let chunk_size: u64 = MAX_COOKIE_SIZE - overhead
+    let chunk_count: u64 = if value.len == 0u64 {
+        0u64
+    } else {
+        (value.len + chunk_size - 1u64) / chunk_size
+    }
+    let new_chunks: Vec<CacheChunk> = Vec.new<CacheChunk>()
+    if chunk_count <= 1u64 {
+        new_chunks.push(CacheChunk {
+            name: wire_name.clone(),
+            value: cache_cookie_encode(value.clone()),
+        })
+    } else if chunk_count > MAX_COOKIE_CHUNKS {
+        return out
+    } else {
+        let i: u64 = 0u64
+        while i < chunk_count {
+            let start: u64 = i * chunk_size
+            let end: u64 = start + chunk_size
+            if end > value.len {
+                end = value.len
+            }
+            let piece: str = value[start..end].clone()
+            new_chunks.push(CacheChunk {
+                name: "${wire_name}.${i}",
+                value: cache_cookie_encode(piece),
+            })
+            i += 1u64
+        }
+    }
+    for chunk in new_chunks {
+        let header_result: Result<Header, AuthError> = try {
+            Result.Ok(serialize_resolved_cookie_header(
+                settings.clone(),
+                chunk.name.clone(),
+                chunk.value.clone(),
+                attrs.clone(),
+                max_age,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let header: Header = match header_result {
+            .Ok(h) => h,
+            .Err(_) => continue,
+        }
+        let replaced: bool = false
+        let i: u64 = 0u64
+        while i < names.len() {
+            if names[i] == chunk.name {
+                out[i] = header.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            out.push(header.clone())
+            names.push(chunk.name.clone())
+        }
+    }
+    out
+}
+
+priv fn cache_has_pending_cookie(
+    headers: Vec<Header>,
+    settings: CookieSettings,
+    raw_name: str,
+) -> bool {
+    let wire_name: str = cache_wire_name(settings, raw_name)
+    let exact: str = "${wire_name}="
+    let chunk: str = "${wire_name}."
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && (header.value.starts_with(exact.clone())
+                || header.value.starts_with(chunk.clone()))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Build session cache cookie headers for one request/session. `pending`
+/// carries Set-Cookie headers already staged for the response so account-cookie
+/// sync skips a fresh account_data value set by an earlier step (upstream
+/// `hasPendingSetCookie` guard).
+pub fn set_session_cache_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+    now_ms: i64,
+    dont_remember: bool,
+    pending: Vec<Header>,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !config.features.session_cache || !config.session_cache.enabled {
+        return Result.Ok(Vec.new<Header>())
+    }
+    let data_json: str = build_session_cache_payload(
+        config.clone(),
+        session.clone(),
+        user.clone(),
+        now_ms,
+    )?
+    set_session_cache_headers_json(
+        call,
+        config,
+        session.user_id.clone(),
+        data_json,
+        now_ms,
+        dont_remember,
+        pending,
+    )
+}
+
+/// Build session cache cookie headers from an already-normalized
+/// `sessionData` JSON payload. Used when the caller must preserve cached or
+/// merged user/session JSON instead of re-reading the database (upstream
+/// `setCookieCache` uses the in-memory parsed session/user object).
+pub fn set_session_cache_headers_json(
+    call: Call,
+    config: Config,
+    session_user_id: str,
+    data_json: str,
+    now_ms: i64,
+    dont_remember: bool,
+    pending: Vec<Header>,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !config.features.session_cache || !config.session_cache.enabled {
+        return Result.Ok(Vec.new<Header>())
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let max_age: u64 = cache_cookie_max_age(config.clone(), "session_data".clone())
+    let (ttl_seconds, expires_at_ms): (i64, i64) = match config.session_cache.strategy {
+        .Compact => {
+            // Upstream `options.maxAge || 60`: an explicit cookie maxAge 0
+            // still yields a 60s compact payload while the cookie attribute
+            // itself remains Max-Age=0 for remembered sessions.
+            let ttl: u64 = if dont_remember {
+                SESSION_CACHE_COMPACT_DONT_REMEMBER_TTL_SECONDS
+            } else if max_age > 0u64 {
+                max_age
+            } else {
+                SESSION_CACHE_COMPACT_DONT_REMEMBER_TTL_SECONDS
+            }
+            (ttl.to_i64(), now_ms + ttl.to_i64() * 1000i64)
+        },
+        .Jwt | .Jwe => {
+            // Upstream `options.maxAge || 60 * 5`: fallback to 300s.
+            let ttl: u64 = if dont_remember {
+                SESSION_CACHE_DEFAULT_TTL_SECONDS
+            } else if max_age > 0u64 {
+                max_age
+            } else {
+                SESSION_CACHE_DEFAULT_TTL_SECONDS
+            }
+            (ttl.to_i64(), now_ms + ttl.to_i64() * 1000i64)
+        },
+    }
+    let value: str = encode_session_cache_value(
+        call.clone(),
+        config.clone(),
+        data_json,
+        ttl_seconds,
+        expires_at_ms,
+    )?
+    let headers: Vec<Header> = cache_chunk_cookie_headers(
+        call.clone(),
+        settings.clone(),
+        session_data_raw_name(settings.clone()),
+        settings.session_data_attributes.clone(),
+        if dont_remember { .None } else { .Some(max_age) },
+        value,
+    )
+    let out: Vec<Header> = headers
+    let account_raw_name: str = account_data_raw_name(settings.clone())
+    let pending_account: bool = cache_has_pending_cookie(
+        pending,
+        settings.clone(),
+        account_raw_name.clone(),
+    ) || cache_has_pending_cookie(
+        call.pending_headers.clone(),
+        settings.clone(),
+        account_raw_name.clone(),
+    )
+    if config.store_account_cookie && !pending_account {
+        match get_account_cookie_value(call.clone(), config.clone(), now_ms) {
+            .Some(account_json) => {
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(account_json.clone())?)
+                } catch {
+                    _ => Option.None,
+                }
+                let user_id_match: bool = match parsed {
+                    .Some(obj) => match cache_obj_get(obj, "userId".clone()) {
+                        .Some(.Str { value }) => value == session_user_id,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+                if user_id_match {
+                    match set_account_cookie_headers(
+                        call.clone(),
+                        config.clone(),
+                        account_json,
+                        now_ms,
+                    ) {
+                        .Ok(list) => {
+                            let ai: u64 = 0u64
+                            while ai < list.len() {
+                                out.push(list[ai].clone())
+                                ai += 1u64
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                } else {
+                    let account_wire: str = cache_wire_name(
+                        settings.clone(),
+                        account_data_raw_name(settings.clone()),
+                    )
+                    let attrs: CookieAttributes = cache_attrs_with_max_age(
+                        settings.account_data_attributes.clone(),
+                        .Some(cache_cookie_max_age(config.clone(), "account_data".clone())),
+                    )
+                    out = cache_expire_cookie_into_headers(
+                        out,
+                        settings.clone(),
+                        account_data_raw_name(settings.clone()),
+                        attrs.clone(),
+                    )
+                    let clean_account: Vec<Header> = cache_clean_chunk_headers(
+                        call.clone(),
+                        settings.clone(),
+                        account_wire,
+                        attrs,
+                    )
+                    let cai: u64 = 0u64
+                    while cai < clean_account.len() {
+                        out.push(clean_account[cai].clone())
+                        cai += 1u64
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Encode and chunk an account-data cookie (`setAccountCookie` equivalent).
+pub fn set_account_cookie_headers(
+    call: Call,
+    config: Config,
+    account_data_json: str,
+    now_ms: i64,
+) -> Result<Vec<Header>, AuthError> needs { std.sys.Clock, std.sys.Random } {
+    let normalized: str = match cache_normalize_json_object(account_data_json) {
+        .Some(v) => v,
+        .None => return Result.Err(cache_invalid_payload()),
+    }
+    // Upstream `setAccountCookie` builds `{maxAge: 300, ...attributes}`:
+    // an explicit configured maxAge (including 0 -> Max-Age=0 and exp=now) is
+    // honored, while an unset attribute falls back to 300 seconds.
+    let max_age: u64 = match config.cookies.account_data_attributes.max_age {
+        .Some(age) => age,
+        .None => if config.session_cache.max_age_seconds > 0u64 {
+            config.session_cache.max_age_seconds
+        } else {
+            SESSION_CACHE_DEFAULT_TTL_SECONDS
+        },
+    }
+    let token: str = try {
+        jwe_encode_with_expires_in(
+            normalized,
+            config.keys.clone(),
+            ACCOUNT_CACHE_SALT.clone(),
+            max_age.to_i64(),
+        )?
+    } catch {
+        err => return Result.Err(err),
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let attrs: CookieAttributes = cache_attrs_with_max_age(
+        settings.account_data_attributes.clone(),
+        .Some(max_age),
+    )
+    let _ = now_ms
+    Result.Ok(cache_chunk_cookie_headers(
+        call,
+        settings.clone(),
+        account_data_raw_name(settings.clone()),
+        attrs,
+        .Some(max_age),
+        token,
+    ))
+}
+
+/// Decode and parse the account-data cookie (`getAccountCookie` equivalent).
+pub fn get_account_cookie_value(
+    call: Call,
+    config: Config,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Clock } {
+    let settings: CookieSettings = config.cookies.clone()
+    let value: str = get_chunked_account_data(call, settings)?;
+    if value.is_empty() {
+        return .None
+    }
+    let claims: str = try {
+        jwe_decode(value, config.keys.clone(), ACCOUNT_CACHE_SALT.clone())?
+    } catch {
+        _ => return .None,
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(claims)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => cache_revive_value(v),
+        .None => return .None,
+    }
+    if !(parsed is .Object { .. }) {
+        return .None
+    }
+    let _ = now_ms
+    .Some(cache_json_encode_value(parsed))
+}
+
+/// Expire session token, session data (including chunks), account data when
+/// configured, and the dont_remember marker in upstream `deleteSessionCookie`
+/// order, operating on existing pending headers for `expireCookie` removal.
+pub fn delete_session_cookie_into_headers(
+    headers_in: Vec<Header>,
+    call: Call,
+    config: Config,
+    skip_dont_remember: bool,
+) -> Vec<Header> {
+    let headers: Vec<Header> = headers_in.clone()
+    let settings: CookieSettings = config.cookies.clone()
+    headers = cache_expire_cookie_into_headers(
+        headers,
+        settings.clone(),
+        settings.name.clone(),
+        settings.session_attributes.clone(),
+    )
+    headers = cache_expire_cookie_into_headers(
+        headers,
+        settings.clone(),
+        session_data_raw_name(settings.clone()),
+        settings.session_data_attributes.clone(),
+    )
+    if config.store_account_cookie {
+        headers = cache_expire_cookie_into_headers(
+            headers,
+            settings.clone(),
+            account_data_raw_name(settings.clone()),
+            settings.account_data_attributes.clone(),
+        )
+        let account_wire: str = cache_wire_name(
+            settings.clone(),
+            account_data_raw_name(settings.clone()),
+        )
+        let clean_account: Vec<Header> = cache_clean_chunk_headers(
+            call.clone(),
+            settings.clone(),
+            account_wire,
+            settings.account_data_attributes.clone(),
+        )
+        let cai: u64 = 0u64
+        while cai < clean_account.len() {
+            headers.push(clean_account[cai].clone())
+            cai += 1u64
+        }
+    }
+    if config.store_state_strategy is StoreStateStrategy.Cookie {
+        headers = cache_expire_cookie_into_headers(
+            headers,
+            settings.clone(),
+            settings.oauth_state_name.clone(),
+            settings.oauth_state_attributes.clone(),
+        )
+    }
+    let session_wire: str = cache_wire_name(
+        settings.clone(),
+        session_data_raw_name(settings.clone()),
+    )
+    let clean_session: Vec<Header> = cache_clean_chunk_headers(
+        call.clone(),
+        settings.clone(),
+        session_wire,
+        settings.session_data_attributes.clone(),
+    )
+    let csi: u64 = 0u64
+    while csi < clean_session.len() {
+        headers.push(clean_session[csi].clone())
+        csi += 1u64
+    }
+    if !skip_dont_remember {
+        headers = cache_expire_cookie_into_headers(
+            headers,
+            settings.clone(),
+            settings.dont_remember_name.clone(),
+            settings.dont_remember_attributes.clone(),
+        )
+    }
+    headers
+}
+
+pub fn delete_session_cookie_headers(
+    call: Call,
+    config: Config,
+    skip_dont_remember: bool,
+) -> Vec<Header> {
+    let headers: Vec<Header> = Vec.new<Header>()
+    delete_session_cookie_into_headers(
+        headers,
+        call,
+        config,
+        skip_dont_remember,
+    )
+}

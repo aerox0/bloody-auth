@@ -1,0 +1,1935 @@
+namespace bloody_auth
+
+/// Projection mode for model rows. `Input` validates canonical client input
+/// (types, permissions, defaults), `Persistence` maps canonical fields to
+/// physical column names while preserving unknown columns, and `Output`
+/// maps a physical row back to canonical public fields.
+@derive(Copy, Eq)
+pub enum Projection {
+    Input,
+    Persistence,
+    Output,
+}
+
+@derive(Eq)
+pub struct ResolvedField {
+    pub canonical: str,
+    pub column: str,
+    pub field_type: FieldType,
+    pub nullable: bool,
+    pub required: bool,
+    pub input: bool,
+    pub returned: bool,
+    pub has_default: bool,
+    pub default_json: str,
+    pub default_now: bool,
+    pub unique: bool,
+    pub index: bool,
+    pub is_id: bool,
+    pub references_id: bool,
+    pub core: bool,
+    pub validator: Option<FieldValidator> = Option.None,
+    pub transform: Option<FieldTransform> = Option.None,
+}
+
+@derive(Eq)
+pub struct ResolvedModel {
+    pub model: str,
+    pub table: str,
+    pub fields: Vec<ResolvedField>,
+}
+
+@derive(sql.Row)
+pub struct IdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+pub struct RowJson {
+    pub row_json: str,
+}
+
+@derive(Eq)
+pub struct SqlFieldFilter {
+    pub field: str,
+    pub value: str,
+}
+
+priv fn field_projection_error() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_field_projection",
+        "invalid field projection",
+    )
+}
+
+priv fn missing_field(name: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "MISSING_FIELD",
+        "${name} is required",
+    )
+}
+
+priv fn field_not_allowed(name: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "FIELD_NOT_ALLOWED",
+        "${name} is not allowed to be set",
+    )
+}
+
+priv fn validation_error(name: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "VALIDATION_ERROR",
+        "Invalid input for ${name}",
+    )
+}
+
+priv fn fields_valid_ident(text: str) -> bool {
+    if text.is_empty() || text.len > 63u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !alpha && b != 95u8 {
+                return false
+            }
+        } else if !alpha && !digit && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn quote_ident(name: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        if b == 34u8 {
+            out.push("\"\"")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+pub fn qualified_table(config: Config, model: str) -> str {
+    let table: str = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value.table.clone(),
+        .None => model.clone(),
+    }
+    if config.schema_name.is_empty() || config.schema_name == "public" {
+        quote_ident(table)
+    } else {
+        "${quote_ident(config.schema_name.clone())}.${quote_ident(table)}"
+    }
+}
+
+priv fn core_field(
+    canonical: str,
+    column: str,
+    field_type: FieldType,
+    nullable: bool,
+    required: bool,
+    input: bool,
+    returned: bool,
+    has_default: bool,
+    default_json: str,
+    default_now: bool,
+    unique: bool,
+    index: bool,
+    is_id: bool,
+    references_id: bool,
+) -> ResolvedField {
+    ResolvedField {
+        canonical: canonical.clone(),
+        column: column.clone(),
+        field_type: field_type,
+        nullable: nullable,
+        required: required,
+        input: input,
+        returned: returned,
+        has_default: has_default,
+        default_json: default_json.clone(),
+        default_now: default_now,
+        unique: unique,
+        index: index,
+        is_id: is_id,
+        references_id: references_id,
+        core: true,
+    }
+}
+
+priv fn id_field_type(generation: IdGeneration) -> FieldType {
+    match generation {
+        .Text | .Configured => .String,
+        .Uuid => .Uuid,
+        .Serial => .Integer,
+    }
+}
+
+priv fn rename_column(fields: Vec<FieldMapping>, canonical: str) -> str {
+    for mapping in fields {
+        if mapping.canonical == canonical {
+            return mapping.column.clone()
+        }
+    }
+    canonical.clone()
+}
+
+priv fn core_fields_for(model: str, config: Config, renames: Vec<FieldMapping>) -> Vec<ResolvedField> {
+    let fields: Vec<ResolvedField> = Vec.new<ResolvedField>()
+    let id_type: FieldType = id_field_type(config.id_generation)
+    let id_col: str = "id".clone()
+    if model == "user" {
+        fields.push(core_field("id", id_col, id_type, false, false, false, true, false, "", false, false, false, true, false))
+        fields.push(core_field("name", rename_column(renames.clone(), "name"), .String, false, true, true, true, false, "", false, false, false, false, false))
+        fields.push(core_field("email", rename_column(renames.clone(), "email"), .String, false, true, true, true, false, "", false, true, false, false, false))
+        fields.push(core_field("emailVerified", rename_column(renames.clone(), "emailVerified"), .Boolean, false, true, false, true, true, "false", false, false, false, false, false))
+        fields.push(core_field("image", rename_column(renames.clone(), "image"), .String, true, false, true, true, false, "", false, false, false, false, false))
+        fields.push(core_field("createdAt", rename_column(renames.clone(), "createdAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+        fields.push(core_field("updatedAt", rename_column(renames.clone(), "updatedAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+    } else if model == "session" {
+        fields.push(core_field("id", id_col, id_type, false, false, false, true, false, "", false, false, false, true, false))
+        fields.push(core_field("expiresAt", rename_column(renames.clone(), "expiresAt"), .Date, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("token", rename_column(renames.clone(), "token"), .String, false, true, false, true, false, "", false, true, false, false, false))
+        fields.push(core_field("createdAt", rename_column(renames.clone(), "createdAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+        fields.push(core_field("updatedAt", rename_column(renames.clone(), "updatedAt"), .Date, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("ipAddress", rename_column(renames.clone(), "ipAddress"), .String, true, false, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("userAgent", rename_column(renames.clone(), "userAgent"), .String, true, false, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("userId", rename_column(renames.clone(), "userId"), id_type, false, true, false, true, false, "", false, false, true, false, true))
+    } else if model == "account" {
+        fields.push(core_field("id", id_col, id_type, false, false, false, true, false, "", false, false, false, true, false))
+        fields.push(core_field("accountId", rename_column(renames.clone(), "accountId"), .String, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("providerId", rename_column(renames.clone(), "providerId"), .String, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("userId", rename_column(renames.clone(), "userId"), id_type, false, true, false, true, false, "", false, false, true, false, true))
+        fields.push(core_field("accessToken", rename_column(renames.clone(), "accessToken"), .String, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("refreshToken", rename_column(renames.clone(), "refreshToken"), .String, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("idToken", rename_column(renames.clone(), "idToken"), .String, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("accessTokenExpiresAt", rename_column(renames.clone(), "accessTokenExpiresAt"), .Date, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("refreshTokenExpiresAt", rename_column(renames.clone(), "refreshTokenExpiresAt"), .Date, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("scope", rename_column(renames.clone(), "scope"), .String, true, false, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("password", rename_column(renames.clone(), "password"), .String, true, false, false, false, false, "", false, false, false, false, false))
+        fields.push(core_field("createdAt", rename_column(renames.clone(), "createdAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+        fields.push(core_field("updatedAt", rename_column(renames.clone(), "updatedAt"), .Date, false, true, false, true, false, "", false, false, false, false, false))
+    } else if model == "verification" {
+        fields.push(core_field("id", id_col, id_type, false, false, false, true, false, "", false, false, false, true, false))
+        fields.push(core_field("identifier", rename_column(renames.clone(), "identifier"), .String, false, true, false, true, false, "", false, false, true, false, false))
+        fields.push(core_field("value", rename_column(renames.clone(), "value"), .String, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("expiresAt", rename_column(renames.clone(), "expiresAt"), .Date, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("createdAt", rename_column(renames.clone(), "createdAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+        fields.push(core_field("updatedAt", rename_column(renames.clone(), "updatedAt"), .Date, false, true, false, true, true, "", true, false, false, false, false))
+    } else if model == "rateLimit" {
+        fields.push(core_field("id", id_col, id_type, false, false, false, true, false, "", false, false, false, true, false))
+        fields.push(core_field("key", rename_column(renames.clone(), "key"), .String, false, true, false, true, false, "", false, true, false, false, false))
+        fields.push(core_field("count", rename_column(renames.clone(), "count"), .Integer, false, true, false, true, false, "", false, false, false, false, false))
+        fields.push(core_field("lastRequest", rename_column(renames.clone(), "lastRequest"), .BigInt, false, true, false, true, false, "", false, false, false, false, false))
+    }
+    fields
+}
+
+pub fn known_model(model: str) -> bool {
+    model == "user"
+        || model == "session"
+        || model == "account"
+        || model == "verification"
+        || model == "rateLimit"
+}
+
+pub fn known_core_field(model: str, canonical: str) -> bool {
+    if canonical == "id" {
+        return true
+    }
+    if model == "user" {
+        return canonical == "name"
+            || canonical == "email"
+            || canonical == "emailVerified"
+            || canonical == "image"
+            || canonical == "createdAt"
+            || canonical == "updatedAt"
+    }
+    if model == "session" {
+        return canonical == "expiresAt"
+            || canonical == "token"
+            || canonical == "createdAt"
+            || canonical == "updatedAt"
+            || canonical == "ipAddress"
+            || canonical == "userAgent"
+            || canonical == "userId"
+    }
+    if model == "account" {
+        return canonical == "accountId"
+            || canonical == "providerId"
+            || canonical == "userId"
+            || canonical == "accessToken"
+            || canonical == "refreshToken"
+            || canonical == "idToken"
+            || canonical == "accessTokenExpiresAt"
+            || canonical == "refreshTokenExpiresAt"
+            || canonical == "scope"
+            || canonical == "password"
+            || canonical == "createdAt"
+            || canonical == "updatedAt"
+    }
+    if model == "verification" {
+        return canonical == "identifier"
+            || canonical == "value"
+            || canonical == "expiresAt"
+            || canonical == "createdAt"
+            || canonical == "updatedAt"
+    }
+    if model == "rateLimit" {
+        return canonical == "key"
+            || canonical == "count"
+            || canonical == "lastRequest"
+    }
+    false
+}
+
+pub fn find_model_config(config: Config, model: str) -> Option<ModelConfig> {
+    for entry in config.models {
+        if entry.model == model {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolved_model(config: Config, model: str) -> Option<ResolvedModel> {
+    let model_config: ModelConfig = match find_model_config(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let fields: Vec<ResolvedField> =
+        core_fields_for(model.clone(), config.clone(), model_config.fields.clone())
+    for additional in model_config.additional_fields {
+        let nullable: bool = !additional.required
+        fields.push(ResolvedField {
+            canonical: additional.name.clone(),
+            column: additional.column.clone(),
+            field_type: additional.field_type,
+            nullable: nullable,
+            required: additional.required,
+            input: additional.input,
+            returned: additional.returned,
+            has_default: additional.has_default,
+            default_json: additional.default_json.clone(),
+            default_now: false,
+            unique: additional.unique,
+            index: additional.index,
+            is_id: false,
+            references_id: false,
+            core: false,
+            validator: additional.validator,
+            transform: additional.transform.clone(),
+        })
+    }
+    Option.Some(ResolvedModel {
+        model: model.clone(),
+        table: model_config.table.clone(),
+        fields: fields,
+    })
+}
+
+pub fn model_field(config: Config, model: str, canonical: str) -> Option<ResolvedField> {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    for field in resolved.fields {
+        if field.canonical == canonical {
+            return .Some(field.clone())
+        }
+    }
+    .None
+}
+
+pub fn model_column(config: Config, model: str, canonical: str) -> Option<str> {
+    match model_field(config, model, canonical) {
+        .Some(field) => .Some(field.column.clone()),
+        .None => .None,
+    }
+}
+
+pub fn valid_model_configs(config: Config) -> bool {
+    let seen_models: Vec<str> = Vec.new<str>()
+    let seen_tables: Vec<str> = Vec.new<str>()
+    for entry in config.models {
+        if !known_model(entry.model.clone()) || seen_models.contains(entry.model.clone()) {
+            return false
+        }
+        if !fields_valid_ident(entry.table.clone()) || seen_tables.contains(entry.table.clone()) {
+            return false
+        }
+        seen_models.push(entry.model.clone())
+        seen_tables.push(entry.table.clone())
+        let seen_mapping: Vec<str> = Vec.new<str>()
+        for mapping in entry.fields {
+            if mapping.canonical == "id"
+                || !known_core_field(entry.model.clone(), mapping.canonical.clone())
+                || seen_mapping.contains(mapping.canonical.clone())
+                || !fields_valid_ident(mapping.column.clone())
+            {
+                return false
+            }
+            seen_mapping.push(mapping.canonical.clone())
+        }
+        let resolved: Vec<ResolvedField> =
+            core_fields_for(entry.model.clone(), config.clone(), entry.fields.clone())
+        let columns: Vec<str> = Vec.new<str>()
+        let seen_canonical: Vec<str> = Vec.new<str>()
+        for field in resolved {
+            if !fields_valid_ident(field.column.clone()) || columns.contains(field.column.clone()) {
+                return false
+            }
+            columns.push(field.column.clone())
+            seen_canonical.push(field.canonical.clone())
+        }
+        for additional in entry.additional_fields {
+            if additional.name.is_empty()
+                || seen_canonical.contains(additional.name.clone())
+                || !fields_valid_ident(additional.column.clone())
+                || columns.contains(additional.column.clone())
+                || additional.field_type is FieldType.Uuid
+            {
+                return false
+            }
+            if additional.has_default {
+                if additional.default_json.is_empty() {
+                    return false
+                }
+                let parsed: Result<std.json.Value, std.json.Bad> = try {
+                    Result.Ok(std.json.Value.parse(additional.default_json.clone())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let default_value: std.json.Value = match parsed {
+                    .Ok(value) => value,
+                    .Err(_) => return false,
+                }
+                let default_field: ResolvedField = ResolvedField {
+                    canonical: additional.name.clone(),
+                    column: additional.column.clone(),
+                    field_type: additional.field_type,
+                    nullable: !additional.required,
+                    required: additional.required,
+                    input: additional.input,
+                    returned: additional.returned,
+                    has_default: additional.has_default,
+                    default_json: additional.default_json.clone(),
+                    default_now: false,
+                    unique: additional.unique,
+                    index: additional.index,
+                    is_id: false,
+                    references_id: false,
+                    core: false,
+                    validator: additional.validator,
+                    transform: additional.transform.clone(),
+                }
+                match validate_value_for_field(default_field, default_value, false) {
+                    .Ok(_) => (),
+                    .Err(_) => return false,
+                }
+            }
+            if (additional.validator is Option.Some { .. }
+                || additional.transform is Option.Some { .. })
+                && !(additional.field_type is FieldType.String)
+            {
+                return false
+            }
+            match additional.transform.clone() {
+                .Some(.Prefix { prefix }) => if prefix.is_empty() {
+                    return false
+                },
+                _ => (),
+            }
+            seen_canonical.push(additional.name.clone())
+            columns.push(additional.column.clone())
+        }
+    }
+    for required_model in ["user".clone(), "session".clone(), "account".clone(), "verification".clone()] {
+        if !seen_models.contains(required_model) {
+            return false
+        }
+    }
+    if config.limits.rate_limit_storage is RateLimitStorage.Database
+        && !seen_models.contains("rateLimit".clone())
+    {
+        return false
+    }
+    true
+}
+
+priv fn parse_object(text: str) -> Result<(Vec<str>, Vec<std.json.Value>), AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let owned_keys: Vec<str> = Vec.with_capacity(keys.len())
+            let owned_values: Vec<std.json.Value> = Vec.with_capacity(values.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                owned_keys.push(keys[i].clone())
+                owned_values.push(values[i].clone())
+                i += 1u64
+            }
+            Result.Ok((owned_keys, owned_values))
+        },
+        .Some(_) => Result.Err(field_projection_error()),
+        .None => Result.Err(field_projection_error()),
+    }
+}
+
+priv fn object_index(keys: [str], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// JavaScript truthiness for decoded JSON values: `null`, `false`, `0`, empty
+/// strings and NaN are falsy; empty arrays/objects are truthy like JS.
+pub fn json_truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { .. } => match value.as_f64() {
+            .Some(number) => number != 0.0,
+            .None => true,
+        },
+        .Str { value: text } => !text.is_empty(),
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn valid_uuid_text(text: str) -> bool {
+    if text.len != 36u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let hyphen: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if hyphen {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            let digit: bool = b >= 48u8 && b <= 57u8
+            let lower: bool = b >= 97u8 && b <= 102u8
+            let upper: bool = b >= 65u8 && b <= 70u8
+            if !digit && !lower && !upper {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_date_text(text: str) -> bool {
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    if parsed.is_some() {
+        return true
+    }
+    // PostgreSQL timestamptz text uses a space separator and short offsets.
+    let normalized: str = normalize_iso_millis(text.clone())
+    let reparsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(normalized)?)
+    } catch {
+        _ => Option.None,
+    }
+    reparsed.is_some()
+}
+
+priv fn validate_integer_value(value: std.json.Value) -> bool {
+    match value.as_i64() {
+        .Some(_) => true,
+        .None => match value.as_u64() {
+            .Some(unsigned) => unsigned <= std.i64.MAX.to_u64(),
+            .None => false,
+        },
+    }
+}
+
+priv fn validator_failed(message: str) -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "VALIDATION_ERROR".clone(), message)
+}
+
+priv fn valid_email_text(text: str) -> bool {
+    if text.is_empty() || text.len > 320u64 {
+        return false
+    }
+    let at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 64u8 {
+            if at is Option.Some { .. } {
+                return false
+            }
+            at = .Some(i)
+        } else if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    match at {
+        .None => false,
+        .Some(pos) => {
+            if pos == 0u64 || pos + 1u64 >= text.len {
+                return false
+            }
+            let domain: str = text[pos + 1u64..text.len].clone()
+            if !domain.contains(".".clone()) {
+                return false
+            }
+            let dot: u64 = 0u64
+            let dot_found: bool = false
+            let j: u64 = 0u64
+            while j < domain.len {
+                if domain.byte(j) == 46u8 {
+                    dot = j
+                    dot_found = true
+                    break
+                }
+                j += 1u64
+            }
+            dot_found && dot > 0u64 && dot + 1u64 < domain.len
+        },
+    }
+}
+
+priv fn apply_field_validator(
+    field: ResolvedField,
+    value: std.json.Value,
+) -> Result<std.json.Value, AuthError> {
+    match field.validator {
+        .None => Result.Ok(value.clone()),
+        .Some(.Email) => match value {
+            .Str { value: text } => if valid_email_text(text.clone()) {
+                Result.Ok(value.clone())
+            } else {
+                Result.Err(validator_failed("Invalid email address".clone()))
+            },
+            _ => Result.Err(validator_failed("Invalid email address".clone())),
+        },
+    }
+}
+
+priv fn field_text_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { .. } => value.encode(),
+        _ => value.encode(),
+    }
+}
+
+priv fn apply_field_transform(
+    transform: Option<FieldTransform>,
+    value: std.json.Value,
+) -> std.json.Value {
+    match transform {
+        .None => value,
+        .Some(kind) => {
+            let text: str = field_text_value(value.clone())
+            let out: str = match kind {
+                .Lowercase => credential_unicode_lower(text),
+                .Uppercase => {
+                    let upper: str = ""
+                    let i: u64 = 0u64
+                    while i < text.len {
+                        let b: u8 = text.byte(i)
+                        if b >= 97u8 && b <= 122u8 {
+                            std.text.push_byte(mut upper, b - 32u8)
+                        } else {
+                            std.text.push_byte(mut upper, b)
+                        }
+                        i += 1u64
+                    }
+                    upper
+                },
+                .Trim => text.trim().clone(),
+                .Prefix { prefix } => "${prefix}${text}",
+            }
+            std.json.Value.Str { value: out }
+        },
+    }
+}
+
+priv fn apply_field_transform_missing(
+    transform: Option<FieldTransform>,
+) -> Option<std.json.Value> {
+    match transform {
+        .None => Option.None,
+        .Some(kind) => {
+            let out: str = match kind {
+                .Lowercase => "undefined".clone(),
+                .Uppercase => "UNDEFINED".clone(),
+                .Trim => "undefined".clone(),
+                .Prefix { prefix } => "${prefix}undefined",
+            };
+            Option.Some(std.json.Value.Str { value: out })
+        },
+    }
+}
+
+priv fn validate_value_for_field(
+    field: ResolvedField,
+    value: std.json.Value,
+    allow_numeric_text: bool,
+) -> Result<std.json.Value, AuthError> {
+    if value is .Null {
+        if field.nullable {
+            return Result.Ok(std.json.Value.Null)
+        }
+        return Result.Err(validation_error(field.canonical.clone()))
+    }
+    match field.field_type {
+        .String => match value {
+            .Str { .. } => Result.Ok(value.clone()),
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .Uuid => match value {
+            .Str { value: text } => {
+                if valid_uuid_text(text.clone()) {
+                    Result.Ok(value.clone())
+                } else {
+                    Result.Err(validation_error(field.canonical.clone()))
+                }
+            },
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .Integer | .BigInt => match value {
+            .Number { .. } => {
+                if validate_integer_value(value) {
+                    Result.Ok(value.clone())
+                } else {
+                    Result.Err(validation_error(field.canonical.clone()))
+                }
+            },
+            .Str { value: text } => {
+                if allow_numeric_text {
+                    let parsed: Option<i64> = try {
+                        Option.Some(std.num.parse_i64(text.clone())?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                    match parsed {
+                        .Some(number) => Result.Ok(std.json.Value.from_i64(number)),
+                        .None => Result.Err(validation_error(field.canonical.clone())),
+                    }
+                } else {
+                    Result.Err(validation_error(field.canonical.clone()))
+                }
+            },
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .Boolean => match value {
+            .Bool { .. } => Result.Ok(value.clone()),
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .Date => match value {
+            .Str { value: text } => {
+                if validate_date_text(text.clone()) {
+                    Result.Ok(value.clone())
+                } else {
+                    Result.Err(validation_error(field.canonical.clone()))
+                }
+            },
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .Json => Result.Ok(value.clone()),
+        .StringArray => match value {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match items[i] {
+                        .Str { .. } => (),
+                        _ => return Result.Err(validation_error(field.canonical.clone())),
+                    }
+                    i += 1u64
+                }
+                Result.Ok(value.clone())
+            },
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+        .NumberArray => match value {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    if !validate_integer_value(items[i].clone()) {
+                        return Result.Err(validation_error(field.canonical.clone()))
+                    }
+                    i += 1u64
+                }
+                Result.Ok(value.clone())
+            },
+            _ => Result.Err(validation_error(field.canonical.clone())),
+        },
+    }
+}
+
+priv fn push_json_field(
+    mut out: str,
+    first: bool,
+    key: str,
+    value: std.json.Value,
+) -> bool {
+    if !first {
+        out.push(",")
+    }
+    out.push(std.json.Value.Str { value: key.clone() }.encode())
+    out.push(":")
+    out.push(value.encode())
+    false
+}
+
+priv fn parse_default_value(field: ResolvedField) -> Result<std.json.Value, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(field.default_json.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(field_projection_error()),
+    }
+}
+
+priv fn field_output_value(
+    field: ResolvedField,
+    value: std.json.Value,
+) -> std.json.Value {
+    if value is .Null {
+        return std.json.Value.Null
+    }
+    if field.is_id || field.references_id {
+        match value {
+            .Str { .. } => return value.clone(),
+            .Number { .. } => {
+                let rendered: str = match value.as_i64() {
+                    .Some(number) => std.text.show(number),
+                    .None => match value.as_u64() {
+                        .Some(unsigned) => std.text.show(unsigned),
+                        .None => "".clone(),
+                    },
+                }
+                return std.json.Value.Str { value: rendered }
+            },
+            _ => return value.clone(),
+        }
+    }
+    match field.field_type {
+        .Date => match value {
+            .Str { value: text } => std.json.Value.Str {
+                value: normalize_iso_millis(text.clone()),
+            },
+            _ => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn project_fields(
+    row_json: str,
+    config: Config,
+    model: str,
+    mode: Projection,
+    apply_defaults: bool,
+    only_additional: bool,
+    allow_numeric_text: bool,
+    enforce_input_permissions: bool,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return Result.Err(field_projection_error()),
+    };
+    let (keys, values) = match parse_object(row_json) {
+        .Ok(pair) => pair,
+        .Err(err) => return Result.Err(err),
+    };
+    let out: str = "{"
+    let first: bool = true
+    let used: Vec<bool> = Vec.with_capacity<bool>(keys.len())
+    for _ in 0..keys.len() {
+        used.push(false)
+    }
+
+    for field in resolved.fields {
+        if only_additional && field.core {
+            continue
+        }
+        let out_key: str = match mode {
+            .Input => field.canonical.clone(),
+            .Persistence => field.column.clone(),
+            .Output => {
+                if !field.returned {
+                    // Hidden fields are omitted from public output.
+                    continue
+                }
+                field.canonical.clone()
+            },
+        };
+        if mode is Projection.Output {
+            // Output reads physical columns.
+            match object_index(keys.view_of(), field.column.clone()) {
+                .None => (),
+                .Some(index) => {
+                    used[index] = true
+                    let value: std.json.Value = values[index].clone()
+                    let rendered: std.json.Value = field_output_value(field.clone(), value)
+                    first = push_json_field(mut out, first, out_key, rendered)
+                },
+            }
+            continue
+        }
+        // Input and Persistence read canonical keys.
+        match object_index(keys.view_of(), field.canonical.clone()) {
+            .Some(index) => {
+                used[index] = true
+                let raw: std.json.Value = values[index].clone()
+                if mode is Projection.Input && enforce_input_permissions && !field.input {
+                    if field.has_default && !field.default_now && apply_defaults {
+                        let default_value: std.json.Value = match parse_default_value(field.clone()) {
+                            .Ok(value) => value,
+                            .Err(err) => return Result.Err(err),
+                        }
+                        let transformed_default: std.json.Value = apply_field_transform(
+                            field.transform.clone(),
+                            default_value,
+                        )
+                        first = push_json_field(mut out, first, out_key, transformed_default)
+                    } else if json_truthy(raw) {
+                        return Result.Err(field_not_allowed(field.canonical.clone()))
+                    }
+                    continue
+                }
+                // Adapter transforms run after input validation and are not
+                // validated again at persistence time; this also applies to
+                // transformed defaults and missing transformed values.
+                let validated: std.json.Value = if mode is Projection.Persistence
+                    && field.transform is Option.Some { .. }
+                {
+                    raw.clone()
+                } else {
+                    match apply_field_validator(
+                        field.clone(),
+                        raw,
+                    ) {
+                        .Ok(value) => value,
+                        .Err(err) => return Result.Err(err),
+                    }
+                }
+                let typed: std.json.Value = match validate_value_for_field(
+                    field.clone(),
+                    validated,
+                    allow_numeric_text,
+                ) {
+                    .Ok(value) => value,
+                    .Err(err) => return Result.Err(err),
+                }
+                let transformed: std.json.Value = if mode is Projection.Input {
+                    apply_field_transform(field.transform.clone(), typed)
+                } else {
+                    typed
+                }
+                first = push_json_field(mut out, first, out_key, transformed)
+            },
+            .None => {
+                if mode is Projection.Input && apply_defaults {
+                    if field.has_default && !field.default_now {
+                        let default_value: std.json.Value = match parse_default_value(field.clone()) {
+                            .Ok(value) => value,
+                            .Err(err) => return Result.Err(err),
+                        };
+                        let transformed_default: std.json.Value = apply_field_transform(
+                            field.transform.clone(),
+                            default_value,
+                        );
+                        first = push_json_field(mut out, first, out_key, transformed_default)
+                    } else if field.required && !field.default_now {
+                        return Result.Err(missing_field(field.canonical.clone()))
+                    } else if !field.default_now {
+                        match apply_field_transform_missing(field.transform.clone()) {
+                            .Some(transformed_missing) => {
+                                first = push_json_field(
+                                    mut out,
+                                    first,
+                                    out_key,
+                                    transformed_missing,
+                                )
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    if mode is Projection.Persistence {
+        // Preserve unknown application fields untouched.
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if !used[i] {
+                first = push_json_field(mut out, first, keys[i].clone(), values[i].clone())
+            }
+            i += 1u64
+        }
+    }
+    out.push("}")
+    Result.Ok(out)
+}
+
+pub fn json_quote(value: str) -> str {
+    std.json.Value.Str { value: value.clone() }.encode()
+}
+
+pub fn json_object_entry(
+    mut out: str,
+    first: bool,
+    key: str,
+    value_json: str,
+) -> bool {
+    if !first {
+        out.push(",")
+    }
+    out.push(json_quote(key.clone()))
+    out.push(":")
+    out.push(value_json)
+    false
+}
+
+pub fn merge_json_objects(base: str, extra: str) -> str fails { AuthError } {
+    let (base_keys, base_values) = match parse_object(base) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let (extra_keys, extra_values) = match parse_object(extra) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let keys: Vec<str> = Vec.with_capacity<str>(base_keys.len() + extra_keys.len())
+    let values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(base_keys.len() + extra_values.len())
+    let i: u64 = 0u64
+    while i < base_keys.len() {
+        keys.push(base_keys[i].clone())
+        values.push(base_values[i].clone())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < extra_keys.len() {
+        match object_index(keys.view_of(), extra_keys[j].clone()) {
+            .Some(index) => values[index] = extra_values[j].clone(),
+            .None => {
+                keys.push(extra_keys[j].clone())
+                values.push(extra_values[j].clone())
+            },
+        }
+        j += 1u64
+    }
+    let out: str = "{"
+    let first: bool = true
+    let k: u64 = 0u64
+    while k < keys.len() {
+        first = push_json_field(mut out, first, keys[k].clone(), values[k].clone())
+        k += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// Project one JSON row for `model` using the default core mapping.
+pub fn project(row: str, model: str, mode: Projection) -> str fails { AuthError } {
+    match mode {
+        .Input => match project_fields(row, Config.default(), model, mode, true, false, false, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+        .Persistence => match project_fields(row, Config.default(), model, mode, true, false, false, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+        .Output => match project_fields(row, Config.default(), model, mode, false, false, false, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+    }
+}
+
+/// Project one JSON row for `model` using an explicit configuration.
+pub fn project_with_config(
+    row: str,
+    model: str,
+    mode: Projection,
+    config: Config,
+) -> str fails { AuthError } {
+    match mode {
+        .Input => match project_fields(row, config, model, mode, true, false, false, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+        .Persistence => match project_fields(row, config, model, mode, true, false, true, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+        .Output => match project_fields(row, config, model, mode, false, false, false, true) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        },
+    }
+}
+
+/// Validate a supplied-field-only update input without adding defaults.
+pub fn project_update(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Input, false, false, true, true) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Project additional fields from client input (create semantics).
+pub fn project_additional_input(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Input, true, true, false, true) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn pg_array_literal(items: buf<std.json.Value>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let item: std.json.Value = items[idx].clone()
+        if !first {
+            out.push(",")
+        }
+        first = false
+        match item {
+            .Null => out.push("NULL"),
+            .List { items: inner } => out.push(pg_array_literal(inner)),
+            _ => {
+                let raw: str = match item.clone() {
+                    .Str { value } => value,
+                    .Bool { value } => if value { "true".clone() } else { "false".clone() },
+                    .Number { .. } => item.encode(),
+                    .Object { .. } => item.encode(),
+                    _ => item.encode(),
+                }
+                out.push("\"")
+                let i: u64 = 0u64
+                while i < raw.len {
+                    let b: u8 = raw.byte(i)
+                    if b == 92u8 || b == 34u8 {
+                        out.push("\\")
+                    }
+                    std.text.push_byte(mut out, b)
+                    i += 1u64
+                }
+                out.push("\"")
+            },
+        }
+        idx += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// PostgreSQL/node-postgres text representation used when a record-body
+/// update supplies a non-string value for a text column: numbers/booleans use
+/// JS `toString`, objects use JSON, and arrays use pg's quoted array literal.
+pub fn pg_coerce_text_value(value: std.json.Value) -> str {
+    match value.clone() {
+        .Str { value: text } => text.clone(),
+        .Null => "null".clone(),
+        .Bool { value: flag } => if flag { "true".clone() } else { "false".clone() },
+        .Number { .. } => value.encode(),
+        .Object { .. } => value.encode(),
+        .List { items } => pg_array_literal(items),
+    }
+}
+
+priv fn pg_coerce_bool_value(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Bool { .. } => Option.Some(value.clone()),
+        .Number { .. } => match value.as_i64() {
+            .Some(1i64) => Option.Some(std.json.Value.Bool { value: true }),
+            .Some(0i64) => Option.Some(std.json.Value.Bool { value: false }),
+            _ => Option.None,
+        },
+        .Str { value: text } => {
+            let lowered: str = text.trim().clone()
+            if lowered.eq_ignore_ascii_case("true".clone())
+                || lowered.eq_ignore_ascii_case("t".clone())
+                || lowered.eq_ignore_ascii_case("yes".clone())
+                || lowered.eq_ignore_ascii_case("y".clone())
+                || lowered.eq_ignore_ascii_case("on".clone())
+                || lowered == "1"
+            {
+                Option.Some(std.json.Value.Bool { value: true })
+            } else if lowered.eq_ignore_ascii_case("false".clone())
+                || lowered.eq_ignore_ascii_case("f".clone())
+                || lowered.eq_ignore_ascii_case("no".clone())
+                || lowered.eq_ignore_ascii_case("n".clone())
+                || lowered.eq_ignore_ascii_case("off".clone())
+                || lowered == "0"
+            {
+                Option.Some(std.json.Value.Bool { value: false })
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pg_coerce_integer_value(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Number { .. } => Option.Some(value.clone()),
+        .Str { value: text } => {
+            let trimmed: str = text.trim().clone()
+            if trimmed.is_empty() {
+                return Option.None
+            }
+            let parsed_i: Option<i64> = try {
+                Option.Some(std.num.parse_i64(trimmed.clone())?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed_i {
+                .Some(number) => Option.Some(std.json.Value.from_i64(number)),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Coerce record-body update values toward the physical column representation
+/// like upstream `parseInputData` followed by the PostgreSQL adapter. Explicit
+/// validators still receive the raw value; `input: false` fields and nulls are
+/// left for the normal permission/nullability projection. Unknown/core fields
+/// are preserved when `only_additional` is false.
+pub fn coerce_record_update_row(
+    row_json: str,
+    model: str,
+    config: Config,
+    only_additional: bool,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return Result.Err(field_projection_error()),
+    };
+    let (keys, values) = match parse_object(row_json) {
+        .Ok(pair) => pair,
+        .Err(err) => return Result.Err(err),
+    };
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        let mut_value: std.json.Value = values[i].clone()
+        for field in resolved.fields.clone() {
+            if field.canonical != key {
+                continue
+            }
+            if only_additional && field.core {
+                break
+            }
+            if !field.input || field.validator is Option.Some { .. } {
+                break
+            }
+            if mut_value is .Null {
+                break
+            }
+            match field.field_type {
+                .String => {
+                    mut_value = std.json.Value.Str {
+                        value: pg_coerce_text_value(mut_value.clone()),
+                    }
+                },
+                .Boolean => match pg_coerce_bool_value(mut_value.clone()) {
+                    .Some(coerced) => mut_value = coerced,
+                    .None => (),
+                },
+                .Integer | .BigInt => match pg_coerce_integer_value(mut_value.clone()) {
+                    .Some(coerced) => mut_value = coerced,
+                    .None => (),
+                },
+                _ => (),
+            }
+            break
+        }
+        first = push_json_field(mut out, first, key, mut_value)
+        i += 1u64
+    }
+    out.push("}")
+    Result.Ok(out)
+}
+
+/// Validate additional fields from client input for update semantics
+/// (upstream `parseUserInput`/`parseSessionInput` with action "update"):
+/// only additional fields are considered, defaults are not applied, and
+/// `input: false` fields reject truthy supplied values.
+pub fn project_additional_update(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Input, false, true, false, true) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Resolve provider-returned account fields like upstream
+/// `resolveOAuthAccountFields`: ignore reserved core columns, undeclared keys
+/// and `input: false` fields, validate declared values with their input
+/// validator, and leave transforms for the persistence write.
+pub fn project_provider_fields(
+    row_json: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row_json) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.input {
+            continue
+        }
+        match object_index(keys.view_of(), field.canonical.clone()) {
+            .None => (),
+            .Some(index) => {
+                let raw: std.json.Value = values[index].clone()
+                let validated: std.json.Value = match apply_field_validator(
+                    field.clone(),
+                    raw,
+                ) {
+                    .Ok(value) => value,
+                    .Err(err) => fail err,
+                }
+                first = push_json_field(
+                    mut out,
+                    first,
+                    field.canonical.clone(),
+                    validated,
+                )
+            },
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Build a canonical row for persistence: validates supplied fields, applies
+/// defaults, and rejects missing required fields. Internal callers may pass
+/// numeric identifiers as strings for integer reference columns.
+pub fn project_create_row(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Input, true, false, true, false) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Map canonical row keys to physical columns while preserving unknown fields.
+pub fn project_persistence(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Persistence, true, false, true, false) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Project a physical row to canonical public output (hidden/unknown omitted).
+pub fn project_output(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .Output, false, false, false, false) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Project only additional public output fields from a physical row.
+pub fn project_additional_output(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.returned {
+            continue
+        }
+        match object_index(keys.view_of(), field.column.clone()) {
+            .Some(index) => {
+                let rendered: std.json.Value =
+                    field_output_value(field.clone(), values[index].clone())
+                first = push_json_field(mut out, first, field.canonical.clone(), rendered)
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Project additional public output fields from a canonical row (used for
+/// synthetic/unpersisted responses).
+pub fn project_canonical_additional_output(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.returned {
+            continue
+        }
+        match object_index(keys.view_of(), field.canonical.clone()) {
+            .Some(index) => {
+                let rendered: std.json.Value =
+                    field_output_value(field.clone(), values[index].clone())
+                first = push_json_field(mut out, first, field.canonical.clone(), rendered)
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn has_returned_additional(config: Config, model: str) -> bool {
+    match resolved_model(config, model) {
+        .Some(resolved) => {
+            for field in resolved.fields {
+                if !field.core && field.returned {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Canonical column list aliased for fixed row decoding, with identifiers and
+/// references cast to text so serial values always decode as strings.
+pub fn canonical_select_list(config: Config, model: str) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    };
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < resolved.fields.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        let field: ResolvedField = resolved.fields[i].clone()
+        let col: str = quote_ident(field.column.clone())
+        if field.is_id || field.references_id {
+            out.push("${col}::text AS ${quote_ident(field.canonical.clone())}")
+        } else {
+            out.push("${col} AS ${quote_ident(field.canonical.clone())}")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Physical column list (unaliased) for row_to_json subqueries.
+pub fn physical_select_list(config: Config, model: str, only_additional: bool) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    };
+    let out: str = ""
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < resolved.fields.len() {
+        let field: ResolvedField = resolved.fields[i].clone()
+        if only_additional && field.core {
+            i += 1u64
+            continue
+        }
+        if !only_additional || field.returned {
+            if count > 0u64 {
+                out.push(", ")
+            }
+            out.push(quote_ident(field.column.clone()))
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn sql_value_from_json(field: ResolvedField, value: std.json.Value) -> sql.Val {
+    if value is .Null {
+        return sql.null()
+    }
+    match field.field_type {
+        .Integer | .BigInt => match value.as_i64() {
+            .Some(number) => sql.int(number),
+            .None => match value.as_u64() {
+                .Some(unsigned) => sql.int(unsigned.to_i64()),
+                .None => sql.null(),
+            },
+        },
+        .Boolean => match value {
+            .Bool { value: flag } => sql.bool(flag),
+            _ => sql.null(),
+        },
+        .Json | .StringArray | .NumberArray => sql.text(value.encode()),
+        .String | .Uuid | .Date => match value {
+            .Str { value: text } => sql.text(text),
+            _ => sql.text(value.encode()),
+        },
+    }
+}
+
+pub fn bind_field_text(
+    config: Config,
+    model: str,
+    canonical: str,
+    value: str,
+) -> sql.Val fails { AuthError } {
+    let field: ResolvedField = match model_field(config, model, canonical.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    match field.field_type {
+        .Integer | .BigInt => {
+            let parsed: Option<i64> = try {
+                Option.Some(std.num.parse_i64(value.clone())?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed {
+                .Some(number) => sql.int(number),
+                .None => fail validation_error(canonical),
+            }
+        },
+        .Boolean => {
+            if value == "true" {
+                sql.bool(true)
+            } else if value == "false" {
+                sql.bool(false)
+            } else {
+                fail validation_error(canonical)
+            }
+        },
+        _ => sql.text(value),
+    }
+}
+
+/// Build an INSERT for a canonical row. Returns SQL, bound values, and the
+/// physical columns included.
+pub fn build_insert(
+    config: Config,
+    model: str,
+    canonical_json: str,
+    include_id: bool,
+) -> (str, Vec<sql.Val>) fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let persistence_json: str =
+        project_persistence(canonical_json, model.clone(), config.clone())?
+    let (keys, values) = match parse_object(persistence_json) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let cols: str = ""
+    let placeholders: str = ""
+    let params: Vec<sql.Val> = Vec.new<sql.Val>()
+    let count: u64 = 0u64
+    for field in resolved.fields {
+        if field.is_id && !include_id {
+            continue
+        }
+        match object_index(keys.view_of(), field.column.clone()) {
+            .Some(index) => {
+                if count > 0u64 {
+                    cols.push(", ")
+                    placeholders.push(", ")
+                }
+                cols.push(quote_ident(field.column.clone()))
+                placeholders.push("?")
+                params.push(sql_value_from_json(field.clone(), values[index].clone()))
+                count += 1u64
+            },
+            .None => (),
+        }
+    }
+    if count == 0u64 {
+        fail field_projection_error()
+    }
+    let table: str = qualified_table(config, model)
+    (
+        "INSERT INTO ${table} (${cols}) VALUES (${placeholders})",
+        params,
+    )
+}
+
+pub fn build_update(
+    config: Config,
+    model: str,
+    canonical_json: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> (str, Vec<sql.Val>) fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let persistence_json: str =
+        project_persistence(canonical_json, model.clone(), config.clone())?
+    let (keys, values) = match parse_object(persistence_json) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let where_column: str = match model_column(config.clone(), model.clone(), where_field) {
+        .Some(column) => column,
+        .None => fail field_projection_error(),
+    };
+    let assignments: str = ""
+    let params: Vec<sql.Val> = Vec.new<sql.Val>()
+    let count: u64 = 0u64
+    for field in resolved.fields {
+        if field.is_id {
+            continue
+        }
+        match object_index(keys.view_of(), field.column.clone()) {
+            .Some(index) => {
+                if count > 0u64 {
+                    assignments.push(", ")
+                }
+                assignments.push("${quote_ident(field.column.clone())} = ?")
+                params.push(sql_value_from_json(field.clone(), values[index].clone()))
+                count += 1u64
+            },
+            .None => (),
+        }
+    }
+    if count == 0u64 {
+        fail field_projection_error()
+    }
+    params.push(where_value.clone())
+    let table: str = qualified_table(config, model)
+    (
+        "UPDATE ${table} SET ${assignments} WHERE ${quote_ident(where_column)} = ?",
+        params,
+    )
+}
+
+/// Update only the supplied fields of one row, preserving all other columns.
+pub fn update_model_row(
+    config: Config,
+    model: str,
+    supplied_json: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let validated: str = project_update(supplied_json, model.clone(), config.clone())?
+    let (statement, params) = build_update(
+        config.clone(),
+        model.clone(),
+        validated,
+        where_field,
+        where_value,
+    )?
+    let changes: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match changes {
+        .Ok(value) => value,
+        .Err(_) => fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable",
+            "database operation failed",
+        ),
+    }
+}
+
+/// Largest existing numeric suffix for the deterministic configured-ID fixture
+/// (`<prefix><model>-<n>`). Returns None when no matching row exists.
+pub fn max_configured_id_suffix(
+    config: Config,
+    model: str,
+    prefix: str,
+) -> Option<u64> needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let id_col: str = match model_column(config.clone(), model.clone(), "id".clone()) {
+        .Some(column) => column,
+        .None => "id".clone(),
+    }
+    let statement: str = "SELECT ${quote_ident(id_col)}::text AS \"id\" FROM ${table}"
+    let result: Result<Vec<IdRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<IdRow>(statement, [])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let rows: Vec<IdRow> = match result {
+        .Ok(value) => value,
+        .Err(_) => fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable",
+            "database operation failed",
+        ),
+    }
+    let base: str = "${prefix}${model}-"
+    let found: bool = false
+    let maximum: u64 = 0u64
+    for row in rows {
+        if row.id.starts_with(base.clone()) && row.id.len > base.len {
+            let suffix: str = row.id[base.len..row.id.len].clone()
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(suffix)?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed {
+                .Some(value) => {
+                    if !found || value > maximum {
+                        maximum = value
+                        found = true
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if found { Option.Some(maximum) } else { Option.None }
+}
+
+/// Fetch public additional columns for one row, returning physical JSON.
+/// Returns None without querying when the model has no public additional field.
+pub fn fetch_public_additional_row(
+    config: Config,
+    model: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    if !has_returned_additional(config.clone(), model.clone()) {
+        return .None
+    }
+    let columns: str = physical_select_list(config.clone(), model.clone(), true)
+    if columns.is_empty() {
+        return .None
+    }
+    let where_column: str = match model_column(config.clone(), model.clone(), where_field) {
+        .Some(column) => column,
+        .None => fail field_projection_error(),
+    };
+    let table: str = qualified_table(config, model)
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let result: Result<Option<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(.Some(row)) => .Some(row.row_json.clone()),
+        .Ok(.None) => .None,
+        .Err(_) => fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable",
+            "database operation failed",
+        ),
+    }
+}
+
+/// Physical column list for all additional (non-core) columns, including
+/// hidden ones, for server-internal snapshots such as account cookies.
+pub fn physical_select_list_all_additional(config: Config, model: str) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    };
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < resolved.fields.len() {
+        let field: ResolvedField = resolved.fields[i].clone()
+        if !field.core {
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(quote_ident(field.column.clone()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Fetch all additional columns for one row, returning physical JSON.
+pub fn fetch_all_additional_row(
+    config: Config,
+    model: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let columns: str = physical_select_list_all_additional(config.clone(), model.clone())
+    if columns.is_empty() {
+        return .None
+    }
+    let where_column: str = match model_column(config.clone(), model.clone(), where_field) {
+        .Some(column) => column,
+        .None => fail field_projection_error(),
+    };
+    let table: str = qualified_table(config, model)
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let result: Result<Option<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(.Some(row)) => .Some(row.row_json.clone()),
+        .Ok(.None) => .None,
+        .Err(_) => fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable",
+            "database operation failed",
+        ),
+    }
+}
+
+/// Project all additional fields (including hidden ones) from a physical row
+/// to canonical names for internal snapshots.
+pub fn project_all_additional_output(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core {
+            continue
+        }
+        match object_index(keys.view_of(), field.column.clone()) {
+            .Some(index) => {
+                let rendered: std.json.Value =
+                    field_output_value(field.clone(), values[index].clone())
+                first = push_json_field(mut out, first, field.canonical.clone(), rendered)
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+test "fields_project_defaults_permissions_and_renames" {
+    let secret: str = "synthetic-fields-secret-0123456789"
+    let config: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let input: str = project("{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":true,\"internal\":\"x\"}", "user", .Input)?
+    assert input.contains("\"emailVerified\":false")
+    assert input.contains("\"name\":\"Ada\"")
+    let output: str = project("{\"id\":1,\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"password\":\"secret\",\"unknown\":\"drop\"}", "user", .Output)?
+    assert output.contains("\"id\":\"1\"")
+    assert !output.contains("password")
+    assert !output.contains("unknown")
+    let persistence: str = project("{\"id\":\"u1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"app_unknown\":\"keep\"}", "user", .Persistence)?
+    assert persistence.contains("\"app_unknown\":\"keep\"")
+    let _ = config
+}

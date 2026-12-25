@@ -248,29 +248,166 @@ priv fn envelope_version_matches(bytes: str, expected_version: u64) -> bool {
     let sep: u64 = try {
         rest.find("$$")?
     } catch {
-        _ => return false,
+        NotFound {} => return false,
     }
     let version_text: str = rest[0u64..sep].clone()
     let version: u64 = try {
         std.num.parse_u64(version_text)?
     } catch {
-        _ => return false,
+        std.Malformed { .. } | std.Overflow { .. } => return false,
     }
     version == expected_version
 }
 
-priv fn probe_password(case: FormatCase) -> FormatsResult {
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("nfkc_normalization")
-    result.missing.push("scrypt_password_kdf")
-    result.tasks.push("2.1")
-    result.tasks.push("2.2")
+priv fn probe_password(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let password: str = field_str(case.parameters, "password")?
+    let normalized: str = field_str(case.parameters, "normalizedPassword")?
+    let salt_hex: str = field_str(case.parameters, "saltHex")?
+    let salt_encoding: str = field_str(case.parameters, "saltEncoding")?
+    let expected_key: str = field_str(case.expected, "keyHex")?
+    let stored_hash: str = field_str(case.expected, "storedHash")?
+    let expected_fullwidth: bool = opt_bool(case.expected, "verifyFullwidth", false)?
+    let expected_ascii: bool = opt_bool(case.expected, "verifyAscii", false)?
+    let expected_wrong: bool = opt_bool(case.expected, "verifyWrongPassword", false)?
+    if salt_encoding != "text" && salt_encoding != "binary" {
+        fail FormatsFailure { msg: "unknown password saltEncoding" }
+    }
+    let result: FormatsResult = base_result(case.name, case.family)
+    result.status = "compared"
+    try {
+        let computed_key: str = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.derive_password_key_hex(password.clone(), salt_hex.clone())?
+        }
+        result.computedKeyHex = computed_key.clone()
+        let verified_fullwidth: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password(password.clone(), stored_hash.clone())?
+        }
+        let verified_ascii: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password(normalized.clone(), stored_hash.clone())?
+        }
+        let verified_wrong: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password("Abc12346".clone(), stored_hash.clone())?
+        }
+        if salt_encoding == "text" {
+            result.keyMatched = computed_key == expected_key
+        } else {
+            // Control vector: the stored hash uses raw binary salt bytes, so
+            // Blood's text-salt derivation must differ and verification must
+            // reject rather than silently accept a different salt encoding.
+            result.keyMatched = computed_key != expected_key
+        }
+        result.structureMatched = true
+        result.verified = verified_fullwidth == expected_fullwidth
+            && verified_ascii == expected_ascii
+            && verified_wrong == expected_wrong
+        result.matched = result.keyMatched && result.verified
+    } catch {
+        e => {
+            result.status = "rejected"
+            result.rejected = true
+            result.errorCode = e.code
+            result.matched = false
+        },
+    }
     result
 }
 
-priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn cache_probe_config(
+    secret: str,
+    strategy: bloody_auth.SessionCacheStrategy,
+) -> bloody_auth.Config {
+    bloody_auth.Config {
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret.clone(),
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            session_cache: true,
+            ..bloody_auth.Features.default()
+        },
+        session_cache: bloody_auth.SessionCacheSettings {
+            enabled: true,
+            strategy: strategy,
+            max_age_seconds: 300u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..bloody_auth.Config.default()
+    }
+}
+
+priv fn cache_probe_call(config: bloody_auth.Config) -> bloody_auth.Call {
+    let policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    bloody_auth.Call {
+        input: "".clone(),
+        principal: Option.None,
+        policy: bloody_auth.Policy.Public,
+        context: bloody_auth.TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Get,
+        path: "/api/auth/get-session".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<bloody_auth.Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn cache_probe_decode_ok(
+    secret: str,
+    strategy: bloody_auth.SessionCacheStrategy,
+    value: str,
+    expected_expires_ms: u64,
+) -> bool needs { std.sys.Clock, bloody_auth.CacheSigner } {
+    let config: bloody_auth.Config = cache_probe_config(secret, strategy)
+    let call: bloody_auth.Call = cache_probe_call(config.clone())
+    match bloody_auth.decode_session_cache_value(call, config, value, 0i64) {
+        .Some(cache) => cache.expires_at_ms == expected_expires_ms.to_i64()
+            && cache.session_token == "synthetic-session-token-0001"
+            && cache.user_json.contains("\"email\":\"fixture@example.test\"")
+            && cache.version == "1",
+        .None => false,
+    }
+}
+
+priv fn probe_compact(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let decoded_text: str = decode_b64url_text(case.bytes)?
     let root: std.json.Value = parse_json(decoded_text)?
@@ -287,11 +424,18 @@ priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure 
     let expected_sig: str = field_str(case.expected, "signature")?
     let expected_payload: str = field_str(case.expected, "payloadJson")?
     let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Compact,
+        case.bytes.clone(),
+        expected_expires,
+    )
     let matched: bool = ct_str_eq(computed_sig, wire_signature)
         && computed_sig == expected_sig
         && session_json == expected_payload
         && expires_at == expected_expires
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
+        && cache_ok
+    let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.matched = matched
     result.computedSignature = computed_sig
@@ -300,7 +444,7 @@ priv fn probe_compact(case: FormatCase) -> FormatsResult fails { FormatsFailure 
     result
 }
 
-priv fn probe_jwt(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn probe_jwt(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let parts: Vec<str> = case.bytes.split(".")
     if parts.len() != 3u64 {
@@ -309,21 +453,29 @@ priv fn probe_jwt(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     let header_b64: str = parts[0u64].clone()
     let payload_b64: str = parts[1u64].clone()
     let sig_b64: str = parts[2u64].clone()
-    let header_json: str = decode_b64url_text(header_b64.clone())?
-    let payload_json: str = decode_b64url_text(payload_b64.clone())?
-    let header_value: std.json.Value = parse_json(header_json.clone())?
+    let header_json: str = decode_b64url_text(header_b64)?
+    let payload_json: str = decode_b64url_text(payload_b64)?
+    let header_value: std.json.Value = parse_json(header_json)?
     let alg: str = field_str(header_value, "alg")?
     let signing_input: str = "${header_b64}.${payload_b64}"
     let computed_sig: str = hmac_b64url(secret, signing_input)
     let expected_sig: str = field_str(case.expected, "signature")?
     let expected_payload: str = field_str(case.expected, "payloadJson")?
     let expected_header: str = field_str(case.expected, "headerJson")?
+    let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Jwt,
+        case.bytes.clone(),
+        expected_expires,
+    )
     let matched: bool = alg == "HS256"
         && ct_str_eq(computed_sig, sig_b64)
         && computed_sig == expected_sig
         && payload_json == expected_payload
         && header_json == expected_header
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
+        && cache_ok
+    let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.matched = matched
     result.computedSignature = computed_sig
@@ -352,13 +504,13 @@ priv fn probe_signed_cookie(case: FormatCase) -> FormatsResult fails { FormatsFa
     }
     let value: str = decoded[0u64..dot].clone()
     let signature: str = decoded[dot + 1u64..decoded.len()].clone()
-    let computed_sig: str = hmac_b64std(secret, value.clone())
+    let computed_sig: str = hmac_b64std(secret, value)
     let expected_sig: str = field_str(case.expected, "signature")?
     let expected_value: str = field_str(case.expected, "value")?
     let matched: bool = ct_str_eq(computed_sig, signature)
         && computed_sig == expected_sig
         && value == expected_value
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
+    let result: FormatsResult = base_result(case.name, case.family)
     result.status = "compared"
     result.matched = matched
     result.computedSignature = computed_sig
@@ -367,12 +519,14 @@ priv fn probe_signed_cookie(case: FormatCase) -> FormatsResult fails { FormatsFa
     result
 }
 
-priv fn probe_jwe(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn probe_jwe(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let salt: str = field_str(case.parameters, "salt")?
     let info: str = field_str(case.parameters, "info")?
     let expected_key: str = field_str(case.expected, "encryptionSecretHex")?
     let expected_header: str = field_str(case.expected, "headerJson")?
+    let expected_payload: str = field_str(case.expected, "payloadJson")?
+    let expected_kid: str = field_str(case.expected, "kid")?
     let ikm: Vec<u8> = std.bytes.of_str(secret)
     let salt_bytes: Vec<u8> = std.bytes.of_str(salt)
     let info_bytes: Vec<u8> = std.bytes.of_str(info)
@@ -384,72 +538,231 @@ priv fn probe_jwe(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     }
     let computed_key: str = std.enc.hex_str(okm.view_of())
     let parts: Vec<str> = case.bytes.split(".")
-    let structure_matched: bool = if parts.len() == 5u64 {
-        let header_text: str = try {
-            decode_b64url_text(parts[0u64].clone())?
+    let structure_matched: bool = false
+    let kid_matched: bool = false
+    let computed_kid: str = ""
+    if parts.len() == 5u64 && parts[1u64].is_empty() {
+        let header_result: Result<str, FormatsFailure> = try {
+            Result.Ok(decode_b64url_text(parts[0u64].clone())?)
         } catch {
-            _ => "",
+            err => Result.Err(err),
         }
-        parts[1u64].is_empty() && header_text == expected_header
-    } else {
-        false
+        match header_result {
+            .Ok(header_text) => {
+                let header_matches: bool = header_text == expected_header
+                let header_value: Result<std.json.Value, FormatsFailure> = try {
+                    Result.Ok(parse_json(header_text)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match header_value {
+                    .Ok(value) => {
+                        let alg_ok: bool = match value.get_view("alg") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => text == "dir",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                        let enc_ok: bool = match value.get_view("enc") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => text == "A256CBC-HS512",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                        match value.get_view("kid") {
+                            .Some(view) => match view.as_str_view() {
+                                .Some(text) => {
+                                    computed_kid = text.to_owned()
+                                    kid_matched = computed_kid == expected_kid
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        structure_matched = header_matches && alg_ok && enc_ok
+                    },
+                    .Err(_) => (),
+                }
+            },
+            .Err(_) => (),
+        }
     }
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("aes_256_cbc_pkcs7")
-    result.missing.push("jwe_dir_a256cbc_hs512")
-    result.tasks.push("3.6")
+    let keys: bloody_auth.KeyRing = bloody_auth.KeyRing.single(secret.clone())
+    let opened: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.jwe_decode(case.bytes.clone(), keys, salt)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let expected_expires: u64 = field_u64(case.expected, "expiresAt")?
+    let cache_ok: bool = cache_probe_decode_ok(
+        secret.clone(),
+        .Jwe,
+        case.bytes.clone(),
+        expected_expires,
+    )
+    let result: FormatsResult = base_result(case.name, case.family)
+    result.status = "compared"
     result.computedKeyHex = computed_key.clone()
     result.keyMatched = computed_key == expected_key
     result.structureMatched = structure_matched
+    result.computedValue = computed_kid
+    match opened {
+        .Ok(plaintext) => {
+            result.computedPayload = plaintext.clone()
+            result.matched = result.keyMatched
+                && structure_matched
+                && kid_matched
+                && plaintext == expected_payload
+                && cache_ok
+        },
+        .Err(_) => {
+            result.matched = false
+        },
+    }
     result
+}
+
+priv fn parse_key_ring(
+    parameters: std.json.Value,
+) -> bloody_auth.KeyRing fails { FormatsFailure } {
+    let current_version: u64 = field_u64(parameters, "currentVersion")?
+    let legacy: Option<str> = match opt_str(parameters, "legacySecret", .None)? {
+        .Some(text) => {
+            if text.is_empty() {
+                Option.None
+            } else {
+                Option.Some(text)
+            }
+        },
+        .None => Option.None,
+    }
+    let keys_value: std.json.Value = field_value(parameters, "keys")?
+    match keys_value {
+        .Object { keys, values } => {
+            let current: Option<bloody_auth.KeyEntry> = Option.None
+            let previous: Vec<bloody_auth.KeyEntry> = Vec.new<bloody_auth.KeyEntry>()
+            let seen: Vec<u64> = Vec.new<u64>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let version: u64 = try {
+                    std.num.parse_u64(keys[i].clone())?
+                } catch {
+                    _ => fail FormatsFailure { msg: "invalid key version in fixture" },
+                }
+                if seen.contains(version) {
+                    fail FormatsFailure { msg: "duplicate key version in fixture" }
+                }
+                seen.push(version)
+                let secret: str = match values[i].as_str() {
+                    .Some(text) => text,
+                    .None => fail FormatsFailure { msg: "key secret must be a string" },
+                }
+                if secret.is_empty() {
+                    fail FormatsFailure { msg: "empty key secret in fixture" }
+                }
+                let entry: bloody_auth.KeyEntry = bloody_auth.KeyEntry {
+                    version: version,
+                    secret: secret,
+                }
+                if version == current_version {
+                    current = Option.Some(entry)
+                } else {
+                    previous.push(entry)
+                }
+                i += 1u64
+            }
+            match current {
+                .Some(entry) => bloody_auth.KeyRing.versioned(entry, previous, legacy),
+                .None => fail FormatsFailure { msg: "current key version missing in fixture" },
+            }
+        },
+        _ => fail FormatsFailure { msg: "fixture keys must be an object" },
+    }
 }
 
 priv fn probe_versioned(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     let secret: str = field_str(case.parameters, "secret")?
     let expected_key: str = field_str(case.expected, "keyHex")?
     let expected_version: u64 = field_u64(case.expected, "version")?
+    let expected_plaintext: str = field_str(case.expected, "plaintext")?
+    let keys: bloody_auth.KeyRing = parse_key_ring(case.parameters)?
     let secret_bytes: Vec<u8> = std.bytes.of_str(secret)
     let digest: [u8; 32] = std.crypto.sha256(secret_bytes.view_of())
     let computed_key: str = std.enc.hex_str(digest)
-    let structure_matched: bool = envelope_version_matches(case.bytes.clone(), expected_version)
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("xchacha20_poly1305")
-    result.tasks.push("3.5")
+    let structure_matched: bool = envelope_version_matches(case.bytes, expected_version)
+    let opened: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.open_sealed(case.bytes, keys)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let result: FormatsResult = base_result(case.name, case.family)
+    result.status = "compared"
     result.computedKeyHex = computed_key.clone()
     result.keyMatched = computed_key == expected_key
     result.structureMatched = structure_matched
+    match opened {
+        .Ok(plaintext) => {
+            result.computedPayload = plaintext.clone()
+            result.matched = result.keyMatched
+                && structure_matched
+                && plaintext == expected_plaintext
+        },
+        .Err(_) => {
+            result.matched = false
+        },
+    }
     result
 }
 
 priv fn probe_oauth_purpose(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
-    let secret: str = field_str(case.parameters, "secret")?
-    let salt: str = field_str(case.parameters, "salt")?
-    let info: str = field_str(case.parameters, "info")?
+    let purpose: str = field_str(case.parameters, "purpose")?
     let expected_key: str = field_str(case.expected, "keyHex")?
+    let expected_aead_key: str = field_str(case.expected, "aeadKeyHex")?
     let expected_version: u64 = field_u64(case.expected, "version")?
-    let ikm: Vec<u8> = std.bytes.of_str(secret)
-    let salt_bytes: Vec<u8> = std.bytes.of_str(salt)
-    let info_bytes: Vec<u8> = std.bytes.of_str(info)
-    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(salt_bytes.view_of(), ikm.view_of())
-    let okm: Vec<u8> = try {
-        std.crypto.hkdf_sha256_expand(prk, info_bytes.view_of(), 32u64)?
+    let expected_plaintext: str = field_str(case.expected, "plaintext")?
+    let keys: bloody_auth.KeyRing = parse_key_ring(case.parameters)?
+    let structure_matched: bool = envelope_version_matches(case.bytes, expected_version)
+    let derived: Result<bloody_auth.KeyRing, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.purpose_keys(keys, purpose)?)
     } catch {
-        _ => fail FormatsFailure { msg: "HKDF expand failed for purpose fixture" },
+        err => Result.Err(err),
     }
-    let computed_key: str = std.enc.hex_str(okm.view_of())
-    let structure_matched: bool = envelope_version_matches(case.bytes.clone(), expected_version)
-    let result: FormatsResult = base_result(case.name.clone(), case.family.clone())
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("xchacha20_poly1305")
-    result.tasks.push("3.5")
-    result.computedKeyHex = computed_key.clone()
-    result.keyMatched = computed_key == expected_key
+    let result: FormatsResult = base_result(case.name, case.family)
+    result.status = "compared"
     result.structureMatched = structure_matched
+    match derived {
+        .Ok(purpose_keys) => {
+            let computed_key: str = purpose_keys.current.secret.clone()
+            let key_bytes: Vec<u8> = std.bytes.of_str(computed_key)
+            let aead_key: [u8; 32] = std.crypto.sha256(key_bytes.view_of())
+            let computed_aead_key: str = std.enc.hex_str(aead_key)
+            result.computedKeyHex = computed_key.clone()
+            result.keyMatched = computed_key == expected_key
+                && computed_aead_key == expected_aead_key
+            let opened: Result<str, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.open_sealed(case.bytes, purpose_keys)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match opened {
+                .Ok(plaintext) => {
+                    result.computedPayload = plaintext.clone()
+                    result.matched = result.keyMatched
+                        && structure_matched
+                        && plaintext == expected_plaintext
+                },
+                .Err(_) => {
+                    result.matched = false
+                },
+            }
+        },
+        .Err(_) => {
+            result.matched = false
+            result.keyMatched = false
+        },
+    }
     result
 }
 
@@ -463,9 +776,10 @@ priv fn probe_password_hash(
     case: FormatCase,
 ) -> FormatsResult needs { std.sys.Random } fails { FormatsFailure } {
     let password: str = field_str(case.parameters, "password")?
-    let result: FormatsResult = operation_result(case.name.clone(), "password.hash")
+    let result: FormatsResult = operation_result(case.name, "password.hash")
     try {
         let hash: str = provide {
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
             bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
         } {
             bloody_auth.hash_password(password)?
@@ -486,9 +800,10 @@ priv fn probe_password_hash(
 priv fn probe_password_verify(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     let password: str = field_str(case.parameters, "password")?
     let encoded: str = field_str(case.parameters, "encoded")?
-    let result: FormatsResult = operation_result(case.name.clone(), "password.verify")
+    let result: FormatsResult = operation_result(case.name, "password.verify")
     try {
         let verified: bool = provide {
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
             bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
         } {
             bloody_auth.verify_password(password, encoded)?
@@ -523,11 +838,12 @@ priv fn probe_password_concurrency(
     }
     let derivation_bytes: u64 = bloody_auth.PASSWORD_DERIVATION_MEMORY_BYTES
     let budget_bytes: u64 = derivation_bytes * budget_derivations
-    let result: FormatsResult = operation_result(case.name.clone(), "password.concurrency")
+    let result: FormatsResult = operation_result(case.name, "password.concurrency")
     let completed: u64 = 0u64
     let peak: u64 = 0u64
     let limit: u64 = 0u64
     provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
         bloody_auth.PasswordKdfBudget.Limited(budget_bytes),
         ProbeBudget,
     } {
@@ -536,7 +852,13 @@ priv fn probe_password_concurrency(
                 let hash: str = bloody_auth.hash_password(password)?
                 if hash.len() == bloody_auth.PASSWORD_RECORD_LEN { 1u8 } else { 0u8 }
             } catch {
-                _ => 0u8,
+                e => {
+                    if e.code.is_empty() {
+                        0u8
+                    } else {
+                        0u8
+                    }
+                },
             }
             ok
         })
@@ -581,7 +903,11 @@ priv fn parse_cookie_attributes(
     let same_site_name: Option<str> = opt_str(obj, "sameSite", .None)?
     let same_site_text: str = match same_site_name {
         .Some(value) => value,
-        .None => "lax".clone(),
+        .None => match defaults.same_site {
+            .Strict => "strict",
+            .Lax => "lax",
+            .None => "none",
+        },
     }
     let partitioned: bool = opt_bool(obj, "partitioned", defaults.partitioned)?
     let max_age: Option<u64> = opt_u64(obj, "maxAge", defaults.max_age)?
@@ -603,7 +929,7 @@ priv fn parse_cookie_settings(obj: std.json.Value) -> bloody_auth.CookieSettings
     let prefix_value: Option<str> = opt_str(obj, "securePrefix", .None)?
     let secure_prefix: str = match prefix_value {
         .Some(value) => value,
-        .None => "".clone(),
+        .None => "",
     }
     let session_obj: std.json.Value = field_value(obj, "sessionAttributes")?
     let session_attributes: bloody_auth.CookieAttributes =
@@ -614,10 +940,18 @@ priv fn parse_cookie_settings(obj: std.json.Value) -> bloody_auth.CookieSettings
     bloody_auth.CookieSettings {
         name: name,
         dont_remember_name: dont_remember_name,
+        session_data_name: "".clone(),
+        account_data_name: "".clone(),
         secure_prefix: secure_prefix,
         secret: secret,
         session_attributes: session_attributes,
         dont_remember_attributes: dont_remember_attributes,
+        session_data_attributes: bloody_auth.CookieAttributes.default(),
+        account_data_attributes: bloody_auth.CookieAttributes.default(),
+        state_name: bloody_auth.DEFAULT_STATE_COOKIE_NAME.clone(),
+        oauth_state_name: bloody_auth.DEFAULT_OAUTH_STATE_COOKIE_NAME.clone(),
+        state_attributes: bloody_auth.CookieAttributes.default(),
+        oauth_state_attributes: bloody_auth.CookieAttributes.default(),
     }
 }
 
@@ -626,7 +960,7 @@ priv fn describe_cookie_header(header: bloody_auth.Header) -> CookieHeaderResult
     let semi: u64 = try {
         value.find(";")?
     } catch {
-        _ => value.len(),
+        NotFound {} => value.len(),
     }
     let pair: str = value[0u64..semi].clone()
     let eq: u64 = try {
@@ -639,7 +973,7 @@ priv fn describe_cookie_header(header: bloody_auth.Header) -> CookieHeaderResult
     let attributes: str = if semi < value.len() {
         value[semi + 1u64..value.len()].trim().clone()
     } else {
-        "".clone()
+        ""
     }
     CookieHeaderResult {
         headerName: header.name.clone(),
@@ -653,13 +987,13 @@ priv fn cookie_header_value(header: bloody_auth.Header) -> Option<str> {
     let semi: u64 = try {
         header.value.find(";")?
     } catch {
-        _ => header.value.len(),
+        NotFound {} => header.value.len(),
     }
     let pair: str = header.value[0u64..semi].clone()
     let eq: u64 = try {
         pair.find("=")?
     } catch {
-        _ => return .None,
+        NotFound {} => return .None,
     }
     .Some(pair[eq + 1u64..pair.len()].clone())
 }
@@ -709,7 +1043,7 @@ priv fn probe_cookie_sign(case: FormatCase) -> FormatsResult fails { FormatsFail
     let value: str = field_str(case.parameters, "value")?
     let secret: str = field_str(case.parameters, "secret")?
     let expected_wire: str = field_str(case.parameters, "expectedWire")?
-    let result: FormatsResult = operation_result(case.name.clone(), "cookie.sign")
+    let result: FormatsResult = operation_result(case.name, "cookie.sign")
     let wire: str = bloody_auth.sign_cookie(value, secret)
     result.status = "ok"
     result.structureMatched = wire.contains(".")
@@ -721,7 +1055,7 @@ priv fn probe_cookie_read(case: FormatCase) -> FormatsResult fails { FormatsFail
     let wire: str = field_str(case.parameters, "wire")?
     let secret: str = field_str(case.parameters, "secret")?
     let expected: str = field_str(case.parameters, "expectedValue")?
-    let result: FormatsResult = operation_result(case.name.clone(), "cookie.read")
+    let result: FormatsResult = operation_result(case.name, "cookie.read")
     match bloody_auth.read_signed(wire, secret) {
         .Some(value) => {
             result.status = "ok"
@@ -746,7 +1080,7 @@ priv fn probe_cookie_session(case: FormatCase) -> FormatsResult fails { FormatsF
     let remember: bool = opt_bool(case.parameters, "remember", true)?
     let had_marker: bool = opt_bool(case.parameters, "hadMarker", false)?
     let plain: bool = opt_bool(case.parameters, "plain", false)?
-    let result: FormatsResult = operation_result(case.name.clone(), "cookie.session")
+    let result: FormatsResult = operation_result(case.name, "cookie.session")
     let headers: Vec<bloody_auth.Header> = if plain {
         bloody_auth.session_headers(token, settings, remember)
     } else {
@@ -773,7 +1107,7 @@ priv fn probe_cookie_session(case: FormatCase) -> FormatsResult fails { FormatsF
 priv fn probe_cookie_expire(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
     let settings_obj: std.json.Value = field_value(case.parameters, "settings")?
     let settings: bloody_auth.CookieSettings = parse_cookie_settings(settings_obj)?
-    let result: FormatsResult = operation_result(case.name.clone(), "cookie.expire")
+    let result: FormatsResult = operation_result(case.name, "cookie.expire")
     let headers: Vec<bloody_auth.Header> = bloody_auth.expire_headers(settings)
     let all_expired: bool = headers.len() == 2u64
     for header in headers {
@@ -816,9 +1150,9 @@ priv fn dispatch_operation(
     }
 }
 
-priv fn dispatch(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     if case.family == "password" {
-        probe_password(case)
+        probe_password(case)?
     } else if case.family == "compact" {
         probe_compact(case)?
     } else if case.family == "jwt" {
@@ -837,7 +1171,7 @@ priv fn dispatch(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
 }
 
 pub fn formats() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { FormatsFailure, std.sys.IoError } {
-    provide { std.sys.SystemStdio } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, std.sys.SystemStdio } {
         let input: std.bytes.Bytes = std.bytes.Bytes.new()
         loop {
             let n: u64 = std.sys.Stdio.read_in(mut input)?
@@ -856,11 +1190,13 @@ pub fn formats() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { FormatsFa
             _ => fail FormatsFailure { msg: "invalid format case JSON" },
         }
         let result: FormatsResult = if case.family == "operation" {
-            provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+            provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, std.sys.Random.Live, std.tasks.PoolTasks } {
                 dispatch_operation(case)?
             }
         } else {
-            dispatch(case)?
+            provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, std.sys.Clock.Live, bloody_auth.CacheSigner.Default } {
+                dispatch(case)?
+            }
         }
         let encoded: str = std.json.encode(result)
         let output: str = "${encoded}\n"

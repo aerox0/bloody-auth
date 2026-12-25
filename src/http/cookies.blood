@@ -5,9 +5,17 @@ pub const SECURE_COOKIE_PREFIX: str = "__Secure-"
 pub const HOST_COOKIE_PREFIX: str = "__Host-"
 pub const DEFAULT_COOKIE_PREFIX: str = "better-auth"
 pub const DEFAULT_SESSION_COOKIE_NAME: str = "better-auth.session_token"
+pub const DEFAULT_SESSION_DATA_COOKIE_NAME: str = "better-auth.session_data"
+pub const DEFAULT_ACCOUNT_DATA_COOKIE_NAME: str = "better-auth.account_data"
 pub const DEFAULT_DONT_REMEMBER_COOKIE_NAME: str = "better-auth.dont_remember"
+pub const DEFAULT_STATE_COOKIE_NAME: str = "better-auth.state"
+pub const DEFAULT_OAUTH_STATE_COOKIE_NAME: str = "better-auth.oauth_state"
 pub const DEFAULT_SESSION_MAX_AGE: u64 = 604800u64
+pub const DEFAULT_CACHE_MAX_AGE: u64 = 300u64
 pub const MAX_COOKIE_MAX_AGE: u64 = 34560000u64
+/// Upper bound on one cookie wire value before percent-decoding/HMAC, aligned
+/// with the host request-head ceiling.
+pub const MAX_COOKIE_VALUE_BYTES: u64 = 16384u64
 
 /// One HTTP response header. Cookie headers use `name: "Set-Cookie"` and a
 /// serialized cookie in `value`.
@@ -48,10 +56,24 @@ pub struct CookieAttributes {
 pub struct CookieSettings {
     pub name: str,
     pub dont_remember_name: str,
+    /// Explicit raw session-data cookie name before `secure_prefix`; empty
+    /// derives the upstream `<prefix>.session_data` name from `name`.
+    pub session_data_name: str,
+    /// Explicit raw account-data cookie name before `secure_prefix`; empty
+    /// derives `<prefix>.account_data`.
+    pub account_data_name: str,
+    /// Raw names (before `secure_prefix`) for OAuth state cookies:
+    /// `createAuthCookie("state")` and `createAuthCookie("oauth_state")`.
+    pub state_name: str,
+    pub oauth_state_name: str,
     pub secure_prefix: str,
     pub secret: str,
     pub session_attributes: CookieAttributes,
     pub dont_remember_attributes: CookieAttributes,
+    pub session_data_attributes: CookieAttributes,
+    pub account_data_attributes: CookieAttributes,
+    pub state_attributes: CookieAttributes,
+    pub oauth_state_attributes: CookieAttributes,
 }
 
 pub fn CookieAttributes.default() -> CookieAttributes {
@@ -70,6 +92,10 @@ pub fn CookieSettings.default() -> CookieSettings {
     CookieSettings {
         name: DEFAULT_SESSION_COOKIE_NAME.clone(),
         dont_remember_name: DEFAULT_DONT_REMEMBER_COOKIE_NAME.clone(),
+        session_data_name: "".clone(),
+        account_data_name: "".clone(),
+        state_name: DEFAULT_STATE_COOKIE_NAME.clone(),
+        oauth_state_name: DEFAULT_OAUTH_STATE_COOKIE_NAME.clone(),
         secure_prefix: "",
         secret: "",
         session_attributes: CookieAttributes {
@@ -77,6 +103,10 @@ pub fn CookieSettings.default() -> CookieSettings {
             ..CookieAttributes.default()
         },
         dont_remember_attributes: CookieAttributes.default(),
+        session_data_attributes: CookieAttributes.default(),
+        account_data_attributes: CookieAttributes.default(),
+        state_attributes: CookieAttributes.default(),
+        oauth_state_attributes: CookieAttributes.default(),
     }
 }
 
@@ -145,8 +175,29 @@ pub fn validate_settings(settings: CookieSettings) -> () fails { AuthError } {
     {
         fail invalid_cookie_settings()
     }
+    if !settings.session_data_name.is_empty()
+        && has_header_control_or_delimiter(settings.session_data_name, true)
+    {
+        fail invalid_cookie_settings()
+    }
+    if !settings.account_data_name.is_empty()
+        && has_header_control_or_delimiter(settings.account_data_name, true)
+    {
+        fail invalid_cookie_settings()
+    }
+    if settings.state_name.is_empty()
+        || settings.oauth_state_name.is_empty()
+        || has_header_control_or_delimiter(settings.state_name, true)
+        || has_header_control_or_delimiter(settings.oauth_state_name, true)
+    {
+        fail invalid_cookie_settings()
+    }
     validate_attributes(settings.session_attributes)?
     validate_attributes(settings.dont_remember_attributes)?
+    validate_attributes(settings.session_data_attributes)?
+    validate_attributes(settings.account_data_attributes)?
+    validate_attributes(settings.state_attributes)?
+    validate_attributes(settings.oauth_state_attributes)?
 }
 
 priv fn starts_with_ascii_ignore_case(text: str, prefix: str) -> bool {
@@ -177,7 +228,9 @@ priv fn same_site_text(same_site: SameSite) -> str {
 
 /// Serialize one cookie into a `Set-Cookie` header following
 /// `better-call@1.4.6` attribute order and `__Secure-`/`__Host-` resolution.
-/// `Max-Age` comes from `attributes.max_age`.
+/// `Max-Age` comes from `attributes.max_age`. The value is written verbatim;
+/// callers must pass a wire-encoded value (signed cookies are pre-encoded, and
+/// cache tokens use only unreserved characters).
 pub fn serialize_cookie_header(
     settings: CookieSettings,
     raw_name: str,
@@ -193,14 +246,17 @@ pub fn serialize_cookie_header(
     )?
 }
 
-priv fn serialize_cookie_header_with_max_age(
+/// Serialize a cookie whose full wire name (including any secure prefix) has
+/// already been resolved. Used by chunked cache cookies whose numeric suffix
+/// follows the resolved name.
+pub fn serialize_resolved_cookie_header(
     settings: CookieSettings,
-    raw_name: str,
+    resolved_name: str,
     value: str,
     attributes: CookieAttributes,
     max_age: Option<u64>,
 ) -> Header fails { AuthError } {
-    if raw_name.is_empty() || has_header_control_or_delimiter(raw_name, true) {
+    if resolved_name.is_empty() || has_header_control_or_delimiter(resolved_name, true) {
         fail invalid_cookie_settings()
     }
     if !valid_secure_prefix(settings.secure_prefix) {
@@ -210,15 +266,14 @@ priv fn serialize_cookie_header_with_max_age(
         fail invalid_cookie_settings()
     }
     validate_attributes(attributes)?
-    let resolved_name: str = "${settings.secure_prefix}${raw_name}"
     let secure: bool = attributes.secure
     let path: Option<str> = attributes.path.clone()
     let domain: Option<str> = attributes.domain.clone()
-    if starts_with_ascii_ignore_case(resolved_name, HOST_COOKIE_PREFIX) {
+    if starts_with_ascii_ignore_case(resolved_name.clone(), HOST_COOKIE_PREFIX) {
         secure = true
         path = .Some("/")
         domain = .None
-    } else if starts_with_ascii_ignore_case(resolved_name, SECURE_COOKIE_PREFIX) {
+    } else if starts_with_ascii_ignore_case(resolved_name.clone(), SECURE_COOKIE_PREFIX) {
         secure = true
     }
     if attributes.partitioned || attributes.same_site is SameSite.None {
@@ -271,6 +326,29 @@ priv fn serialize_cookie_header_with_max_age(
     }
 }
 
+priv fn serialize_cookie_header_with_max_age(
+    settings: CookieSettings,
+    raw_name: str,
+    value: str,
+    attributes: CookieAttributes,
+    max_age: Option<u64>,
+) -> Header fails { AuthError } {
+    if raw_name.is_empty() || has_header_control_or_delimiter(raw_name, true) {
+        fail invalid_cookie_settings()
+    }
+    if !valid_secure_prefix(settings.secure_prefix) {
+        fail invalid_cookie_settings()
+    }
+    let resolved_name: str = "${settings.secure_prefix}${raw_name}"
+    serialize_resolved_cookie_header(
+        settings,
+        resolved_name,
+        value,
+        attributes,
+        max_age,
+    )?
+}
+
 priv fn is_uri_component_unreserved(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8)
         || (b >= 97u8 && b <= 122u8)
@@ -304,6 +382,14 @@ priv fn push_uri_component_encoded(mut out: str, text: str) {
     }
 }
 
+/// Percent-encode a cookie value with JavaScript `encodeURIComponent`
+/// semantics (the writer used by `better-call` `serializeCookie`).
+pub fn encode_cookie_value(value: str) -> str {
+    let encoded: str = ""
+    push_uri_component_encoded(mut encoded, value)
+    encoded
+}
+
 /// Sign a cookie value exactly like `better-call@1.4.6` `signCookieValue`:
 /// HMAC-SHA-256 with the secret, padded standard Base64 signature, joined
 /// with `.`, then URI-component percent-encoded once.
@@ -325,19 +411,27 @@ pub fn sign_cookie(value: str, secret: str) -> str {
 /// the expected signature with `std.crypto.ct_eq`. Returns `None` for any
 /// malformed, ambiguous, tampered or wrongly keyed value.
 pub fn read_signed(wire: str, secret: str) -> Option<str> {
-    if wire.is_empty() {
+    if wire.is_empty() || wire.len > MAX_COOKIE_VALUE_BYTES {
         return .None
     }
     let encoded_bytes: Vec<u8> = std.bytes.of_str(wire)
-    let decoded_bytes: Vec<u8> = try {
-        std.enc.percent_decode_bytes(encoded_bytes.view_of())?
+    let decoded_result: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.percent_decode_bytes(encoded_bytes.view_of())?)
     } catch {
-        std.Malformed { .. } => return .None,
+        err => Result.Err(err),
     }
-    let decoded: str = try {
-        std.bytes.to_str(decoded_bytes.view_of())?
-    } catch {
-        std.Malformed { .. } => return .None,
+    // better-call's tryDecode falls back to the raw value when
+    // decodeURIComponent throws on malformed percent escapes.
+    let decoded: str = match decoded_result {
+        .Ok(decoded_bytes) => {
+            let text: str = try {
+                std.bytes.to_str(decoded_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            text
+        },
+        .Err(_) => wire.clone(),
     }
     let dot: u64 = try {
         decoded.rfind(".")?
@@ -379,11 +473,11 @@ pub fn cookie_value(wire: str, name: str) -> Option<str> {
             let pair: Vec<str> = trimmed.splitn("=", 2u64)
             if pair.len() >= 2u64 && pair[0u64].trim() == name {
                 let value: str = pair[1u64].trim().clone()
-                if value.len >= 2u64
-                    && value.byte(0u64) == 34u8
-                    && value.byte(value.len - 1u64) == 34u8
-                {
-                    return .Some(value[1u64..value.len - 1u64].clone())
+                if value.len >= 1u64 && value.byte(0u64) == 34u8 {
+                    if value.len >= 2u64 {
+                        return .Some(value[1u64..value.len - 1u64].clone())
+                    }
+                    return .Some("".clone())
                 }
                 return .Some(value)
             }
@@ -531,17 +625,47 @@ pub fn expire_headers_checked(settings: CookieSettings) -> Vec<Header> fails { A
     headers
 }
 
-/// Raw name of the cookie-cache store paired with the configured session
-/// cookie (`<cookiePrefix>.session_data`). The first fixture disables cookie
-/// cache, but upstream `deleteSessionCookie` still expires this cookie when a
-/// signed session token no longer names a live row.
-priv fn session_data_raw_name(settings: CookieSettings) -> str {
+priv fn derived_cookie_name(session_name: str, leaf: str) -> str {
     let suffix: str = "session_token"
-    if settings.name.ends_with(suffix) && settings.name.len >= suffix.len {
-        let head: str = settings.name[0u64..settings.name.len - suffix.len].clone()
-        return "${head}session_data"
+    if session_name.ends_with(suffix) && session_name.len >= suffix.len {
+        let head: str = session_name[0u64..session_name.len - suffix.len].clone()
+        return "${head}${leaf}"
     }
-    "better-auth.session_data".clone()
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < session_name.len {
+        if session_name.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+        i += 1u64
+    }
+    match dot {
+        .Some(at) => if at > 0u64 && at + 1u64 < session_name.len {
+            let head: str = session_name[0u64..at + 1u64].clone()
+            "${head}${leaf}"
+        } else {
+            "better-auth.${leaf}"
+        },
+        .None => "better-auth.${leaf}",
+    }
+}
+
+/// Raw name (before `secure_prefix`) of the cookie-cache store paired with the
+/// configured session cookie. Explicit configuration wins; otherwise derive
+/// the upstream `<cookiePrefix>.session_data` name from the session cookie.
+pub fn session_data_raw_name(settings: CookieSettings) -> str {
+    if !settings.session_data_name.is_empty() {
+        return settings.session_data_name.clone()
+    }
+    derived_cookie_name(settings.name.clone(), "session_data".clone())
+}
+
+/// Raw name (before `secure_prefix`) of the account-data cache cookie.
+pub fn account_data_raw_name(settings: CookieSettings) -> str {
+    if !settings.account_data_name.is_empty() {
+        return settings.account_data_name.clone()
+    }
+    derived_cookie_name(settings.name.clone(), "account_data".clone())
 }
 
 /// Expire the session token, cookie-cache store and `dont_remember` marker in
@@ -572,7 +696,7 @@ pub fn expire_session_headers_checked(
         settings.clone(),
         session_data_raw_name(settings.clone()),
         "",
-        CookieAttributes.default(),
+        settings.session_data_attributes.clone(),
         .Some(0u64),
     )?
     headers.push(data_header)

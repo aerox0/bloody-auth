@@ -100,6 +100,7 @@ pub struct Call {
     pub sec_fetch_dest: Option<str>,
     pub forwarded_proto: Option<str>,
     pub body_len: u64,
+    pub has_body_stream: bool = false,
     pub cookie: Option<str>,
     pub user_agent: Option<str>,
     pub content_type: Option<str>,
@@ -107,6 +108,7 @@ pub struct Call {
     pub request_policy: RequestPolicy,
     pub pending_headers: Vec<Header>,
     pub config: Config = Config.default(),
+    pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -147,6 +149,17 @@ pub fn Reply.json<T: std.Json>(status: u16, value: T) -> Reply {
 
 pub fn Reply.redirect(location: str, status: u16) -> Reply {
     Reply.empty(status).with_header("Location", location)
+}
+
+/// Upstream `ctx.redirect` serializes an empty redirect body with
+/// `Content-Type: application/json`. Use this for route redirects that mirror
+/// `ctx.redirect`; the error page redirect (`new Response(null, {status:302})`)
+/// intentionally omits Content-Type and keeps using `Reply.redirect`.
+pub fn ctx_redirect(location: str, status: u16) -> Reply {
+    Reply.redirect(location, status).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
 }
 
 pub fn Reply.header(reply: Reply, name: str) -> Option<str> {
@@ -256,36 +269,43 @@ pub fn find_operation(auth: Auth, op_id: str) -> Option<Operation> {
     .None
 }
 
-pub fn find_public_operation(
+/// Match a public operation by method and full path. Exact route matches take
+/// precedence over dynamic `:param` patterns; the returned params are the raw
+/// captured path segments.
+pub fn match_public_operation(
     auth: Auth,
     method: http.Method,
     full_path: str,
-) -> Option<Operation> {
+) -> Option<(Operation, Vec<RouteParam>)> {
     for op in auth.registry.operations {
         if op.visibility is Visibility.Public
             && op.method == method
             && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
         {
-            return .Some(op.clone())
+            return .Some((op.clone(), Vec.new<RouteParam>()))
+        }
+    }
+    for op in auth.registry.operations {
+        if op.visibility is Visibility.Public && op.method == method {
+            let pattern: str = join_path(auth.config.base_path.clone(), op.path.clone())
+            match match_route_path(pattern, full_path) {
+                .Some(params) => return .Some((op.clone(), params)),
+                .None => (),
+            }
         }
     }
     .None
 }
 
-priv fn allowed_methods(auth: Auth, full_path: str) -> str {
-    let out: str = ""
-    for op in auth.registry.operations {
-        if op.visibility is Visibility.Public
-            && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
-        {
-            let name: str = http.method_name(op.method)
-            if !out.is_empty() {
-                out.push(", ")
-            }
-            out.push(name)
-        }
+pub fn find_public_operation(
+    auth: Auth,
+    method: http.Method,
+    full_path: str,
+) -> Option<Operation> {
+    match match_public_operation(auth, method, full_path) {
+        .Some(found) => .Some(found.0),
+        .None => .None,
     }
-    out
 }
 
 priv fn has_hook(auth: Auth, phase: HookPhase) -> bool {
@@ -348,7 +368,14 @@ priv fn authorize_operation(op: Operation, call: Call) -> () fails { AuthError }
         match op.policy {
             .Public | .Trusted => (),
             .Session | .Fresh | .Stored => {
-                if !has_principal(call) {
+                if op.handler is OperationHandler.Builtin {
+                    // Built-in session handlers resolve either an explicit
+                    // trusted principal or a supplied Cookie header through
+                    // the shared getSessionFromCtx semantics.
+                    if !has_principal(call) && call.cookie is Option.None {
+                        fail unauthenticated()
+                    }
+                } else if !has_principal(call) {
                     fail unauthenticated()
                 }
             },
@@ -360,7 +387,12 @@ priv fn authorize_operation(op: Operation, call: Call) -> () fails { AuthError }
         match op.policy {
             .Public => (),
             .Session | .Fresh | .Stored => {
-                if !has_principal(call) {
+                // Built-in session-policy handlers resolve and validate the
+                // session themselves (validation order matches upstream);
+                // custom handlers keep the dispatch-level principal gate.
+                if op.handler is OperationHandler.Builtin {
+                    ()
+                } else if !has_principal(call) {
                     fail unauthenticated()
                 }
             },
@@ -381,9 +413,15 @@ pub fn execute_operation(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
 } fails { AuthError } {
     validate_input(auth, op.clone(), call)?
     authorize_operation(op.clone(), call)?
@@ -399,6 +437,58 @@ pub fn execute_operation(
                 get_session(call)
             } else if op.id == "signout" {
                 sign_out(call)
+            } else if op.id == "session.list" {
+                list_sessions(call)
+            } else if op.id == "session.revoke" {
+                revoke_session(call)
+            } else if op.id == "session.revoke_all" {
+                revoke_sessions(call)
+            } else if op.id == "session.revoke_others" {
+                revoke_other_sessions(call)
+            } else if op.id == "email.send_verification" {
+                send_verification_email(call)
+            } else if op.id == "email.verify" {
+                verify_email(call)
+            } else if op.id == "email.change" {
+                change_email(call)
+            } else if op.id == "setPassword" {
+                set_password(call)
+            } else if op.id == "verifyPassword" {
+                check_password(call)
+            } else if op.id == "changePassword" {
+                change_password(call)
+            } else if op.id == "error.page" {
+                error_page(call)
+            } else if op.id == "requestPasswordReset" {
+                request_password_reset(call)
+            } else if op.id == "resetPasswordCallback" {
+                reset_callback(call)
+            } else if op.id == "resetPassword" {
+                reset_password(call)
+            } else if op.id == "updateUser" {
+                update_user_route(call)
+            } else if op.id == "updateSession" {
+                update_session_route(call)
+            } else if op.id == "deleteUser" {
+                delete_user_route(call)
+            } else if op.id == "deleteUserCallback" {
+                delete_callback_route(call)
+            } else if op.id == "signInSocial" {
+                oauth_begin(call)
+            } else if op.id == "callbackOAuth" || op.id == "callbackOAuthPost" {
+                oauth_finish(call)
+            } else if op.id == "listUserAccounts" {
+                list_accounts(call)
+            } else if op.id == "linkSocialAccount" {
+                link_social(call)
+            } else if op.id == "unlinkAccount" {
+                unlink_account(call)
+            } else if op.id == "accountInfo" {
+                account_info(call)
+            } else if op.id == "getAccessToken" {
+                get_access_token(call)
+            } else if op.id == "refreshToken" {
+                refresh_token(call)
             } else {
                 fail internal_operation()
             }
@@ -415,14 +505,27 @@ pub fn dispatch_handle(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     RateLimitMemory,
     PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
 } {
     let method: http.Method = req.method()
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
-    let full_path: str = normalize_path(raw_path)
+    let full_path: str = normalize_path(raw_path.clone())
+    let lookup_path: str = if raw_path.len > 1u64
+        && raw_path.byte(raw_path.len - 1u64) == 47u8
+    {
+        raw_path.clone()
+    } else {
+        full_path.clone()
+    }
 
     for d in auth.registry.disabled_paths {
         if d.method == method
@@ -436,11 +539,19 @@ pub fn dispatch_handle(
         full_path.clone(),
         auth.config.base_path.clone(),
     )
-    let op_opt: Option<Operation> = find_public_operation(
+    let matched: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
         auth,
         method,
-        full_path.clone(),
+        lookup_path.clone(),
     )
+    let op_opt: Option<Operation> = match matched.clone() {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
+    let route_params: Vec<RouteParam> = match matched {
+        .Some(found) => found.1,
+        .None => Vec.new<RouteParam>(),
+    }
     let route_max_body: Option<u64> = .None
     let route_rate_max: Option<u64> = .None
     let route_rate_window: Option<u64> = .None
@@ -457,7 +568,15 @@ pub fn dispatch_handle(
         },
         .None => {},
     }
-    let allowed_types: Vec<str> = allowed_media_types_for_path(route_path.clone())
+    let allowed_types: Vec<str> = if method is http.Method.Post
+        && route_path == "/get-session"
+    {
+        // Upstream `/get-session` declares disableBody: true, so POST bodies
+        // (including malformed/non-JSON ones) are ignored rather than rejected.
+        Vec.new<str>()
+    } else {
+        allowed_media_types_for_path(route_path.clone())
+    }
     let request_policy: RequestPolicy = RequestPolicy.from_config(
         auth.config.clone(),
         allowed_types,
@@ -469,6 +588,15 @@ pub fn dispatch_handle(
     let body_bytes: [u8] = req.body_bytes()
     let input: str = std.bytes.to_str(body_bytes) ?? ""
     let query: str = std.bytes.to_str(req.query()) ?? ""
+    let content_type: Option<str> = req.header("Content-Type")
+    let head: http.RequestHead = req.head()
+    let method_bodyless: bool = method is http.Method.Get || method is http.Method.Head
+    let has_body_stream: bool = !method_bodyless
+        && head.chunked
+        && match content_type.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
     let ip_header_values: Vec<Option<str>> = Vec.new<Option<str>>()
     for header_name in auth.config.ip_address_headers {
         ip_header_values.push(req.header(header_name.clone()))
@@ -496,13 +624,15 @@ pub fn dispatch_handle(
         sec_fetch_dest: req.header("Sec-Fetch-Dest"),
         forwarded_proto: req.header("X-Forwarded-Proto"),
         body_len: body_bytes.len(),
+        has_body_stream: has_body_stream,
         cookie: req.header("Cookie"),
         user_agent: req.header("User-Agent"),
-        content_type: req.header("Content-Type"),
+        content_type: content_type,
         ip_header_values: ip_header_values,
         request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
+        route_params: route_params,
     }
     let resolved: Option<str> = resolve_ip(call)
     match resolved {
@@ -525,13 +655,9 @@ pub fn dispatch_handle(
 
     let op: Operation = match op_opt {
         .Some(found) => found,
-        .None => {
-            let allow: str = allowed_methods(auth, full_path.clone())
-            if !allow.is_empty() {
-                return http.Response.status(405u16).with_header("Allow", allow)
-            }
-            return http.Response.status(404u16)
-        },
+        // Pinned better-call router returns an empty 404 for any unmatched
+        // method/path combination (no 405/Allow synthesis).
+        .None => return http.Response.empty(404u16),
     }
 
     let middleware_outcome: Result<(), AuthError> = try {
@@ -613,9 +739,15 @@ pub fn dispatch_invoke(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
 } fails { AuthError } {
     if !ctx.trusted {
         fail untrusted_context()

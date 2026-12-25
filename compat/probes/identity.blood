@@ -224,6 +224,7 @@ priv fn identity_parse_call(
         ip_header_values: Vec.new<Option<str>>(),
         request_policy: policy,
         pending_headers: Vec.new<bloody_auth.Header>(),
+        config: auth.config.clone(),
     })
 }
 
@@ -373,16 +374,21 @@ priv fn identity_session_view(session: bloody_auth.Session) -> SessionView {
     }
 }
 
-priv fn identity_account_row_id(email: str) -> str needs { sql.Db } {
+priv fn identity_account_row_id(
+    config: bloody_auth.Config,
+    email: str,
+) -> Result<str, bloody_auth_server.IpcError> needs { sql.Db } {
     let found: Result<Option<bloody_auth.Identity>, bloody_auth.AuthError> = try {
-        Result.Ok(bloody_auth.find_identity(email.clone())?)
+        Result.Ok(bloody_auth.find_identity_with_config(config, email.clone())?)
     } catch {
         err => Result.Err(err),
     }
     match found {
-        .Ok(.Some(identity)) => identity.account.id.clone(),
-        .Ok(.None) => "".clone(),
-        .Err(_) => "".clone(),
+        .Ok(.Some(identity)) => Result.Ok(identity.account.id.clone()),
+        .Ok(.None) => Result.Err(identity_input_error(
+            "identity account lookup missing",
+        )),
+        .Err(err) => Result.Err(identity_auth_error(err)),
     }
 }
 
@@ -406,17 +412,20 @@ priv fn identity_run_operation(
                 (bloody_auth.User, bloody_auth.Session),
                 bloody_auth.AuthError,
             > = try {
-                Result.Ok(bloody_auth.create_identity_with_session(
+                Result.Ok(bloody_auth.create_identity_with_session_fields_remembered(
                     user.clone(),
                     encoded.clone(),
+                    "{}".clone(),
                     call.clone(),
+                    true,
                 )?)
             } catch {
                 err => Result.Err(err),
             }
             match outcome {
                 .Ok(created) => {
-                    let account_row_id: str = identity_account_row_id(created.0.email.clone())
+                    let account_row_id: str =
+                        identity_account_row_id(auth.config.clone(), created.0.email.clone())?
                     identity_encode_json(identity_write_view(
                         created.0,
                         account_row_id,
@@ -427,13 +436,19 @@ priv fn identity_run_operation(
             }
         } else {
             let outcome: Result<bloody_auth.User, bloody_auth.AuthError> = try {
-                Result.Ok(bloody_auth.create_identity(user.clone(), encoded.clone())?)
+                Result.Ok(bloody_auth.create_identity_with_config(
+                    auth.config.clone(),
+                    user.clone(),
+                    encoded.clone(),
+                    "{}".clone(),
+                )?)
             } catch {
                 err => Result.Err(err),
             }
             match outcome {
                 .Ok(created) => {
-                    let account_row_id: str = identity_account_row_id(created.email.clone())
+                    let account_row_id: str =
+                        identity_account_row_id(auth.config.clone(), created.email.clone())?
                     identity_encode_json(identity_write_view(
                         created,
                         account_row_id,
@@ -446,7 +461,10 @@ priv fn identity_run_operation(
     } else if operation == "identity.find" {
         let email: str = identity_required_str(input.clone(), "email")?
         let outcome: Result<Option<bloody_auth.Identity>, bloody_auth.AuthError> = try {
-            Result.Ok(bloody_auth.find_identity(email.clone())?)
+            Result.Ok(bloody_auth.find_identity_with_config(
+                auth.config.clone(),
+                email.clone(),
+            )?)
         } catch {
             err => Result.Err(err),
         }
@@ -470,6 +488,53 @@ priv fn identity_run_operation(
     } else {
         Result.Err(identity_input_error("unknown direct operation"))
     }
+}
+
+priv fn identity_core_user_json(user: bloody_auth.User) -> str {
+    std.json.encode(EffectUser {
+        id: user.id.clone(),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        emailVerified: user.email_verified,
+        image: user.image.clone(),
+        createdAt: user.created_at.clone(),
+        updatedAt: user.updated_at.clone(),
+    })
+}
+
+priv fn identity_emit_delete_hook_effect_json(
+    name: str,
+    user_json: str,
+    user: bloody_auth.User,
+) needs { std.sys.Stdio } {
+    let user_text: str = if user_json.is_empty() {
+        identity_core_user_json(user)
+    } else {
+        user_json.clone()
+    }
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(bloody_auth.json_quote(name))
+    out.push(",\"data\":{\"user\":")
+    out.push(user_text)
+    out.push("}}}")
+    let output: str = "${out}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln("bloody_auth_probe: delete hook effect write failed")
+    }
+}
+
+priv fn identity_emit_delete_hook_effect(
+    name: str,
+    user: bloody_auth.User,
+) needs { std.sys.Stdio } {
+    identity_emit_delete_hook_effect_json(name, "".clone(), user)
 }
 
 priv layer ProbeIdentityHooks(
@@ -505,8 +570,75 @@ priv layer ProbeIdentityHooks(
                 let encoded: str = std.json.encode(line)
                 let output: str = "${encoded}\n"
                 let bytes: Vec<u8> = std.bytes.of_str(output)
-                let _ = try { std.sys.Stdio.write_out(bytes)? } catch { _ => () }
+                let written: Result<(), std.sys.IoError> = try {
+                    std.sys.Stdio.write_out(bytes)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if written.is_err() {
+                    std.sys.Stdio.eprintln(
+                        "bloody_auth_probe: identity effect write failed",
+                    )
+                }
             },
+        }
+    }
+
+    fn before_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        match veto_value {
+            .Some(value) => if value == user.id || value == user.email {
+                return .Veto
+            },
+            .None => (),
+        }
+        identity_emit_delete_hook_effect_json(effect_name, user_json, user)
+        .Continue
+    }
+
+    fn after_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        match veto_value {
+            .Some(value) => if value == user.id || value == user.email {
+                fail bloody_auth.AuthError.new(
+                    .InvalidInput,
+                    400u16,
+                    "DELETE_BLOCKED".clone(),
+                    "Deletion blocked".clone(),
+                )
+            },
+            .None => (),
+        }
+        identity_emit_delete_hook_effect_json(effect_name, user_json, user)
+        ()
+    }
+}
+
+/// Probe-only email effect sink: writes real IPC effect lines to stdout.
+pub layer ProbeEmailEvents: bloody_auth.EmailEvents needs { std.sys.Stdio } {
+    fn emit(line: str) -> () {
+        if line.is_empty() {
+            return
+        }
+        let output: str = "${line}\n"
+        let bytes: Vec<u8> = std.bytes.of_str(output)
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if written.is_err() {
+            std.sys.Stdio.eprintln("bloody_auth_probe: email effect write failed")
         }
     }
 }
@@ -522,14 +654,19 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Stdio,
+    bloody_auth.VerificationCleanup,
+    CredentialFixture,
+    OAuthStateFixture,
+    OAuthFixtureStore,
+    bloody_auth.OAuthCustomProvider,
 } {
     fn execute(
         auth: bloody_auth.Auth,
-        settings: bloody_auth_server.Settings,
+        settings: bloody_auth_settings.Settings,
         operation: str,
         input: std.json.Value,
     ) -> Result<std.json.Value, bloody_auth_server.IpcError> {
-        if !operation.starts_with("identity.") {
+        if !operation.starts_with("identity.") && !core_probe_handles(operation.clone()) {
             return Result.Err(identity_input_error("unknown direct operation"))
         }
         let pool_result: Result<sql.pg.Pool, sql.Error> = try {
@@ -552,11 +689,103 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
             .Ok(value) => value,
             .Err(err) => return Result.Err(err),
         }
+        let delivery_runtime: bloody_auth.DeliveryRuntime = settings.delivery.clone()
+        let oauth_runtime: bloody_auth.OAuthRuntime = settings.oauth.clone()
+        let delivery_roots: Option<std.sys.RootSource> =
+            bloody_auth_server.host_root_source(delivery_runtime.clone(), oauth_runtime.clone())
         provide {
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
             sql.pg.Pooled(pool),
             ProbeIdentityHooks(veto, hook_name.clone()),
+            ProbeVerificationHooks(settings.config.verification_hooks.clone()),
+            bloody_auth.CacheSigner.Default,
         } {
-            identity_run_operation(auth, operation, input)
+            provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.DeliveryTlsRoots(delivery_roots) } {
+                provide {
+                    http.DnsLookup,
+                    http.ClientFetch(http.ClientFetchConfig {
+                        allow_http: false,
+                        allow_private_ips: delivery_runtime.allow_private_ips || oauth_runtime.allow_private_ips,
+                    }),
+                    bloody_auth.Delivery.Configured(delivery_runtime.clone()),
+                    ProbeEmailEvents,
+                    bloody_auth.EmailServices.Configured,
+                    bloody_auth.OAuthProviderService.Default,
+                    ProbeOAuthContext(oauth_runtime.server_context_json.clone()),
+                } {
+                    if core_probe_handles(operation.clone()) {
+                        provide {
+                            bloody_auth.CustomOperations.None,
+                            bloody_auth.PasswordKdfBudget.Limited(
+                                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                            ),
+                        } {
+                            core_probe_execute(auth, operation, input)
+                        }
+                    } else {
+                        identity_run_operation(auth, operation, input)
+                    }
+                }
+            }
         }
+    }
+
+    fn oauth_state(state_json: str) -> () {
+        OAuthStateFixture.set(state_json)
+    }
+
+    fn email_event(line: str) -> () {
+        if line.is_empty() {
+            return
+        }
+        let output: str = "${line}\n"
+        let bytes: Vec<u8> = std.bytes.of_str(output)
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if written.is_err() {
+            std.sys.Stdio.eprintln("bloody_auth_probe: email event write failed")
+        }
+    }
+
+    fn user_delete_before(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        provide { ProbeIdentityHooks(false, Option.None) } {
+            bloody_auth.IdentityHooks.before_delete(
+                user,
+                user_json,
+                effect_name,
+                veto_value,
+            )
+        }
+    }
+
+    fn user_delete_after(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> Result<(), bloody_auth.AuthError> {
+        let outcome: Result<(), bloody_auth.AuthError> = try {
+            provide { ProbeIdentityHooks(false, Option.None) } {
+                bloody_auth.IdentityHooks.after_delete(
+                    user,
+                    user_json,
+                    effect_name,
+                    veto_value,
+                )?
+            }
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        };
+        outcome
     }
 }

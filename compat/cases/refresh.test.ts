@@ -291,6 +291,26 @@ scenario("refresh without resurrection", async (s) => {
   expect(defaultPost.contentType).toBe("application/json");
   expectCacheHeaders(defaultPost);
 
+  // disableBody: true ignores non-JSON/malformed POST bodies.
+  for (const [contentType, body] of [
+    ["text/plain", "not-json"],
+    ["application/json", "{bad"],
+  ] as const) {
+    const ignoredBody = await send(s.b, "/get-session", {
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "content-type": contentType,
+        origin: s.profile.origin,
+      },
+      body,
+    });
+    expect(ignoredBody.status).toBe(405);
+    expect(ignoredBody.body).toEqual(defaultPost.body);
+    expect(ignoredBody.cookies).toEqual([]);
+    expectCacheHeaders(ignoredBody);
+  }
+
   await setSessionDue(s.db, loginToken);
   const due = await sessionRow(s.db, loginToken);
   expect(due).not.toBeNull();

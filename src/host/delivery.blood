@@ -1,0 +1,773 @@
+namespace bloody_auth
+
+/// Delivery channel names. Only email and SMS are supported by the built-in
+/// authenticated HTTPS provider transport.
+pub const DELIVERY_CHANNEL_EMAIL: str = "email"
+pub const DELIVERY_CHANNEL_SMS: str = "sms"
+
+pub const DELIVERY_DEFAULT_TIMEOUT_MS: u64 = 5000u64
+pub const DELIVERY_DEFAULT_MAX_RESPONSE_BYTES: u64 = 4096u64
+pub const DELIVERY_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const DELIVERY_MAX_RESPONSE_BYTES: u64 = 65_536u64
+pub const DELIVERY_MAX_TEMPLATE_BYTES: u64 = 16_384u64
+pub const DELIVERY_MAX_RENDERED_BYTES: u64 = 65_536u64
+pub const DELIVERY_MAX_VARIABLE_BYTES: u64 = 4096u64
+pub const DELIVERY_MAX_REQUEST_BYTES: u64 = 131_072u64
+pub const DELIVERY_MAX_VARIABLES: u64 = 64u64
+
+/// One template variable passed with a delivery message.
+@derive(Eq)
+pub struct MessageVariable {
+    pub name: str,
+    pub value: str,
+}
+
+/// A channel-neutral delivery request. `template` names a host-configured
+/// template; `variables` supply escaped placeholder values.
+@derive(Eq)
+pub struct Message {
+    pub channel: str,
+    pub recipient: str,
+    pub template: str,
+    pub variables: Vec<MessageVariable>,
+}
+
+pub fn Message.new(
+    channel: str,
+    recipient: str,
+    template: str,
+    variables: Vec<MessageVariable>,
+) -> Message {
+    Message {
+        channel: channel.clone(),
+        recipient: recipient.clone(),
+        template: template.clone(),
+        variables: variables.clone(),
+    }
+}
+
+/// Resolved provider settings for one channel. Holds a resolved bearer token
+/// and must never be logged or encoded into diagnostics.
+@derive(Eq)
+pub struct DeliveryChannelRuntime {
+    pub url: str,
+    pub token: str,
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+}
+
+/// Host-provided delivery runtime resolved from validated configuration and
+/// environment references at startup. Templates and effect fixtures are shared
+/// with the probe layer; tokens and URLs stay inside the host.
+@derive(Eq)
+pub struct DeliveryRuntime {
+    pub email: Option<DeliveryChannelRuntime>,
+    pub sms: Option<DeliveryChannelRuntime>,
+    pub templates: Vec<DeliveryTemplate>,
+    pub effects: Vec<DeliveryEffectFixture>,
+    pub allow_private_ips: bool,
+    pub trust_roots_pem: Vec<u8>,
+}
+
+pub fn DeliveryRuntime.default() -> DeliveryRuntime {
+    DeliveryRuntime {
+        email: Option.None,
+        sms: Option.None,
+        templates: Vec.new<DeliveryTemplate>(),
+        effects: Vec.new<DeliveryEffectFixture>(),
+        allow_private_ips: false,
+        trust_roots_pem: Vec.new<u8>(),
+    }
+}
+
+/// Rendered template output sent to the configured provider.
+@derive(Eq)
+pub struct RenderedDelivery {
+    pub body: str,
+    pub link: str,
+}
+
+/// Host-provided delivery service. Production hosts provide the configured
+/// HTTPS transport; missing or unconfigured services fail closed.
+pub service Delivery {
+    fn deliver(message: Message) -> () fails { AuthError };
+}
+
+pub layer Delivery.Unconfigured: Delivery {
+    fn deliver(_message: Message) -> () fails { AuthError } {
+        fail delivery_unavailable()
+    }
+}
+
+/// Typed delivery façade. Hosts provide the `Delivery` service; this function
+/// never silently skips a delivery and never exposes provider details.
+pub fn deliver(message: Message) -> () needs { Delivery } fails { AuthError } {
+    Delivery.deliver(message)?
+}
+
+/// Deliver messages queued during a committed transaction. Callers must keep
+/// one queue per transaction attempt, reset it on rollback/retry, and invoke
+/// this only after the committing attempt succeeds.
+pub fn deliver_after_commit(messages: Vec<Message>) -> () needs { Delivery } fails { AuthError } {
+    let i: u64 = 0u64
+    while i < messages.len() {
+        deliver(messages[i].clone())?
+        i += 1u64
+    }
+}
+
+priv fn delivery_invalid_config() -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "invalid_config", "invalid configuration")
+}
+
+priv fn delivery_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_unavailable",
+        "delivery service is not configured",
+    )
+}
+
+priv fn delivery_invalid_message() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "delivery_invalid_message",
+        "invalid delivery message",
+    )
+}
+
+priv fn delivery_invalid_template() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "delivery_invalid_template",
+        "invalid delivery template",
+    )
+}
+
+priv fn delivery_timeout() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_timeout",
+        "delivery request timed out",
+    )
+}
+
+priv fn delivery_tls_failed() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_tls_failed",
+        "delivery TLS verification failed",
+    )
+}
+
+priv fn delivery_redirect_refused() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_redirect_refused",
+        "delivery provider redirect refused",
+    )
+}
+
+priv fn delivery_provider_error() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_provider_error",
+        "delivery provider rejected the request",
+    )
+}
+
+priv fn delivery_failed() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "delivery_failed",
+        "delivery request failed",
+    )
+}
+
+pub fn valid_delivery_env_name(name: str) -> bool {
+    if name.is_empty() || name.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !alpha && b != 95u8 {
+                return false
+            }
+        } else if !alpha && !digit && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn valid_delivery_name(name: str) -> bool {
+    if name.is_empty() || name.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 && b != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn delivery_has_control(value: str, allow_newline: bool) -> bool {
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 127u8 {
+            return true
+        }
+        if b < 32u8 && !(allow_newline && b == 10u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn valid_delivery_template_text(value: str, allow_empty: bool) -> bool {
+    if value.len > DELIVERY_MAX_TEMPLATE_BYTES {
+        return false
+    }
+    if value.is_empty() {
+        return allow_empty
+    }
+    if delivery_has_control(value.clone(), true) {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = value.len
+    while i < n {
+        let open: Option<u64> = .None
+        let close: Option<u64> = .None
+        let j: u64 = i
+        while j < n {
+            if j + 1u64 < n {
+                let b: u8 = value.byte(j)
+                let next: u8 = value.byte(j + 1u64)
+                if open is Option.None && b == 123u8 && next == 123u8 {
+                    open = .Some(j)
+                }
+                if b == 125u8 && next == 125u8 {
+                    close = .Some(j)
+                    break
+                }
+            }
+            j += 1u64
+        }
+        match open {
+            .None => {
+                if close is Option.Some { .. } {
+                    return false
+                }
+                return true
+            },
+            .Some(start) => {
+                if close is Option.None {
+                    return false
+                }
+                match close {
+                    .Some(end) => {
+                        if end < start + 2u64 {
+                            return false
+                        }
+                        let placeholder: str = value[start + 2u64..end].clone()
+                        if !valid_delivery_placeholder(placeholder) {
+                            return false
+                        }
+                        i = end + 2u64
+                    },
+                    .None => return false,
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn valid_delivery_placeholder(placeholder: str) -> bool {
+    if placeholder.is_empty() || placeholder.len > 128u64 {
+        return false
+    }
+    let name: str = if placeholder.starts_with("url:") {
+        placeholder[4u64..placeholder.len].clone()
+    } else {
+        placeholder.clone()
+    };
+    valid_delivery_name(name)
+}
+
+pub fn delivery_html_escape(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 38u8 {
+            out.push("&amp;")
+        } else if b == 60u8 {
+            out.push("&lt;")
+        } else if b == 62u8 {
+            out.push("&gt;")
+        } else if b == 34u8 {
+            out.push("&quot;")
+        } else if b == 39u8 {
+            out.push("&#39;")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn delivery_hex_digit(value: u8) -> u8 {
+    if value < 10u8 {
+        48u8 + value
+    } else {
+        55u8 + value
+    }
+}
+
+pub fn delivery_percent_encode(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let unreserved: bool = alpha
+            || digit
+            || b == 45u8
+            || b == 46u8
+            || b == 95u8
+            || b == 126u8
+        if unreserved {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, delivery_hex_digit(b / 16u8))
+            std.text.push_byte(mut out, delivery_hex_digit(b % 16u8))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn delivery_lookup_variable(message: Message, name: str) -> Option<str> {
+    if name == "recipient" {
+        return Option.Some(message.recipient.clone())
+    }
+    let i: u64 = 0u64
+    while i < message.variables.len() {
+        if message.variables[i].name == name {
+            return Option.Some(message.variables[i].value.clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn render_delivery_template(
+    template: str,
+    message: Message,
+) -> Result<str, AuthError> {
+    if !valid_delivery_template_text(template.clone(), false) {
+        return Result.Err(delivery_invalid_template())
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = template.len
+    while i < n {
+        let open: Option<u64> = .None
+        let j: u64 = i
+        while j + 1u64 < n {
+            if template.byte(j) == 123u8 && template.byte(j + 1u64) == 123u8 {
+                open = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        match open {
+            .None => {
+                out.push(template[i..n].clone())
+                break
+            },
+            .Some(start) => {
+                out.push(template[i..start].clone())
+                let end: Option<u64> = .None
+                let k: u64 = start + 2u64
+                while k + 1u64 < n {
+                    if template.byte(k) == 125u8 && template.byte(k + 1u64) == 125u8 {
+                        end = .Some(k)
+                        break
+                    }
+                    k += 1u64
+                }
+                let close: u64 = match end {
+                    .Some(value) => value,
+                    .None => return Result.Err(delivery_invalid_template()),
+                }
+                let placeholder: str = template[start + 2u64..close].clone()
+                if !valid_delivery_placeholder(placeholder.clone()) {
+                    return Result.Err(delivery_invalid_template())
+                }
+                let encoded: bool = placeholder.starts_with("url:")
+                let name: str = if encoded {
+                    placeholder[4u64..placeholder.len].clone()
+                } else {
+                    placeholder
+                };
+                let value: str = match delivery_lookup_variable(message.clone(), name) {
+                    .Some(text) => text,
+                    .None => return Result.Err(delivery_invalid_message()),
+                };
+                if encoded {
+                    out.push(delivery_percent_encode(value))
+                } else {
+                    out.push(delivery_html_escape(value))
+                }
+                if out.len > DELIVERY_MAX_RENDERED_BYTES {
+                    return Result.Err(delivery_invalid_message())
+                }
+                i = close + 2u64
+            },
+        }
+    }
+    if out.len > DELIVERY_MAX_RENDERED_BYTES {
+        return Result.Err(delivery_invalid_message())
+    }
+    Result.Ok(out)
+}
+
+pub fn validate_delivery_message(message: Message) -> () fails { AuthError } {
+    if message.channel != DELIVERY_CHANNEL_EMAIL && message.channel != DELIVERY_CHANNEL_SMS {
+        fail delivery_invalid_message()
+    }
+    if message.recipient.is_empty()
+        || message.recipient.len > 512u64
+        || delivery_has_control(message.recipient.clone(), false)
+    {
+        fail delivery_invalid_message()
+    }
+    if !valid_delivery_name(message.template.clone()) {
+        fail delivery_invalid_message()
+    }
+    if message.variables.len() > DELIVERY_MAX_VARIABLES {
+        fail delivery_invalid_message()
+    }
+    let i: u64 = 0u64
+    while i < message.variables.len() {
+        let variable: MessageVariable = message.variables[i].clone()
+        if !valid_delivery_name(variable.name.clone())
+            || variable.value.len > DELIVERY_MAX_VARIABLE_BYTES
+            || delivery_has_control(variable.value.clone(), false)
+        {
+            fail delivery_invalid_message()
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if message.variables[j].name == variable.name {
+                fail delivery_invalid_message()
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn render_delivery_message(
+    templates: Vec<DeliveryTemplate>,
+    message: Message,
+) -> Result<RenderedDelivery, AuthError> {
+    try {
+        validate_delivery_message(message.clone())?
+    } catch {
+        err => return Result.Err(err),
+    }
+    let i: u64 = 0u64
+    let found: Option<DeliveryTemplate> = .None
+    while i < templates.len() {
+        if templates[i].name == message.template {
+            found = .Some(templates[i].clone())
+            break
+        }
+        i += 1u64
+    }
+    let template: DeliveryTemplate = match found {
+        .Some(value) => value,
+        .None => return Result.Err(delivery_invalid_template()),
+    }
+    if template.channel != message.channel {
+        return Result.Err(delivery_invalid_template())
+    }
+    let body: str = match render_delivery_template(template.body.clone(), message.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let link: str = if template.link.is_empty() {
+        "".clone()
+    } else {
+        match render_delivery_template(template.link.clone(), message.clone()) {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    if body.len > DELIVERY_MAX_RENDERED_BYTES || link.len > DELIVERY_MAX_RENDERED_BYTES {
+        return Result.Err(delivery_invalid_message())
+    }
+    Result.Ok(RenderedDelivery {
+        body: body,
+        link: link,
+    })
+}
+
+pub fn delivery_payload_json(message: Message, rendered: RenderedDelivery) -> str {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(mut out, first, "channel".clone(), json_quote(message.channel))
+    first = json_object_entry(mut out, first, "recipient".clone(), json_quote(message.recipient))
+    first = json_object_entry(mut out, first, "template".clone(), json_quote(message.template))
+    first = json_object_entry(mut out, first, "body".clone(), json_quote(rendered.body))
+    first = json_object_entry(mut out, first, "link".clone(), json_quote(rendered.link))
+    out.push("}")
+    out
+}
+
+priv fn validate_delivery_provider(provider: DeliveryProviderSettings) -> () fails { AuthError } {
+    if !valid_delivery_env_name(provider.url_env.clone())
+        || !valid_delivery_env_name(provider.token_env.clone())
+    {
+        fail delivery_invalid_config()
+    }
+    if provider.timeout_ms == 0u64 || provider.timeout_ms > DELIVERY_MAX_TIMEOUT_MS {
+        fail delivery_invalid_config()
+    }
+    if provider.max_response_bytes == 0u64
+        || provider.max_response_bytes > DELIVERY_MAX_RESPONSE_BYTES
+    {
+        fail delivery_invalid_config()
+    }
+}
+
+pub fn validate_delivery_settings(settings: DeliverySettings) -> () fails { AuthError } {
+    let email_configured: bool = false
+    let sms_configured: bool = false
+    match settings.email.clone() {
+        .Some(provider) => {
+            validate_delivery_provider(provider)?
+            email_configured = true
+        },
+        .None => (),
+    }
+    match settings.sms.clone() {
+        .Some(provider) => {
+            validate_delivery_provider(provider)?
+            sms_configured = true
+        },
+        .None => (),
+    }
+    let email_templates: u64 = 0u64
+    let sms_templates: u64 = 0u64
+    let i: u64 = 0u64
+    while i < settings.templates.len() {
+        let template: DeliveryTemplate = settings.templates[i].clone()
+        if !valid_delivery_name(template.name.clone()) {
+            fail delivery_invalid_config()
+        }
+        if template.channel != DELIVERY_CHANNEL_EMAIL && template.channel != DELIVERY_CHANNEL_SMS {
+            fail delivery_invalid_config()
+        }
+        if !valid_delivery_template_text(template.body.clone(), false)
+            || !valid_delivery_template_text(template.link.clone(), true)
+        {
+            fail delivery_invalid_config()
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if settings.templates[j].name == template.name {
+                fail delivery_invalid_config()
+            }
+            j += 1u64
+        }
+        if template.channel == DELIVERY_CHANNEL_EMAIL {
+            email_templates += 1u64
+        } else {
+            sms_templates += 1u64
+        }
+        i += 1u64
+    }
+    if email_configured && email_templates == 0u64 {
+        fail delivery_invalid_config()
+    }
+    if sms_configured && sms_templates == 0u64 {
+        fail delivery_invalid_config()
+    }
+    if !email_configured && email_templates > 0u64 {
+        fail delivery_invalid_config()
+    }
+    if !sms_configured && sms_templates > 0u64 {
+        fail delivery_invalid_config()
+    }
+    let e: u64 = 0u64
+    while e < settings.effects.len() {
+        let effect: DeliveryEffectFixture = settings.effects[e].clone()
+        if !valid_delivery_name(effect.name.clone())
+            || !valid_delivery_name(effect.template.clone())
+            || (effect.channel != DELIVERY_CHANNEL_EMAIL
+                && effect.channel != DELIVERY_CHANNEL_SMS)
+        {
+            fail delivery_invalid_config()
+        }
+        let found: bool = false
+        let t: u64 = 0u64
+        while t < settings.templates.len() {
+            if settings.templates[t].name == effect.template
+                && settings.templates[t].channel == effect.channel
+            {
+                found = true
+            }
+            t += 1u64
+        }
+        if !found {
+            fail delivery_invalid_config()
+        }
+        let p: u64 = 0u64
+        while p < e {
+            if settings.effects[p].name == effect.name {
+                fail delivery_invalid_config()
+            }
+            p += 1u64
+        }
+        e += 1u64
+    }
+    if !settings.trust_roots_env.is_empty()
+        && !valid_delivery_env_name(settings.trust_roots_env.clone())
+    {
+        fail delivery_invalid_config()
+    }
+}
+
+priv fn delivery_map_client_error(err: http.ClientError) -> AuthError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => delivery_timeout(),
+            http.RequestError.Tls { .. } => delivery_tls_failed(),
+            http.RequestError.Insecure => delivery_unavailable(),
+            http.RequestError.TooManyRedirects { .. } => delivery_redirect_refused(),
+            http.RequestError.Downgrade { .. } => delivery_redirect_refused(),
+            _ => delivery_failed(),
+        },
+        http.ClientError.Response { .. } => delivery_provider_error(),
+    }
+}
+
+priv fn delivery_http(runtime: DeliveryRuntime, message: Message) -> () needs { http.Client } fails { AuthError } {
+    let rendered: RenderedDelivery = match render_delivery_message(
+        runtime.templates.clone(),
+        message.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let provider: DeliveryChannelRuntime = if message.channel == DELIVERY_CHANNEL_EMAIL {
+        match runtime.email.clone() {
+            .Some(value) => value,
+            .None => fail delivery_unavailable(),
+        }
+    } else if message.channel == DELIVERY_CHANNEL_SMS {
+        match runtime.sms.clone() {
+            .Some(value) => value,
+            .None => fail delivery_unavailable(),
+        }
+    } else {
+        fail delivery_invalid_message()
+    }
+    let payload: str = delivery_payload_json(message.clone(), rendered)
+    if payload.len > DELIVERY_MAX_REQUEST_BYTES {
+        fail delivery_invalid_message()
+    }
+    let base: http.ClientRequest = http.ClientRequest.post(provider.url.clone())
+    let authed: http.ClientRequest = try {
+        base.with_bearer(provider.token.clone())?
+    } catch {
+        _ => fail delivery_failed(),
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: provider.timeout_ms,
+        headers_ms: provider.timeout_ms,
+        total_ms: provider.timeout_ms,
+        idle_ms: provider.timeout_ms,
+    }
+    let request: http.ClientRequest = authed
+        .with_json_body(payload)
+        .with_timeout(timeout)
+        .with_max_response_bytes(provider.max_response_bytes)
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(request)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match outcome {
+        .Ok(response) => {
+            if response.status >= 300u16 && response.status < 400u16 {
+                fail delivery_redirect_refused()
+            }
+            if response.status < 200u16 || response.status >= 300u16 {
+                fail delivery_provider_error()
+            }
+            ()
+        },
+        .Err(err) => fail delivery_map_client_error(err),
+    }
+}
+
+/// Built-in host delivery layer: authenticated HTTPS JSON POST per channel
+/// with verified TLS, bounded timeouts/bodies and no redirect following.
+pub layer Delivery.Configured(runtime: DeliveryRuntime): Delivery needs { http.Client } {
+    fn deliver(message: Message) -> () fails { AuthError } {
+        delivery_http(runtime.clone(), message)?
+    }
+}
+
+/// Host trust roots layer. Production wires the system roots; tests and the
+/// probe host may seed an explicit PEM trust bundle via configuration.
+pub layer DeliveryTlsRoots(
+    roots: Option<std.sys.RootSource>,
+): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        match roots.clone() {
+            .Some(source) => source,
+            .None => std.sys.TlsRoots.system_roots()?,
+        }
+    }
+}
+
+pub fn delivery_root_source(runtime: DeliveryRuntime) -> Option<std.sys.RootSource> {
+    if runtime.trust_roots_pem.is_empty() {
+        return Option.None
+    }
+    let bytes: std.bytes.Bytes =
+        std.bytes.Bytes.with_capacity(runtime.trust_roots_pem.len())
+    bytes.push_bytes(runtime.trust_roots_pem.view_of())
+    Option.Some(std.sys.RootSource.Pem { bytes: bytes })
+}

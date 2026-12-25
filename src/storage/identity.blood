@@ -9,6 +9,48 @@ pub struct Identity {
     pub account: Account,
 }
 
+/// One created OAuth account row together with its canonical JSON snapshot
+/// (core fields + additional fields) used for account cookies.
+@derive(Eq)
+pub struct StoredAccount {
+    pub account: Account,
+    pub canonical_json: str,
+}
+
+/// Ownership resolution for an OAuth account key, mirroring upstream
+/// `findAccountOwnerByKey` (`owned`, `orphaned` or absent).
+@derive(Eq)
+pub enum AccountOwner {
+    None,
+    Owned { account: Account, user: User },
+    Orphaned { account: Account },
+}
+
+/// Emit one `user.create.after` hook effect line in the host trace format.
+pub fn identity_hook_effect_line(name: str, user: User) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(json_quote(name))
+    out.push(",\"data\":{\"user\":{\"id\":")
+    out.push(json_quote(user.id.clone()))
+    out.push(",\"name\":")
+    out.push(json_quote(user.name.clone()))
+    out.push(",\"email\":")
+    out.push(json_quote(user.email.clone()))
+    out.push(",\"emailVerified\":")
+    out.push(if user.email_verified { "true" } else { "false" })
+    out.push(",\"image\":")
+    match user.image.clone() {
+        .Some(value) => out.push(json_quote(value)),
+        .None => out.push("null"),
+    }
+    out.push(",\"createdAt\":")
+    out.push(json_quote(normalize_iso_millis(user.created_at.clone())))
+    out.push(",\"updatedAt\":")
+    out.push(json_quote(normalize_iso_millis(user.updated_at.clone())))
+    out.push("}}}}")
+    out
+}
+
 /// Decision returned by the pre-commit identity hook. A veto aborts the
 /// transaction and rolls back every staged identity and session row.
 @derive(Copy, Eq)
@@ -34,12 +76,41 @@ pub service IdentityHooks {
     /// Runs once after the transaction has committed. A rolled-back or vetoed
     /// attempt never calls this method.
     fn after_create(effect: IdentityEffect) -> ();
+    /// Runs one configured `user.deleteUser.beforeDelete` hook effect before
+    /// deletion. `Veto` aborts deletion without touching rows.
+    fn before_delete(
+        user: User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> IdentityHookDecision;
+    /// Runs one configured `user.deleteUser.afterDelete` hook effect after the
+    /// deletion transaction commits and cookies are expired. A failure is
+    /// propagated after the committed deletion.
+    fn after_delete(
+        user: User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { AuthError };
 }
 
 /// Default no-op hooks used by hosts without custom lifecycle behavior.
 pub layer IdentityHooks.None: IdentityHooks {
     fn before_commit(_user: User) -> IdentityHookDecision { .Continue }
     fn after_create(_effect: IdentityEffect) -> () {}
+    fn before_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> IdentityHookDecision { .Continue }
+    fn after_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
 }
 
 const TEXT_ID_LENGTH: u64 = 32u64
@@ -91,7 +162,7 @@ priv fn unsupported_id_generation() -> AuthError {
         .Unsupported,
         503u16,
         "unsupported_id_generation",
-        "explicit identifiers require text or UUID generation",
+        "explicit identifier generation requires a supported configured strategy",
     )
 }
 
@@ -108,33 +179,72 @@ priv fn storage_error() -> AuthError {
     AuthError.new(.Internal, 500u16, "storage_error", "database operation failed")
 }
 
+/// Internal sentinel for an insert that produced no row (upstream adapter
+/// returning null or a create hook veto). Callers map it to the operation's
+/// upstream error: sign-in 401 FAILED_TO_CREATE_SESSION, change-password 500
+/// FAILED_TO_GET_SESSION, or storage invariants elsewhere.
+priv fn session_not_created() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "session_not_created",
+        "session was not created",
+    )
+}
+
+priv fn delete_user_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "FAILED_TO_DELETE_USER",
+        "Failed to delete user",
+    )
+}
+
 @derive(Copy, Eq)
 priv enum StorageErrorContext {
     Identity,
     Session,
+    Verification,
 }
 
-/// Single authoritative `sql.Error` -> `AuthError` mapping shared by identity
-/// and session storage. Only the operation context selects between the
-/// identity and session validation/conflict codes; transport, transaction,
-/// constraint and unexpected-error classes map identically.
+priv fn invalid_verification() -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "invalid_verification", "invalid verification input")
+}
+
+priv fn verification_conflict() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        422u16,
+        "verification_conflict",
+        "verification already exists",
+    )
+}
+
+/// Single authoritative `sql.Error` -> `AuthError` mapping shared by identity,
+/// session and verification storage. Only the operation context selects the
+/// validation/conflict codes; transport, transaction, constraint and
+/// unexpected-error classes map identically. Unexpected internal errors map
+/// to 500 like the row-count invariants rather than claiming unavailability.
 priv fn storage_error_for(err: sql.Error, context: StorageErrorContext) -> AuthError {
     match err {
         sql.Error.UniqueViolation => match context {
             .Identity => identity_conflict(),
             .Session => session_conflict(),
+            .Verification => verification_conflict(),
         },
         sql.Error.ForeignKeyViolation => invalid_reference(),
         sql.Error.Constraint | sql.Error.Usage | sql.Error.Decode => match context {
             .Identity => invalid_identity(),
             .Session => invalid_session(),
+            .Verification => invalid_verification(),
         },
         sql.Error.Connection
             | sql.Error.Busy
             | sql.Error.Timeout
-            | sql.Error.Transaction
-            | sql.Error.Internal => storage_unavailable(),
-        sql.Error.Syntax { .. }
+            | sql.Error.Transaction => storage_unavailable(),
+        sql.Error.Internal
+            | sql.Error.Syntax { .. }
             | sql.Error.NotFound
             | sql.Error.MigrationMismatch { .. } => storage_error(),
     }
@@ -149,12 +259,16 @@ priv fn map_caught_storage_error<T>(
     Result.Err(storage_error_for(err, context))
 }
 
-/// Generate a uniform alphanumeric text identifier from secure random bytes.
-/// Bytes >= 248 are rejected so every character in the 62-symbol alphabet is
-/// equally likely. Matches Better Auth's 32-character text identifier shape.
-pub fn new_text_id() -> str needs { std.sys.Random } fails { AuthError } {
+/// Generate `length` uniform alphanumeric characters from secure random bytes
+/// using the same alphabet and unbiased rejection sampling as Better Auth's
+/// `generateId`: bytes >= 248 are rejected so every character in the 62-symbol
+/// alphabet (`a-zA-Z0-9`) is equally likely.
+pub fn new_random_alphanumeric(length: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    if length == 0u64 {
+        return "".clone()
+    }
     let out: str = ""
-    while out.len() < TEXT_ID_LENGTH {
+    while out.len() < length {
         let chunk: Vec<u8> = try {
             std.sys.Random.bytes(64u64)?
         } catch {
@@ -164,7 +278,7 @@ pub fn new_text_id() -> str needs { std.sys.Random } fails { AuthError } {
             fail random_unavailable()
         }
         for b in chunk {
-            if out.len() >= TEXT_ID_LENGTH {
+            if out.len() >= length {
                 break
             }
             if b.to_u64() < 248u64 {
@@ -176,13 +290,20 @@ pub fn new_text_id() -> str needs { std.sys.Random } fails { AuthError } {
     out
 }
 
+/// Generate a uniform alphanumeric text identifier from secure random bytes.
+/// Bytes >= 248 are rejected so every character in the 62-symbol alphabet is
+/// equally likely. Matches Better Auth's 32-character text identifier shape.
+pub fn new_text_id() -> str needs { std.sys.Random } fails { AuthError } {
+    new_random_alphanumeric(TEXT_ID_LENGTH)?
+}
+
 /// Secure session token in Better Auth's default 32-character alphanumeric
 /// shape. Never logged or returned in probe results.
 pub fn new_session_token() -> str needs { std.sys.Random } fails { AuthError } {
     new_text_id()?
 }
 
-priv fn new_uuid_id() -> str needs { std.sys.Random } fails { AuthError } {
+pub fn new_uuid_id() -> str needs { std.sys.Random } fails { AuthError } {
     let id: std.Uuid = try {
         std.Uuid.v4()?
     } catch {
@@ -191,23 +312,83 @@ priv fn new_uuid_id() -> str needs { std.sys.Random } fails { AuthError } {
     id.text()
 }
 
-/// Generate an identifier according to the configured strategy. The first
-/// fixture uses text IDs; UUID v4 is supported, while serial identity columns
-/// require database-assigned values and are explicitly refused for inserts
-/// that must know the identifier before writing.
+/// Generate an explicit identifier for strategies that generate ids in the
+/// application (text and UUID). Serial identifiers are database-generated and
+/// configured identifiers require an explicit configuration.
 pub fn new_id(generation: IdGeneration) -> str needs { std.sys.Random } fails { AuthError } {
     match generation {
         .Text => new_text_id()?,
         .Uuid => new_uuid_id()?,
-        .Serial => fail unsupported_id_generation(),
+        .Serial | .Configured => fail unsupported_id_generation(),
     }
 }
 
-priv fn validate_identity_input(user: User, encoded: str) -> () fails { AuthError } {
+/// Generate an identifier with a configured generator. The deterministic
+/// conformance fixture derives the next per-model sequence from existing row
+/// counts; the prefixed fixture combines the prefix with 32 secure random
+/// alphanumeric characters.
+pub fn configured_id(config: Config, model: str) -> str needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let generator: ConfiguredIdGenerator = match config.id_generator.clone() {
+        .Some(value) => value,
+        .None => fail unsupported_id_generation(),
+    };
+    match generator.kind {
+        .Prefixed => "${generator.prefix}${new_text_id()?}",
+        .Deterministic => {
+            let next: u64 = match max_configured_id_suffix(
+                config.clone(),
+                model.clone(),
+                generator.prefix.clone(),
+            )? {
+                .Some(maximum) => {
+                    let candidate: u64 = std.u64.saturating_add(maximum, 1u64)
+                    if candidate < generator.start {
+                        generator.start
+                    } else {
+                        candidate
+                    }
+                },
+                .None => generator.start,
+            }
+            "${generator.prefix}${model.clone()}-${next}"
+        },
+    }
+}
+
+/// Identifier for a new row when the strategy requires an explicit value.
+/// Returns None for UUID and serial strategies whose primary key is generated
+/// by PostgreSQL.
+pub fn explicit_insert_id(
+    config: Config,
+    model: str,
+) -> Option<str> needs { sql.Db, std.sys.Random } fails { AuthError } {
+    match config.id_generation {
+        .Text => Option.Some(new_text_id()?),
+        .Uuid | .Serial => Option.None,
+        .Configured => Option.Some(configured_id(config.clone(), model.clone())?),
+    }
+}
+
+/// Identifier for a synthetic (unpersisted) user response, matching upstream
+/// `ctx.generateId({model:"user"}) || generateId()`.
+pub fn new_synthetic_id(
+    config: Config,
+    model: str,
+) -> str needs { sql.Db, std.sys.Random } fails { AuthError } {
+    match config.id_generation {
+        .Text => new_text_id()?,
+        .Uuid => new_uuid_id()?,
+        .Serial => new_text_id()?,
+        .Configured => configured_id(config.clone(), model.clone())?,
+    }
+}
+
+priv fn validate_identity_input(config: Config, user: User, encoded: str) -> () fails { AuthError } {
     // Better Auth's sign-up schema accepts any string for `name`, including an
     // empty or whitespace-only string, so only identity/credential essentials
     // are required here.
-    if user.id.trim().is_empty()
+    let id_required: bool = config.id_generation is IdGeneration.Text
+    if (id_required && user.id.trim().is_empty())
         || user.email.trim().is_empty()
         || user.created_at.trim().is_empty()
         || user.updated_at.trim().is_empty()
@@ -235,60 +416,218 @@ priv fn credential_account(account_id: str, user: User, encoded: str) -> Account
     }
 }
 
-priv fn insert_identity_rows(
-    user: User,
-    account: Account,
-) -> () needs { sql.Db } fails { AuthError } {
-    let user_result: Result<i64, sql.Error> = try {
-        Result.Ok(User.insert(user)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let user_changes: i64 = match user_result {
-        .Ok(value) => value,
-        .Err(err) => fail storage_error_for(err, .Identity),
-    }
-    if user_changes != 1i64 {
-        fail storage_error()
-    }
-    let account_result: Result<i64, sql.Error> = try {
-        Result.Ok(Account.insert(account)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let account_changes: i64 = match account_result {
-        .Ok(value) => value,
-        .Err(err) => fail storage_error_for(err, .Identity),
-    }
-    if account_changes != 1i64 {
-        fail storage_error()
+priv fn optional_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_quote(text),
+        .None => "null".clone(),
     }
 }
 
-/// Persist one user row and its credential account row in a single
-/// transaction. The caller supplies the already-normalized email and the
-/// already-encoded credential record; this function does not normalize or
-/// rehash either value. Unknown application columns are untouched because only
-/// the typed columns are inserted. A hook veto inside the transaction or any
-/// database failure rolls back both rows; the after-create effect is emitted
-/// exactly once only after commit.
-pub fn create_identity(
+priv fn bool_json(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}
+
+priv fn user_core_json(user: User) -> str {
+    let out: str = "{"
+    let first: bool = true
+    if !user.id.is_empty() {
+        first = json_object_entry(mut out, first, "id".clone(), json_quote(user.id.clone()))
+    }
+    first = json_object_entry(mut out, first, "name".clone(), json_quote(user.name.clone()))
+    first = json_object_entry(mut out, first, "email".clone(), json_quote(user.email.clone()))
+    first = json_object_entry(mut out, first, "emailVerified".clone(), bool_json(user.email_verified))
+    first = json_object_entry(mut out, first, "image".clone(), optional_json(user.image.clone()))
+    first = json_object_entry(mut out, first, "createdAt".clone(), json_quote(user.created_at.clone()))
+    first = json_object_entry(mut out, first, "updatedAt".clone(), json_quote(user.updated_at.clone()))
+    out.push("}")
+    out
+}
+
+priv fn account_core_json(account: Account, include_id: bool) -> str {
+    let out: str = "{"
+    let first: bool = true
+    if include_id {
+        first = json_object_entry(mut out, first, "id".clone(), json_quote(account.id.clone()))
+    }
+    first = json_object_entry(mut out, first, "accountId".clone(), json_quote(account.account_id.clone()))
+    first = json_object_entry(mut out, first, "providerId".clone(), json_quote(account.provider_id.clone()))
+    first = json_object_entry(mut out, first, "userId".clone(), json_quote(account.user_id.clone()))
+    first = json_object_entry(mut out, first, "accessToken".clone(), optional_json(account.access_token.clone()))
+    first = json_object_entry(mut out, first, "refreshToken".clone(), optional_json(account.refresh_token.clone()))
+    first = json_object_entry(mut out, first, "idToken".clone(), optional_json(account.id_token.clone()))
+    first = json_object_entry(mut out, first, "accessTokenExpiresAt".clone(), optional_json(account.access_token_expires_at.clone()))
+    first = json_object_entry(mut out, first, "refreshTokenExpiresAt".clone(), optional_json(account.refresh_token_expires_at.clone()))
+    first = json_object_entry(mut out, first, "scope".clone(), optional_json(account.scope.clone()))
+    first = json_object_entry(mut out, first, "password".clone(), optional_json(account.password.clone()))
+    first = json_object_entry(mut out, first, "createdAt".clone(), json_quote(account.created_at.clone()))
+    first = json_object_entry(mut out, first, "updatedAt".clone(), json_quote(account.updated_at.clone()))
+    out.push("}")
+    out
+}
+
+priv fn execute_insert_id(
+    config: Config,
+    model: str,
+    canonical_json: str,
+    explicit_id: Option<str>,
+    context: StorageErrorContext,
+    not_created_is_session: bool,
+) -> str needs { sql.Db } fails { AuthError } {
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let (statement, params) = build_insert(
+        config.clone(),
+        model.clone(),
+        canonical_json,
+        include_id,
+    )?
+    match explicit_id {
+        .Some(id) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    if not_created_is_session {
+                        fail session_not_created()
+                    } else {
+                        fail storage_error()
+                    }
+                } else {
+                    id.clone()
+                },
+                .Err(err) => fail storage_error_for(err, context),
+            }
+        },
+        .None => {
+            let id_column: str = match model_column(config, model, "id".clone()) {
+                .Some(column) => column,
+                .None => "id".clone(),
+            }
+            let returning_sql: str = "${statement} RETURNING ${quote_ident(id_column)}::text AS \"id\""
+            let result: Result<Option<IdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<IdRow>(returning_sql, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(.Some(row)) => row.id.clone(),
+                .Ok(.None) => if not_created_is_session {
+                    fail session_not_created()
+                } else {
+                    fail storage_error()
+                },
+                .Err(err) => fail storage_error_for(err, context),
+            }
+        },
+    }
+}
+
+priv fn insert_user_and_account(
+    config: Config,
     user: User,
     encoded: str,
+    fields_json: str,
+) -> (User, Account) needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_user_id: Option<str> = match config.id_generation {
+        .Uuid | .Serial => .None,
+        .Text => {
+            if user.id.trim().is_empty() {
+                fail invalid_identity()
+            }
+            .Some(user.id.clone())
+        },
+        .Configured => {
+            if user.id.trim().is_empty() {
+                explicit_insert_id(config.clone(), "user".clone())?
+            } else {
+                .Some(user.id.clone())
+            }
+        },
+    };
+    let insert_user_id: str = match explicit_user_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let user_for_insert: User = User {
+        id: insert_user_id,
+        ..user.clone()
+    }
+    let user_core: str = user_core_json(user_for_insert.clone())
+    let user_merged: str = merge_json_objects(user_core, fields_json)?
+    let user_create: str = project_create_row(user_merged, "user".clone(), config.clone())?
+    let user_id: str = execute_insert_id(
+        config.clone(),
+        "user".clone(),
+        user_create,
+        explicit_user_id,
+        .Identity,
+        false,
+    )?
+    let created_user: User = User {
+        id: user_id.clone(),
+        ..user_for_insert.clone()
+    }
+
+    let explicit_account_id: Option<str> = explicit_insert_id(config.clone(), "account".clone())?
+    let account: Account = credential_account(
+        match explicit_account_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+        created_user.clone(),
+        encoded.clone(),
+    )
+    let account_core: str = account_core_json(
+        account.clone(),
+        explicit_account_id is Option.Some { .. },
+    )
+    let account_create: str = project_create_row(
+        account_core,
+        "account".clone(),
+        config.clone(),
+    )?
+    let account_id: str = execute_insert_id(
+        config.clone(),
+        "account".clone(),
+        account_create,
+        explicit_account_id,
+        .Identity,
+        false,
+    )?
+    let created_account: Account = Account {
+        id: account_id,
+        ..account.clone()
+    }
+    (created_user, created_account)
+}
+
+/// Persist one user row and its credential account row in a single
+/// transaction using an explicit configuration and optional additional-field
+/// input.
+pub fn create_identity_with_config(
+    config: Config,
+    user: User,
+    encoded: str,
+    fields_json: str,
 ) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
-    validate_identity_input(user.clone(), encoded.clone())?
-    let account_id: str = new_text_id()?
-    let account: Account = credential_account(account_id, user.clone(), encoded.clone())
+    validate_identity_input(config.clone(), user.clone(), encoded.clone())?
     let attempt: Result<User, AuthError> = try {
         let created: User = sql.tx(|mut tx: sql.Tx| -> User {
-            provide { sql.InTx(tx.id()) } {
-                insert_identity_rows(user.clone(), account.clone())?
+            let inserted: (User, Account) = provide { sql.InTx(tx.id()) } {
+                insert_user_and_account(
+                    config.clone(),
+                    user.clone(),
+                    encoded.clone(),
+                    fields_json.clone(),
+                )?
             }
-            match IdentityHooks.before_commit(user.clone()) {
+            match IdentityHooks.before_commit(inserted.0.clone()) {
                 .Veto => fail identity_vetoed(),
                 .Continue => (),
             }
-            user.clone()
+            inserted.0
         })?
         Result.Ok(created)
     } catch {
@@ -304,8 +643,6 @@ pub fn create_identity(
         .Ok(value) => value,
         .Err(err) => fail err,
     }
-    // Queue after-commit effects per committed attempt. Rolled-back attempts
-    // never reach this point, so retrying a failed attempt cannot replay them.
     let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
     queued.push(IdentityEffect {
         hook: "user.create.after".clone(),
@@ -315,6 +652,15 @@ pub fn create_identity(
         IdentityHooks.after_create(effect)
     }
     created
+}
+
+/// Persist one user row and its credential account row using the default
+/// configuration.
+pub fn create_identity(
+    user: User,
+    encoded: str,
+) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
+    create_identity_with_config(Config.default(), user, encoded, "{}".clone())?
 }
 
 /// Persist a user, credential account and initial remembered session in one
@@ -333,36 +679,61 @@ pub fn create_identity_with_session(
     create_identity_with_session_remembered(user, encoded, call, true)?
 }
 
-/// Persist a user, credential account and initial session in one transaction.
-/// `remember: false` persists upstream's one-day row lifetime for a
-/// non-remembered signup session. The session insert is a nested operation
-/// routed through `sql.InTx`; any failure or hook veto rolls back all three
-/// rows and emits no effect.
-pub fn create_identity_with_session_remembered(
+/// Persist a user, credential account and initial session in one transaction
+/// with additional-field input.
+priv fn create_identity_with_session_core(
     user: User,
     encoded: str,
+    fields_json: str,
     call: Call,
     remember: bool,
+    tag_session_errors: bool,
 ) -> (User, Session) needs {
     sql.Db,
     IdentityHooks,
     std.sys.Clock,
     std.sys.Random,
 } fails { AuthError } {
-    validate_identity_input(user.clone(), encoded.clone())?
-    let account_id: str = new_text_id()?
-    let account: Account = credential_account(account_id, user.clone(), encoded.clone())
+    let config: Config = call.config.clone()
+    validate_identity_input(config.clone(), user.clone(), encoded.clone())?
     let attempt: Result<(User, Session), AuthError> = try {
         let created: (User, Session) = sql.tx(|mut tx: sql.Tx| -> (User, Session) {
-            let session: Session = provide { sql.InTx(tx.id()) } {
-                insert_identity_rows(user.clone(), account.clone())?
-                insert_session_in_tx(user.id.clone(), call.clone(), remember)?
+            let outcome: (User, Account, Session) = provide { sql.InTx(tx.id()) } {
+                let inserted: (User, Account) = insert_user_and_account(
+                    config.clone(),
+                    user.clone(),
+                    encoded.clone(),
+                    fields_json.clone(),
+                )?
+                let session_result: Result<Session, AuthError> = try {
+                    Result.Ok(insert_session_in_tx(
+                        inserted.0.id.clone(),
+                        call.clone(),
+                        remember,
+                    )?)
+                } catch {
+                    err => Result.Err(err)
+                };
+                let session: Session = match session_result {
+                    .Ok(value) => value,
+                    .Err(err) => if tag_session_errors && err.code != "session_not_created" {
+                        fail AuthError.new(
+                            .Internal,
+                            err.status,
+                            "session_create_failed".clone(),
+                            err.message.clone(),
+                        )
+                    } else {
+                        fail err
+                    },
+                }
+                (inserted.0, inserted.1, session)
             }
-            match IdentityHooks.before_commit(user.clone()) {
+            match IdentityHooks.before_commit(outcome.0.clone()) {
                 .Veto => fail identity_vetoed(),
                 .Continue => (),
             }
-            (user.clone(), session)
+            (outcome.0, outcome.2)
         })?
         Result.Ok(created)
     } catch {
@@ -389,15 +760,187 @@ pub fn create_identity_with_session_remembered(
     created
 }
 
+pub fn create_identity_with_session_fields_remembered(
+    user: User,
+    encoded: str,
+    fields_json: str,
+    call: Call,
+    remember: bool,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    create_identity_with_session_core(
+        user,
+        encoded,
+        fields_json,
+        call,
+        remember,
+        false,
+    )?
+}
+
+/// Sign-up variant that distinguishes a session-insert failure
+/// (`session_not_created` for a null/vetoed session, `session_create_failed`
+/// for a thrown storage error) from user/account creation failures.
+pub fn create_signup_identity_with_session(
+    user: User,
+    encoded: str,
+    fields_json: str,
+    call: Call,
+    remember: bool,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    create_identity_with_session_core(
+        user,
+        encoded,
+        fields_json,
+        call,
+        remember,
+        true,
+    )?
+}
+
+/// Persist a user, credential account and initial session in one transaction.
+/// `remember: false` persists upstream's one-day row lifetime for a
+/// non-remembered signup session. The session insert is a nested operation
+/// routed through `sql.InTx`; any failure or hook veto rolls back all three
+/// rows and emits no effect.
+pub fn create_identity_with_session_remembered(
+    user: User,
+    encoded: str,
+    call: Call,
+    remember: bool,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    create_identity_with_session_fields_remembered(
+        user,
+        encoded,
+        "{}".clone(),
+        call,
+        remember,
+    )?
+}
+
 /// Exact lookup of a user row by the caller-normalized email. This performs no
 /// trimming or case folding and never mutates the stored email; uniqueness and
 /// normalization remain the caller's and the database's responsibility.
 pub fn find_user_by_email(email: str) -> Option<User> needs { sql.Db } fails { AuthError } {
-    let user_result: Result<Option<User>, sql.Error> = try {
-        Result.Ok(sql.query_opt<User>(
-            "SELECT \"id\", \"name\", \"email\", \"emailVerified\", \"image\", \"createdAt\", \"updatedAt\" FROM \"user\" WHERE \"email\" = ? LIMIT 1",
-            [sql.text(email.clone())],
+    find_user_by_email_with_config(Config.default(), email)?
+}
+
+/// Exact lookup of a user and its credential account by the caller-normalized
+/// email using the default configuration.
+pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { AuthError } {
+    find_identity_with_config(Config.default(), email)?
+}
+
+/// Exact lookup of a user's credential account matching upstream
+/// `internalAdapter.findCredentialAccount`: `userId`, `providerId =
+/// "credential"` and `accountId = userId`, ordered deterministically by
+/// creation time and id when duplicates exist.
+pub fn find_credential_account_with_config(
+    config: Config,
+    user_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let user_id_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let provider_col: str = match model_column(config.clone(), "account".clone(), "providerId".clone()) {
+        .Some(value) => value,
+        .None => "providerId".clone(),
+    }
+    let account_id_col: str = match model_column(config.clone(), "account".clone(), "accountId".clone()) {
+        .Some(value) => value,
+        .None => "accountId".clone(),
+    }
+    let created_col: str = match model_column(config.clone(), "account".clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => "createdAt".clone(),
+    }
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let user_id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_id_col)} = ? AND ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 1"
+    let account_result: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Account>(
+            statement,
+            [
+                user_id_bind,
+                sql.text("credential".clone()),
+                sql.text(user_id.clone()),
+            ],
         )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match account_result {
+        .Ok(.Some(account)) => Option.Some(account),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+pub fn find_credential_account(user_id: str) -> Option<Account> needs {
+    sql.Db,
+} fails { AuthError } {
+    find_credential_account_with_config(Config.default(), user_id)?
+}
+
+/// Exact lookup of a user and its credential account by the caller-normalized
+/// email under an explicit configuration. The credential account must belong
+/// to the user row and carry the user's id as its `accountId`, matching
+/// upstream credential sign-in selection.
+pub fn find_identity_with_config(
+    config: Config,
+    email: str,
+) -> Option<Identity> needs { sql.Db } fails { AuthError } {
+    let user: User = match find_user_by_email_with_config(config.clone(), email)? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match find_credential_account_with_config(config, user.id.clone())? {
+        .Some(account) => Option.Some(Identity {
+            user: user,
+            account: account,
+        }),
+        .None => Option.None,
+    }
+}
+
+pub fn find_user_by_email_with_config(
+    config: Config,
+    email: str,
+) -> Option<User> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let email_col: str = match model_column(config.clone(), "user".clone(), "email".clone()) {
+        .Some(value) => value,
+        .None => "email".clone(),
+    }
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(email_col)} = ? LIMIT 1"
+    let user_result: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.query_opt<User>(statement, [sql.text(email.clone())])?)
     } catch {
         err => Result.Err(err),
     }
@@ -408,35 +951,858 @@ pub fn find_user_by_email(email: str) -> Option<User> needs { sql.Db } fails { A
     }
 }
 
-/// Exact lookup of a user and its credential account by the caller-normalized
-/// email. The credential account must belong to the user row and carry the
-/// user's id as its `accountId`, matching upstream credential sign-in
-/// selection. This performs no trimming or case folding and never mutates the
-/// stored email; uniqueness and normalization remain the caller's and the
-/// database's responsibility.
-pub fn find_identity(email: str) -> Option<Identity> needs { sql.Db } fails { AuthError } {
-    let user: User = match find_user_by_email(email)? {
-        .Some(value) => value,
-        .None => return .None,
+priv fn prepared_user_update_json(update_json: str, now_text: str) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
     }
-    let account_result: Result<Option<Account>, sql.Error> = try {
+    let value: str = match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "createdAt" && key != "updatedAt" {
+                    let rendered: str = values[i].clone().encode()
+                    if key == "email" {
+                        match values[i].clone() {
+                            .Str { value: text } => if !text.is_empty() {
+                                rendered = json_quote(credential_ascii_lower(text))
+                            },
+                            _ => (),
+                        }
+                    }
+                    first = json_object_entry(mut out, first, key, rendered)
+                }
+                i += 1u64
+            }
+            json_object_entry(mut out, first, "updatedAt".clone(), json_quote(now_text.clone()))
+            out.push("}")
+            out
+        },
+        _ => return Result.Err(invalid_identity()),
+    }
+    Result.Ok(value)
+}
+
+priv fn update_user_matching(
+    config: Config,
+    where_field: str,
+    where_value: sql.Val,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let prepared: str = match prepared_user_update_json(update_json, now_text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let (statement_base, params) = build_update(
+        config.clone(),
+        "user".clone(),
+        prepared,
+        where_field,
+        where_value,
+    )?
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let statement: str = "${statement_base} RETURNING ${columns}"
+    let updated: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<User>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match updated {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Update supplied fields of one user by id, lowercasing email and refreshing
+/// `updatedAt` like upstream internalAdapter.updateUser. Untouched core and
+/// additional columns are preserved; unique/constraint failures map through the
+/// shared sanitized storage error ladder.
+pub fn update_user_with_config(
+    config: Config,
+    user_id: str,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    update_user_matching(config, "id".clone(), id_bind, update_json)?
+}
+
+/// Update supplied fields of one user by caller-normalized email, matching
+/// upstream internalAdapter.updateUserByEmail (which lowercases both the
+/// lookup and any supplied email value).
+pub fn update_user_by_email_with_config(
+    config: Config,
+    email: str,
+    update_json: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if email.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let email_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "email".clone(),
+        credential_ascii_lower(email),
+    )?
+    update_user_matching(config, "email".clone(), email_bind, update_json)?
+}
+
+pub fn update_user(user_id: str, update_json: str) -> Option<User> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_user_with_config(Config.default(), user_id, update_json)?
+}
+
+pub fn update_user_by_email(email: str, update_json: str) -> Option<User> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_user_by_email_with_config(Config.default(), email, update_json)?
+}
+
+priv fn prepared_account_update_json(
+    update_json: str,
+    now_text: str,
+) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    }
+    let value: str = match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "createdAt" && key != "updatedAt" {
+                    let rendered: str = values[i].clone().encode()
+                    first = json_object_entry(mut out, first, key, rendered)
+                }
+                i += 1u64
+            }
+            json_object_entry(mut out, first, "updatedAt".clone(), json_quote(now_text.clone()))
+            out.push("}")
+            out
+        },
+        _ => return Result.Err(invalid_identity()),
+    }
+    Result.Ok(value)
+}
+
+priv fn update_account_matching(
+    config: Config,
+    where_field: str,
+    where_value: sql.Val,
+    update_json: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let projected_additional: str =
+        project_additional_update(update_json.clone(), "account".clone(), config.clone())?
+    let merged_update: str = merge_json_objects(update_json, projected_additional)?
+    let prepared: str = match prepared_account_update_json(merged_update, now_text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let (statement_base, params) = build_update(
+        config.clone(),
+        "account".clone(),
+        prepared,
+        where_field,
+        where_value,
+    )?
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let statement: str = "${statement_base} RETURNING ${columns}"
+    let updated: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<Account>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match updated {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Update supplied fields of one account row by id and refresh `updatedAt`
+/// like upstream adapter `onUpdate`. Untouched core and additional columns are
+/// preserved; unique/constraint failures map through the shared sanitized
+/// storage error ladder.
+pub fn update_account_with_config(
+    config: Config,
+    account_id: str,
+    update_json: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if account_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    update_account_matching(config, "id".clone(), id_bind, update_json)?
+}
+
+pub fn update_account(
+    account_id: str,
+    update_json: str,
+) -> Option<Account> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_account_with_config(Config.default(), account_id, update_json)?
+}
+
+/// Update only the credential password record for one account id, refreshing
+/// `updatedAt` and preserving additional columns.
+pub fn update_credential_account_password_with_config(
+    config: Config,
+    account_id: str,
+    encoded: str,
+) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if encoded.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let update_json: str = "{\"password\":${json_quote(encoded)}}"
+    update_account_with_config(config, account_id, update_json)?
+}
+
+pub fn update_credential_account_password(
+    account_id: str,
+    encoded: str,
+) -> Option<Account> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_credential_account_password_with_config(
+        Config.default(),
+        account_id,
+        encoded,
+    )?
+}
+
+/// Create and link one credential account for `user_id` matching upstream
+/// `internalAdapter.linkAccount`: `userId`, `providerId = "credential"`,
+/// `accountId = userId`, hashed password and fresh timestamps. Mapped
+/// schema/tables/columns, configured id generation and additional-field
+/// defaults are applied through the shared projection helpers.
+pub fn link_credential_account_with_config(
+    config: Config,
+    user_id: str,
+    encoded: str,
+) -> Account needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    if user_id.trim().is_empty() || encoded.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let explicit_account_id: Option<str> =
+        explicit_insert_id(config.clone(), "account".clone())?
+    let account: Account = Account {
+        id: match explicit_account_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+        account_id: user_id.clone(),
+        provider_id: "credential".clone(),
+        user_id: user_id.clone(),
+        access_token: .None,
+        refresh_token: .None,
+        id_token: .None,
+        access_token_expires_at: .None,
+        refresh_token_expires_at: .None,
+        scope: .None,
+        password: .Some(encoded.clone()),
+        created_at: now_text.clone(),
+        updated_at: now_text,
+    }
+    let account_core: str = account_core_json(
+        account.clone(),
+        explicit_account_id is Option.Some { .. },
+    )
+    let account_create: str = project_create_row(
+        account_core,
+        "account".clone(),
+        config.clone(),
+    )?
+    let account_id: str = execute_insert_id(
+        config.clone(),
+        "account".clone(),
+        account_create,
+        explicit_account_id,
+        .Identity,
+        false,
+    )?
+    Account {
+        id: account_id,
+        ..account.clone()
+    }
+}
+
+pub fn link_credential_account(
+    user_id: str,
+    encoded: str,
+) -> Account needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    link_credential_account_with_config(Config.default(), user_id, encoded)?
+}
+
+/// Exact lookup of an OAuth/provider account by `(providerId, accountId)`.
+/// Deterministic ordering mirrors the credential lookup.
+pub fn find_account_by_key_with_config(
+    config: Config,
+    provider_id: str,
+    account_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let provider_col: str = match model_column(config.clone(), "account".clone(), "providerId".clone()) {
+        .Some(value) => value,
+        .None => "providerId".clone(),
+    }
+    let account_id_col: str = match model_column(config.clone(), "account".clone(), "accountId".clone()) {
+        .Some(value) => value,
+        .None => "accountId".clone(),
+    }
+    let created_col: str = match model_column(config.clone(), "account".clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => "createdAt".clone(),
+    }
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 1"
+    let result: Result<Option<Account>, sql.Error> = try {
         Result.Ok(sql.query_opt<Account>(
-            "SELECT \"id\", \"accountId\", \"providerId\", \"userId\", \"accessToken\", \"refreshToken\", \"idToken\", \"accessTokenExpiresAt\", \"refreshTokenExpiresAt\", \"scope\", \"password\", \"createdAt\", \"updatedAt\" FROM \"account\" WHERE \"userId\" = ? AND \"providerId\" = ? AND \"accountId\" = ? ORDER BY \"createdAt\" ASC, \"id\" ASC LIMIT 1",
-            [
-                sql.text(user.id.clone()),
-                sql.text("credential".clone()),
-                sql.text(user.id.clone()),
-            ],
+            statement,
+            [sql.text(provider_id.clone()), sql.text(account_id.clone())],
         )?)
     } catch {
         err => Result.Err(err),
     }
-    match account_result {
-        .Ok(.Some(account)) => Option.Some(Identity {
-            user: user,
-            account: account,
-        }),
-        .Ok(.None) => Option.None,
+    match result {
+        .Ok(value) => value,
         .Err(err) => fail storage_error_for(err, .Identity),
     }
+}
+
+pub fn find_account_by_id_with_config(
+    config: Config,
+    account_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Account>(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// List every account row owned by one user in deterministic creation order.
+pub fn find_accounts_by_user_with_config(
+    config: Config,
+    user_id: str,
+) -> Vec<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let user_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let created_col: str = match model_column(config.clone(), "account".clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => "createdAt".clone(),
+    }
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+    let result: Result<Vec<Account>, sql.Error> = try {
+        Result.Ok(sql.query_as<Account>(statement, [user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Delete one account row only when it belongs to `user_id`; returns whether a
+/// row was removed.
+pub fn delete_user_account_with_config(
+    config: Config,
+    user_id: str,
+    account_id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    if account_id.trim().is_empty() || user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let user_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(user_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind, user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes == 1i64,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Public account projection (`parseAccountOutput` minus `scope`): core public
+/// fields in upstream order plus returned additional fields. Tokens, password,
+/// token expiry and hidden additional fields are never included.
+pub fn account_public_json_with_config(
+    config: Config,
+    account: Account,
+) -> str needs { sql.Db } fails { AuthError } {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(mut out, first, "id".clone(), json_quote(account.id.clone()))
+    first = json_object_entry(
+        mut out,
+        first,
+        "accountId".clone(),
+        json_quote(account.account_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "providerId".clone(),
+        json_quote(account.provider_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "userId".clone(),
+        json_quote(account.user_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "createdAt".clone(),
+        json_quote(normalize_iso_millis(account.created_at.clone())),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "updatedAt".clone(),
+        json_quote(normalize_iso_millis(account.updated_at.clone())),
+    )
+    out.push("}")
+    let _ = first
+    let extra: str = if has_returned_additional(config.clone(), "account".clone()) {
+        let id_bind: sql.Val = bind_field_text(
+            config.clone(),
+            "account".clone(),
+            "id".clone(),
+            account.id.clone(),
+        )?
+        match fetch_all_additional_row(
+            config.clone(),
+            "account".clone(),
+            "id".clone(),
+            id_bind,
+        )? {
+            .Some(row) => project_additional_output(row, "account".clone(), config)?,
+            .None => "{}".clone(),
+        }
+    } else {
+        "{}".clone()
+    };
+    merge_json_objects(out, extra)?
+}
+
+/// Resolve an OAuth account key's owner, distinguishing an orphaned account
+/// row (missing user) from an owned row and an absent key.
+pub fn find_account_owner_by_key_with_config(
+    config: Config,
+    provider_id: str,
+    account_id: str,
+) -> AccountOwner needs { sql.Db } fails { AuthError } {
+    let account: Account = match find_account_by_key_with_config(
+        config.clone(),
+        provider_id,
+        account_id,
+    )? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match find_user_by_id_with_config(config, account.user_id.clone())? {
+        .Some(user) => .Owned {
+            account: account,
+            user: user,
+        },
+        .None => .Orphaned { account: account },
+    }
+}
+
+/// Build the canonical JSON snapshot (all core fields plus all additional
+/// fields, including hidden ones) for one stored account row.
+pub fn account_canonical_json_with_config(
+    config: Config,
+    account: Account,
+) -> str needs { sql.Db } fails { AuthError } {
+    let core: str = account_core_json(account.clone(), true)
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account.id.clone(),
+    )?
+    let extra: str = match fetch_all_additional_row(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => project_all_additional_output(row, "account".clone(), config)?,
+        .None => "{}".clone(),
+    }
+    merge_json_objects(core, extra)?
+}
+
+/// Insert one account row from canonical core + additional fields inside the
+/// current transaction scope. Returns the stored row and canonical snapshot.
+pub fn insert_account_with_config(
+    config: Config,
+    account_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let base: str = "{\"createdAt\":${json_quote(now_text.clone())},\"updatedAt\":${json_quote(now_text)}}"
+    let merged: str = merge_json_objects(base, account_json)?
+    let explicit_account_id: Option<str> = explicit_insert_id(config.clone(), "account".clone())?
+    let with_id: str = match explicit_account_id.clone() {
+        .Some(value) => merge_json_objects(
+            merged,
+            "{\"id\":${json_quote(value)}}",
+        )?,
+        .None => merged,
+    }
+    let create_json: str = project_create_row(with_id, "account".clone(), config.clone())?
+    let account_id: str = execute_insert_id(
+        config.clone(),
+        "account".clone(),
+        create_json.clone(),
+        explicit_account_id,
+        .Identity,
+        false,
+    )?
+    let account: Account = match find_account_by_id_with_config(config.clone(), account_id.clone())? {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let canonical: str = account_canonical_json_with_config(config, account.clone())?
+    Option.Some(StoredAccount {
+        account: account,
+        canonical_json: canonical,
+    })
+}
+
+pub fn create_account_with_config(
+    config: Config,
+    account_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    insert_account_with_config(config, account_json)?
+}
+
+/// Link one OAuth/provider account row for an existing user.
+pub fn link_account_with_config(
+    config: Config,
+    user_id: str,
+    account_fields_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let user_json: str = "{\"userId\":${json_quote(user_id)}}"
+    let merged: str = merge_json_objects(user_json, account_fields_json)?
+    insert_account_with_config(config, merged)?
+}
+
+/// Persist a new OAuth user and provider account atomically in one
+/// transaction. A `user.create.before` veto (or any insert failure) rolls back
+/// both rows; `user.create.after` runs only after commit.
+pub fn create_oauth_identity_with_config(
+    config: Config,
+    user: User,
+    user_fields_json: str,
+    account_fields_json: str,
+) -> (User, Account) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    if user.email.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let created_at: str = if user.created_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.created_at.clone()
+    };
+    let updated_at: str = if user.updated_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.updated_at.clone()
+    };
+    let attempt: Result<(User, Account), AuthError> = try {
+        let created: (User, Account) = sql.tx(|mut tx: sql.Tx| -> (User, Account) {
+            let outcome: (User, Account) = provide { sql.InTx(tx.id()) } {
+                let explicit_user_id: Option<str> = match config.id_generation {
+                    .Text => if user.id.trim().is_empty() {
+                        Option.Some(new_text_id()?)
+                    } else {
+                        Option.Some(user.id.clone())
+                    },
+                    .Uuid | .Serial => Option.None,
+                    .Configured => if user.id.trim().is_empty() {
+                        Option.Some(configured_id(config.clone(), "user".clone())?)
+                    } else {
+                        Option.Some(user.id.clone())
+                    },
+                }
+                let user_for_insert: User = User {
+                    id: match explicit_user_id.clone() {
+                        .Some(value) => value,
+                        .None => "".clone(),
+                    },
+                    name: user.name.clone(),
+                    email: credential_ascii_lower(user.email.clone()),
+                    email_verified: user.email_verified,
+                    image: user.image.clone(),
+                    created_at: created_at.clone(),
+                    updated_at: updated_at.clone(),
+                }
+                let user_core: str = user_core_json(user_for_insert.clone())
+                let user_merged: str = merge_json_objects(user_core, user_fields_json.clone())?
+                let user_create: str = project_create_row(user_merged, "user".clone(), config.clone())?
+                let user_id: str = execute_insert_id(
+                    config.clone(),
+                    "user".clone(),
+                    user_create,
+                    explicit_user_id,
+                    .Identity,
+                    false,
+                )?
+                let created_user: User = User {
+                    id: user_id.clone(),
+                    ..user_for_insert.clone()
+                }
+                let account_user_json: str = "{\"userId\":${json_quote(user_id.clone())}}"
+                let account_merged: str = merge_json_objects(
+                    account_user_json,
+                    account_fields_json.clone(),
+                )?
+                let stored: StoredAccount = match insert_account_with_config(
+                    config.clone(),
+                    account_merged,
+                )? {
+                    .Some(value) => value,
+                    .None => fail storage_error(),
+                }
+                (created_user, stored.account)
+            }
+            match IdentityHooks.before_commit(outcome.0.clone()) {
+                .Veto => fail identity_vetoed(),
+                .Continue => (),
+            }
+            outcome
+        })?
+        Result.Ok(created)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        err => map_caught_storage_error<(User, Account)>(err, .Identity),
+    }
+    let created: (User, Account) = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
+    queued.push(IdentityEffect {
+        hook: "user.create.after".clone(),
+        user: created.0.clone(),
+    })
+    for effect in queued {
+        IdentityHooks.after_create(effect)
+    }
+    created
+}
+
+priv fn delete_rows_for_user(
+    config: Config,
+    model: str,
+    field: str,
+    value_bind: sql.Val,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let column: str = match model_column(config, model, field.clone()) {
+        .Some(value) => value,
+        .None => field,
+    }
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(column)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [value_bind.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail storage_error(),
+    }
+}
+
+/// Delete one user with every owned account and session row in a single
+/// PostgreSQL transaction, matching upstream `internalAdapter.deleteUser`
+/// ordering (sessions, accounts, user) and verifying the user row is gone
+/// before commit. A skipped row-level delete maps to FAILED_TO_DELETE_USER and
+/// rolls back all staged deletes; driver failures also roll back everything
+/// and map to a sanitized 500.
+pub fn delete_user_with_config(
+    config: Config,
+    user_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    let account_user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let session_user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let attempt: Result<(), AuthError> = try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                delete_rows_for_user(
+                    config.clone(),
+                    "session".clone(),
+                    "userId".clone(),
+                    session_user_bind.clone(),
+                )?
+                delete_rows_for_user(
+                    config.clone(),
+                    "account".clone(),
+                    "userId".clone(),
+                    account_user_bind.clone(),
+                )?
+                delete_rows_for_user(
+                    config.clone(),
+                    "user".clone(),
+                    "id".clone(),
+                    user_bind.clone(),
+                )?
+                match find_user_by_id_with_config(config.clone(), user_id.clone())? {
+                    .Some(_) => fail delete_user_failed(),
+                    .None => (),
+                }
+            }
+        })?
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(storage_error()),
+    }
+    match attempt {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn delete_user(user_id: str) -> () needs { sql.Db } fails { AuthError } {
+    delete_user_with_config(Config.default(), user_id)?
 }

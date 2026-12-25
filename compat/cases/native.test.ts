@@ -26,8 +26,8 @@ const repoRoot = resolve(compatRoot, "..");
 const POSTGRES_UID = 999;
 const POSTGRES_GID = 999;
 const READY_TIMEOUT_MS = 30_000;
-const UNDER_LIMIT_HEAD_BYTES = 8192;
-const OVER_LIMIT_HEAD_BYTES = 8193;
+const UNDER_LIMIT_HEAD_BYTES = 16384;
+const OVER_LIMIT_HEAD_BYTES = 16385;
 
 const ownedContainers = new Set<string>();
 
@@ -529,8 +529,11 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
       nodePeer.port,
       chunkedRequestHead(OVER_LIMIT_HEAD_BYTES),
     );
-    // Blood's parser rejects >8192-byte heads (431) while Node 26 accepts 8193
-    // bytes (200); sizes above 8192 stay uncovered until the 3.7 native HTTP prerequisite.
+    // Reviewed Task 3.7 HTTP revision raises Blood's explicit head ceiling to
+    // 16384 bytes (matching Node's default 16384 header budget). Blood accepts
+    // 16384 and rejects 16385 with 431; Node's total-head boundary also depends
+    // on request-line length (observed 16417 for this fixture), so the Blood
+    // bound is intentionally conservative and documented.
     expect(peerUnder).toEqual({ status: 200, body: "ok" });
     expect(peerOver).toEqual({ status: 200, body: "ok" });
   } finally {

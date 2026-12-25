@@ -445,6 +445,119 @@ fn is_trusted_origin(
     false
 }
 
+/// Whether a callbackURL is trusted under the configured origin policy. Empty
+/// values are ignored, relative paths are allowed and absolute URLs must match
+/// the configured origin or trusted origins. `disableOriginCheck` skips it.
+pub fn trusted_callback_url(call: Call, url: str) -> bool {
+    if call.request_policy.disable_origin_check || url.is_empty() {
+        return true
+    }
+    is_trusted_origin(call, url, true)
+}
+
+/// Validate a query-string callbackURL like upstream `originCheck`, returning
+/// the upstream FORBIDDEN/INVALID_CALLBACK_URL error for untrusted absolute URLs.
+pub fn validate_query_callback_url(call: Call, url: Option<str>) -> () fails { AuthError } {
+    match url {
+        .None => (),
+        .Some(value) => {
+            if value.is_empty() || trusted_callback_url(call.clone(), value) {
+                return
+            }
+            fail forbidden(
+                "INVALID_CALLBACK_URL".clone(),
+                "Invalid callbackURL".clone(),
+            )
+        },
+    }
+}
+
+/// JavaScript `URLSearchParams.toString()` component encoding: ASCII
+/// alphanumerics and `*-._` are kept, space becomes `+`, and every other byte
+/// is percent-encoded as UTF-8 uppercase hex.
+pub fn url_search_params_encode(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if alpha || digit || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8 {
+            std.text.push_byte(mut out, b)
+        } else if b == 32u8 {
+            out.push("+")
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(b.to_u64() >> 4u64) & 127u8)
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(b.to_u64() & 15u64) & 127u8)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Mirrors Better Auth `appendQueryParams` for already-encoded query text.
+/// Returns None for malformed or authority-changing relative inputs.
+pub fn append_query_params(input: str, params: str) -> Option<str> {
+    if input.is_empty() || origin_has_control(input.clone()) {
+        return Option.None
+    }
+    let relative: bool = input.starts_with("/")
+    if input.starts_with("//") || input.starts_with("/\\") || origin_contains(input.clone(), "\\") {
+        return Option.None
+    }
+    let parsed: Option<std.url.Url> = try {
+        if relative {
+            Option.Some(std.url.resolve("https://better-auth.invalid", input.clone())?)
+        } else {
+            Option.Some(std.url.parse(input.clone())?)
+        }
+    } catch {
+        _ => Option.None,
+    }
+    let value: std.url.Url = match parsed {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let href: str = value.href()
+    let origin: str = value.origin()
+    if relative && origin != "https://better-auth.invalid" {
+        return Option.None
+    }
+    let base: str = if relative {
+        if href.len() < origin.len() {
+            return Option.None
+        }
+        href[origin.len()..href.len()].clone()
+    } else {
+        href
+    }
+    if params.is_empty() {
+        return Option.Some(base)
+    }
+    let hash_at: Option<u64> = find_first_of(base.clone(), "#")
+    let (before_hash, fragment): (str, str) = match hash_at {
+        .Some(at) => (base[0u64..at].clone(), base[at..base.len()].clone()),
+        .None => (base, "".clone()),
+    }
+    let query_at: Option<u64> = find_first_of(before_hash.clone(), "?")
+    let (path_part, existing): (str, str) = match query_at {
+        .Some(at) => (
+            before_hash[0u64..at].clone(),
+            before_hash[at + 1u64..before_hash.len()].clone(),
+        ),
+        .None => (before_hash, "".clone()),
+    }
+    let combined: str = if existing.is_empty() {
+        params
+    } else if existing.ends_with("&") {
+        "${existing}${params}"
+    } else {
+        "${existing}&${params}"
+    }
+    Option.Some("${path_part}?${combined}${fragment}")
+}
+
 priv fn forbidden(code: str, message: str) -> AuthError {
     AuthError.new(.InvalidInput, 403u16, code, message)
 }
@@ -680,11 +793,15 @@ priv fn validate_origin_inner(
     let can_infer: bool = origin_is_null && same_origin_fetch
     let inferred: str = ""
     if can_infer && !call.host.is_empty() {
-        let scheme: str = match call.forwarded_proto {
-            .Some(value) => {
-                if value == "https" { "https".clone() } else { "http".clone() }
-            },
-            .None => "http".clone(),
+        let scheme: str = if call.request_policy.trusted_proxy_headers {
+            match call.forwarded_proto {
+                .Some(value) => {
+                    if value == "https" { "https".clone() } else { "http".clone() }
+                },
+                .None => "http".clone(),
+            }
+        } else {
+            "http".clone()
         }
         inferred = "${scheme}://${call.host}"
     }
@@ -705,11 +822,11 @@ priv fn validate_origin_inner(
 }
 
 priv fn is_form_csrf_path(path: str) -> bool {
-    path.starts_with("/sign-in")
-        || path.starts_with("/sign-up")
-        || path.starts_with("/email-otp")
-        || path.starts_with("/magic-link")
-        || path.starts_with("/anonymous")
+    path == "/sign-in/email"
+        || path == "/sign-up/email"
+        || path == "/email-otp/send-verification-otp"
+        || path == "/sign-in/magic-link"
+        || path == "/sign-in/anonymous"
 }
 
 priv fn validate_form_csrf(call: Call) -> () fails { AuthError } {

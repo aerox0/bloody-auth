@@ -1,0 +1,2045 @@
+namespace bloody_auth
+
+/// Strict account selection input shared by `/get-access-token`,
+/// `/refresh-token` and `/account-info`.
+@derive(Eq)
+struct AccountSelection {
+    pub account_id: Option<str>,
+    pub use_cookie: bool,
+    pub user_id: Option<str>,
+}
+
+/// Normalized account row or signed account-cookie payload.
+@derive(Eq)
+struct AccountView {
+    pub id: str,
+    pub account_id: str,
+    pub provider_id: str,
+    pub user_id: str,
+    pub access_token: Option<str>,
+    pub refresh_token: Option<str>,
+    pub id_token: Option<str>,
+    pub access_token_expires_at: Option<str>,
+    pub refresh_token_expires_at: Option<str>,
+    pub scope: Option<str>,
+    pub password: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub raw_json: str,
+}
+
+@derive(Eq)
+struct ResolvedAccount {
+    pub view: AccountView,
+    pub cookie: Option<AccountView>,
+}
+
+@derive(Eq)
+struct ValidTokens {
+    pub access_token: str,
+    pub access_token_expires_at: Option<str>,
+    pub scopes_json: str,
+    pub id_token: Option<str>,
+    pub headers: Vec<Header>,
+}
+
+priv fn accounts_json_kind(value: std.json.Value) -> str {
+    field_kind(body_field_from_json(value))
+}
+
+priv fn accounts_field(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn accounts_str_field(value: std.json.Value, name: str) -> Option<str> {
+    match accounts_field(value, name) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn accounts_bool_field(value: std.json.Value, name: str) -> Option<bool> {
+    match accounts_field(value, name) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn accounts_has_field(value: std.json.Value, name: str) -> bool {
+    accounts_field(value, name) is Option.Some { .. }
+}
+
+priv fn accounts_parse_body(call: Call) -> Result<std.json.Value, Reply> {
+    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
+    if !has_body {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ))
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(credential_error(
+            400u16,
+            "BAD_REQUEST".clone(),
+            "Invalid JSON in request body".clone(),
+        )),
+    }
+}
+
+priv fn accounts_validate_selection_object(
+    root: std.json.Value,
+    prefix: str,
+    http_query_strings: bool,
+) -> Result<AccountSelection, Reply> {
+    if !(root is .Object { .. }) {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[${prefix}] Invalid input: expected object, received ${accounts_json_kind(root)}".clone(),
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    match root {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: str = keys[i].clone()
+                if key != "accountId" && key != "useAccountCookie" && key != "userId" {
+                    errors.push(
+                        "[${prefix}] Unrecognized key: ${json_quote(key)}".clone(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let has_account_id: bool = accounts_has_field(root.clone(), "accountId".clone())
+    let has_cookie: bool = accounts_has_field(root.clone(), "useAccountCookie".clone())
+    let account_id: Option<str> = match accounts_field(root.clone(), "accountId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            errors.push(
+                "[${prefix}.accountId] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+            )
+            Option.None
+        },
+    }
+    let use_cookie: bool = match accounts_field(root.clone(), "useAccountCookie".clone()) {
+        .None => false,
+        .Some(.Bool { value }) => value,
+        .Some(other) => {
+            errors.push(
+                "[${prefix}.useAccountCookie] Invalid input: expected true, received ${accounts_json_kind(other)}".clone(),
+            )
+            false
+        },
+    }
+    let user_id: Option<str> = match accounts_field(root.clone(), "userId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        .Some(other) => {
+            errors.push(
+                "[${prefix}.userId] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+            )
+            Option.None
+        },
+    }
+    if has_account_id && has_cookie {
+        errors.push(
+            "[${prefix}] Invalid input: expected exactly one of accountId or useAccountCookie".clone(),
+        )
+    }
+    if !has_account_id && !has_cookie {
+        errors.push(
+            "[${prefix}] Invalid input: expected accountId or useAccountCookie".clone(),
+        )
+    }
+    if has_cookie && !use_cookie && errors.len() == 0u64 {
+        errors.push(
+            "[${prefix}.useAccountCookie] Invalid input: expected true".clone(),
+        )
+    }
+    if http_query_strings && use_cookie {
+        // GET query values are strings; z.literal(true) never accepts "true".
+        errors.push(
+            "[${prefix}.useAccountCookie] Invalid input: expected true, received string".clone(),
+        )
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok(AccountSelection {
+        account_id: account_id,
+        use_cookie: use_cookie,
+        user_id: user_id,
+    })
+}
+
+priv fn accounts_parse_selection_body(call: Call) -> Result<AccountSelection, Reply> {
+    let root: std.json.Value = match accounts_parse_body(call) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    accounts_validate_selection_object(root, "body".clone(), false)
+}
+
+priv fn accounts_query_pairs(query: str) -> Vec<KeyValue> {
+    let out: Vec<KeyValue> = Vec.new<KeyValue>()
+    if query.is_empty() {
+        return out
+    }
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = decode_form(pair[0u64].clone())
+        let value: str = if pair.len() > 1u64 {
+            decode_form(pair[1u64].clone())
+        } else {
+            "".clone()
+        }
+        out.push(KeyValue { key: key, value: value })
+    }
+    out
+}
+
+priv fn accounts_query_object(call: Call) -> Result<std.json.Value, Reply> {
+    if call.context.trusted && !call.input.is_empty() {
+        let parsed: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(call.input.clone())?)
+        } catch {
+            _ => Option.None,
+        };
+        match parsed {
+            .Some(root) => {
+                if !(root is .Object { .. }) {
+                    return Result.Err(credential_error(
+                        400u16,
+                        "VALIDATION_ERROR".clone(),
+                        "[query] Invalid input: expected object, received ${accounts_json_kind(root)}".clone(),
+                    ))
+                }
+                match accounts_field(root.clone(), "query".clone()) {
+                    .Some(.Object { .. }) => {
+                        let query_value: std.json.Value =
+                            accounts_field(root, "query".clone()) ?? .Null
+                        return Result.Ok(query_value)
+                    },
+                    .Some(other) => {
+                        return Result.Err(credential_error(
+                            400u16,
+                            "VALIDATION_ERROR".clone(),
+                            "[query] Invalid input: expected object, received ${accounts_json_kind(other)}".clone(),
+                        ))
+                    },
+                    .None => return Result.Ok(root),
+                }
+            },
+            .None => {
+                return Result.Err(credential_error(
+                    400u16,
+                    "BAD_REQUEST".clone(),
+                    "Invalid JSON in request body".clone(),
+                ))
+            },
+        }
+    }
+    let pairs: Vec<KeyValue> = accounts_query_pairs(call.query.clone())
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for pair in pairs.clone() {
+        let count: u64 = 0u64
+        for entry in pairs.clone() {
+            if entry.key == pair.key {
+                count += 1u64
+            }
+        }
+        if count > 1u64 {
+            return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[query.${pair.key}] Invalid input: expected string, received array".clone(),
+            ))
+        }
+        let found: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == pair.key {
+                found = Option.Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(index) => values[index] = std.json.Value.Str { value: pair.value.clone() },
+            .None => {
+                keys.push(pair.key.clone())
+                values.push(std.json.Value.Str { value: pair.value.clone() })
+            },
+        }
+    }
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out_keys.push(keys[i].clone())
+        out_values.push(values[i].clone())
+        i += 1u64
+    }
+    let out: std.json.Value = std.json.Value.Object {
+        keys: out_keys,
+        values: out_values,
+    }
+    Result.Ok(out)
+}
+
+priv fn accounts_parse_selection_query(call: Call) -> Result<AccountSelection, Reply> {
+    let root: std.json.Value = match accounts_query_object(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    let http_query: bool = !call.context.trusted
+    accounts_validate_selection_object(root, "query".clone(), http_query)
+}
+
+priv fn accounts_parse_scopes_json(scope: Option<str>) -> str {
+    let out: str = "["
+    let first: bool = true
+    match scope {
+        .Some(text) => {
+            for part in text.split(",") {
+                let trimmed: str = part.trim().clone()
+                if !trimmed.is_empty() {
+                    if !first {
+                        out.push(",")
+                    }
+                    out.push(json_quote(trimmed))
+                    first = false
+                }
+            }
+        },
+        .None => (),
+    }
+    out.push("]")
+    out
+}
+
+priv fn accounts_parse_scopes(scope: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match scope {
+        .Some(text) => {
+            for part in text.split(",") {
+                let trimmed: str = part.trim().clone()
+                if !trimmed.is_empty() {
+                    out.push(trimmed)
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn accounts_view_from_account(config: Config, account: Account) -> AccountView needs { sql.Db } {
+    let raw: str = if config.store_account_cookie {
+        let canonical: Result<str, AuthError> = try {
+            Result.Ok(account_canonical_json_with_config(config, account.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match canonical {
+            .Ok(value) => value,
+            .Err(_) => "{}".clone(),
+        }
+    } else {
+        "{}".clone()
+    };
+    AccountView {
+        id: account.id.clone(),
+        account_id: account.account_id.clone(),
+        provider_id: account.provider_id.clone(),
+        user_id: account.user_id.clone(),
+        access_token: account.access_token.clone(),
+        refresh_token: account.refresh_token.clone(),
+        id_token: account.id_token.clone(),
+        access_token_expires_at: account.access_token_expires_at.clone(),
+        refresh_token_expires_at: account.refresh_token_expires_at.clone(),
+        scope: account.scope.clone(),
+        password: account.password.clone(),
+        created_at: account.created_at.clone(),
+        updated_at: account.updated_at.clone(),
+        raw_json: raw,
+    }
+}
+
+priv fn accounts_view_from_json(text: str) -> Option<AccountView> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(.Object { .. }) => parsed.unwrap_or(.Null),
+        _ => return Option.None,
+    };
+    let id: str = match accounts_str_field(root.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let account_id: str = match accounts_str_field(root.clone(), "accountId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let provider_id: str = match accounts_str_field(root.clone(), "providerId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_id: str = match accounts_str_field(root.clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    Option.Some(AccountView {
+        id: id,
+        account_id: account_id,
+        provider_id: provider_id,
+        user_id: user_id,
+        access_token: accounts_str_field(root.clone(), "accessToken".clone()),
+        refresh_token: accounts_str_field(root.clone(), "refreshToken".clone()),
+        id_token: accounts_str_field(root.clone(), "idToken".clone()),
+        access_token_expires_at: accounts_str_field(root.clone(), "accessTokenExpiresAt".clone()),
+        refresh_token_expires_at: accounts_str_field(root.clone(), "refreshTokenExpiresAt".clone()),
+        scope: accounts_str_field(root.clone(), "scope".clone()),
+        password: accounts_str_field(root.clone(), "password".clone()),
+        created_at: accounts_str_field(root.clone(), "createdAt".clone()) ?? "".clone(),
+        updated_at: accounts_str_field(root.clone(), "updatedAt".clone()) ?? "".clone(),
+        raw_json: text.clone(),
+    })
+}
+
+priv fn accounts_session_error(err: AuthError) -> Reply {
+    error_reply(err)
+}
+
+/// Prepend session-resolver Set-Cookie headers so route-specific cookie writes
+/// (for example refreshed account_data) follow them, matching upstream
+/// getSessionFromCtx copying middleware headers before the handler runs.
+priv fn accounts_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+priv fn accounts_require_session_user(
+    call: Call,
+    policy: Policy,
+) -> Result<(Session, User, Vec<Header>), Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call, policy)
+    match resolved {
+        .Ok(value) => Result.Ok((value.0.session, value.0.user, value.1)),
+        .Err(reply) => Result.Err(reply),
+    }
+}
+
+priv fn accounts_resolve_user(
+    call: Call,
+    supplied_user_id: Option<str>,
+) -> Result<(str, Vec<Header>), Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let trusted: bool = call.context.trusted
+    let has_cookie: bool = match call.cookie.clone() {
+        .Some(wire) => !wire.is_empty(),
+        .None => false,
+    };
+    let has_principal: bool = call.principal is Option.Some { .. }
+    let can_resolve: bool = !trusted || has_cookie || has_principal
+    if can_resolve {
+        let resolved: (Option<SessionContext>, Vec<Header>) =
+            resolve_session_context(call.clone(), .Stored)
+        match resolved.0 {
+            .Some(context) => return Result.Ok((context.session.user_id, resolved.1)),
+            .None => {
+                return Result.Err(accounts_append_headers(
+                    credential_error(
+                        401u16,
+                        "UNAUTHORIZED".clone(),
+                        "Unauthorized".clone(),
+                    ),
+                    resolved.1,
+                ))
+            },
+        }
+    }
+    match supplied_user_id {
+        .Some(value) => if !value.is_empty() {
+            Result.Ok((value.clone(), Vec.new<Header>()))
+        } else {
+            Result.Err(credential_error(
+                400u16,
+                "USER_ID_OR_SESSION_REQUIRED".clone(),
+                "Either userId or session is required".clone(),
+            ))
+        },
+        .None => Result.Err(credential_error(
+            400u16,
+            "USER_ID_OR_SESSION_REQUIRED".clone(),
+            "Either userId or session is required".clone(),
+        )),
+    }
+}
+
+priv fn accounts_matches_selection(
+    view: AccountView,
+    resolved_user_id: str,
+    selection: AccountSelection,
+) -> bool {
+    if view.user_id != resolved_user_id {
+        return false
+    }
+    match selection.account_id.clone() {
+        .Some(id) => view.id == id,
+        .None => true,
+    }
+}
+
+priv fn accounts_resolve_account(
+    call: Call,
+    config: Config,
+    resolved_user_id: str,
+    selection: AccountSelection,
+) -> Result<ResolvedAccount, Reply> needs { sql.Db, std.sys.Clock } {
+    match selection.account_id.clone() {
+        .Some(account_id) => {
+            let accounts_result: Result<Vec<Account>, AuthError> = try {
+                Result.Ok(find_accounts_by_user_with_config(
+                    config.clone(),
+                    resolved_user_id.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            let accounts: Vec<Account> = match accounts_result {
+                .Ok(value) => value,
+                .Err(err) => return Result.Err(accounts_session_error(err)),
+            };
+            for account in accounts {
+                if account.id == account_id {
+                    return Result.Ok(ResolvedAccount {
+                        view: accounts_view_from_account(config.clone(), account),
+                        cookie: Option.None,
+                    })
+                }
+            }
+            Result.Err(credential_error(
+                400u16,
+                "ACCOUNT_NOT_FOUND".clone(),
+                "Account not found".clone(),
+            ))
+        },
+        .None => {
+            if !selection.use_cookie || !config.store_account_cookie {
+                return Result.Err(credential_error(
+                    400u16,
+                    "ACCOUNT_NOT_FOUND".clone(),
+                    "Account not found".clone(),
+                ))
+            }
+            let now_ms: i64 = oauth_now_ms()
+            let raw_opt: Option<str> =
+                get_account_cookie_value(call.clone(), config.clone(), now_ms)
+            let raw: str = match raw_opt {
+                .Some(value) => value,
+                .None => {
+                    return Result.Err(credential_error(
+                        400u16,
+                        "ACCOUNT_NOT_FOUND".clone(),
+                        "Account not found".clone(),
+                    ))
+                },
+            };
+            let view: AccountView = match accounts_view_from_json(raw) {
+                .Some(value) => value,
+                .None => {
+                    return Result.Err(credential_error(
+                        400u16,
+                        "ACCOUNT_NOT_FOUND".clone(),
+                        "Account not found".clone(),
+                    ))
+                },
+            };
+            if view.user_id != resolved_user_id {
+                return Result.Err(credential_error(
+                    400u16,
+                    "ACCOUNT_NOT_FOUND".clone(),
+                    "Account not found".clone(),
+                ))
+            }
+            Result.Ok(ResolvedAccount {
+                view: view.clone(),
+                cookie: Option.Some(view),
+            })
+        },
+    }
+}
+
+priv fn accounts_provider_unsupported(provider_id: str) -> Reply {
+    credential_error(
+        400u16,
+        "PROVIDER_NOT_SUPPORTED".clone(),
+        "Provider ${provider_id} is not supported.".clone(),
+    )
+}
+
+priv fn accounts_tokens_from_new(
+    config: Config,
+    tokens: Tokens,
+    view: AccountView,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    let out: str = "{}".clone()
+    match oauth_maybe_encrypt_token(config.clone(), tokens.access_token.clone())? {
+        .Some(value) => out = oauth_json_add(out, "accessToken".clone(), json_quote(value)),
+        .None => (),
+    }
+    match tokens.access_token_expires_at.clone() {
+        .Some(value) => out = oauth_json_add(out, "accessTokenExpiresAt".clone(), json_quote(value)),
+        .None => (),
+    }
+    match tokens.refresh_token.clone() {
+        .Some(value) => if !value.is_empty() {
+            match oauth_maybe_encrypt_token(config.clone(), Option.Some(value))? {
+                .Some(encrypted) => out = oauth_json_add(out, "refreshToken".clone(), json_quote(encrypted)),
+                .None => (),
+            }
+        } else {
+            match view.refresh_token.clone() {
+                .Some(existing) => out = oauth_json_add(out, "refreshToken".clone(), json_quote(existing)),
+                .None => (),
+            }
+        },
+        .None => match view.refresh_token.clone() {
+            .Some(existing) => out = oauth_json_add(out, "refreshToken".clone(), json_quote(existing)),
+            .None => (),
+        },
+    }
+    let refresh_expiry: Option<str> = match tokens.refresh_token_expires_at.clone() {
+        .Some(value) => Option.Some(value),
+        .None => view.refresh_token_expires_at.clone(),
+    };
+    match refresh_expiry {
+        .Some(value) => out = oauth_json_add(out, "refreshTokenExpiresAt".clone(), json_quote(value)),
+        .None => (),
+    }
+    let id_token: Option<str> = match tokens.id_token.clone() {
+        .Some(value) => if !value.is_empty() { Option.Some(value) } else { view.id_token.clone() },
+        .None => view.id_token.clone(),
+    };
+    match id_token {
+        .Some(value) => out = oauth_json_add(out, "idToken".clone(), json_quote(value)),
+        .None => (),
+    }
+    Result.Ok(out)
+}
+
+priv fn accounts_valid_tokens_inner(
+    call: Call,
+    config: Config,
+    view: AccountView,
+    provider: Provider,
+) -> ValidTokens needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} fails { AuthError } {
+    let now_ms: i64 = oauth_now_ms()
+    let expired: bool = match view.access_token_expires_at.clone() {
+        .Some(text) => match session_timestamp_ms(text) {
+            .Some(ms) => ms - now_ms < 5000i64,
+            .None => false,
+        },
+        .None => false,
+    };
+    let mut_new: Option<Tokens> = Option.None
+    let headers: Vec<Header> = Vec.new<Header>()
+    let refresh_present: bool = match view.refresh_token.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if refresh_present && expired && provider.options.supports_refresh {
+        let refresh_raw: str = view.refresh_token.clone() ?? "".clone()
+        let decrypted: str = oauth_decrypt_token(config.clone(), refresh_raw)?
+        let new_tokens: Tokens = provider.refresh(decrypted)?
+        mut_new = Option.Some(new_tokens.clone())
+        let updated_json: str = accounts_tokens_from_new(
+            config.clone(),
+            new_tokens.clone(),
+            view.clone(),
+        )?
+        let updated_opt: Option<Account> = if view.id.is_empty() {
+            Option.None
+        } else {
+            update_account_with_config(config.clone(), view.id.clone(), updated_json.clone())?
+        };
+        if config.store_account_cookie {
+            let base: str = if view.raw_json.is_empty() { "{}".clone() } else { view.raw_json.clone() }
+            let merged: str = match updated_opt.clone() {
+                .Some(account) => {
+                    let canonical: str = account_canonical_json_with_config(
+                        config.clone(),
+                        account,
+                    )?
+                    merge_json_objects(base, canonical)?
+                },
+                .None => merge_json_objects(base, updated_json.clone())?,
+            };
+            let cookie_headers: Vec<Header> = set_account_cookie_headers(
+                call.clone(),
+                config.clone(),
+                merged,
+                now_ms,
+            )?
+            for header in cookie_headers {
+                headers.push(header.clone())
+            }
+        }
+    }
+    let access_token: str = match mut_new.clone() {
+        .Some(tokens) => match tokens.access_token.clone() {
+            .Some(value) => value,
+            .None => {
+                let stored: str = view.access_token.clone() ?? "".clone()
+                oauth_decrypt_token(config.clone(), stored)?
+            },
+        },
+        .None => {
+            let stored: str = view.access_token.clone() ?? "".clone()
+            oauth_decrypt_token(config.clone(), stored)?
+        },
+    };
+    let expires_at: Option<str> = match mut_new.clone() {
+        .Some(tokens) => match tokens.access_token_expires_at.clone() {
+            .Some(value) => Option.Some(value),
+            .None => view.access_token_expires_at.clone(),
+        },
+        .None => view.access_token_expires_at.clone(),
+    };
+    let id_token: Option<str> = match mut_new.clone() {
+        .Some(tokens) => match tokens.id_token.clone() {
+            .Some(value) => Option.Some(value),
+            .None => view.id_token.clone(),
+        },
+        .None => view.id_token.clone(),
+    };
+    ValidTokens {
+        access_token: access_token,
+        access_token_expires_at: expires_at,
+        scopes_json: accounts_parse_scopes_json(view.scope.clone()),
+        id_token: id_token,
+        headers: headers,
+    }
+}
+
+priv fn accounts_get_valid_access_token(
+    call: Call,
+    config: Config,
+    resolved_user_id: str,
+    selection: AccountSelection,
+    provided: Option<AccountView>,
+) -> Result<ValidTokens, Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
+    let resolved: ResolvedAccount = match provided {
+        .Some(view) => ResolvedAccount { view: view.clone(), cookie: Option.None },
+        .None => match accounts_resolve_account(
+            call.clone(),
+            config.clone(),
+            resolved_user_id.clone(),
+            selection.clone(),
+        ) {
+            .Ok(value) => value,
+            .Err(reply) => return Result.Err(reply),
+        },
+    };
+    let view: AccountView = resolved.view.clone()
+    if !accounts_matches_selection(view.clone(), resolved_user_id.clone(), selection.clone()) {
+        return Result.Err(credential_error(
+            400u16,
+            "ACCOUNT_NOT_FOUND".clone(),
+            "Account not found".clone(),
+        ))
+    }
+    let provider: Provider = match configured_provider(config.clone(), view.provider_id.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(accounts_provider_unsupported(view.provider_id.clone())),
+    };
+    let attempt: Result<ValidTokens, AuthError> = try {
+        Result.Ok(accounts_valid_tokens_inner(
+            call.clone(),
+            config.clone(),
+            view.clone(),
+            provider.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match attempt {
+        .Ok(value) => Result.Ok(value),
+        .Err(_) => Result.Err(credential_error(
+            400u16,
+            "FAILED_TO_GET_ACCESS_TOKEN".clone(),
+            "Failed to get a valid access token".clone(),
+        )),
+    }
+}
+
+priv fn accounts_reply_with_headers(status: u16, body: str, headers: Vec<Header>) -> Reply {
+    let reply: Reply = Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+priv fn accounts_status_reply(status: bool) -> Reply {
+    let body: str = if status {
+        "{\"status\":true}".clone()
+    } else {
+        "{\"status\":false}".clone()
+    }
+    Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn accounts_json_add_str(
+    mut out: str,
+    first: bool,
+    key: str,
+    value: Option<str>,
+) -> bool {
+    match value {
+        .Some(text) => {
+            if !first {
+                out.push(",")
+            }
+            out.push(json_quote(key.clone()))
+            out.push(":")
+            out.push(json_quote(text))
+            false
+        },
+        .None => first,
+    }
+}
+
+/// `GET /list-accounts` — list all accounts linked to the current user.
+pub fn list_accounts(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
+        accounts_require_session_user(call.clone(), .Session)
+    let resolved: (Session, User, Vec<Header>) = match session_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = list_accounts_inner(
+        call.clone(),
+        config.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn list_accounts_inner(
+    call: Call,
+    config: Config,
+    session: Session,
+) -> Reply needs { sql.Db } {
+    let _ = call
+    let accounts_result: Result<Vec<Account>, AuthError> = try {
+        Result.Ok(find_accounts_by_user_with_config(
+            config.clone(),
+            session.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let accounts: Vec<Account> = match accounts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let out: str = "["
+    let first: bool = true
+    for account in accounts {
+        let public_json_result: Result<str, AuthError> = try {
+            Result.Ok(account_public_json_with_config(config.clone(), account.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let public_json: str = match public_json_result {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+        let scopes_obj: str = "{\"scopes\":${accounts_parse_scopes_json(account.scope.clone())}}"
+        let merged_result: Result<str, AuthError> = try {
+            Result.Ok(merge_json_objects(public_json, scopes_obj)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let item: str = match merged_result {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+        if !first {
+            out.push(",")
+        }
+        out.push(item)
+        first = false
+    }
+    out.push("]")
+    Reply.bytes(200u16, std.bytes.of_str(out))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn accounts_id_token_account_fields(
+    config: Config,
+    profile: Profile,
+) -> Result<Option<str>, Reply> {
+    if profile.account_fields_error is Option.Some { .. } {
+        return Result.Err(credential_error(
+            500u16,
+            "INTERNAL_SERVER_ERROR".clone(),
+            "Internal Server Error".clone(),
+        ))
+    }
+    match oauth_project_account_fields(config, profile) {
+        .Ok(value) => Result.Ok(value),
+        .Err(err) => Result.Err(error_reply(err)),
+    }
+}
+
+/// `POST /link-social` — link an OAuth provider or ID token to the current
+/// authenticated user.
+pub fn link_social(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+    OAuthContext,
+} {
+    let config: Config = call.config.clone()
+    let root: std.json.Value = match accounts_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if !(root is .Object { .. }) {
+        return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${accounts_json_kind(root)}".clone(),
+        )
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    match accounts_field(root.clone(), "provider".clone()) {
+        .Some(.Str { .. }) => (),
+        .Some(other) => errors.push(
+            "[body.provider] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+        ),
+        .None => errors.push(
+            "[body.provider] Invalid input: expected string, received undefined".clone(),
+        ),
+    }
+    for key in ["callbackURL".clone(), "errorCallbackURL".clone(), "loginHint".clone()] {
+        match accounts_field(root.clone(), key.clone()) {
+            .None | .Some(.Str { .. }) => (),
+            .Some(other) => errors.push(
+                "[body.${key}] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+            ),
+        }
+    }
+    for key in ["disableRedirect".clone(), "requestSignUp".clone()] {
+        match accounts_field(root.clone(), key.clone()) {
+            .None | .Some(.Bool { .. }) => (),
+            .Some(other) => errors.push(
+                "[body.${key}] Invalid input: expected boolean, received ${accounts_json_kind(other)}".clone(),
+            ),
+        }
+    }
+    match accounts_field(root.clone(), "scopes".clone()) {
+        .None => (),
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if !(items[i] is .Str { .. }) {
+                    errors.push(
+                        "[body.scopes.${i}] Invalid input: expected string, received ${accounts_json_kind(items[i].clone())}".clone(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        .Some(other) => errors.push(
+            "[body.scopes] Invalid input: expected array, received ${accounts_json_kind(other)}".clone(),
+        ),
+    }
+    match accounts_field(root.clone(), "additionalParams".clone()) {
+        .None => (),
+        .Some(.Object { keys, values }) => {
+            let reserved: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if github_reserved_authorization_param(keys[i].clone()) {
+                    reserved = true
+                }
+                if !(values[i] is .Str { .. }) {
+                    errors.push(
+                        "[body.additionalParams.${keys[i]}] Invalid input: expected string, received ${accounts_json_kind(values[i].clone())}".clone(),
+                    )
+                }
+                i += 1u64
+            }
+            if reserved {
+                errors.push(
+                    "[body.additionalParams] additionalParams cannot include reserved OAuth parameters: state, client_id, redirect_uri, response_type, code_challenge, code_challenge_method, nonce, scope".clone(),
+                )
+            }
+        },
+        .Some(other) => errors.push(
+            "[body.additionalParams] Invalid input: expected record, received ${accounts_json_kind(other)}".clone(),
+        ),
+    }
+    match accounts_field(root.clone(), "additionalData".clone()) {
+        .None => (),
+        .Some(.Object { .. }) => (),
+        .Some(other) => errors.push(
+            "[body.additionalData] Invalid input: expected record, received ${accounts_json_kind(other)}".clone(),
+        ),
+    }
+    let id_token_value: Option<std.json.Value> = accounts_field(root.clone(), "idToken".clone())
+    let has_id_token: bool = id_token_value is Option.Some { .. }
+    let mut_id_token: IdToken = IdToken {
+        token: "".clone(),
+        nonce: Option.None,
+        access_token: Option.None,
+        refresh_token: Option.None,
+        expires_at: Option.None,
+        user_json: Option.None,
+    }
+    if has_id_token {
+        let token_obj: std.json.Value = id_token_value.clone() ?? .Null
+        if !(token_obj is .Object { .. }) {
+            errors.push(
+                "[body.idToken] Invalid input: expected object, received ${accounts_json_kind(token_obj)}".clone(),
+            )
+        } else {
+            match accounts_field(token_obj.clone(), "token".clone()) {
+                .Some(.Str { value }) => mut_id_token.token = value.clone(),
+                .Some(other) => errors.push(
+                    "[body.idToken.token] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+                ),
+                .None => errors.push(
+                    "[body.idToken.token] Invalid input: expected string, received undefined".clone(),
+                ),
+            }
+            for key in ["nonce".clone(), "accessToken".clone(), "refreshToken".clone()] {
+                match accounts_field(token_obj.clone(), key.clone()) {
+                    .None | .Some(.Str { .. }) => (),
+                    .Some(other) => errors.push(
+                        "[body.idToken.${key}] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+                    ),
+                }
+            }
+            mut_id_token.nonce = accounts_str_field(token_obj.clone(), "nonce".clone())
+            mut_id_token.access_token = accounts_str_field(token_obj.clone(), "accessToken".clone())
+            mut_id_token.refresh_token = accounts_str_field(token_obj.clone(), "refreshToken".clone())
+        }
+    }
+    if errors.len() > 0u64 {
+        return credential_error(400u16, "VALIDATION_ERROR".clone(), join_errors(errors))
+    }
+    // Upstream validates the body schema before sensitiveSessionMiddleware.
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
+        accounts_require_session_user(call.clone(), .Stored)
+    let resolved: (Session, User, Vec<Header>) = match session_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = link_social_inner(
+        call.clone(),
+        config.clone(),
+        root.clone(),
+        resolved.0.clone(),
+        resolved.1.clone(),
+        has_id_token,
+        mut_id_token.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn link_social_inner(
+    call: Call,
+    config: Config,
+    root: std.json.Value,
+    session: Session,
+    user: User,
+    has_id_token: bool,
+    mut_id_token: IdToken,
+) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+    OAuthContext,
+} {
+    let provider_id: str = accounts_str_field(root.clone(), "provider".clone()) ?? "".clone()
+    let provider: Provider = match configured_provider(config.clone(), provider_id.clone()) {
+        .Some(value) => value,
+        .None => return credential_error(
+            404u16,
+            "PROVIDER_NOT_FOUND".clone(),
+            "Provider not found".clone(),
+        ),
+    }
+    let disable_redirect: bool =
+        accounts_bool_field(root.clone(), "disableRedirect".clone()) ?? false
+    if has_id_token {
+        if !provider.options.supports_id_token {
+            return credential_error(
+                404u16,
+                "ID_TOKEN_NOT_SUPPORTED".clone(),
+                "id_token not supported".clone(),
+            )
+        }
+        let id_token: IdToken = mut_id_token.clone()
+        let verified_result: Result<Profile, AuthError> = try {
+            Result.Ok(provider.verify_id(id_token.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match verified_result {
+            .Ok(_) => (),
+            .Err(_) => return credential_error(
+                401u16,
+                "INVALID_TOKEN".clone(),
+                "Invalid token".clone(),
+            ),
+        }
+        let tokens: Tokens = Tokens {
+            token_type: Option.None,
+            access_token: id_token.access_token.clone(),
+            refresh_token: id_token.refresh_token.clone(),
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            id_token: Option.Some(id_token.token.clone()),
+            raw_json: "{}".clone(),
+            expected_id_token_nonce: id_token.nonce.clone(),
+        }
+        let profile_result: Result<Profile, AuthError> = try {
+            Result.Ok(provider.user_info(tokens)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let profile: Profile = match profile_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                return credential_error(
+                    401u16,
+                    "FAILED_TO_GET_USER_INFO".clone(),
+                    "Failed to get user info".clone(),
+                )
+            },
+        };
+        let profile_email: str = match profile.email.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        if profile_email.is_empty() {
+            return credential_error(
+                401u16,
+                "USER_EMAIL_NOT_FOUND".clone(),
+                "User email not found".clone(),
+            )
+        }
+        if !github_valid_subject(profile.account_subject.clone()) {
+            return credential_error(
+                401u16,
+                "FAILED_TO_GET_USER_INFO".clone(),
+                "Failed to get user info".clone(),
+            )
+        }
+        let existing_result: Result<Option<Account>, AuthError> = try {
+            Result.Ok(find_account_by_key_with_config(
+                config.clone(),
+                provider.id.clone(),
+                profile.account_subject.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let existing: Option<Account> = match existing_result {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+        match existing {
+            .Some(account) => {
+                if account.user_id != session.user_id {
+                    return credential_error(
+                        409u16,
+                        "SOCIAL_ACCOUNT_ALREADY_LINKED".clone(),
+                        "Social account already linked".clone(),
+                    )
+                }
+                let account_fields: Option<str> = match accounts_id_token_account_fields(
+                    config.clone(),
+                    profile.clone(),
+                ) {
+                    .Ok(value) => value,
+                    .Err(reply) => return reply,
+                };
+                let update_result: Result<Option<Account>, AuthError> = try {
+                    let mut_out: str = oauth_account_json_base(account_fields.clone())
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "providerId".clone(),
+                        json_quote(provider.id.clone()),
+                    )
+                    match oauth_maybe_encrypt_token(config.clone(), id_token.access_token.clone())? {
+                        .Some(value) => mut_out = oauth_json_add(mut_out, "accessToken".clone(), json_quote(value)),
+                        .None => (),
+                    }
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "idToken".clone(),
+                        json_quote(id_token.token.clone()),
+                    )
+                    match oauth_maybe_encrypt_token(config.clone(), id_token.refresh_token.clone())? {
+                        .Some(value) => mut_out = oauth_json_add(mut_out, "refreshToken".clone(), json_quote(value)),
+                        .None => (),
+                    }
+                    Result.Ok(update_account_with_config(
+                        config.clone(),
+                        account.id.clone(),
+                        mut_out,
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                match update_result {
+                    .Ok(_) => (),
+                    .Err(err) => return error_reply(err),
+                }
+                match oauth_apply_update_user_info_on_link(
+                    config.clone(),
+                    session.user_id.clone(),
+                    profile.clone(),
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                return Reply.bytes(
+                    200u16,
+                    std.bytes.of_str("{\"url\":\"\",\"status\":true,\"redirect\":false}".clone()),
+                )
+                    .with_added_header("Content-Type".clone(), "application/json".clone())
+            },
+            .None => {
+                let trusted_provider: bool =
+                    config.account_linking.trusted_providers.contains(provider.id.clone())
+                if (!trusted_provider && !profile.email_verified)
+                    || !config.account_linking.enabled
+                {
+                    return credential_error(
+                        401u16,
+                        "LINKING_NOT_ALLOWED".clone(),
+                        "Account not linked - linking not allowed".clone(),
+                    )
+                }
+                let provider_email: str = credential_unicode_lower(profile_email.clone())
+                let user_email: str = credential_unicode_lower(user.email.clone())
+                if provider_email != user_email && !config.account_linking.allow_different_emails {
+                    return credential_error(
+                        401u16,
+                        "LINKING_DIFFERENT_EMAILS_NOT_ALLOWED".clone(),
+                        "Account not linked - different emails not allowed".clone(),
+                    )
+                }
+                let account_fields: Option<str> = match accounts_id_token_account_fields(
+                    config.clone(),
+                    profile.clone(),
+                ) {
+                    .Ok(value) => value,
+                    .Err(reply) => return reply,
+                };
+                let create_result: Result<Option<StoredAccount>, AuthError> = try {
+                    let mut_out: str = oauth_account_json_base(account_fields.clone())
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "userId".clone(),
+                        json_quote(session.user_id.clone()),
+                    )
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "providerId".clone(),
+                        json_quote(provider.id.clone()),
+                    )
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "accountId".clone(),
+                        json_quote(profile.account_subject.clone()),
+                    )
+                    match oauth_maybe_encrypt_token(config.clone(), id_token.access_token.clone())? {
+                        .Some(value) => mut_out = oauth_json_add(mut_out, "accessToken".clone(), json_quote(value)),
+                        .None => (),
+                    }
+                    mut_out = oauth_json_add(
+                        mut_out,
+                        "idToken".clone(),
+                        json_quote(id_token.token.clone()),
+                    )
+                    match oauth_maybe_encrypt_token(config.clone(), id_token.refresh_token.clone())? {
+                        .Some(value) => mut_out = oauth_json_add(mut_out, "refreshToken".clone(), json_quote(value)),
+                        .None => (),
+                    }
+                    Result.Ok(create_account_with_config(config.clone(), mut_out)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                match create_result {
+                    .Ok(.Some(_)) => (),
+                    .Ok(.None) => return credential_error(
+                        417u16,
+                        "LINKING_FAILED".clone(),
+                        "Account not linked - unable to create account".clone(),
+                    ),
+                    .Err(_) => return credential_error(
+                        417u16,
+                        "LINKING_FAILED".clone(),
+                        "Account not linked - unable to create account".clone(),
+                    ),
+                }
+                match oauth_apply_update_user_info_on_link(
+                    config.clone(),
+                    session.user_id.clone(),
+                    profile.clone(),
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                return Reply.bytes(
+                    200u16,
+                    std.bytes.of_str("{\"url\":\"\",\"status\":true,\"redirect\":false}".clone()),
+                )
+                    .with_added_header("Content-Type".clone(), "application/json".clone())
+            },
+        }
+    }
+    let callback_field: Option<str> = accounts_str_field(root.clone(), "callbackURL".clone())
+    let callback_url: str = match callback_field {
+        .Some(value) => if value.is_empty() { config.origin.clone() } else { value },
+        .None => config.origin.clone(),
+    }
+    let error_url: Option<str> = accounts_str_field(root.clone(), "errorCallbackURL".clone())
+    let additional_data_json: Option<str> = match accounts_field(root.clone(), "additionalData".clone()) {
+        .Some(value) => Option.Some(value.encode()),
+        .None => Option.None,
+    }
+    let request_sign_up: Option<bool> = accounts_bool_field(root.clone(), "requestSignUp".clone())
+    let mut_scopes: Vec<str> = Vec.new<str>()
+    match accounts_field(root.clone(), "scopes".clone()) {
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => mut_scopes.push(value),
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let mut_params: Vec<KeyValue> = Vec.new<KeyValue>()
+    match accounts_field(root.clone(), "additionalParams".clone()) {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                match values[i].clone() {
+                    .Str { value } => mut_params.push(KeyValue {
+                        key: keys[i].clone(),
+                        value: value,
+                    }),
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let login_hint: Option<str> = accounts_str_field(root.clone(), "loginHint".clone())
+    let generated: Result<(OAuthUrlResponse, Vec<Header>), AuthError> =
+        oauth_link_state_begin_with_params(
+            config.clone(),
+            provider.clone(),
+            session.clone(),
+            user.clone(),
+            callback_url.clone(),
+            error_url,
+            Option.None,
+            additional_data_json,
+            request_sign_up,
+            mut_scopes,
+            login_hint,
+            mut_params,
+            disable_redirect,
+        )
+    match generated {
+        .Ok(value) => {
+            let body: str = std.json.encode(OAuthUrlResponse {
+                url: value.0.url.clone(),
+                redirect: value.0.redirect,
+            })
+            let reply: Reply = accounts_reply_with_headers(200u16, body, value.1.clone())
+            if !disable_redirect {
+                reply.headers.push(Header {
+                    name: "Location".clone(),
+                    value: value.0.url.clone(),
+                })
+            }
+            reply
+        },
+        .Err(err) => {
+            if err.code == "state_generation_error" {
+                return Reply.bytes(
+                    500u16,
+                    std.bytes.of_str("{\"message\":\"Unable to create verification\"}".clone()),
+                )
+                    .with_added_header("Content-Type".clone(), "application/json".clone())
+            }
+            error_reply(err)
+        },
+    }
+}
+
+/// `POST /unlink-account` — remove one of the current user's local account
+/// rows. Requires a fresh authoritative session.
+pub fn unlink_account(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let root: std.json.Value = match accounts_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if !(root is .Object { .. }) {
+        return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${accounts_json_kind(root)}".clone(),
+        )
+    }
+    let account_id: str = match accounts_field(root.clone(), "accountId".clone()) {
+        .Some(.Str { value }) => value.clone(),
+        .Some(other) => return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.accountId] Invalid input: expected string, received ${accounts_json_kind(other)}".clone(),
+        ),
+        .None => return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.accountId] Invalid input: expected string, received undefined".clone(),
+        ),
+    };
+    // Upstream validates the body schema before freshSessionMiddleware.
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
+        accounts_require_session_user(call.clone(), .Fresh)
+    let resolved: (Session, User, Vec<Header>) = match session_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = unlink_account_inner(
+        call.clone(),
+        config.clone(),
+        account_id.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn unlink_account_inner(
+    call: Call,
+    config: Config,
+    account_id: str,
+    session: Session,
+) -> Reply needs { sql.Db } {
+    let _ = call
+    let accounts_result: Result<Vec<Account>, AuthError> = try {
+        Result.Ok(find_accounts_by_user_with_config(
+            config.clone(),
+            session.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let accounts: Vec<Account> = match accounts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    if accounts.len() == 1u64 && !config.account_linking.allow_unlinking_all {
+        return credential_error(
+            400u16,
+            "FAILED_TO_UNLINK_LAST_ACCOUNT".clone(),
+            "You can't unlink your last account".clone(),
+        )
+    }
+    let mut_found: Option<Account> = Option.None
+    for account in accounts {
+        if account.id == account_id {
+            mut_found = Option.Some(account.clone())
+        }
+    }
+    let found: Account = match mut_found {
+        .Some(value) => value,
+        .None => return credential_error(
+            400u16,
+            "ACCOUNT_NOT_FOUND".clone(),
+            "Account not found".clone(),
+        ),
+    };
+    let delete_result: Result<(), AuthError> = try {
+        delete_user_account_with_config(
+            config.clone(),
+            session.user_id.clone(),
+            found.id.clone(),
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    };
+    match delete_result {
+        .Ok(()) => accounts_status_reply(true),
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// `POST /get-access-token` — resolve a valid provider access token, refreshing
+/// it when within five seconds of expiry.
+pub fn get_access_token(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+} {
+    let config: Config = call.config.clone()
+    let selection: AccountSelection = match accounts_parse_selection_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = get_access_token_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn get_access_token_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
+    let tokens_result: Result<ValidTokens, Reply> = accounts_get_valid_access_token(
+        call.clone(),
+        config.clone(),
+        resolved_user_id,
+        selection,
+        Option.None,
+    )
+    let tokens: ValidTokens = match tokens_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let out: str = "{"
+    let first: bool = true
+    first = accounts_json_add_str(
+        mut out,
+        first,
+        "accessToken".clone(),
+        Option.Some(tokens.access_token.clone()),
+    )
+    first = accounts_json_add_str(
+        mut out,
+        first,
+        "accessTokenExpiresAt".clone(),
+        tokens.access_token_expires_at.clone(),
+    )
+    if !first {
+        out.push(",")
+    }
+    out.push("\"scopes\":".clone())
+    out.push(tokens.scopes_json.clone())
+    first = false
+    first = accounts_json_add_str(
+        mut out,
+        first,
+        "idToken".clone(),
+        tokens.id_token.clone(),
+    )
+    let _ = first
+    out.push("}")
+    accounts_reply_with_headers(200u16, out, tokens.headers.clone())
+}
+
+/// `POST /refresh-token` — refresh an account's tokens using its refresh token.
+pub fn refresh_token(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+} {
+    let config: Config = call.config.clone()
+    let selection: AccountSelection = match accounts_parse_selection_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = refresh_token_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn refresh_token_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
+    let resolved: ResolvedAccount = match accounts_resolve_account(
+        call.clone(),
+        config.clone(),
+        resolved_user_id.clone(),
+        selection.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let view: AccountView = resolved.view.clone()
+    let cookie: Option<AccountView> = resolved.cookie.clone()
+    let provider: Provider = match configured_provider(config.clone(), view.provider_id.clone()) {
+        .Some(value) => value,
+        .None => return accounts_provider_unsupported(view.provider_id.clone()),
+    };
+    if !provider.options.supports_refresh {
+        return credential_error(
+            400u16,
+            "TOKEN_REFRESH_NOT_SUPPORTED".clone(),
+            "Provider ${view.provider_id} does not support token refreshing.".clone(),
+        )
+    }
+    let refresh_present: bool = match view.refresh_token.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if !refresh_present {
+        return credential_error(
+            400u16,
+            "REFRESH_TOKEN_NOT_FOUND".clone(),
+            "Refresh token not found".clone(),
+        )
+    }
+    let attempt: Result<Reply, AuthError> = try {
+        let existing_refresh: str = view.refresh_token.clone() ?? "".clone()
+        let decrypted_old: str = oauth_decrypt_token(config.clone(), existing_refresh.clone())?
+        let tokens: Tokens = provider.refresh(decrypted_old.clone())?
+        let response_refresh_raw: str = match tokens.refresh_token.clone() {
+            .Some(value) => value,
+            .None => decrypted_old.clone(),
+        }
+        let resolved_refresh_stored: Option<str> = match tokens.refresh_token.clone() {
+            .Some(value) => if !value.is_empty() {
+                oauth_maybe_encrypt_token(config.clone(), Option.Some(value))?
+            } else {
+                Option.Some(existing_refresh.clone())
+            },
+            .None => Option.Some(existing_refresh.clone()),
+        };
+        let resolved_refresh_expiry: Option<str> = match tokens.refresh_token_expires_at.clone() {
+            .Some(value) => Option.Some(value),
+            .None => view.refresh_token_expires_at.clone(),
+        };
+        let updated_json: str = "{}".clone()
+        let mut_updated: str = updated_json
+        match oauth_maybe_encrypt_token(config.clone(), tokens.access_token.clone())? {
+            .Some(value) => mut_updated = oauth_json_add(mut_updated, "accessToken".clone(), json_quote(value)),
+            .None => (),
+        }
+        match resolved_refresh_stored.clone() {
+            .Some(value) => mut_updated = oauth_json_add(mut_updated, "refreshToken".clone(), json_quote(value)),
+            .None => (),
+        }
+        match tokens.access_token_expires_at.clone() {
+            .Some(value) => mut_updated = oauth_json_add(mut_updated, "accessTokenExpiresAt".clone(), json_quote(value)),
+            .None => (),
+        }
+        match resolved_refresh_expiry.clone() {
+            .Some(value) => mut_updated = oauth_json_add(mut_updated, "refreshTokenExpiresAt".clone(), json_quote(value)),
+            .None => (),
+        }
+        let resolved_id_token: Option<str> = match tokens.id_token.clone() {
+            .Some(value) => if !value.is_empty() { Option.Some(value) } else { view.id_token.clone() },
+            .None => view.id_token.clone(),
+        };
+        match resolved_id_token.clone() {
+            .Some(value) => mut_updated = oauth_json_add(mut_updated, "idToken".clone(), json_quote(value)),
+            .None => (),
+        }
+        let updated_opt: Option<Account> = if view.id.is_empty() {
+            Option.None
+        } else {
+            update_account_with_config(config.clone(), view.id.clone(), mut_updated.clone())?
+        };
+        let headers: Vec<Header> = Vec.new<Header>()
+        match cookie.clone() {
+            .Some(cookie_view) => if cookie_view.id == view.id && config.store_account_cookie {
+                let base: str = if cookie_view.raw_json.is_empty() {
+                    "{}".clone()
+                } else {
+                    cookie_view.raw_json.clone()
+                };
+                let merged: str = match updated_opt.clone() {
+                    .Some(account) => {
+                        let canonical: str = account_canonical_json_with_config(
+                            config.clone(),
+                            account,
+                        )?
+                        merge_json_objects(base, canonical)?
+                    },
+                    .None => merge_json_objects(base, mut_updated.clone())?,
+                };
+                let cookie_headers: Vec<Header> = set_account_cookie_headers(
+                    call.clone(),
+                    config.clone(),
+                    merged,
+                    oauth_now_ms(),
+                )?
+                for header in cookie_headers {
+                    headers.push(header.clone())
+                }
+            },
+            .None => (),
+        }
+        let response_scope: Option<str> = match updated_opt.clone() {
+            .Some(account) => account.scope.clone(),
+            .None => view.scope.clone(),
+        };
+        let out: str = "{"
+        let first: bool = true
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "accessToken".clone(),
+            tokens.access_token.clone(),
+        )
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "refreshToken".clone(),
+            Option.Some(response_refresh_raw.clone()),
+        )
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "accessTokenExpiresAt".clone(),
+            tokens.access_token_expires_at.clone(),
+        )
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "refreshTokenExpiresAt".clone(),
+            resolved_refresh_expiry.clone(),
+        )
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "scope".clone(),
+            response_scope.clone(),
+        )
+        first = accounts_json_add_str(
+            mut out,
+            first,
+            "idToken".clone(),
+            resolved_id_token.clone(),
+        )
+        if !first {
+            out.push(",")
+        }
+        out.push("\"providerId\":".clone())
+        out.push(json_quote(view.provider_id.clone()))
+        out.push(",\"accountId\":".clone())
+        out.push(json_quote(view.id.clone()))
+        out.push("}")
+        Result.Ok(accounts_reply_with_headers(200u16, out, headers))
+    } catch {
+        _ => Result.Err(AuthError.new(
+            .InvalidInput,
+            400u16,
+            "FAILED_TO_REFRESH_ACCESS_TOKEN".clone(),
+            "Failed to refresh access token".clone(),
+        )),
+    };
+    match attempt {
+        .Ok(reply) => reply,
+        .Err(err) => credential_error(err.status, err.code.clone(), err.message.clone()),
+    }
+}
+
+/// `GET /account-info` — fetch provider user info for the selected account.
+pub fn account_info(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+} {
+    let config: Config = call.config.clone()
+    let selection: AccountSelection = match accounts_parse_selection_query(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = account_info_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn account_info_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
+    let resolved: ResolvedAccount = match accounts_resolve_account(
+        call.clone(),
+        config.clone(),
+        resolved_user_id.clone(),
+        selection.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let view: AccountView = resolved.view.clone()
+    let provider: Provider = match configured_provider(config.clone(), view.provider_id.clone()) {
+        .Some(value) => value,
+        .None => return credential_error(
+            400u16,
+            "PROVIDER_NOT_CONFIGURED".clone(),
+            "Account is not associated with a configured social provider.".clone(),
+        ),
+    };
+    let tokens_result: Result<ValidTokens, Reply> = accounts_get_valid_access_token(
+        call.clone(),
+        config.clone(),
+        resolved_user_id.clone(),
+        selection.clone(),
+        Option.Some(view.clone()),
+    )
+    let tokens: ValidTokens = match tokens_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if tokens.access_token.is_empty() {
+        return credential_error(
+            400u16,
+            "ACCESS_TOKEN_NOT_FOUND".clone(),
+            "Access token not found".clone(),
+        )
+    }
+    let provider_tokens: Tokens = Tokens {
+        token_type: Option.None,
+        access_token: Option.Some(tokens.access_token.clone()),
+        refresh_token: Option.None,
+        access_token_expires_at: tokens.access_token_expires_at.clone(),
+        refresh_token_expires_at: Option.None,
+        scopes: accounts_parse_scopes(view.scope.clone()),
+        id_token: tokens.id_token.clone(),
+        raw_json: "{}".clone(),
+        expected_id_token_nonce: Option.None,
+    };
+    let profile_result: Result<Profile, AuthError> = try {
+        Result.Ok(provider.user_info(provider_tokens)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let profile: Profile = match profile_result {
+        .Ok(value) => value,
+        .Err(_) => return credential_error(
+            401u16,
+            "FAILED_TO_GET_USER_INFO".clone(),
+            "Failed to get user info".clone(),
+        ),
+    };
+    let user_json: str = "{"
+    let first: bool = true
+    first = accounts_json_add_str(
+        mut user_json,
+        first,
+        "name".clone(),
+        Option.Some(profile.name.clone()),
+    )
+    first = accounts_json_add_str(
+        mut user_json,
+        first,
+        "email".clone(),
+        profile.email.clone(),
+    )
+    first = accounts_json_add_str(
+        mut user_json,
+        first,
+        "image".clone(),
+        profile.image.clone(),
+    )
+    if !first {
+        user_json.push(",")
+    }
+    user_json.push("\"emailVerified\":".clone())
+    user_json.push(if profile.email_verified { "true".clone() } else { "false".clone() })
+    user_json.push("}")
+    let mapped_result: Result<str, AuthError> = try {
+        Result.Ok(project_canonical_additional_output(
+            profile.user_fields_json.clone(),
+            "user".clone(),
+            config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_json: str = match mapped_result {
+        .Ok(extra) => {
+            let merged_user: Result<str, AuthError> = try {
+                Result.Ok(merge_json_objects(user_json, extra)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match merged_user {
+                .Ok(value) => value,
+                .Err(_) => user_json,
+            }
+        },
+        .Err(_) => user_json,
+    };
+    let data_json: str = if profile.data_json.trim().is_empty() {
+        "{}".clone()
+    } else {
+        profile.data_json.clone()
+    };
+    let info_json: str = "{\"user\":${user_json},\"data\":${data_json}}"
+    let account_obj: str = "{\"account\":{\"id\":${json_quote(view.id.clone())},\"providerId\":${json_quote(view.provider_id.clone())},\"accountId\":${json_quote(view.account_id.clone())}}}"
+    let merged_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(info_json, account_obj)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let body: str = match merged_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    accounts_reply_with_headers(200u16, body, tokens.headers.clone())
+}

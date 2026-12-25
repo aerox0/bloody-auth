@@ -58,7 +58,32 @@ priv layer SessionTestDb(
                 let changes: i64 = if zero_changes { 0i64 } else { 1i64 }
                 sql.BatchOut.Exec { changes: changes }
             },
-            _ => fail sql.Error.Internal,
+            sql.BatchKind.Query => {
+                if s.contains("FROM \"session\"") && s.contains("SELECT \"id\"") {
+                    let cols: Vec<str> = Vec.new<str>()
+                    cols.push("id".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: Vec.new<sql.Record>() },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                if s.contains("INSERT INTO \"session\"") {
+                    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+                    vals.push(sql.text("42".clone()))
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    items.push(sql.Record { vals: vals })
+                    let cols: Vec<str> = Vec.new<str>()
+                    cols.push("id".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows { columns: cols, items: items },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
         }
     }
 
@@ -164,7 +189,7 @@ priv fn session_test_error(call: Call) -> (str, u16) needs {
 
 test "session_issuance_uses_configured_lifetime_and_secure_tokens" {
     let call: Call = session_test_call(3600u64)
-    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let session: Session = issue_session("user-1".clone(), call.clone())?
         assert session.id.len() == 32u64
         assert session.token.len() == 32u64
@@ -185,7 +210,7 @@ test "session_issuance_uses_configured_lifetime_and_secure_tokens" {
 test "session_non_remembered_uses_one_day_lifetime" {
     assert DONT_REMEMBER_SESSION_EXPIRES_IN_SECONDS == 86400u64
     let configured_call: Call = session_test_call(3600u64)
-    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let remembered: Session = issue_session_with_remember(
             "user-1".clone(),
             configured_call.clone(),
@@ -205,7 +230,7 @@ test "session_non_remembered_uses_one_day_lifetime" {
     }
 
     let default_call: Call = session_test_call(604800u64)
-    provide { SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let non_remembered: Session = issue_session_with_remember(
             "user-1".clone(),
             default_call.clone(),
@@ -223,7 +248,7 @@ test "session_non_remembered_uses_one_day_lifetime" {
 
 test "session_issuance_rolls_back_unknown_user" {
     let call: Call = session_test_call(604800u64)
-    provide { SessionTestDb(1u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(1u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
         let failed: bool = try {
             let _ = issue_session("user-missing".clone(), call.clone())?
             false
@@ -239,7 +264,7 @@ test "session_issuance_rolls_back_unknown_user" {
 }
 
 test "session_id_generation_matches_configured_strategy" {
-    provide { SessionTestRandom } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestRandom } {
         let text_id: str = new_id(.Text)?
         assert text_id.len() == 32u64
         let uuid_id: str = new_id(.Uuid)?
@@ -253,60 +278,139 @@ test "session_id_generation_matches_configured_strategy" {
         }
         assert serial_rejected
     }
+
+    let base_call: Call = session_test_call(3600u64)
+    let uuid_config: Config = Config {
+        id_generation: .Uuid,
+        ..base_call.config.clone()
+    }
+    let uuid_call: Call = Call {
+        config: uuid_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            uuid_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session(
+            "11111111-1111-4111-8111-111111111111".clone(),
+            uuid_call.clone(),
+        )?
+        assert session.id == "42"
+        assert session.token.len() == 32u64
+        assert session.token != session.id
+        assert session_test_events_eq(
+            SessionWriteTrace.all(),
+            ["begin", "sql:session", "commit"],
+        )
+    }
+
+    let serial_config: Config = Config {
+        id_generation: .Serial,
+        ..base_call.config.clone()
+    }
+    let serial_call: Call = Call {
+        config: serial_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            serial_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session("1".clone(), serial_call.clone())?
+        assert session.id == "42"
+        assert session.token.len() == 32u64
+    }
+
+    let configured_config: Config = Config {
+        id_generation: .Configured,
+        id_generator: .Some(ConfiguredIdGenerator {
+            kind: .Deterministic,
+            prefix: "cfg_".clone(),
+            start: 1u64,
+        }),
+        ..base_call.config.clone()
+    }
+    let configured_call: Call = Call {
+        config: configured_config.clone(),
+        request_policy: RequestPolicy.from_config(
+            configured_config,
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        ..base_call.clone()
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let session: Session = issue_session("1".clone(), configured_call.clone())?
+        assert session.id == "cfg_session-1"
+        assert session.token.len() == 32u64
+    }
 }
 
 test "session_maps_sql_errors_and_invariants_through_shared_helper" {
     let call: Call = session_test_call(3600u64)
-    provide { SessionTestDb(0u64, .Some(sql.Error.UniqueViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.UniqueViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "session_conflict" && status == 422u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.ForeignKeyViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.ForeignKeyViolation), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "invalid_reference" && status == 400u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Constraint), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Constraint), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "invalid_session" && status == 400u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Usage), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Usage), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "invalid_session" && status == 400u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Decode), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Decode), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "invalid_session" && status == 400u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Internal), false), SessionTestRandom, std.sys.Clock.Fixed } {
-        let (code, status) = session_test_error(call.clone())
-        assert code == "storage_unavailable" && status == 503u16
-    }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Connection), false), SessionTestRandom, std.sys.Clock.Fixed } {
-        let (code, status) = session_test_error(call.clone())
-        assert code == "storage_unavailable" && status == 503u16
-    }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Busy), false), SessionTestRandom, std.sys.Clock.Fixed } {
-        let (code, status) = session_test_error(call.clone())
-        assert code == "storage_unavailable" && status == 503u16
-    }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Timeout), false), SessionTestRandom, std.sys.Clock.Fixed } {
-        let (code, status) = session_test_error(call.clone())
-        assert code == "storage_unavailable" && status == 503u16
-    }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Transaction), false), SessionTestRandom, std.sys.Clock.Fixed } {
-        let (code, status) = session_test_error(call.clone())
-        assert code == "storage_unavailable" && status == 503u16
-    }
-    provide { SessionTestDb(0u64, .Some(sql.Error.NotFound), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Internal), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "storage_error" && status == 500u16
     }
-    provide { SessionTestDb(0u64, .Some(sql.Error.Syntax { at: 0u64 }), false), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Connection), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Busy), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Timeout), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Transaction), false), SessionTestRandom, std.sys.Clock.Fixed } {
+        let (code, status) = session_test_error(call.clone())
+        assert code == "storage_unavailable" && status == 503u16
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.NotFound), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "storage_error" && status == 500u16
     }
-    provide { SessionTestDb(0u64, .None, true), SessionTestRandom, std.sys.Clock.Fixed } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .Some(sql.Error.Syntax { at: 0u64 }), false), SessionTestRandom, std.sys.Clock.Fixed } {
         let (code, status) = session_test_error(call.clone())
         assert code == "storage_error" && status == 500u16
+    }
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, SessionTestDb(0u64, .None, true), SessionTestRandom, std.sys.Clock.Fixed } {
+        // Zero inserted rows is the upstream null/veto session outcome, not a
+        // storage failure; callers map it to their operation-specific error.
+        let (code, status) = session_test_error(call.clone())
+        assert code == "session_not_created" && status == 500u16
     }
 }

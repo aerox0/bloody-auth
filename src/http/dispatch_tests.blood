@@ -601,7 +601,7 @@ test "dispatch_isolation" {
     let auth: Auth = configure(test_config())?
     register(mut auth.registry, isolation_feature())?
 
-    provide { DispatchHooks.None, IsolationCustomOps, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, DispatchHooks.None, IsolationCustomOps, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert ok.status == 200u16
         assert test_response_text(ok) == "{\"ok\":true}"
@@ -625,8 +625,19 @@ test "dispatch_isolation" {
 
 test "registry_public_type_metadata" {
     let auth: Auth = configure(test_config())?
-    assert auth.registry.public_types.len() == 12u64
+    assert auth.registry.public_types.len() == 63u64
     assert auth.registry.features[0u64].public_types.len() == 2u64
+    let set_password_op: Option<Operation> = find_operation(auth, "setPassword")
+    assert set_password_op is .Some(set_found) && set_found.path.is_empty() && set_found.visibility is Visibility.Private && set_found.policy is Policy.Stored
+    let verify_password_op: Option<Operation> = find_operation(auth, "verifyPassword")
+    assert verify_password_op is .Some(verify_found) && verify_found.path == "/verify-password" && verify_found.visibility is Visibility.Public && verify_found.policy is Policy.Stored
+    let change_password_op: Option<Operation> = find_operation(auth, "changePassword")
+    assert change_password_op is .Some(change_found) && change_found.path == "/change-password" && change_found.visibility is Visibility.Public && change_found.policy is Policy.Stored
+    assert find_public_operation(auth, http.Method.Post, "/api/auth/set-password").is_none()
+    let change_password_output: Option<PublicType> = Auth.public_type(auth, "ChangePasswordOutput")
+    assert change_password_output is .Some(change_fields) && change_fields.fields.len() == 2u64
+    assert change_password_output is .Some(change_token) && change_token.fields[0u64].name == "token"
+    assert change_password_output is .Some(change_user) && change_user.fields[1u64].name == "user" && change_user.fields[1u64].type_name == "SignUpUser"
     let signout_op: Option<Operation> = find_operation(auth, "signout")
     assert signout_op is .Some(signout_found) && signout_found.path == "/sign-out"
     assert signout_op is .Some(signout_found2) && signout_found2.method is http.Method.Post
@@ -649,6 +660,46 @@ test "registry_public_type_metadata" {
     assert signin_op is .Some(signin_found) && signin_found.path == "/sign-in/email"
     assert signin_op is .Some(signin_found2) && signin_found2.policy is Policy.Public
     assert signin_op is .Some(signin_found3) && signin_found3.visibility is Visibility.Public
+    let send_verify_op: Option<Operation> = find_operation(auth, "email.send_verification")
+    assert send_verify_op is .Some(send_found) && send_found.path == "/send-verification-email" && send_found.method is http.Method.Post
+    let verify_op: Option<Operation> = find_operation(auth, "email.verify")
+    assert verify_op is .Some(verify_found) && verify_found.path == "/verify-email" && verify_found.method is http.Method.Get
+    let change_op: Option<Operation> = find_operation(auth, "email.change")
+    assert change_op is .Some(change_found) && change_found.path == "/change-email" && change_found.policy is Policy.Stored
+    let request_reset_op: Option<Operation> = find_operation(auth, "requestPasswordReset")
+    assert request_reset_op is .Some(request_reset_found) && request_reset_found.path == "/request-password-reset" && request_reset_found.method is http.Method.Post && request_reset_found.policy is Policy.Public
+    let reset_callback_op: Option<Operation> = find_operation(auth, "resetPasswordCallback")
+    assert reset_callback_op is .Some(reset_callback_found) && reset_callback_found.path == "/reset-password/:token" && reset_callback_found.method is http.Method.Get && reset_callback_found.policy is Policy.Public
+    let reset_password_op: Option<Operation> = find_operation(auth, "resetPassword")
+    assert reset_password_op is .Some(reset_found) && reset_found.path == "/reset-password" && reset_found.method is http.Method.Post && reset_found.policy is Policy.Public
+    match find_public_operation(auth, http.Method.Get, "/api/auth/reset-password/synthetic-token") {
+        .Some(dynamic_reset) => assert dynamic_reset.id == "resetPasswordCallback",
+        .None => assert false,
+    }
+    assert find_public_operation(auth, http.Method.Post, "/api/auth/reset-password").is_some()
+    assert find_public_operation(auth, http.Method.Get, "/api/auth/reset-password").is_none()
+    let update_user_op: Option<Operation> = find_operation(auth, "updateUser")
+    assert update_user_op is .Some(update_user_found) && update_user_found.path == "/update-user" && update_user_found.method is http.Method.Post && update_user_found.policy is Policy.Session && update_user_found.visibility is Visibility.Public
+    let update_session_op: Option<Operation> = find_operation(auth, "updateSession")
+    assert update_session_op is .Some(update_session_found) && update_session_found.path == "/update-session" && update_session_found.method is http.Method.Post && update_session_found.policy is Policy.Session && update_session_found.visibility is Visibility.Public
+    let delete_user_op: Option<Operation> = find_operation(auth, "deleteUser")
+    assert delete_user_op is .Some(delete_user_found) && delete_user_found.path == "/delete-user" && delete_user_found.method is http.Method.Post && delete_user_found.policy is Policy.Stored && delete_user_found.visibility is Visibility.Public
+    let delete_callback_op: Option<Operation> = find_operation(auth, "deleteUserCallback")
+    assert delete_callback_op is .Some(delete_callback_found) && delete_callback_found.path == "/delete-user/callback" && delete_callback_found.method is http.Method.Get && delete_callback_found.policy is Policy.Public && delete_callback_found.visibility is Visibility.Public
+    assert find_public_operation(auth, http.Method.Post, "/api/auth/update-user").is_some()
+    assert find_public_operation(auth, http.Method.Post, "/api/auth/update-session").is_some()
+    assert find_public_operation(auth, http.Method.Post, "/api/auth/delete-user").is_some()
+    assert find_public_operation(auth, http.Method.Get, "/api/auth/delete-user/callback").is_some()
+    let update_session_output: Option<PublicType> = Auth.public_type(auth, "UpdateSessionOutput")
+    assert update_session_output is .Some(update_session_fields) && update_session_fields.fields[0u64].name == "session" && update_session_fields.fields[0u64].type_name == "SessionJson"
+    let delete_callback_output: Option<PublicType> = Auth.public_type(auth, "DeleteUserCallbackOutput")
+    assert delete_callback_output is .Some(delete_callback_fields) && delete_callback_fields.fields.len() == 4u64
+    let error_op: Option<Operation> = find_operation(auth, "error.page")
+    assert error_op is .Some(error_found) && error_found.path == "/error" && error_found.method is http.Method.Get && error_found.hide_metadata
+    assert send_verify_op is .Some(send_meta) && send_meta.output_type == "EmailActionStatus"
+    assert change_op is .Some(change_meta) && change_meta.output_type == "EmailActionStatus"
+    let error_output: Option<PublicType> = Auth.public_type(auth, "ErrorPageOutput")
+    assert error_output is .Some(error_fields) && error_fields.fields[2u64].name == "contentType"
     let signup_output: Option<PublicType> = Auth.public_type(auth, "SignUpEmailOutput")
     assert signup_output is .Some(output_type) && output_type.fields.len() == 2u64
     let signup_input: Option<PublicType> = Auth.public_type(auth, "SignUpEmailInput")
@@ -690,7 +741,7 @@ test "registry_public_type_metadata" {
     assert ok_op is .Some(op) && op.input_type == "OkInput"
     assert ok_op is .Some(op2) && op2.output_type == "OkOutput"
 
-    provide { DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let out: OkOutput = api_ok(auth, TrustedContext.library(), OkInput {})?
         assert out.ok
     }
@@ -700,7 +751,7 @@ test "feature_hook_order_compilation" {
     let auth: Auth = configure(test_config())?
     assert auth.registry.hook_order.len() == 0u64
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert ok.status == 200u16
         assert HookLog.all().len() == 0u64
@@ -718,7 +769,7 @@ test "feature_hook_order_compilation" {
     assert auth.registry.hook_order[2u64] is HookPhase.AfterRoute
     assert auth.registry.hook_order[3u64] is HookPhase.AfterFeature
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert ok.status == 200u16
         let log: Vec<str> = HookLog.all()
@@ -735,7 +786,7 @@ test "trusted_direct_invocation_and_policy" {
     register(mut auth.registry, isolation_feature())?
     register(mut auth.registry, policy_feature())?
 
-    provide { DispatchHooks.None, HookLogMem, TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, DispatchHooks.None, HookLogMem, TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let out: OkOutput = api_ok(auth, TrustedContext.library(), OkInput {})?
         assert out.ok
 
@@ -792,7 +843,7 @@ test "hook_short_circuit_order" {
     let auth: Auth = configure(test_config())?
     register(mut auth.registry, echo_feature())?
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let ok: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert ok.status == 200u16
         assert ok.header("X-After-Route") == .Some("1")
@@ -806,7 +857,7 @@ test "hook_short_circuit_order" {
         assert log[4u64] == "after_feature"
     }
 
-    provide { HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let stopped: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert stopped.status == 200u16
         assert test_response_text(stopped) == "feature-stop"
@@ -816,7 +867,7 @@ test "hook_short_circuit_order" {
         assert log[0u64] == "before_feature"
     }
 
-    provide { HookLogMem, TestHooks(2u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(2u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let stopped: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert stopped.status == 201u16
         assert test_response_text(stopped) == "route-stop"
@@ -832,7 +883,7 @@ test "validation_errors_and_error_headers" {
     let auth: Auth = configure(test_config())?
     register(mut auth.registry, echo_feature())?
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let invalid: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/empty HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"),
@@ -851,7 +902,7 @@ test "validation_errors_and_error_headers" {
         assert log[4u64] == "after_feature"
     }
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let failed: http.Response = handle(auth, test_request("GET /api/auth/test/fail HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert failed.status == 422u16
         assert test_response_text(failed).contains("\"code\":\"test_failure\"")
@@ -873,7 +924,7 @@ test "redirects_preserve_multiple_cookies" {
     let auth: Auth = configure(test_config())?
     register(mut auth.registry, echo_feature())?
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let redirect: http.Response = handle(auth, test_request("GET /api/auth/test/redirect HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert redirect.status == 303u16
         assert redirect.header("Location") == .Some("/after-login")
@@ -1021,7 +1072,7 @@ test "disabled_paths_and_limit_metadata" {
     let validate_limit_slash: Option<LimitMetadata> = Auth.limit_for(auth, .Post, "/test/validate/")
     assert validate_limit_slash is .Some(limit5) && limit5.path == "/test/validate"
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let disabled: http.Response = handle(auth, test_request("GET /api/auth/test/disabled HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert disabled.status == 404u16
         assert HookLog.all().len() == 0u64
@@ -1033,11 +1084,11 @@ test "disabled_paths_and_limit_metadata" {
         let echo_no_slash: http.Response = handle(auth, test_request("GET /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert echo_no_slash.status == 200u16
         let echo_slash: http.Response = handle(auth, test_request("GET /api/auth/test/echo/ HTTP/1.1\r\nHost: localhost\r\n\r\n"))
-        assert echo_slash.status == 200u16
+        assert echo_slash.status == 404u16
 
         let wrong_method: http.Response = handle(auth, test_request("POST /api/auth/test/echo HTTP/1.1\r\nHost: localhost\r\n\r\n"))
-        assert wrong_method.status == 405u16
-        assert wrong_method.header("Allow") == .Some("GET")
+        assert wrong_method.status == 404u16
+        assert wrong_method.header("Allow") is .None
 
         let ok: http.Response = handle(auth, test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"))
         assert ok.status == 200u16
@@ -1050,7 +1101,7 @@ test "policy_middleware_order_and_error_hooks" {
     register(mut auth.registry, echo_feature())?
     register(mut auth.registry, form_route_feature())?
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let untrusted: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: session=1\r\nOrigin: https://evil.example.test\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1062,7 +1113,7 @@ test "policy_middleware_order_and_error_hooks" {
         assert HookLog.all().len() == 0u64
     }
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let trusted: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: session=1\r\nOrigin: http://127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1078,7 +1129,7 @@ test "policy_middleware_order_and_error_hooks" {
         assert log[4u64] == "after_feature"
     }
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let wrong_media: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1089,7 +1140,7 @@ test "policy_middleware_order_and_error_hooks" {
         assert HookLog.all().len() == 0u64
     }
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let invalid_input: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/empty HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1106,7 +1157,7 @@ test "policy_middleware_order_and_error_hooks" {
         assert log[4u64] == "after_feature"
     }
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let form_ok: http.Response = handle(
             auth,
             test_request("POST /api/auth/callback/test HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\nname=Ada"),
@@ -1130,7 +1181,7 @@ test "middleware_precedes_before_hooks_and_short_circuits" {
     let auth: Auth = configure(test_config())?
     register(mut auth.registry, echo_feature())?
 
-    provide { HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let untrusted: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: session=1\r\nOrigin: https://evil.example.test\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1150,7 +1201,7 @@ test "middleware_precedes_before_hooks_and_short_circuits" {
         assert log[0u64] == "before_feature"
     }
 
-    provide { HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(1u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let wrong_media: http.Response = handle(
             auth,
             test_request("POST /api/auth/test/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"),
@@ -1175,7 +1226,7 @@ test "rate_limits_short_circuit_before_hooks_and_fail_closed" {
     let memory_auth: Auth = configure(memory_config)?
     register(mut memory_auth.registry, before_after_hooks_feature())?
 
-    provide { HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, HookLogMem, TestHooks(0u64), TestOperations, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let first: http.Response = handle(
             memory_auth,
             test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -1211,7 +1262,7 @@ test "rate_limits_short_circuit_before_hooks_and_fail_closed" {
         ..base.clone()
     }
     let disabled_tracking_auth: Auth = configure(disabled_tracking_config)?
-    provide { DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let first: http.Response = handle(
             disabled_tracking_auth,
             test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -1235,7 +1286,7 @@ test "rate_limits_short_circuit_before_hooks_and_fail_closed" {
         ..base
     }
     let database_auth: Auth = configure(database_config)?
-    provide { DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+    provide { bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, DispatchHooks.None, CustomOperations.None, TestPolicyDb, std.sys.Clock.Fixed, std.sys.Random.Fixed, RateLimitMemory.Default, IdentityHooks.None, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES), CacheSigner.Default } {
         let failed: http.Response = handle(
             database_auth,
             test_request("GET /api/auth/ok HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -1244,4 +1295,54 @@ test "rate_limits_short_circuit_before_hooks_and_fail_closed" {
         assert test_response_text(failed).contains("\"code\":\"rate_limit_unavailable\"")
         assert failed.header("Set-Cookie").is_none()
     }
+}
+
+test "schema_extensions_allow_standard_multiword_postgres_types" {
+    let auth: Auth = configure(test_config())?
+    let feature: Feature = Feature {
+        name: "test.multiword-types".clone(),
+        schema_extensions: [
+            SchemaExtension {
+                table: "user".clone(),
+                fields: [
+                    SchemaField {
+                        name: "displayName".clone(),
+                        data_type: "character varying".clone(),
+                        nullable: true,
+                    },
+                    SchemaField {
+                        name: "lastSeenAt".clone(),
+                        data_type: "timestamp with time zone".clone(),
+                        nullable: true,
+                    },
+                ],
+            },
+        ],
+        ..Feature.new("test.multiword-types")
+    }
+    register(mut auth.registry, feature)?
+
+    let invalid: Feature = Feature {
+        name: "test.bad-type".clone(),
+        schema_extensions: [
+            SchemaExtension {
+                table: "user".clone(),
+                fields: [
+                    SchemaField {
+                        name: "badField".clone(),
+                        data_type: "text; DROP TABLE user".clone(),
+                        nullable: true,
+                    },
+                ],
+            },
+        ],
+        ..Feature.new("test.bad-type")
+    }
+    let rejected: bool = try {
+        register(mut auth.registry, invalid)?
+        false
+    } catch {
+        e => e.code == "invalid_schema"
+    }
+    assert rejected
 }

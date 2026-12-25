@@ -1,0 +1,920 @@
+namespace bloody_auth
+
+// DDL planning and application for the pinned Better Auth PostgreSQL schema.
+// This module follows Better Auth v1.7.31 packages/better-auth/src/db/get-migration.ts
+// (MIT licensed; see BETTER_AUTH_LICENSE.txt): additive table/column/index
+// creation with PostgreSQL identity, UUID defaults, timestamptz, bigint,
+// jsonb, references/cascades, nullability and unique indexes. The runtime
+// server never calls these functions; only the designated migrator does.
+
+@derive(sql.Row)
+priv struct LockRow {
+    ok: bool,
+}
+
+@derive(sql.Row)
+priv struct ExistsRow {
+    present: bool,
+}
+
+priv fn migration_drift(detail: str) -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        409u16,
+        "schema_incompatible_drift",
+        "database schema contains incompatible drift: ${detail}",
+    )
+}
+
+priv fn migration_unsafe(detail: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        409u16,
+        "unsafe_migration",
+        "migration requires manual handling: ${detail}",
+    )
+}
+
+priv fn migration_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "schema_unavailable",
+        "database schema inspection unavailable",
+    )
+}
+
+priv fn migration_failed() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "schema_migration_failed",
+        "database schema migration failed",
+    )
+}
+
+priv fn migration_unsupported() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        503u16,
+        "unsupported_authority",
+        "only explicit PostgreSQL authority is supported",
+    )
+}
+
+priv fn qualified(schema_name: str, table: str) -> str {
+    if schema_name.is_empty() || schema_name == "public" {
+        quote_ident(table)
+    } else {
+        "${quote_ident(schema_name)}.${quote_ident(table)}"
+    }
+}
+
+priv fn join_quoted(columns: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(quote_ident(columns[i].clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn join_plain(columns: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if i > 0u64 {
+            out.push("_")
+        }
+        out.push(columns[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn mig_same_names(left: [str], right: [str]) -> bool {
+    if left.len() != right.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hex_u32(value: u32) -> str {
+    let out: str = ""
+    let digits: str = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u32 = ((7u64 - i) * 4u64).to_u32()
+        let nibble: u32 = (value >> shift) & 15u32
+        let byte: u8 = digits.byte(nibble.to_u64())
+        std.text.push_byte(mut out, byte)
+        i += 1u64
+    }
+    out
+}
+
+/// Match upstream `getDatabaseIndexName`: generated field index names use the
+/// physical table/column names and stay within PostgreSQL's 63-byte limit.
+priv fn index_name_for(table: str, columns: [str], unique: bool) -> str {
+    let kind: str = if unique { "uidx".clone() } else { "idx".clone() }
+    let generated: str = "${table}_${join_plain(columns)}_${kind}"
+    if generated.len <= 63u64 {
+        return generated
+    }
+    let hash: u32 = 0x811c9dc5u32
+    let i: u64 = 0u64
+    while i < generated.len {
+        hash = hash ^ generated.byte(i).to_u32()
+        hash = hash * 0x01000193u32
+        i += 1u64
+    }
+    let suffix: str = "_${hex_u32(hash)}_${kind}"
+    let budget: u64 = 63u64 - suffix.len
+    let prefix: str = ""
+    let base_len: u64 = generated.len - kind.len - 1u64
+    let cut: u64 = if base_len < budget { base_len } else { budget }
+    let j: u64 = 0u64
+    while j < cut {
+        std.text.push_byte(mut prefix, generated.byte(j))
+        j += 1u64
+    }
+    "${prefix}${suffix}"
+}
+
+priv fn fk_actions(fk: ForeignKeySpec) -> str {
+    let out: str = ""
+    if fk.on_delete == "cascade" {
+        out.push(" ON DELETE CASCADE")
+    } else if fk.on_delete == "set_null" {
+        out.push(" ON DELETE SET NULL")
+    } else if fk.on_delete == "restrict" {
+        out.push(" ON DELETE RESTRICT")
+    } else if fk.on_delete == "set_default" {
+        out.push(" ON DELETE SET DEFAULT")
+    }
+    if fk.on_update == "cascade" {
+        out.push(" ON UPDATE CASCADE")
+    } else if fk.on_update == "set_null" {
+        out.push(" ON UPDATE SET NULL")
+    } else if fk.on_update == "restrict" {
+        out.push(" ON UPDATE RESTRICT")
+    } else if fk.on_update == "set_default" {
+        out.push(" ON UPDATE SET DEFAULT")
+    }
+    out
+}
+
+priv fn default_sql(column: ColumnSpec) -> str {
+    if column.default_expr == "current_timestamp" {
+        "CURRENT_TIMESTAMP".clone()
+    } else if column.default_expr == "gen_random_uuid()" {
+        "gen_random_uuid()".clone()
+    } else {
+        column.default_expr.clone()
+    }
+}
+
+priv fn valid_column_default(column: ColumnSpec) -> bool {
+    if column.has_default && !(column.identity is IdentityKind.None) {
+        return false
+    }
+    if !column.has_default {
+        return true
+    }
+    column.default_expr == "current_timestamp"
+        || column.default_expr == "gen_random_uuid()"
+}
+
+priv fn valid_column_type(data_type: str) -> bool {
+    data_type == "text"
+        || data_type == "uuid"
+        || data_type == "integer"
+        || data_type == "bigint"
+        || data_type == "boolean"
+        || data_type == "timestamp with time zone"
+        || data_type == "jsonb"
+}
+
+priv fn expected_table(expected: Schema, name: str) -> Option<TableSpec> {
+    let i: u64 = 0u64
+    while i < expected.tables.len() {
+        if expected.tables[i].name == name {
+            return .Some(expected.tables[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn expected_column(table: TableSpec, name: str) -> Option<ColumnSpec> {
+    let i: u64 = 0u64
+    while i < table.columns.len() {
+        if table.columns[i].name == name {
+            return .Some(table.columns[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn expected_fk_for_column(table: TableSpec, column: str) -> Option<ForeignKeySpec> {
+    let i: u64 = 0u64
+    while i < table.foreign_keys.len() {
+        if table.foreign_keys[i].column == column {
+            return .Some(table.foreign_keys[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn actual_column(actual: ActualSchema, table: str, name: str) -> Option<ActualColumn> {
+    let i: u64 = 0u64
+    while i < actual.columns.len() {
+        if actual.columns[i].table == table && actual.columns[i].name == name {
+            return .Some(actual.columns[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn actual_primary_key(actual: ActualSchema, table: str) -> Option<ActualPrimaryKey> {
+    let i: u64 = 0u64
+    while i < actual.primary_keys.len() {
+        if actual.primary_keys[i].table == table {
+            return .Some(actual.primary_keys[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fk_matches(spec: ForeignKeySpec, actual: ActualForeignKey) -> bool {
+    if actual.table != spec.table || actual.ref_table != spec.ref_table {
+        return false
+    }
+    if actual.columns.len() != 1u64 || actual.columns[0u64] != spec.column {
+        return false
+    }
+    actual.ref_columns.len() == 1u64 && actual.ref_columns[0u64] == spec.ref_column
+}
+
+priv fn expected_has_fk(table: TableSpec, actual: ActualForeignKey) -> bool {
+    let i: u64 = 0u64
+    while i < table.foreign_keys.len() {
+        if fk_matches(table.foreign_keys[i].clone(), actual.clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mig_managed_column(table: TableSpec, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < table.columns.len() {
+        if table.columns[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn all_managed(table: TableSpec, columns: [str]) -> bool {
+    if columns.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if !mig_managed_column(table.clone(), columns[i].clone()) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn actual_index_shape(
+    actual: ActualSchema,
+    table: str,
+    columns: [str],
+    unique: bool,
+) -> Option<ActualIndex> {
+    let fallback: Option<ActualIndex> = .None
+    let i: u64 = 0u64
+    while i < actual.indexes.len() {
+        let candidate: ActualIndex = actual.indexes[i].clone()
+        if candidate.table == table
+            && candidate.unique == unique
+            && mig_same_names(candidate.columns.view_of(), columns)
+        {
+            if candidate.method == "btree" && candidate.valid && !candidate.partial {
+                return .Some(candidate)
+            }
+            if fallback is Option.None {
+                fallback = .Some(candidate)
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+priv fn expected_unique_index(table: TableSpec, actual: ActualIndex) -> bool {
+    let i: u64 = 0u64
+    while i < table.indexes.len() {
+        let spec: IndexSpec = table.indexes[i].clone()
+        if spec.unique && mig_same_names(spec.columns.view_of(), actual.columns.view_of()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_index_name(
+    actual: ActualSchema,
+    name: str,
+    table: str,
+    columns: [str],
+    unique: bool,
+) -> () fails { AuthError } {
+    let i: u64 = 0u64
+    while i < actual.indexes.len() {
+        let existing: ActualIndex = actual.indexes[i].clone()
+        if existing.name == name {
+            if existing.table != table {
+                fail migration_drift(
+                    "index name ${name} is already used by table ${existing.table}",
+                )
+            }
+            if existing.unique != unique
+                || !mig_same_names(existing.columns.view_of(), columns)
+                || existing.method != "btree"
+                || !existing.valid
+                || existing.partial
+            {
+                fail migration_drift(
+                    "index ${name} on table ${table} does not match the configured definition",
+                )
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_new_index_name(
+    actual: ActualSchema,
+    name: str,
+    table: str,
+) -> () fails { AuthError } {
+    let i: u64 = 0u64
+    while i < actual.indexes.len() {
+        let existing: ActualIndex = actual.indexes[i].clone()
+        if existing.name == name && existing.table != table {
+            fail migration_drift(
+                "index name ${name} is already used by table ${existing.table}",
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn table_has_rows(qualified_table: str) -> bool needs { sql.Db } fails { AuthError } {
+    let rows: Vec<ExistsRow> = try {
+        sql.query_as<ExistsRow>(
+            "SELECT EXISTS (SELECT 1 FROM ${qualified_table}) AS present",
+            [],
+        )?
+    } catch {
+        _ => fail migration_unavailable(),
+    }
+    if rows.len() == 0u64 {
+        fail migration_unavailable()
+    }
+    rows[0u64].present
+}
+
+priv fn create_table_sql(
+    schema_name: str,
+    table: TableSpec,
+    actual: ActualSchema,
+) -> str fails { AuthError } {
+    let qualified_table: str = qualified(schema_name.clone(), table.name.clone())
+    let out: str = "CREATE TABLE ${qualified_table} ("
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < table.columns.len() {
+        let column: ColumnSpec = table.columns[i].clone()
+        if !valid_column_type(column.data_type.clone()) {
+            fail migration_drift(
+                "${table.name}.${column.name}: unsupported expected column type",
+            )
+        }
+        if !valid_column_default(column.clone()) {
+            fail migration_drift(
+                "${table.name}.${column.name}: unsupported expected default",
+            )
+        }
+        if !first {
+            out.push(", ")
+        }
+        out.push(quote_ident(column.name.clone()))
+        out.push(" ")
+        out.push(column.data_type.clone())
+        if column.identity is IdentityKind.ByDefault {
+            out.push(" GENERATED BY DEFAULT AS IDENTITY")
+        } else if column.identity is IdentityKind.Always {
+            out.push(" GENERATED ALWAYS AS IDENTITY")
+        } else if column.has_default {
+            out.push(" DEFAULT ")
+            out.push(default_sql(column.clone()))
+        }
+        if !column.nullable {
+            out.push(" NOT NULL")
+        }
+        first = false
+        i += 1u64
+    }
+    if table.primary_key.len() > 0u64 {
+        out.push(", PRIMARY KEY (")
+        out.push(join_quoted(table.primary_key.view_of()))
+        out.push(")")
+    }
+    let j: u64 = 0u64
+    while j < table.indexes.len() {
+        let index: IndexSpec = table.indexes[j].clone()
+        if index.unique {
+            out.push(", UNIQUE (")
+            out.push(join_quoted(index.columns.view_of()))
+            out.push(")")
+        }
+        j += 1u64
+    }
+    let f: u64 = 0u64
+    while f < table.foreign_keys.len() {
+        let fk: ForeignKeySpec = table.foreign_keys[f].clone()
+        out.push(", FOREIGN KEY (")
+        out.push(quote_ident(fk.column.clone()))
+        out.push(") REFERENCES ")
+        out.push(qualified(schema_name.clone(), fk.ref_table.clone()))
+        out.push(" (")
+        out.push(quote_ident(fk.ref_column.clone()))
+        out.push(")")
+        out.push(fk_actions(fk.clone()))
+        f += 1u64
+    }
+    out.push(")")
+    // Reserve auto-generated index names used by PostgreSQL for PK/UNIQUE
+    // constraints so a conflicting object on another table fails in planning.
+    check_new_index_name(actual.clone(), "${table.name}_pkey", table.name.clone())?
+    let u: u64 = 0u64
+    while u < table.indexes.len() {
+        let index: IndexSpec = table.indexes[u].clone()
+        if index.unique {
+            check_new_index_name(
+                actual.clone(),
+                "${table.name}_${join_plain(index.columns.view_of())}_key",
+                table.name.clone(),
+            )?
+        }
+        u += 1u64
+    }
+    out
+}
+
+priv fn build_migration_plan(
+    expected: Schema,
+    actual: ActualSchema,
+) -> Vec<str> needs { sql.Db } fails { AuthError } {
+    let statements: Vec<str> = Vec.new<str>()
+    let deferred_indexes: Vec<str> = Vec.new<str>()
+
+    let missing_tables: Vec<TableSpec> = Vec.new<TableSpec>()
+    let missing_names: Vec<str> = Vec.new<str>()
+    let t: u64 = 0u64
+    while t < expected.tables.len() {
+        let table: TableSpec = expected.tables[t].clone()
+        if !actual.tables.contains(table.name.clone()) {
+            missing_names.push(table.name.clone())
+            missing_tables.push(table)
+        }
+        t += 1u64
+    }
+    if missing_tables.len() > 0u64 && expected.schema_name != "public" {
+        statements.push("CREATE SCHEMA IF NOT EXISTS ${quote_ident(expected.schema_name.clone())}")
+    }
+    // Create tables in foreign-key dependency order.
+    let placed: Vec<str> = Vec.new<str>()
+    let ordered: Vec<TableSpec> = Vec.new<TableSpec>()
+    while ordered.len() < missing_tables.len() {
+        let progressed: bool = false
+        let i: u64 = 0u64
+        while i < missing_tables.len() {
+            let table: TableSpec = missing_tables[i].clone()
+            if placed.contains(table.name.clone()) {
+                i += 1u64
+                continue
+            }
+            let ready: bool = true
+            let f: u64 = 0u64
+            while f < table.foreign_keys.len() {
+                let ref_table: str = table.foreign_keys[f].ref_table.clone()
+                if ref_table != table.name
+                    && missing_names.contains(ref_table.clone())
+                    && !placed.contains(ref_table)
+                {
+                    ready = false
+                }
+                f += 1u64
+            }
+            if ready {
+                placed.push(table.name.clone())
+                ordered.push(table.clone())
+                progressed = true
+            }
+            i += 1u64
+        }
+        if !progressed {
+            fail migration_drift("cyclic foreign key dependency between tables")
+        }
+    }
+    let o: u64 = 0u64
+    while o < ordered.len() {
+        let table: TableSpec = ordered[o].clone()
+        let sql: str = create_table_sql(
+            expected.schema_name.clone(),
+            table.clone(),
+            actual.clone(),
+        )?
+        statements.push(sql)
+        let j: u64 = 0u64
+        while j < table.indexes.len() {
+            let index: IndexSpec = table.indexes[j].clone()
+            if !index.unique {
+                let name: str = index_name_for(
+                    table.name.clone(),
+                    index.columns.view_of(),
+                    false,
+                )
+                check_index_name(
+                    actual.clone(),
+                    name.clone(),
+                    table.name.clone(),
+                    index.columns.view_of(),
+                    false,
+                )?
+                deferred_indexes.push(
+                    "CREATE INDEX ${quote_ident(name)} ON ${qualified(expected.schema_name.clone(), table.name.clone())} (${join_quoted(index.columns.view_of())})",
+                )
+            }
+            j += 1u64
+        }
+        o += 1u64
+    }
+
+    let ti: u64 = 0u64
+    while ti < expected.tables.len() {
+        let table: TableSpec = expected.tables[ti].clone()
+        ti += 1u64
+        if !actual.tables.contains(table.name.clone()) {
+            continue
+        }
+        match actual_primary_key(actual.clone(), table.name.clone()) {
+            .None => fail migration_drift("${table.name}: missing primary key"),
+            .Some(pk) => {
+                if !mig_same_names(pk.columns.view_of(), table.primary_key.view_of()) {
+                    fail migration_drift("${table.name}: incompatible primary key")
+                }
+            },
+        }
+        let qualified_table: str = qualified(
+            expected.schema_name.clone(),
+            table.name.clone(),
+        )
+        let populated_known: bool = false
+        let populated: bool = false
+
+        let ci: u64 = 0u64
+        while ci < table.columns.len() {
+            let column: ColumnSpec = table.columns[ci].clone()
+            if !valid_column_type(column.data_type.clone()) {
+                fail migration_drift(
+                    "${table.name}.${column.name}: unsupported expected column type",
+                )
+            }
+            if !valid_column_default(column.clone()) {
+                fail migration_drift(
+                    "${table.name}.${column.name}: unsupported expected default",
+                )
+            }
+            let key: str = "${table.name}.${column.name}"
+            match actual_column(actual.clone(), table.name.clone(), column.name.clone()) {
+                .None => {
+                    let static_default: str = column.add_default_sql.clone()
+                    let needs_rows: bool = !column.nullable
+                        && !column.has_default
+                        && static_default.is_empty()
+                    if needs_rows {
+                        if !populated_known {
+                            populated = table_has_rows(qualified_table.clone())?
+                            populated_known = true
+                        }
+                        if populated {
+                            fail migration_unsafe(
+                                "${key}: cannot add required column without a default to populated table",
+                            )
+                        }
+                    }
+                    let stmt: str = "ALTER TABLE ${qualified_table} ADD COLUMN ${quote_ident(column.name.clone())} ${column.data_type}"
+                    if column.identity is IdentityKind.ByDefault {
+                        stmt.push(" GENERATED BY DEFAULT AS IDENTITY")
+                    } else if column.identity is IdentityKind.Always {
+                        stmt.push(" GENERATED ALWAYS AS IDENTITY")
+                    } else if column.has_default {
+                        stmt.push(" DEFAULT ")
+                        stmt.push(default_sql(column.clone()))
+                    } else if !static_default.is_empty() {
+                        stmt.push(" DEFAULT ")
+                        stmt.push(static_default.clone())
+                    }
+                    if !column.nullable {
+                        stmt.push(" NOT NULL")
+                    }
+                    match expected_fk_for_column(table.clone(), column.name.clone()) {
+                        .Some(fk) => {
+                            stmt.push(" REFERENCES ")
+                            stmt.push(qualified(
+                                expected.schema_name.clone(),
+                                fk.ref_table.clone(),
+                            ))
+                            stmt.push(" (")
+                            stmt.push(quote_ident(fk.ref_column.clone()))
+                            stmt.push(")")
+                            stmt.push(fk_actions(fk))
+                        },
+                        .None => (),
+                    }
+                    statements.push(stmt)
+                    if column.identity is IdentityKind.None
+                        && !column.has_default
+                        && !static_default.is_empty()
+                    {
+                        statements.push(
+                            "ALTER TABLE ${qualified_table} ALTER COLUMN ${quote_ident(column.name.clone())} DROP DEFAULT",
+                        )
+                    }
+                },
+                .Some(found) => {
+                    if found.data_type != column.data_type {
+                        fail migration_drift(
+                            "${key}: expected type ${column.data_type}, found ${found.data_type}",
+                        )
+                    }
+                    if found.not_null != !column.nullable {
+                        fail migration_drift("${key}: incompatible nullability")
+                    }
+                    if column.has_default {
+                        if !found.has_default || found.default_expr != column.default_expr {
+                            fail migration_drift("${key}: incompatible default")
+                        }
+                    } else if found.has_default {
+                        fail migration_drift("${key}: unexpected default")
+                    }
+                    if found.identity != column.identity {
+                        fail migration_drift("${key}: incompatible identity")
+                    }
+                },
+            }
+            ci += 1u64
+        }
+
+        let fi: u64 = 0u64
+        while fi < table.foreign_keys.len() {
+            let fk: ForeignKeySpec = table.foreign_keys[fi].clone()
+            fi += 1u64
+            let found: Option<ActualForeignKey> = .None
+            let ai: u64 = 0u64
+            while ai < actual.foreign_keys.len() {
+                if fk_matches(fk.clone(), actual.foreign_keys[ai].clone()) {
+                    found = .Some(actual.foreign_keys[ai].clone())
+                    break
+                }
+                ai += 1u64
+            }
+            match found {
+                .Some(actual_fk) => {
+                    if actual_fk.on_delete != fk.on_delete {
+                        fail migration_drift(
+                            "${fk.table}.${fk.column}: incompatible ON DELETE action",
+                        )
+                    }
+                    if actual_fk.on_update != fk.on_update {
+                        fail migration_drift(
+                            "${fk.table}.${fk.column}: incompatible ON UPDATE action",
+                        )
+                    }
+                },
+                .None => {
+                    let column_present: bool = actual_column(
+                        actual.clone(),
+                        table.name.clone(),
+                        fk.column.clone(),
+                    ) is Option.Some { .. }
+                    if column_present {
+                        let constraint_name: str =
+                            "${fk.table}_${fk.column}_fkey"
+                        let conflict: bool = false
+                        let ci2: u64 = 0u64
+                        while ci2 < actual.foreign_keys.len() {
+                            if actual.foreign_keys[ci2].table == table.name
+                                && actual.foreign_keys[ci2].name == constraint_name
+                            {
+                                conflict = true
+                            }
+                            ci2 += 1u64
+                        }
+                        if conflict {
+                            fail migration_drift(
+                                "${fk.table}.${fk.column}: constraint name conflict for foreign key",
+                            )
+                        }
+                        statements.push(
+                            "ALTER TABLE ${qualified_table} ADD CONSTRAINT ${quote_ident(constraint_name)} FOREIGN KEY (${quote_ident(fk.column.clone())}) REFERENCES ${qualified(expected.schema_name.clone(), fk.ref_table.clone())} (${quote_ident(fk.ref_column.clone())})${fk_actions(fk.clone())}",
+                        )
+                    }
+                },
+            }
+        }
+        let af: u64 = 0u64
+        while af < actual.foreign_keys.len() {
+            let actual_fk: ActualForeignKey = actual.foreign_keys[af].clone()
+            af += 1u64
+            if actual_fk.table == table.name
+                && all_managed(table.clone(), actual_fk.columns.view_of())
+            {
+                if !expected_has_fk(table.clone(), actual_fk.clone()) {
+                    fail migration_drift(
+                        "${table.name}: unexpected foreign key on managed columns",
+                    )
+                }
+            }
+        }
+
+        let ii: u64 = 0u64
+        while ii < table.indexes.len() {
+            let index: IndexSpec = table.indexes[ii].clone()
+            ii += 1u64
+            match actual_index_shape(
+                actual.clone(),
+                table.name.clone(),
+                index.columns.view_of(),
+                index.unique,
+            ) {
+                .Some(found) => {
+                    if found.method != "btree" || !found.valid || found.partial {
+                        fail migration_drift(
+                            "${table.name}: ${join_plain(index.columns.view_of())} index is not a valid btree index",
+                        )
+                    }
+                },
+                .None => {
+                    let name: str = index_name_for(
+                        table.name.clone(),
+                        index.columns.view_of(),
+                        index.unique,
+                    )
+                    check_index_name(
+                        actual.clone(),
+                        name.clone(),
+                        table.name.clone(),
+                        index.columns.view_of(),
+                        index.unique,
+                    )?
+                    let kind: str = if index.unique {
+                        "CREATE UNIQUE INDEX".clone()
+                    } else {
+                        "CREATE INDEX".clone()
+                    }
+                    deferred_indexes.push(
+                        "${kind} ${quote_ident(name)} ON ${qualified_table} (${join_quoted(index.columns.view_of())})",
+                    )
+                },
+            }
+        }
+        let ai2: u64 = 0u64
+        while ai2 < actual.indexes.len() {
+            let existing: ActualIndex = actual.indexes[ai2].clone()
+            ai2 += 1u64
+            if existing.table == table.name
+                && !existing.primary
+                && existing.unique
+                && all_managed(table.clone(), existing.columns.view_of())
+            {
+                if !expected_unique_index(table.clone(), existing.clone()) {
+                    fail migration_drift(
+                        "${table.name}: unexpected unique index on managed columns",
+                    )
+                }
+            }
+        }
+    }
+    let di: u64 = 0u64
+    while di < deferred_indexes.len() {
+        statements.push(deferred_indexes[di].clone())
+        di += 1u64
+    }
+    statements
+}
+
+/// Compute deterministic additive DDL statements needed to converge the
+/// PostgreSQL schema on `expected`. Performs no DDL and rejects incompatible
+/// drift or unsafe required-column additions.
+pub fn preview(expected: Schema) -> Vec<str> needs { sql.Db } fails { AuthError } {
+    if !(sql.Db.dialect() is sql.Dialect.Postgres) {
+        fail migration_unsupported()
+    }
+    let attempt: Result<Vec<str>, AuthError> = try {
+        Result.Ok(sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<str> {
+            provide { sql.InTx(tx.id()) } {
+                let actual: ActualSchema = actual_schema(expected.clone())?
+                build_migration_plan(expected.clone(), actual)?
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        _ => Result.Err(migration_unavailable()),
+    }
+    match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Acquire the migrator advisory lock, recompute the plan from current catalog
+/// state, and apply approved additive changes atomically in one transaction.
+/// Any failure rolls back every statement; a second apply is a no-op.
+pub fn apply(expected: Schema) -> () needs { sql.Db } fails { AuthError } {
+    if !(sql.Db.dialect() is sql.Dialect.Postgres) {
+        fail migration_unsupported()
+    }
+    let attempt: Result<(), AuthError> = try {
+        Result.Ok(sql.tx_with(sql.TxMode.Immediate, |mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let lock_key: str =
+                    "bloody_auth_schema:${expected.schema_name}"
+                let _: LockRow = try {
+                    sql.query_one<LockRow>(
+                        "SELECT true AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(?)::bigint)) AS lock",
+                        [sql.text(lock_key)],
+                    )?
+                } catch {
+                    _ => fail migration_failed(),
+                }
+                let actual: ActualSchema = actual_schema(expected.clone())?
+                let statements: Vec<str> =
+                    build_migration_plan(expected.clone(), actual)?
+                let i: u64 = 0u64
+                while i < statements.len() {
+                    let _: i64 = try {
+                        sql.exec(statements[i].clone(), [])?
+                    } catch {
+                        _ => fail migration_failed(),
+                    }
+                    i += 1u64
+                }
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        _ => Result.Err(migration_failed()),
+    }
+    match attempt {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
