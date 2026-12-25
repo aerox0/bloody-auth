@@ -173,6 +173,10 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "sessionCache.decode"
         || operation == "accountCookie.set"
         || operation == "accountCookie.get"
+        || operation == "listSessions"
+        || operation == "revokeSession"
+        || operation == "revokeSessions"
+        || operation == "revokeOtherSessions"
 }
 
 @derive(std.Json)
@@ -899,12 +903,188 @@ priv fn account_cookie_probe_get(
     }
 }
 
+priv fn session_probe_unauthorized() -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: "UNAUTHORIZED".clone(),
+        message: "Unauthorized".clone(),
+    }
+}
+
+priv fn session_probe_cookie(input: std.json.Value) -> Result<Option<str>, bloody_auth_server.IpcError> {
+    let headers_val: std.json.Value = match identity_field_value(input, "headers") {
+        .Some(value) => value,
+        .None => return Result.Ok(Option.None),
+    }
+    match headers_val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i].eq_ignore_ascii_case("cookie") {
+                    return match values[i].as_str() {
+                        .Some(value) => Result.Ok(Option.Some(value.clone())),
+                        .None => Result.Ok(Option.None),
+                    }
+                }
+                i += 1u64
+            }
+            Result.Ok(Option.None)
+        },
+        _ => Result.Ok(Option.None),
+    }
+}
+
+priv fn session_probe_body_token(input: std.json.Value) -> Result<str, bloody_auth_server.IpcError> {
+    let body_val: std.json.Value = match identity_field_value(input, "body") {
+        .Some(value) => value,
+        .None => return Result.Err(identity_input_error("revokeSession requires body.token")),
+    }
+    match identity_field_value(body_val, "token") {
+        .Some(value) => match value.as_str() {
+            .Some(token) => Result.Ok(token.clone()),
+            .None => Result.Err(identity_input_error("revokeSession requires body.token string")),
+        },
+        .None => Result.Err(identity_input_error("revokeSession requires body.token")),
+    }
+}
+
+priv fn session_probe_principal(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<bloody_auth.Principal, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.CacheSigner,
+} {
+    let cookie: str = match session_probe_cookie(input)? {
+        .Some(value) => value,
+        .None => return Result.Err(session_probe_unauthorized()),
+    }
+    let call: bloody_auth.Call =
+        probe_call_with_cookie(auth.config.clone(), Option.Some(cookie))
+    call.query = "disableCookieCache=true".clone()
+    let reply: bloody_auth.Reply = bloody_auth.get_session(call)
+    if reply.status != 200u16 {
+        return Result.Err(session_probe_unauthorized())
+    }
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    if text == "null" || text.is_empty() {
+        return Result.Err(session_probe_unauthorized())
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => return Result.Err(session_probe_unauthorized()),
+    }
+    let session_val: std.json.Value = match identity_field_value(parsed, "session") {
+        .Some(value) => value,
+        .None => return Result.Err(session_probe_unauthorized()),
+    }
+    let user_id: str = match identity_field_value(session_val.clone(), "userId") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return Result.Err(session_probe_unauthorized()),
+        },
+        .None => return Result.Err(session_probe_unauthorized()),
+    }
+    let session_id: str = match identity_field_value(session_val, "id") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return Result.Err(session_probe_unauthorized()),
+        },
+        .None => return Result.Err(session_probe_unauthorized()),
+    }
+    Result.Ok(bloody_auth.Principal.new(user_id, session_id))
+}
+
+priv fn session_probe_execute(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let principal: bloody_auth.Principal =
+        session_probe_principal(auth.clone(), input.clone())?
+    let ctx: bloody_auth.TrustedContext =
+        bloody_auth.TrustedContext.library_as(principal)
+    if operation == "listSessions" {
+        let outcome: Result<Vec<bloody_auth.SessionJson>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_list_sessions(
+                auth.clone(),
+                ctx,
+                bloody_auth.ListSessionsInput {},
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => identity_encode_json(value),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "revokeSession" {
+        let token: str = session_probe_body_token(input)?
+        let outcome: Result<bloody_auth.RevocationStatus, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_revoke_session(
+                auth.clone(),
+                ctx,
+                bloody_auth.RevokeSessionInput { token: token },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => identity_encode_json(value),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "revokeSessions" {
+        let outcome: Result<bloody_auth.RevocationStatus, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_revoke_sessions(
+                auth.clone(),
+                ctx,
+                bloody_auth.RevokeSessionsInput {},
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => identity_encode_json(value),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "revokeOtherSessions" {
+        let outcome: Result<bloody_auth.RevocationStatus, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_revoke_other_sessions(
+                auth.clone(),
+                ctx,
+                bloody_auth.RevokeOtherSessionsInput {},
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => identity_encode_json(value),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    Result.Err(identity_input_error("unknown session direct operation"))
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
     input: std.json.Value,
 ) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
     sql.Db,
+    bloody_auth.CustomOperations,
     bloody_auth.Delivery,
     bloody_auth.IdentityHooks,
     bloody_auth.VerificationHooks,
@@ -912,6 +1092,7 @@ pub fn core_probe_execute(
     std.sys.Clock,
     std.sys.Random,
     std.sys.Stdio,
+    bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
 } {
     if operation == "seal" {
@@ -946,6 +1127,13 @@ pub fn core_probe_execute(
     }
     if operation == "accountCookie.get" {
         return account_cookie_probe_get(auth, input)
+    }
+    if operation == "listSessions"
+        || operation == "revokeSession"
+        || operation == "revokeSessions"
+        || operation == "revokeOtherSessions"
+    {
+        return session_probe_execute(auth, operation, input)
     }
     if operation == "delivery.deliver" {
         return delivery_probe_deliver(auth, input)

@@ -664,7 +664,7 @@ pub fn cache_parse_payload_value(
         .Some(.Str { value }) => value,
         _ => return .None,
     }
-    let user_email: str = credential_ascii_lower(user_email_raw)
+    let user_email: str = credential_unicode_lower(user_email_raw)
     let user_name: str = match cache_obj_get(user_obj.clone(), "name".clone()) {
         .Some(.Str { value }) => value,
         _ => return .None,
@@ -1134,9 +1134,14 @@ pub fn cache_cookie_max_age(config: Config, cookie: str) -> u64 {
     } else {
         config.cookies.account_data_attributes.clone()
     }
+    let fallback: u64 = if config.session_cache.max_age_seconds > 0u64 {
+        config.session_cache.max_age_seconds
+    } else {
+        SESSION_CACHE_DEFAULT_TTL_SECONDS
+    }
     match attrs.max_age {
         .Some(age) => age,
-        .None => config.session_cache.max_age_seconds,
+        .None => fallback,
     }
 }
 
@@ -1633,7 +1638,29 @@ pub fn cache_chunk_cookie_headers(
     out
 }
 
-/// Build session cache cookie headers for one request/session.
+priv fn cache_has_pending_cookie(
+    headers: Vec<Header>,
+    settings: CookieSettings,
+    raw_name: str,
+) -> bool {
+    let wire_name: str = cache_wire_name(settings, raw_name)
+    let exact: str = "${wire_name}="
+    let chunk: str = "${wire_name}."
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && (header.value.starts_with(exact.clone())
+                || header.value.starts_with(chunk.clone()))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Build session cache cookie headers for one request/session. `pending`
+/// carries Set-Cookie headers already staged for the response so account-cookie
+/// sync skips a fresh account_data value set by an earlier step (upstream
+/// `hasPendingSetCookie` guard).
 pub fn set_session_cache_headers(
     call: Call,
     config: Config,
@@ -1641,6 +1668,7 @@ pub fn set_session_cache_headers(
     user: User,
     now_ms: i64,
     dont_remember: bool,
+    pending: Vec<Header>,
 ) -> Result<Vec<Header>, AuthError> needs {
     CacheSigner,
     sql.Db,
@@ -1660,18 +1688,26 @@ pub fn set_session_cache_headers(
     let max_age: u64 = cache_cookie_max_age(config.clone(), "session_data".clone())
     let (ttl_seconds, expires_at_ms): (i64, i64) = match config.session_cache.strategy {
         .Compact => {
+            // Upstream `options.maxAge || 60`: an explicit cookie maxAge 0
+            // still yields a 60s compact payload while the cookie attribute
+            // itself remains Max-Age=0 for remembered sessions.
             let ttl: u64 = if dont_remember {
                 SESSION_CACHE_COMPACT_DONT_REMEMBER_TTL_SECONDS
-            } else {
+            } else if max_age > 0u64 {
                 max_age
+            } else {
+                SESSION_CACHE_COMPACT_DONT_REMEMBER_TTL_SECONDS
             }
             (ttl.to_i64(), now_ms + ttl.to_i64() * 1000i64)
         },
         .Jwt | .Jwe => {
+            // Upstream `options.maxAge || 60 * 5`: fallback to 300s.
             let ttl: u64 = if dont_remember {
                 SESSION_CACHE_DEFAULT_TTL_SECONDS
-            } else {
+            } else if max_age > 0u64 {
                 max_age
+            } else {
+                SESSION_CACHE_DEFAULT_TTL_SECONDS
             }
             (ttl.to_i64(), now_ms + ttl.to_i64() * 1000i64)
         },
@@ -1692,7 +1728,17 @@ pub fn set_session_cache_headers(
         value,
     )
     let out: Vec<Header> = headers
-    if config.store_account_cookie {
+    let account_raw_name: str = account_data_raw_name(settings.clone())
+    let pending_account: bool = cache_has_pending_cookie(
+        pending,
+        settings.clone(),
+        account_raw_name.clone(),
+    ) || cache_has_pending_cookie(
+        call.pending_headers.clone(),
+        settings.clone(),
+        account_raw_name.clone(),
+    )
+    if config.store_account_cookie && !pending_account {
         match get_account_cookie_value(call.clone(), config.clone(), now_ms) {
             .Some(account_json) => {
                 let parsed: Option<std.json.Value> = try {
@@ -1768,9 +1814,11 @@ pub fn set_account_cookie_headers(
         .Some(v) => v,
         .None => return Result.Err(cache_invalid_payload()),
     }
-    let max_age: u64 = cache_cookie_max_age(config.clone(), "account_data".clone())
-    if max_age == 0u64 {
-        return Result.Err(cache_invalid_payload())
+    let attr_max_age: u64 = cache_cookie_max_age(config.clone(), "account_data".clone())
+    let max_age: u64 = if attr_max_age > 0u64 {
+        attr_max_age
+    } else {
+        SESSION_CACHE_DEFAULT_TTL_SECONDS
     }
     let token: str = try {
         jwe_encode_with_expires_in(

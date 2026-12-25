@@ -1285,7 +1285,7 @@ function hostConfigToml(profile: Profile): string {
     `session_defer_refresh = ${sessionOptions.deferSessionRefresh ? "true" : "false"}`,
     `session_disable_refresh = ${sessionOptions.disableSessionRefresh ? "true" : "false"}`,
     "max_body_bytes = 1048576",
-    "max_header_bytes = 8192",
+    "max_header_bytes = 16384",
     `rate_limit_enabled = ${policy.rateLimitEnabled ? "true" : "false"}`,
     `rate_limit_storage = ${JSON.stringify(policy.rateLimitStorage)}`,
     `rate_limit_window_seconds = ${policy.rateLimitWindow}`,

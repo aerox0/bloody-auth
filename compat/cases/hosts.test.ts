@@ -116,7 +116,7 @@ function startupToml(overrides: {
     `id_generation = ${JSON.stringify(idGeneration)}`,
     "session_expires_in = 604800",
     "max_body_bytes = 1048576",
-    `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
+    `max_header_bytes = ${overrides.maxHeaderBytes ?? 16384}`,
     ...pluginLines,
     ...(overrides.authExtra ?? []),
     "",
@@ -259,10 +259,10 @@ describe("host startup validation", () => {
   );
 
   it(
-    "rejects configured header caps other than the fixed 8192-byte host cap",
+    "rejects configured header caps other than the fixed 16384-byte host cap",
     { timeout: 120_000 },
     async () => {
-      for (const maxHeaderBytes of [4096, 16384]) {
+      for (const maxHeaderBytes of [4096, 8192, 16385]) {
         const result = await runStartup(
           startupToml({ maxHeaderBytes }),
           startupEnv(),
@@ -270,10 +270,28 @@ describe("host startup validation", () => {
         expect(result.exitCode).not.toBe(0);
         expect(result.exitCode).not.toBeNull();
         expect(result.ready).toBe(false);
+        expect(result.stderr).toContain("header_limit_unsupported");
         expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
         expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
       }
+    },
+  );
+
+  it(
+    "accepts the documented 16384-byte header cap past configuration validation",
+    { timeout: 120_000 },
+    async () => {
+      const result = await runStartup(
+        startupToml({ maxHeaderBytes: 16384 }),
+        startupEnv(),
+      );
+      expect(result.exitCode).not.toBeNull();
+      expect(result.stderr).not.toContain("header_limit_unsupported");
+      expect(result.stderr).not.toContain("invalid_config");
+      expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
+      expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
     },
   );
 

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
@@ -10,8 +11,6 @@ import type { Profile } from "../harness/profile.js";
 import { ensureBloodHosts } from "../harness/probes.js";
 import { pinnedReference } from "../harness/vectors.js";
 import {
-  SESSION_CACHE_CURRENT_SECRET,
-  SESSION_CACHE_CURRENT_VERSION,
   SESSION_CACHE_LEGACY_SECRET,
   SESSION_CACHE_PREVIOUS_SECRET,
   SESSION_CACHE_PREVIOUS_VERSION,
@@ -386,6 +385,94 @@ async function expectCachedSessionRead(
   expect(Object.keys(user).sort()).toEqual([...PUBLIC_USER_KEYS].sort());
 }
 
+async function expectCacheDecode(
+  side: Side,
+  value: string,
+  expectedToken: string,
+  expectedEmail: string,
+): Promise<void> {
+  const decoded = (await side.direct("sessionCache.decode", {
+    value,
+  })) as {
+    session: Record<string, unknown>;
+    user: Record<string, unknown>;
+    expiresAt: number;
+    version?: string;
+  } | null;
+  expect(decoded).not.toBeNull();
+  expect(decoded!.session.token).toBe(expectedToken);
+  expect(decoded!.user.email).toBe(expectedEmail);
+  expect(typeof decoded!.expiresAt).toBe("number");
+}
+
+async function captureDirectError(
+  run: () => Promise<unknown>,
+): Promise<{ name: string; message: string }> {
+  try {
+    await run();
+  } catch (error) {
+    return {
+      name: error instanceof Error ? error.name : "",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+  throw new Error("Expected direct operation to fail");
+}
+
+function rawHttpExchange(
+  url: string,
+  requestText: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolveRequest, rejectRequest) => {
+    const parsed = new URL(url);
+    const socket = createConnection({
+      host: parsed.hostname,
+      port: Number(parsed.port),
+    });
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      socket.destroy();
+      rejectRequest(new Error("Timed out waiting for raw HTTP response"));
+    }, 10_000);
+    socket.on("error", (error) => {
+      clearTimeout(timer);
+      rejectRequest(error);
+    });
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("end", () => {
+      clearTimeout(timer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const statusMatch = /^HTTP\/1\.[01] (\d{3})/.exec(raw);
+      const separator = raw.indexOf("\r\n\r\n");
+      const head = separator >= 0 ? raw.slice(0, separator) : raw;
+      let body = separator >= 0 ? raw.slice(separator + 4) : "";
+      if (/\r\ntransfer-encoding:\s*chunked/i.test(head)) {
+        let rest = body;
+        let decoded = "";
+        while (rest.length > 0) {
+          const lineEnd = rest.indexOf("\r\n");
+          if (lineEnd < 0) break;
+          const size = Number.parseInt(rest.slice(0, lineEnd), 16);
+          rest = rest.slice(lineEnd + 2);
+          if (!Number.isFinite(size) || size === 0) break;
+          decoded += rest.slice(0, size);
+          rest = rest.slice(size + 2);
+        }
+        body = decoded;
+      }
+      resolveRequest({
+        status: statusMatch ? Number(statusMatch[1]) : 0,
+        body,
+      });
+    });
+    socket.write(requestText);
+  });
+}
+
+function rawRequestLines(lines: string[]): string {
+  return `${lines.join("\r\n")}\r\n\r\n`;
+}
+
 scenario("session_cache", async (s) => {
   for (const operation of [
     "sessionCache.decode",
@@ -440,6 +527,8 @@ scenario("session_cache", async (s) => {
   );
   expect((signupCache.user as Record<string, unknown>).email).toBe(email);
   expect(signupCache.version).toBe("1");
+  await expectCacheDecode(s.a, signupData.value, signupToken, email);
+  await expectCacheDecode(s.b, signupData.value, signupToken, email);
   const now = Date.now();
   expect(signupCache.expiresAt).toBeGreaterThan(now + 290_000);
   expect(signupCache.expiresAt).toBeLessThan(now + 310_000);
@@ -758,6 +847,8 @@ it("issues and reads JWT cache cookies with pinned verification", async () => {
     );
     expect((payload.session as Record<string, unknown>).token).toBe(token);
     expect(payload.expiresAt).toBeGreaterThan(Date.now() + 290_000);
+    await expectCacheDecode(s.a, dataCookie.value, token, email);
+    await expectCacheDecode(s.b, dataCookie.value, token, email);
     const cookie = cookieHeaderFrom(signup.cookies);
     expect(await deleteSessionRow(s, token)).toBe(1);
     await expectCachedSessionRead(s, cookie, token, email);
@@ -791,6 +882,8 @@ it("issues and reads JWE cache cookies with pinned verification", async () => {
       s.profile,
     );
     expect((payload.session as Record<string, unknown>).token).toBe(token);
+    await expectCacheDecode(s.a, dataCookie.value, token, email);
+    await expectCacheDecode(s.b, dataCookie.value, token, email);
     const cookie = cookieHeaderFrom(signup.cookies);
     expect(await deleteSessionRow(s, token)).toBe(1);
     await expectCachedSessionRead(s, cookie, token, email);
@@ -1255,11 +1348,6 @@ it("rotates and retires cache keys according to strategy", async () => {
       keys: new Map([[SESSION_CACHE_PREVIOUS_VERSION, SESSION_CACHE_PREVIOUS_SECRET]]),
       currentVersion: SESSION_CACHE_PREVIOUS_VERSION,
     };
-    const legacyKey = {
-      keys: new Map([[SESSION_CACHE_CURRENT_VERSION, SESSION_CACHE_CURRENT_SECRET]]),
-      currentVersion: SESSION_CACHE_CURRENT_VERSION,
-      legacySecret: SESSION_CACHE_LEGACY_SECRET,
-    };
     const previousJwe = await reference.crypto.symmetricEncodeJWT(
       sessionData,
       previousKey,
@@ -1278,10 +1366,11 @@ it("rotates and retires cache keys according to strategy", async () => {
       (objectBody(prevRead).session as Record<string, unknown>).token,
     ).toBe(token);
 
-    // Current-key legacy fallback JWE issued by pinned reference.
+    // Legacy-secret JWE issued by pinned reference (string secret encodes
+    // with the legacy secret, matching pre-rotation tokens).
     const legacyJwe = await reference.crypto.symmetricEncodeJWT(
       sessionData,
-      legacyKey,
+      SESSION_CACHE_LEGACY_SECRET,
       "better-auth-session",
       300,
     );
@@ -1676,6 +1765,693 @@ it("rejects invalid session cache startup configuration without leaking secrets"
     }
   }
 });
+
+it(
+  "matches upstream bodyless Content-Length: 0 and chunked empty streams",
+  { timeout: 240_000 },
+  async () => {
+    await runPair(sessionCacheProfile, async (s) => {
+      const origin = s.profile.origin;
+      const originHost = new URL(origin).host;
+      const password = "BodylessPass1!";
+      for (const [label, side, peerUrl] of [
+        ["a", s.a, s.urls.a],
+        ["b", s.b, s.urls.b],
+      ] as const) {
+        const email = `bodyless-${label}-${randomBytes(4).toString("hex")}@example.test`;
+        const signup = await signUp(side, origin, {
+          name: "Bodyless User",
+          email,
+          password,
+        });
+        expect(signup.status, signup.text).toBe(200);
+        const token = String(objectBody(signup).token);
+        const cookie = cookieHeaderFrom(signup.cookies);
+
+        // GET with a stray Content-Type has no body stream -> 200.
+        const getStray = await rawHttpExchange(
+          peerUrl,
+          rawRequestLines([
+            "GET /api/auth/get-session HTTP/1.1",
+            `Host: ${originHost}`,
+            "Connection: close",
+            "Content-Type: application/json",
+            `Cookie: ${cookie}`,
+          ]),
+        );
+        expect(getStray.status).toBe(200);
+        expect(getStray.body).toContain(token);
+
+        // Chunked empty body is a non-null stream; JSON parsing rejects it.
+        const chunkedHead = [
+          "POST /api/auth/revoke-sessions HTTP/1.1",
+          `Host: ${originHost}`,
+          "Connection: close",
+          `Origin: ${origin}`,
+          "Content-Type: application/json",
+          "Transfer-Encoding: chunked",
+          `Cookie: ${cookie}`,
+        ].join("\r\n");
+        const chunkedEmpty = await rawHttpExchange(
+          peerUrl,
+          `${chunkedHead}\r\n\r\n0\r\n\r\n`,
+        );
+        expect(chunkedEmpty.status).toBe(400);
+        expect(JSON.parse(chunkedEmpty.body)).toEqual({
+          message: "Invalid JSON in request body",
+          code: "BAD_REQUEST",
+        });
+        expect(await sessionCount(s, token)).toBe(1);
+
+        // Content-Length: 0 is bodyless even with Content-Type JSON -> 200.
+        const contentLengthZero = await rawHttpExchange(
+          peerUrl,
+          rawRequestLines([
+            "POST /api/auth/revoke-sessions HTTP/1.1",
+            `Host: ${originHost}`,
+            "Connection: close",
+            `Origin: ${origin}`,
+            "Content-Type: application/json",
+            "Content-Length: 0",
+            `Cookie: ${cookie}`,
+          ]),
+        );
+        expect(contentLengthZero.status).toBe(200);
+        expect(JSON.parse(contentLengthZero.body)).toEqual({ status: true });
+        expect(await sessionCount(s, token)).toBe(0);
+      }
+    });
+  },
+);
+
+it(
+  "covers cache strategies, deferred refresh, states and issuers matrix",
+  { timeout: 600_000 },
+  async () => {
+    const strategies = ["off", "compact", "jwt", "jwe"] as const;
+    for (const strategy of strategies) {
+      for (const deferred of [false, true]) {
+        const enabled = strategy !== "off";
+        const cacheStrategy = strategy as SessionCacheStrategy;
+        const profile = sessionCacheProfileFor({
+          id: `session-cache-matrix-${strategy}-${deferred ? "deferred" : "eager"}`,
+          cookieCache: {
+            enabled,
+            strategy: enabled ? cacheStrategy : "compact",
+            maxAge: 300,
+            version: "1",
+            refreshCache: false,
+          },
+          deferSessionRefresh: deferred,
+        });
+        await runPair(profile, async (s) => {
+          const origin = s.profile.origin;
+          const password = "MatrixPass1!";
+          const assertIssued = async (
+            sent: Sent,
+            expectedToken: string,
+            expectedEmail: string,
+          ): Promise<void> => {
+            expect(sent.status, sent.text).toBe(200);
+            if (!enabled) {
+              expect(
+                sent.cookies.some((header) =>
+                  cookieParts(header).name.startsWith(
+                    "better-auth.session_data",
+                  ),
+                ),
+              ).toBe(false);
+              return;
+            }
+            const dataCookie = cookieParts(
+              findCookie(sent.cookies, "better-auth.session_data"),
+            );
+            expect(dataCookie.hasValue).toBe(true);
+            expect(dataCookie.attributes).toContain("max-age=300");
+            const payload = await verifyCacheValue(
+              dataCookie.value,
+              cacheStrategy,
+              s.profile,
+            );
+            expect((payload.session as Record<string, unknown>).token).toBe(
+              expectedToken,
+            );
+            expect((payload.user as Record<string, unknown>).email).toBe(
+              expectedEmail,
+            );
+            await expectCacheDecode(
+              s.a,
+              dataCookie.value,
+              expectedToken,
+              expectedEmail,
+            );
+            await expectCacheDecode(
+              s.b,
+              dataCookie.value,
+              expectedToken,
+              expectedEmail,
+            );
+          };
+          const expectValidRead = async (
+            cookie: string,
+            token: string,
+          ): Promise<void> => {
+            const read = await withExplicitCookies(
+              s.b,
+              "/get-session",
+              cookie,
+            );
+            expect(read.status).toBe(200);
+            expectCacheHeaders(read);
+            expect(
+              (objectBody(read).session as Record<string, unknown>).token,
+            ).toBe(token);
+          };
+          const expectCachedStateRead = async (
+            cookie: string,
+            token: string,
+          ): Promise<void> => {
+            const read = await withExplicitCookies(
+              s.b,
+              "/get-session",
+              cookie,
+            );
+            expect(read.status).toBe(200);
+            expectCacheHeaders(read);
+            if (enabled) {
+              expect(
+                (objectBody(read).session as Record<string, unknown>).token,
+              ).toBe(token);
+            } else {
+              expect(read.body).toBeNull();
+            }
+          };
+          const expectBypassNull = async (cookie: string): Promise<void> => {
+            const bypass = await withExplicitCookies(
+              s.b,
+              "/get-session?disableCookieCache=true",
+              cookie,
+            );
+            expect(bypass.status).toBe(200);
+            expect(bypass.body).toBeNull();
+            expectCacheHeaders(bypass);
+            expectExpiredCookies(bypass.cookies, [
+              "better-auth.session_token",
+              "better-auth.session_data",
+              "better-auth.dont_remember",
+            ]);
+          };
+          const expectSensitiveUnauthorized = async (
+            cookie: string,
+          ): Promise<void> => {
+            const response = await jsonPost(
+              origin,
+              s.b,
+              "/revoke-sessions",
+              {},
+              { cookie },
+            );
+            expect(response.status).toBe(401);
+            expect(response.body).toEqual({
+              message: "Unauthorized",
+              code: "UNAUTHORIZED",
+            });
+          };
+
+          // Issuer 1: sign-up autoSignIn, valid/expired/revoked.
+          const signupEmail = `matrix-signup-${randomBytes(4).toString("hex")}@example.test`;
+          const signup = await signUp(s.a, origin, {
+            name: "Matrix Signup",
+            email: signupEmail,
+            password,
+          });
+          const signupToken = String(objectBody(signup).token);
+          const signupCookie = cookieHeaderFrom(signup.cookies);
+          await assertIssued(signup, signupToken, signupEmail);
+          await expectValidRead(signupCookie, signupToken);
+          await setSessionExpired(s, signupToken);
+          await expectCachedStateRead(signupCookie, signupToken);
+          await expectBypassNull(signupCookie);
+          // Deferred GET cleanup intentionally keeps the expired row for POST.
+          expect(await sessionCount(s, signupToken)).toBe(deferred ? 1 : 0);
+
+          const signupRevokeEmail = `matrix-signup-revoke-${randomBytes(4).toString("hex")}@example.test`;
+          const signupRevoke = await signUp(s.a, origin, {
+            name: "Matrix Signup Revoke",
+            email: signupRevokeEmail,
+            password,
+          });
+          const signupRevokeToken = String(objectBody(signupRevoke).token);
+          const signupRevokeCookie = cookieHeaderFrom(signupRevoke.cookies);
+          await assertIssued(
+            signupRevoke,
+            signupRevokeToken,
+            signupRevokeEmail,
+          );
+          const revokedSignup = await jsonPost(
+            origin,
+            s.b,
+            "/revoke-sessions",
+            {},
+            { cookie: signupRevokeCookie },
+          );
+          expect(revokedSignup.status, revokedSignup.text).toBe(200);
+          expect(revokedSignup.body).toEqual({ status: true });
+          await expectCachedStateRead(
+            signupRevokeCookie,
+            signupRevokeToken,
+          );
+          await expectSensitiveUnauthorized(signupRevokeCookie);
+          await expectBypassNull(signupRevokeCookie);
+          expect(await sessionCount(s, signupRevokeToken)).toBe(0);
+
+          // Issuer 2: sign-in, valid/expired/revoked.
+          const signinEmail = `matrix-signin-${randomBytes(4).toString("hex")}@example.test`;
+          const seeded = await signUp(s.a, origin, {
+            name: "Matrix Signin",
+            email: signinEmail,
+            password,
+          });
+          expect(seeded.status, seeded.text).toBe(200);
+
+          const firstSignin = await signIn(
+            s.a,
+            origin,
+            signinEmail,
+            password,
+            { credentials: "omit" },
+          );
+          const firstToken = String(objectBody(firstSignin).token);
+          const firstCookie = cookieHeaderFrom(firstSignin.cookies);
+          await assertIssued(firstSignin, firstToken, signinEmail);
+          await expectValidRead(firstCookie, firstToken);
+          await setSessionExpired(s, firstToken);
+          await expectCachedStateRead(firstCookie, firstToken);
+          await expectBypassNull(firstCookie);
+          expect(await sessionCount(s, firstToken)).toBe(deferred ? 1 : 0);
+
+          const revokeLogin = await signIn(
+            s.a,
+            origin,
+            signinEmail,
+            password,
+            { credentials: "omit" },
+          );
+          const revokeToken = String(objectBody(revokeLogin).token);
+          const revokeCookie = cookieHeaderFrom(revokeLogin.cookies);
+          await assertIssued(revokeLogin, revokeToken, signinEmail);
+          const revokedSignin = await jsonPost(
+            origin,
+            s.b,
+            "/revoke-sessions",
+            {},
+            { cookie: revokeCookie },
+          );
+          expect(revokedSignin.status, revokedSignin.text).toBe(200);
+          expect(revokedSignin.body).toEqual({ status: true });
+          await expectCachedStateRead(revokeCookie, revokeToken);
+          await expectSensitiveUnauthorized(revokeCookie);
+          await expectBypassNull(revokeCookie);
+          expect(await sessionCount(s, revokeToken)).toBe(0);
+
+          // Deferred refresh on/off with both GET and POST semantics.
+          const deferredLogin = await signIn(
+            s.a,
+            origin,
+            signinEmail,
+            password,
+            { credentials: "omit" },
+          );
+          const deferredToken = String(objectBody(deferredLogin).token);
+          const deferredCookie = cookieHeaderFrom(deferredLogin.cookies);
+          const deferredTokenOnly = cookieParts(
+            findCookie(deferredLogin.cookies, "better-auth.session_token"),
+          ).pair;
+          await assertIssued(deferredLogin, deferredToken, signinEmail);
+          await setSessionDue(s, deferredToken);
+          const dueResult = await s.db.query<{ expires_at: Date }>(
+            `SELECT "expiresAt" AS expires_at FROM "session" WHERE "token" = $1`,
+            [deferredToken],
+          );
+          const dueExpiry = new Date(dueResult.rows[0]!.expires_at).getTime();
+          const deferredGet = await withExplicitCookies(
+            s.b,
+            "/get-session?disableCookieCache=true",
+            deferredCookie,
+          );
+          expect(deferredGet.status, deferredGet.text).toBe(200);
+          expectCacheHeaders(deferredGet);
+          const hasDataCookie = (cookies: string[]): boolean =>
+            cookies.some(
+              (header) =>
+                cookieParts(header).name.startsWith(
+                  "better-auth.session_data",
+                ) && cookieParts(header).hasValue,
+            );
+          if (deferred) {
+            const getBody = objectBody(deferredGet);
+            expect(Object.keys(getBody)).toEqual([
+              "session",
+              "user",
+              "needsRefresh",
+            ]);
+            expect(getBody.needsRefresh).toBe(true);
+            const afterGet = await s.db.query<{ expires_at: Date }>(
+              `SELECT "expiresAt" AS expires_at FROM "session" WHERE "token" = $1`,
+              [deferredToken],
+            );
+            expect(new Date(afterGet.rows[0]!.expires_at).getTime()).toBe(
+              dueExpiry,
+            );
+            if (enabled) {
+              expect(hasDataCookie(deferredGet.cookies)).toBe(true);
+            } else {
+              expect(deferredGet.cookies).toEqual([]);
+            }
+            const deferredPost = await jsonPost(
+              origin,
+              s.b,
+              "/get-session",
+              {},
+              { cookie: deferredTokenOnly },
+            );
+            expect(deferredPost.status, deferredPost.text).toBe(200);
+            expectCacheHeaders(deferredPost);
+            expect(Object.keys(objectBody(deferredPost))).toEqual([
+              "session",
+              "user",
+            ]);
+            const postExpiry = new Date(
+              String(
+                (objectBody(deferredPost).session as Record<string, unknown>)
+                  .expiresAt,
+              ),
+            ).getTime();
+            expect(postExpiry).toBeGreaterThan(dueExpiry);
+            expect(
+              deferredPost.cookies.some(
+                (header) =>
+                  cookieParts(header).name === "better-auth.session_token" &&
+                  cookieParts(header).hasValue,
+              ),
+            ).toBe(true);
+            if (enabled) {
+              expect(hasDataCookie(deferredPost.cookies)).toBe(true);
+            } else {
+              expect(hasDataCookie(deferredPost.cookies)).toBe(false);
+            }
+          } else {
+            const getBody = objectBody(deferredGet);
+            expect(Object.keys(getBody)).toEqual(["session", "user"]);
+            expect(getBody.needsRefresh).toBeUndefined();
+            const refreshedExpiry = new Date(
+              String(
+                (getBody.session as Record<string, unknown>).expiresAt,
+              ),
+            ).getTime();
+            expect(refreshedExpiry).toBeGreaterThan(dueExpiry);
+            expect(
+              deferredGet.cookies.some(
+                (header) =>
+                  cookieParts(header).name === "better-auth.session_token" &&
+                  cookieParts(header).hasValue,
+              ),
+            ).toBe(true);
+            if (enabled) {
+              expect(hasDataCookie(deferredGet.cookies)).toBe(true);
+            } else {
+              expect(hasDataCookie(deferredGet.cookies)).toBe(false);
+            }
+            const postRejected = await jsonPost(
+              origin,
+              s.b,
+              "/get-session",
+              {},
+              { cookie: deferredTokenOnly },
+            );
+            expect(postRejected.status).toBe(405);
+          }
+
+          // Remember-me TTLs and session-only cookies for both issuers'
+          // sign-in path (sign-up default remember=true is asserted above).
+          const rememberFalse = await signIn(
+            s.a,
+            origin,
+            signinEmail,
+            password,
+            { rememberMe: false, credentials: "omit" },
+          );
+          expect(rememberFalse.status, rememberFalse.text).toBe(200);
+          const rememberFalseSession = cookieParts(
+            findCookie(rememberFalse.cookies, "better-auth.session_token"),
+          );
+          expect(
+            rememberFalseSession.attributes.some((attribute) =>
+              attribute.startsWith("max-age"),
+            ),
+          ).toBe(false);
+          if (enabled) {
+            const data = cookieParts(
+              findCookie(rememberFalse.cookies, "better-auth.session_data"),
+            );
+            expect(data.hasValue).toBe(true);
+            expect(
+              data.attributes.some((attribute) =>
+                attribute.startsWith("max-age"),
+              ),
+            ).toBe(false);
+            const payload = await verifyCacheValue(
+              data.value,
+              cacheStrategy,
+              s.profile,
+            );
+            const delta = payload.expiresAt - Date.now();
+            if (strategy === "compact") {
+              expect(delta).toBeGreaterThan(50_000);
+              expect(delta).toBeLessThan(70_000);
+            } else {
+              expect(delta).toBeGreaterThan(290_000);
+              expect(delta).toBeLessThan(310_000);
+            }
+          } else {
+            expect(hasDataCookie(rememberFalse.cookies)).toBe(false);
+          }
+
+          const rememberTrue = await signIn(
+            s.a,
+            origin,
+            signinEmail,
+            password,
+            { rememberMe: true, credentials: "omit" },
+          );
+          expect(rememberTrue.status, rememberTrue.text).toBe(200);
+          const rememberTrueSession = cookieParts(
+            findCookie(rememberTrue.cookies, "better-auth.session_token"),
+          );
+          expect(rememberTrueSession.attributes).toContain("max-age=3600");
+          if (enabled) {
+            const data = cookieParts(
+              findCookie(rememberTrue.cookies, "better-auth.session_data"),
+            );
+            expect(data.hasValue).toBe(true);
+            expect(data.attributes).toContain("max-age=300");
+            const payload = await verifyCacheValue(
+              data.value,
+              cacheStrategy,
+              s.profile,
+            );
+            const delta = payload.expiresAt - Date.now();
+            expect(delta).toBeGreaterThan(290_000);
+            expect(delta).toBeLessThan(310_000);
+          } else {
+            expect(hasDataCookie(rememberTrue.cookies)).toBe(false);
+          }
+        });
+      }
+    }
+  },
+);
+
+it(
+  "falls back to 60/300 TTL when session_data cookie max age is zero",
+  { timeout: 240_000 },
+  async () => {
+    for (const strategy of ["jwt", "jwe"] as const) {
+      const profile = sessionCacheProfileFor({
+        id: `session-cache-zero-max-age-${strategy}`,
+        cookieCache: {
+          enabled: true,
+          strategy,
+          maxAge: 300,
+          version: "1",
+          refreshCache: false,
+        },
+        advanced: {
+          cookies: {
+            session_data: {
+              attributes: { maxAge: 0 },
+            },
+          },
+        },
+      });
+      await runPair(profile, async (s) => {
+        const email = `zero-max-age-${randomBytes(4).toString("hex")}@example.test`;
+        const password = "ZeroMaxAgePass1!";
+        const signup = await signUp(s.a, s.profile.origin, {
+          name: "Zero Max Age User",
+          email,
+          password,
+        });
+        expect(signup.status, signup.text).toBe(200);
+        const login = await signIn(
+          s.a,
+          s.profile.origin,
+          email,
+          password,
+          { rememberMe: true, credentials: "omit" },
+        );
+        expect(login.status, login.text).toBe(200);
+        const data = cookieParts(
+          findCookie(login.cookies, "better-auth.session_data"),
+        );
+        expect(data.hasValue).toBe(true);
+        expect(data.attributes).toContain("max-age=0");
+        const payload = await verifyCacheValue(
+          data.value,
+          strategy,
+          s.profile,
+        );
+        const delta = payload.expiresAt - Date.now();
+        expect(delta).toBeGreaterThan(290_000);
+        expect(delta).toBeLessThan(310_000);
+
+        const nonRemember = await signIn(
+          s.a,
+          s.profile.origin,
+          email,
+          password,
+          { rememberMe: false, credentials: "omit" },
+        );
+        expect(nonRemember.status, nonRemember.text).toBe(200);
+        const nonRememberData = cookieParts(
+          findCookie(nonRemember.cookies, "better-auth.session_data"),
+        );
+        expect(
+          nonRememberData.attributes.some((attribute) =>
+            attribute.startsWith("max-age"),
+          ),
+        ).toBe(false);
+      });
+    }
+  },
+);
+
+it(
+  "supports typed direct session list and revocation parity",
+  { timeout: 300_000 },
+  async () => {
+    await runPair(sessionCacheProfile, async (s) => {
+      const origin = s.profile.origin;
+      const password = "DirectPass1!";
+      for (const [label, side] of [
+        ["a", s.a],
+        ["b", s.b],
+      ] as const) {
+        const email = `direct-${label}-${randomBytes(4).toString("hex")}@example.test`;
+        const signup = await signUp(side, origin, {
+          name: "Direct User",
+          email,
+          password,
+        });
+        expect(signup.status, signup.text).toBe(200);
+        const seedToken = String(objectBody(signup).token);
+        const first = await signIn(side, origin, email, password, {
+          credentials: "omit",
+        });
+        const second = await signIn(side, origin, email, password, {
+          credentials: "omit",
+        });
+        expect(first.status, first.text).toBe(200);
+        expect(second.status, second.text).toBe(200);
+        const firstToken = String(objectBody(first).token);
+        const secondToken = String(objectBody(second).token);
+        const firstCookie = cookieParts(
+          findCookie(first.cookies, "better-auth.session_token"),
+        ).pair;
+        const listed = (await side.direct("listSessions", {
+          headers: { cookie: firstCookie },
+        })) as Array<Record<string, unknown>>;
+        expect(Array.isArray(listed)).toBe(true);
+        const listedTokens = listed.map((row) => String(row.token));
+        expect(listedTokens).toContain(seedToken);
+        expect(listedTokens).toContain(firstToken);
+        expect(listedTokens).toContain(secondToken);
+
+        const revokedOne = await side.direct("revokeSession", {
+          headers: { cookie: firstCookie },
+          body: { token: secondToken },
+        });
+        expect(revokedOne).toEqual({ status: true });
+        expect(await sessionCount(s, secondToken)).toBe(0);
+
+        const third = await signIn(side, origin, email, password, {
+          credentials: "omit",
+        });
+        expect(third.status, third.text).toBe(200);
+        const thirdToken = String(objectBody(third).token);
+        const revokedOthers = await side.direct("revokeOtherSessions", {
+          headers: { cookie: firstCookie },
+        });
+        expect(revokedOthers).toEqual({ status: true });
+        expect(await sessionCount(s, thirdToken)).toBe(0);
+        expect(await sessionCount(s, firstToken)).toBe(1);
+
+        const revokedAll = await side.direct("revokeSessions", {
+          headers: { cookie: firstCookie },
+        });
+        expect(revokedAll).toEqual({ status: true });
+        expect(await sessionCount(s, firstToken)).toBe(0);
+        expect(await sessionCount(s, seedToken)).toBe(0);
+
+        const staleLogin = await signIn(side, origin, email, password, {
+          credentials: "omit",
+        });
+        expect(staleLogin.status, staleLogin.text).toBe(200);
+        const staleToken = String(objectBody(staleLogin).token);
+        const staleCookie = cookieParts(
+          findCookie(staleLogin.cookies, "better-auth.session_token"),
+        ).pair;
+        await s.db.query(
+          `UPDATE "session"
+              SET "createdAt" = now() - interval '120 seconds'
+            WHERE "token" = $1`,
+          [staleToken],
+        );
+        const httpStale = await withExplicitCookies(
+          side,
+          "/list-sessions?disableCookieCache=true",
+          staleCookie,
+        );
+        expect(httpStale.status).toBe(403);
+        expect(httpStale.body).toEqual({
+          message: "Session is not fresh",
+          code: "SESSION_NOT_FRESH",
+        });
+        const directStale = await captureDirectError(() =>
+          side.direct("listSessions", {
+            headers: { cookie: staleCookie },
+          }),
+        );
+        expect(directStale.message.toLowerCase()).toContain("not fresh");
+
+        const anonymous = await captureDirectError(() =>
+          side.direct("listSessions", { headers: {} }),
+        );
+        expect(anonymous.message.toLowerCase()).toContain("unauthorized");
+      }
+    });
+  },
+);
 
 it("maps session cache options and rejects unsupported profile combinations", () => {
   const toml = renderBloodHostConfig(sessionCacheProfile);

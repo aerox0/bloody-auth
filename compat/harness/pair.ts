@@ -38,6 +38,7 @@ export type Pairing = {
 export type Pair = {
   profile: Profile;
   pairing: Pairing;
+  urls: { a: string; b: string };
   a: Side;
   b: Side;
   db: Pool;
@@ -286,6 +287,7 @@ async function runPairing(
       const pair: Pair = {
         profile: runProfile,
         pairing: { ...pairing },
+        urls: { a: peerA.url, b: peerB.url },
         a: sideA,
         b: sideB,
         db,

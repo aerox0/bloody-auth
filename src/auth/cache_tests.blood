@@ -21,6 +21,25 @@ priv layer CacheTestRandom: std.sys.Random {
     }
 }
 
+priv layer CacheTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
 priv layer CacheTestAlternateSigner: CacheSigner {
     fn sign(_call: Call, data: str, _ttl_seconds: i64) -> str fails { AuthError } {
         "alt:${data}"
@@ -879,4 +898,246 @@ test "cookie_helpers_malformed_percent_max_length_and_name_derivation" {
     }
     assert session_data_raw_name(explicit.clone()) == "explicit.data"
     assert account_data_raw_name(explicit) == "explicit.account"
+}
+
+priv fn cache_test_session_row() -> Session {
+    Session {
+        id: "session-1".clone(),
+        expires_at: "2099-01-01T00:00:00.000Z".clone(),
+        token: "token-1".clone(),
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+        ip_address: .Some("198.51.100.7".clone()),
+        user_agent: .Some("cache-agent".clone()),
+        user_id: "user-1".clone(),
+    }
+}
+
+priv fn cache_test_user_row() -> User {
+    User {
+        id: "user-1".clone(),
+        name: "Cache User".clone(),
+        email: "cache@example.test".clone(),
+        email_verified: true,
+        image: .None,
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+    }
+}
+
+priv fn cache_test_cookie_pair(header: Header) -> str {
+    let semi: u64 = try {
+        header.value.find(";")?
+    } catch {
+        NotFound {} => header.value.len,
+    }
+    header.value[0u64..semi].clone()
+}
+
+priv fn cache_test_has_account_header(headers: Vec<Header>) -> bool {
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && (header.value.starts_with("better-auth.account_data=")
+                || header.value.starts_with("better-auth.account_data."))
+        {
+            return true
+        }
+    }
+    false
+}
+
+test "cache_max_age_zero_falls_back_and_pending_account_cookie_is_preserved" {
+    let base: Config = Config {
+        store_account_cookie: true,
+        ..cache_test_config(.Jwe)
+    }
+    let config: Config = Config {
+        cookies: CookieSettings {
+            session_data_attributes: CookieAttributes {
+                max_age: .Some(0u64),
+                ..base.cookies.session_data_attributes.clone()
+            },
+            account_data_attributes: CookieAttributes {
+                max_age: .Some(0u64),
+                ..base.cookies.account_data_attributes.clone()
+            },
+            ..base.cookies.clone()
+        },
+        ..base.clone()
+    }
+    assert cache_cookie_max_age(config.clone(), "session_data".clone()) == 0u64
+    assert cache_cookie_max_age(config.clone(), "account_data".clone()) == 0u64
+
+    let jwt_config: Config = Config {
+        session_cache: SessionCacheSettings {
+            strategy: .Jwt,
+            ..config.session_cache.clone()
+        },
+        ..config.clone()
+    }
+    let call: Call = cache_test_call(config.clone(), .None)
+    let session: Session = cache_test_session_row()
+    let user: User = cache_test_user_row()
+    provide {
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+        CacheTestDb,
+    } {
+        let jwe_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            Vec.new<Header>(),
+        )?
+        assert jwe_headers.len() == 1u64
+        assert jwe_headers[0u64].value.starts_with("better-auth.session_data=")
+        assert jwe_headers[0u64].value.contains("; Max-Age=0;")
+        let jwe_token: str = cache_test_cookie_value(jwe_headers[0u64].clone())
+        let jwe_claims: str =
+            jwe_decode(jwe_token, config.keys.clone(), SESSION_CACHE_SALT.clone())?
+        let jwe_parsed: std.json.Value = std.json.Value.parse(jwe_claims)?
+        match jwe_parsed {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if keys[i] == "exp" {
+                        assert (values[i].as_i64() ?? 0i64) == 1_767_225_900i64
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+
+        let jwt_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            jwt_config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            true,
+            Vec.new<Header>(),
+        )?
+        assert jwt_headers.len() == 1u64
+        assert jwt_headers[0u64].value.starts_with("better-auth.session_data=")
+        assert !jwt_headers[0u64].value.contains("Max-Age")
+
+        let compact_headers: Vec<Header> = set_session_cache_headers(
+            call.clone(),
+            cache_test_config(.Compact),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            Vec.new<Header>(),
+        )?
+        assert compact_headers.len() == 1u64
+        assert compact_headers[0u64].value.contains("; Max-Age=300;")
+
+        let account_data: str = "{\"userId\":\"user-1\",\"providerId\":\"github\"}"
+        let account_headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            account_data.clone(),
+            CACHE_TEST_NOW_MS,
+        )?
+        assert account_headers.len() == 1u64
+        assert account_headers[0u64].value.contains("; Max-Age=300;")
+        let account_pair: str = cache_test_cookie_pair(account_headers[0u64].clone())
+        let request_call: Call =
+            cache_test_call(config.clone(), .Some(account_pair.clone()))
+        let pending: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded: Vec<Header> = set_session_cache_headers(
+            request_call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            pending,
+        )?
+        assert guarded.len() == 1u64
+        assert guarded[0u64].value.starts_with("better-auth.session_data=")
+        assert !cache_test_has_account_header(guarded)
+
+        let pending_chunk: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data.0=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded_chunk: Vec<Header> = set_session_cache_headers(
+            request_call,
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            CACHE_TEST_NOW_MS,
+            false,
+            pending_chunk,
+        )?
+        assert guarded_chunk.len() == 1u64
+        assert !cache_test_has_account_header(guarded_chunk)
+
+        let mismatch_data: str = "{\"userId\":\"other-user\",\"providerId\":\"github\"}"
+        let mismatch_headers: Vec<Header> = set_account_cookie_headers(
+            call.clone(),
+            config.clone(),
+            mismatch_data,
+            CACHE_TEST_NOW_MS,
+        )?
+        let mismatch_pair: str = cache_test_cookie_pair(mismatch_headers[0u64].clone())
+        let mismatch_call: Call = cache_test_call(config.clone(), .Some(mismatch_pair))
+        let pending_fresh: Vec<Header> = [
+            Header {
+                name: "Set-Cookie".clone(),
+                value: "better-auth.account_data=fresh; Max-Age=300; Path=/; HttpOnly; SameSite=Lax".clone(),
+            },
+        ].to_vec()
+        let guarded_mismatch: Vec<Header> = set_session_cache_headers(
+            mismatch_call,
+            config,
+            session,
+            user,
+            CACHE_TEST_NOW_MS,
+            false,
+            pending_fresh,
+        )?
+        assert guarded_mismatch.len() == 1u64
+        assert guarded_mismatch[0u64].value.starts_with("better-auth.session_data=")
+        assert !cache_test_has_account_header(guarded_mismatch)
+    }
+}
+
+test "cache_payload_unicode_email_lowercasing" {
+    let user_json: str = "{\"name\":\"Cache User\",\"email\":\"ÜSER@EXAMPLE.TEST\",\"emailVerified\":true,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"id\":\"user-1\"}"
+    let data: str = cache_session_data_json(
+        cache_test_session_json("token-1".clone()),
+        user_json,
+        CACHE_TEST_NOW_MS,
+        "1".clone(),
+    ) ?? ""
+    let parsed: std.json.Value = std.json.Value.parse(data)?
+    let config: Config = cache_test_config(.Compact)
+    let decoded: DecodedSessionCache = match cache_parse_payload_value(
+        config,
+        parsed,
+        CACHE_TEST_NOW_MS,
+        CACHE_TEST_NOW_MS + 300_000i64,
+    ) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert decoded.user_json.contains("\"email\":\"üser@example.test\"")
 }
