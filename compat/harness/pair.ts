@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,7 +9,12 @@ import { it } from "vitest";
 import { startBlood, type BloodHostMode } from "./blood.js";
 import { withDatabase } from "./database.js";
 import { migrateReference, startReference, type Peer } from "./peer.js";
-import { withOrigin, type Profile } from "./profile.js";
+import {
+  parseSyntheticKeys,
+  withOrigin,
+  type Profile,
+  type SyntheticKeys,
+} from "./profile.js";
 import {
   startProxy,
   type ProxyRequest,
@@ -45,6 +51,11 @@ export type Pair = {
   page: import("playwright").Page;
   route(side: Side): Promise<void>;
   requests: readonly ProxyRequest[];
+  /// Restart both hosts with a rotated key ring (new current key plus the
+  /// previous key retained), keeping the same proxy origins, database and
+  /// stable side clients. Used to prove artifacts independent of the key ring
+  /// (such as verification rows) survive key rotation.
+  rotateKeys(): Promise<Profile>;
 };
 
 let sdkBundlePromise: Promise<string> | null = null;
@@ -219,15 +230,15 @@ async function runPairing(
     let failed = false;
     let runError: unknown;
     try {
-      const runProfile = withOrigin(profile, proxy.url);
+      let runProfile = withOrigin(profile, proxy.url);
       await migrateReference(runProfile, url);
-      const peerA = await startSide(
+      let peerA = await startSide(
         pairing.a,
         pairing.bloodMode,
         runProfile,
         url,
       );
-      const peerB = await startSide(
+      let peerB = await startSide(
         pairing.b,
         pairing.bloodMode,
         runProfile,
@@ -300,6 +311,68 @@ async function runPairing(
           proxy.route(id);
         },
         requests: proxy.requests,
+        async rotateKeys() {
+          const oldKeys = parseSyntheticKeys(runProfile.keys, "Profile");
+          const newSecret = randomBytes(32).toString("base64url");
+          let nextKeys: SyntheticKeys;
+          if (oldKeys.version !== undefined) {
+            nextKeys = {
+              secret: newSecret,
+              version: oldKeys.version + 1,
+              previous: [
+                { version: oldKeys.version, secret: oldKeys.secret },
+                ...(oldKeys.previous ?? []),
+              ],
+              ...(oldKeys.legacySecret !== undefined
+                ? { legacySecret: oldKeys.legacySecret }
+                : {}),
+            };
+          } else {
+            nextKeys = {
+              secret: newSecret,
+              version: 1,
+              previous: [{ version: 0, secret: oldKeys.secret }],
+              legacySecret: oldKeys.secret,
+            };
+          }
+          const rotated: Profile = { ...runProfile, keys: nextKeys };
+          const nextA = await startSide(
+            pairing.a,
+            pairing.bloodMode,
+            rotated,
+            url,
+          );
+          let nextB: Peer;
+          try {
+            nextB = await startSide(
+              pairing.b,
+              pairing.bloodMode,
+              rotated,
+              url,
+            );
+          } catch (error) {
+            await nextA.close().catch(() => {});
+            throw error;
+          }
+          const previousA = peerA;
+          const previousB = peerB;
+          peerA = nextA;
+          peerB = nextB;
+          runProfile = rotated;
+          effectUnsubscribes.push(
+            nextA.onEffect((event) => recorder.observeEffect("a", event)),
+            nextB.onEffect((event) => recorder.observeEffect("b", event)),
+          );
+          proxy.setUpstreams({ a: nextA.url, b: nextB.url });
+          pair.profile = rotated;
+          pair.urls.a = nextA.url;
+          pair.urls.b = nextB.url;
+          await Promise.all([
+            previousA.close().catch(() => {}),
+            previousB.close().catch(() => {}),
+          ]);
+          return rotated;
+        },
       };
       attachPairRecorder(pair, recorder);
       await run(pair);

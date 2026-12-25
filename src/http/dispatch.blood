@@ -108,6 +108,7 @@ pub struct Call {
     pub request_policy: RequestPolicy,
     pub pending_headers: Vec<Header>,
     pub config: Config = Config.default(),
+    pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -257,33 +258,57 @@ pub fn find_operation(auth: Auth, op_id: str) -> Option<Operation> {
     .None
 }
 
-pub fn find_public_operation(
+/// Match a public operation by method and full path. Exact route matches take
+/// precedence over dynamic `:param` patterns; the returned params are the raw
+/// captured path segments.
+pub fn match_public_operation(
     auth: Auth,
     method: http.Method,
     full_path: str,
-) -> Option<Operation> {
+) -> Option<(Operation, Vec<RouteParam>)> {
     for op in auth.registry.operations {
         if op.visibility is Visibility.Public
             && op.method == method
             && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
         {
-            return .Some(op.clone())
+            return .Some((op.clone(), Vec.new<RouteParam>()))
+        }
+    }
+    for op in auth.registry.operations {
+        if op.visibility is Visibility.Public && op.method == method {
+            let pattern: str = join_path(auth.config.base_path.clone(), op.path.clone())
+            match match_route_path(pattern, full_path) {
+                .Some(params) => return .Some((op.clone(), params)),
+                .None => (),
+            }
         }
     }
     .None
 }
 
+pub fn find_public_operation(
+    auth: Auth,
+    method: http.Method,
+    full_path: str,
+) -> Option<Operation> {
+    match match_public_operation(auth, method, full_path) {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
+}
+
 priv fn allowed_methods(auth: Auth, full_path: str) -> str {
     let out: str = ""
     for op in auth.registry.operations {
-        if op.visibility is Visibility.Public
-            && join_path(auth.config.base_path.clone(), op.path.clone()) == full_path
-        {
-            let name: str = http.method_name(op.method)
-            if !out.is_empty() {
-                out.push(", ")
+        if op.visibility is Visibility.Public {
+            let pattern: str = join_path(auth.config.base_path.clone(), op.path.clone())
+            if match_route_path(pattern, full_path) is .Some(_) {
+                let name: str = http.method_name(op.method)
+                if !out.is_empty() {
+                    out.push(", ")
+                }
+                out.push(name)
             }
-            out.push(name)
         }
     }
     out
@@ -387,6 +412,8 @@ pub fn execute_operation(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
@@ -429,6 +456,12 @@ pub fn execute_operation(
                 change_password(call)
             } else if op.id == "error.page" {
                 error_page(call)
+            } else if op.id == "requestPasswordReset" {
+                request_password_reset(call)
+            } else if op.id == "resetPasswordCallback" {
+                reset_callback(call)
+            } else if op.id == "resetPassword" {
+                reset_password(call)
             } else {
                 fail internal_operation()
             }
@@ -445,6 +478,8 @@ pub fn dispatch_handle(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     RateLimitMemory,
@@ -475,11 +510,19 @@ pub fn dispatch_handle(
         full_path.clone(),
         auth.config.base_path.clone(),
     )
-    let op_opt: Option<Operation> = find_public_operation(
+    let matched: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
         auth,
         method,
         lookup_path.clone(),
     )
+    let op_opt: Option<Operation> = match matched.clone() {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
+    let route_params: Vec<RouteParam> = match matched {
+        .Some(found) => found.1,
+        .None => Vec.new<RouteParam>(),
+    }
     let route_max_body: Option<u64> = .None
     let route_rate_max: Option<u64> = .None
     let route_rate_window: Option<u64> = .None
@@ -560,6 +603,7 @@ pub fn dispatch_handle(
         request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
+        route_params: route_params,
     }
     let resolved: Option<str> = resolve_ip(call)
     match resolved {
@@ -670,6 +714,8 @@ pub fn dispatch_invoke(
     CustomOperations,
     sql.Db,
     IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,

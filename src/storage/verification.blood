@@ -468,6 +468,76 @@ priv fn delete_verifications_by_scope(
     }
 }
 
+@derive(Eq)
+priv enum VerificationDeleteScope {
+    AllExpired { now_iso: str },
+    IdentifierUpto { identifier: str, created_at: str },
+}
+
+priv fn select_verification_rows_upto(
+    config: Config,
+    identifier: str,
+    created_at: str,
+) -> Vec<Verification> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "verification".clone())
+    let table: str = qualified_table(config.clone(), "verification".clone())
+    let identifier_col: str =
+        verification_col(config.clone(), "identifier".clone(), "identifier".clone())
+    let created_col: str =
+        verification_col(config.clone(), "createdAt".clone(), "createdAt".clone())
+    let id_col: str = verification_col(config.clone(), "id".clone(), "id".clone())
+    let identifier_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "identifier".clone(),
+        identifier.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(created_col)} <= CAST(? AS timestamptz) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+    let result: Result<Vec<Verification>, sql.Error> = try {
+        Result.Ok(sql.query_as<Verification>(
+            statement,
+            [identifier_bind, sql.text(normalize_iso_millis(created_at))],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(err) => fail storage_error_for(err, .Verification),
+    }
+}
+
+priv fn delete_verifications_by_identifier_upto(
+    config: Config,
+    identifier: str,
+    created_at: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "verification".clone())
+    let identifier_col: str =
+        verification_col(config.clone(), "identifier".clone(), "identifier".clone())
+    let created_col: str =
+        verification_col(config.clone(), "createdAt".clone(), "createdAt".clone())
+    let identifier_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "identifier".clone(),
+        identifier.clone(),
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(created_col)} <= CAST(? AS timestamptz)"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(
+            statement,
+            [identifier_bind, sql.text(normalize_iso_millis(created_at))],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(err) => fail storage_error_for(err, .Verification),
+    }
+}
+
 /// Delete all rows matching the cleanup scope inside one transaction after
 /// running delete.before hooks for every snapshotted row. Any veto aborts the
 /// whole set (no partial deletion and no after hooks); delete.after runs once
@@ -475,8 +545,7 @@ priv fn delete_verifications_by_scope(
 priv fn delete_verifications_with_hooks(
     config: Config,
     rows: Vec<Verification>,
-    identifier: Option<str>,
-    now_iso: str,
+    scope: VerificationDeleteScope,
 ) -> () needs { sql.Db, VerificationHooks } fails { AuthError } {
     let attempt: Result<bool, AuthError> = try {
         let deleted: bool = sql.tx(|mut tx: sql.Tx| -> bool {
@@ -496,11 +565,22 @@ priv fn delete_verifications_with_hooks(
                 false
             } else {
                 provide { sql.InTx(tx.id()) } {
-                    delete_verifications_by_scope(
-                        config.clone(),
-                        identifier.clone(),
-                        now_iso.clone(),
-                    )?
+                    match scope.clone() {
+                        .AllExpired { now_iso } => {
+                            delete_verifications_by_scope(
+                                config.clone(),
+                                Option.None,
+                                now_iso,
+                            )?
+                        },
+                        .IdentifierUpto { identifier, created_at } => {
+                            delete_verifications_by_identifier_upto(
+                                config.clone(),
+                                identifier,
+                                created_at,
+                            )?
+                        },
+                    }
                 }
                 true
             }
@@ -518,7 +598,7 @@ priv fn delete_verifications_with_hooks(
     let deleted: bool = match attempt {
         .Ok(value) => value,
         .Err(err) => fail err,
-    }
+    };
     if deleted {
         for row in rows {
             VerificationHooks.delete_after(VerificationEffect {
@@ -566,8 +646,7 @@ pub fn find_verification_with_config(
         delete_verifications_with_hooks(
             config.clone(),
             expired,
-            Option.None,
-            now_iso,
+            .AllExpired { now_iso: now_iso.clone() },
         )?
     } else {
         match found.clone() {
@@ -577,16 +656,22 @@ pub fn find_verification_with_config(
                     .None => true,
                 }
                 if expired_row {
-                    let expired: Vec<Verification> = select_expired_verifications(
+                    // The newest row for this identifier is expired. Remove
+                    // every row up to it (not just expired ones) so an older
+                    // valid duplicate cannot surface on the next lookup and
+                    // revive the challenge.
+                    let siblings: Vec<Verification> = select_verification_rows_upto(
                         config.clone(),
-                        Option.Some(row.identifier.clone()),
-                        now_iso.clone(),
+                        row.identifier.clone(),
+                        row.created_at.clone(),
                     )?
                     delete_verifications_with_hooks(
                         config.clone(),
-                        expired,
-                        Option.Some(row.identifier.clone()),
-                        now_iso,
+                        siblings,
+                        .IdentifierUpto {
+                            identifier: row.identifier.clone(),
+                            created_at: row.created_at.clone(),
+                        },
                     )?
                 }
             },
@@ -670,7 +755,10 @@ priv fn claim_verification_by_id(
     }
 }
 
-priv fn consume_verification_candidate(
+/// Claim the newest row for one stored identifier inside the current
+/// transaction scope without emitting delete.after effects. The enclosing
+/// `sql.tx` nests as a savepoint under `sql.InTx` and rolls back with it.
+priv fn claim_verification_candidate(
     config: Config,
     stored_identifier: str,
 ) -> Option<Verification> needs {
@@ -719,6 +807,50 @@ priv fn consume_verification_candidate(
         .Ok(value) => value,
         .Err(err) => fail err,
     }
+    consumed
+}
+
+priv fn claim_verification_by_candidates(
+    config: Config,
+    candidates: Vec<str>,
+) -> Option<Verification> needs {
+    sql.Db,
+    VerificationHooks,
+} fails { AuthError } {
+    let consumed: Option<Verification> = Option.None
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        match claim_verification_candidate(config.clone(), candidates[i].clone())? {
+            .Some(row) => {
+                consumed = Option.Some(row)
+                break
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    consumed
+}
+
+/// Emit the delete.after hook for a claimed verification row. Reset flows call
+/// this only after the enclosing transaction commits so rolled-back claims do
+/// not emit effects.
+pub fn emit_verification_delete_after(row: Verification) needs { VerificationHooks } {
+    VerificationHooks.delete_after(VerificationEffect {
+        hook: "verification.delete.after".clone(),
+        row: row.clone(),
+    })
+}
+
+priv fn consume_verification_candidate(
+    config: Config,
+    stored_identifier: str,
+) -> Option<Verification> needs {
+    sql.Db,
+    VerificationHooks,
+} fails { AuthError } {
+    let consumed: Option<Verification> =
+        claim_verification_candidate(config, stored_identifier)?
     match consumed.clone() {
         .Some(row) => {
             let queued: Vec<VerificationEffect> =
@@ -775,6 +907,48 @@ pub fn consume_verification_with_config(
         }
         i += 1u64
     }
+    match consumed {
+        .None => Option.None,
+        .Some(row) => {
+            let now_ms: i64 = verification_now_ms()
+            let expired: bool = match verification_timestamp_ms(row.expires_at.clone()) {
+                .Some(ms) => ms < now_ms,
+                .None => true,
+            }
+            if expired {
+                Option.None
+            } else {
+                Option.Some(row)
+            }
+        },
+    }
+}
+
+/// Claim the newest verification row inside the caller's transaction without
+/// emitting delete.after effects. Returns None when missing, vetoed, already
+/// claimed, or expired. The caller must emit delete.after after its enclosing
+/// transaction commits (see `emit_verification_delete_after`).
+pub fn claim_verification_with_config(
+    config: Config,
+    identifier: str,
+) -> Option<Verification> needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+} fails { AuthError } {
+    let storage: ResolvedVerificationStorage =
+        resolve_verification_storage(config.clone(), identifier.clone())
+    let stored_identifier: str =
+        process_verification_identifier(config.clone(), identifier.clone())
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(stored_identifier.clone())
+    if !(storage.mode is VerificationIdentifierMode.Plain)
+        && stored_identifier != identifier
+    {
+        candidates.push(identifier.clone())
+    }
+    let consumed: Option<Verification> =
+        claim_verification_by_candidates(config.clone(), candidates)?
     match consumed {
         .None => Option.None,
         .Some(row) => {

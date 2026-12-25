@@ -1,0 +1,676 @@
+namespace bloody_auth
+
+/// Generic request-reset success body shared by known, unknown and vetoed
+/// emails so account existence and delivery failures are never revealed.
+pub fn reset_generic_success() -> Reply {
+    Reply.json(
+        200u16,
+        RequestPasswordResetOutput {
+            status: true,
+            message: "If this email exists in our system, check your email for the reset link".clone(),
+        },
+    )
+}
+
+@derive(Eq)
+priv struct RequestResetFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub email: BodyField,
+    pub redirect_to: BodyField,
+}
+
+@derive(Eq)
+priv struct ResetPasswordFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub new_password: BodyField,
+    pub token: BodyField,
+}
+
+priv fn reset_request_fields(body: ParsedBody) -> RequestResetFields {
+    RequestResetFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        email: body.field("email".clone()),
+        redirect_to: body.field("redirectTo".clone()),
+    }
+}
+
+priv fn reset_password_fields(body: ParsedBody) -> ResetPasswordFields {
+    ResetPasswordFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        new_password: body.field("newPassword".clone()),
+        token: body.field("token".clone()),
+    }
+}
+
+priv fn validate_request_reset_fields(fields: RequestResetFields) -> Option<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    match fields.email {
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.email] Invalid email address".clone())
+        },
+        other => push_expected_error(mut errors, "email".clone(), "string".clone(), other),
+    }
+    check_optional_string(
+        mut errors,
+        "redirectTo".clone(),
+        fields.redirect_to.clone(),
+    )
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+priv fn validate_reset_password_fields(fields: ResetPasswordFields) -> Option<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    check_required_string(
+        mut errors,
+        "newPassword".clone(),
+        fields.new_password.clone(),
+    )
+    check_optional_string(mut errors, "token".clone(), fields.token.clone())
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+priv fn reset_validation_error(message: str) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR", message)
+}
+
+priv fn reset_invalid_token() -> Reply {
+    credential_error(400u16, "INVALID_TOKEN", "Invalid token")
+}
+
+priv fn reset_user_not_found() -> Reply {
+    credential_error(400u16, "USER_NOT_FOUND", "User not found")
+}
+
+priv fn reset_password_too_short() -> Reply {
+    credential_error(400u16, "PASSWORD_TOO_SHORT", "Password too short")
+}
+
+priv fn reset_password_too_long() -> Reply {
+    credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
+}
+
+priv fn reset_storage_error() -> AuthError {
+    AuthError.new(.Internal, 500u16, "storage_error", "database operation failed")
+}
+
+priv fn reset_query_error(name: str, field: BodyField) -> Reply {
+    let message: str = "[query.${name}] Invalid input: expected string, received ${field_kind(field)}"
+    reset_validation_error(message)
+}
+
+priv fn reset_trusted_input_str(call: Call, name: str) -> Option<str> {
+    if !call.context.trusted || call.input.is_empty() {
+        return Option.None
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    match values[i].clone() {
+                        .Str { value } => return Option.Some(value),
+                        _ => return Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn reset_path_token(call: Call) -> str {
+    for param in call.route_params.clone() {
+        if param.name == "token" {
+            return param.value.clone()
+        }
+    }
+    match reset_trusted_input_str(call, "token".clone()) {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+}
+
+priv fn reset_timestamp_ms(text: str) -> Option<i64> {
+    let normalized: str = normalize_iso_millis(text.clone())
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(normalized)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(ts) => Option.Some(ts.ns / 1_000_000i64),
+        .None => Option.None,
+    }
+}
+
+pub fn reset_expired(expires_at: str, now_ms: i64) -> bool {
+    match reset_timestamp_ms(expires_at) {
+        .Some(ms) => ms < now_ms,
+        .None => true,
+    }
+}
+
+priv fn reset_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn reset_find_byte(text: str, byte: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == byte {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Set one query parameter on an already-serialized URL with JavaScript
+/// `URLSearchParams.set` semantics: existing parameters keep their order,
+/// the first matching key is replaced in place, duplicates are dropped, and
+/// missing keys are appended. Encoding matches `URLSearchParams.toString()`.
+pub fn reset_set_query_param(href: str, key: str, value: str) -> str {
+    let hash_at: Option<u64> = reset_find_byte(href.clone(), 35u8)
+    let (before_hash, fragment): (str, str) = match hash_at {
+        .Some(at) => (
+            href[0u64..at].clone(),
+            href[at..href.len()].clone(),
+        ),
+        .None => (href.clone(), "".clone()),
+    }
+    let query_at: Option<u64> = reset_find_byte(before_hash.clone(), 63u8)
+    let (base, existing): (str, str) = match query_at {
+        .Some(at) => (
+            before_hash[0u64..at].clone(),
+            before_hash[at + 1u64..before_hash.len()].clone(),
+        ),
+        .None => (before_hash.clone(), "".clone()),
+    }
+    let out_query: str = ""
+    let replaced: bool = false
+    if !existing.is_empty() {
+        let parts: Vec<str> = existing.split("&")
+        for part in parts {
+            if part.is_empty() {
+                continue
+            }
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let pair_key: str = decode_form(pair[0u64].clone())
+            let pair_value: str = if pair.len() > 1u64 {
+                decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            }
+            if pair_key == key {
+                if !replaced {
+                    if out_query.len > 0u64 {
+                        out_query.push("&")
+                    }
+                    out_query.push(url_search_params_encode(pair_key.clone()))
+                    out_query.push("=")
+                    out_query.push(url_search_params_encode(value.clone()))
+                    replaced = true
+                }
+            } else {
+                if out_query.len > 0u64 {
+                    out_query.push("&")
+                }
+                out_query.push(url_search_params_encode(pair_key))
+                out_query.push("=")
+                out_query.push(url_search_params_encode(pair_value))
+            }
+        }
+    }
+    if !replaced {
+        if out_query.len > 0u64 {
+            out_query.push("&")
+        }
+        out_query.push(url_search_params_encode(key.clone()))
+        out_query.push("=")
+        out_query.push(url_search_params_encode(value.clone()))
+    }
+    if out_query.is_empty() {
+        "${base}${fragment}"
+    } else {
+        "${base}?${out_query}${fragment}"
+    }
+}
+
+priv fn reset_resolve_url(base_url: str, reference: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.resolve(base_url, reference)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(url) => Option.Some(url.href()),
+        .None => Option.None,
+    }
+}
+
+/// Upstream `ctx.redirect` throws an APIError with a Location header; better-call
+/// serializes the empty redirect body with `Content-Type: application/json`.
+priv fn reset_redirect_reply(location: str) -> Reply {
+    Reply.redirect(location, 302u16).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+/// Redirect to the callback URL (or `${baseURL}/error` when absent) with one
+/// query parameter set, matching upstream `redirectError`.
+priv fn reset_error_redirect(
+    base_url: str,
+    callback_url: str,
+    code: str,
+) -> Reply {
+    let target: str = if !callback_url.is_empty() {
+        match reset_resolve_url(base_url.clone(), callback_url) {
+            .Some(href) => href,
+            .None => return Reply.empty(500u16),
+        }
+    } else {
+        "${base_url}/error"
+    }
+    reset_redirect_reply(reset_set_query_param(target, "error".clone(), code))
+}
+
+/// `POST /request-password-reset`.
+pub fn request_password_reset(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+} {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let fields: RequestResetFields = reset_request_fields(body);
+    match validate_request_reset_fields(fields.clone()) {
+        .Some(message) => return reset_validation_error(message),
+        .None => (),
+    }
+    let config: Config = call.config.clone()
+    if !config.email_password.send_reset_password {
+        return credential_error(
+            400u16,
+            "RESET_PASSWORD_DISABLED".clone(),
+            "Reset password isn't enabled".clone(),
+        )
+    }
+    let email: str = field_text(fields.email.clone())
+    let redirect_to: Option<str> = optional_field_text(fields.redirect_to.clone())
+    let normalized_email: str = credential_ascii_lower(email)
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(
+            config.clone(),
+            normalized_email.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_opt: Option<User> = match user_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: User = match user_opt {
+        .None => {
+            // Upstream generates a dummy token and looks up a dummy
+            // verification value to keep unknown-email timing closer.
+            let dummy_result: Result<str, AuthError> = try {
+                Result.Ok(new_random_alphanumeric(24u64)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match dummy_result {
+                .Ok(_) => (),
+                .Err(_) => return Reply.empty(500u16),
+            }
+            let lookup_result: Result<Option<Verification>, AuthError> = try {
+                Result.Ok(find_verification_with_config(
+                    config.clone(),
+                    "dummy-verification-token".clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match lookup_result {
+                .Ok(_) => (),
+                .Err(_) => return Reply.empty(500u16),
+            }
+            return reset_generic_success()
+        },
+        .Some(value) => value,
+    };
+    let expires_in: u64 = effective_reset_password_expiry(config.email_password.clone())
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let expires_ts: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.add(now_ts, std.time.seconds(expires_in.to_i64()))?)
+    } catch {
+        _ => Option.None,
+    }
+    let expires_at: str = match expires_ts {
+        .Some(ts) => format_iso_millis(ts),
+        .None => return Reply.empty(500u16),
+    };
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(new_random_alphanumeric(24u64)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: "reset-password:${token}",
+        value: user.id.clone(),
+        expires_at: expires_at,
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    };
+    let save_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), row)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let saved: Option<Verification> = match save_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    if saved is .None {
+        return reset_generic_success()
+    }
+    let base_url: str = auth_base_url(config.clone())
+    let callback_encoded: str = match redirect_to {
+        .Some(value) => if value.is_empty() {
+            "".clone()
+        } else {
+            encode_cookie_value(value)
+        },
+        .None => "".clone(),
+    };
+    let url: str = "${base_url}/reset-password/${token}?callbackURL=${callback_encoded}"
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "reset_password".clone(),
+        user: user.clone(),
+        recipient: user.email.clone(),
+        url: url,
+        token: token.clone(),
+        template: config.email_password.reset_password_template.clone(),
+        effect_names: config.email_password.reset_password_effects.clone(),
+        new_email: .None,
+    };
+    // Upstream awaits `runInBackgroundOrAwait`, which catches and logs send
+    // failures; the saved token remains valid and the response stays generic.
+    try {
+        EmailServices.send(request)?
+    } catch {
+        _ => (),
+    }
+    reset_generic_success()
+}
+
+/// `GET /reset-password/:token`.
+pub fn reset_callback(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    VerificationHooks,
+    VerificationCleanup,
+} {
+    let callback_field: BodyField = email_query_field(call.clone(), "callbackURL".clone())
+    let callback_url: str = match callback_field.clone() {
+        .Text { value } => value,
+        other => return reset_query_error("callbackURL".clone(), other),
+    };
+    if !call.context.trusted {
+        let validated: Result<(), AuthError> = try {
+            Result.Ok(validate_query_callback_url(
+                call.clone(),
+                Option.Some(callback_url.clone()),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match validated {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let config: Config = call.config.clone()
+    let base_url: str = auth_base_url(config.clone())
+    let token: str = reset_path_token(call.clone())
+    if token.is_empty() || callback_url.is_empty() {
+        return reset_error_redirect(base_url, callback_url, "INVALID_TOKEN".clone())
+    }
+    let lookup_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(
+            config.clone(),
+            "reset-password:${token}".clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let verification: Option<Verification> = match lookup_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let row: Verification = match verification {
+        .Some(value) => value,
+        .None => return reset_error_redirect(base_url, callback_url, "INVALID_TOKEN".clone()),
+    };
+    if reset_expired(row.expires_at.clone(), reset_now_ms()) {
+        return reset_error_redirect(base_url, callback_url, "INVALID_TOKEN".clone())
+    }
+    let resolved: Option<str> = reset_resolve_url(base_url, callback_url)
+    let href: str = match resolved {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    };
+    reset_redirect_reply(reset_set_query_param(href, "token".clone(), token))
+}
+
+/// `POST /reset-password`.
+pub fn reset_password(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
+} {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let fields: ResetPasswordFields = reset_password_fields(body);
+    match validate_reset_password_fields(fields.clone()) {
+        .Some(message) => return reset_validation_error(message),
+        .None => (),
+    }
+    let query_token_field: BodyField = email_query_field(call.clone(), "token".clone())
+    match query_token_field.clone() {
+        .Missing | .Text { .. } => (),
+        other => return reset_query_error("token".clone(), other),
+    }
+    let body_token: str = field_text(fields.token.clone())
+    let query_token: str = field_text(query_token_field)
+    let token: str = if !body_token.is_empty() {
+        body_token
+    } else {
+        query_token
+    };
+    if token.is_empty() {
+        return reset_invalid_token()
+    }
+    let new_password: str = field_text(fields.new_password.clone())
+    let config: Config = call.config.clone()
+    let units: u64 = utf16_length(new_password.clone())
+    if units < effective_min_password(config.email_password.clone()) {
+        return reset_password_too_short()
+    }
+    if units > effective_max_password(config.email_password.clone()) {
+        return reset_password_too_long()
+    }
+    let identifier: str = "reset-password:${token}"
+    let lookup_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let verification: Option<Verification> = match lookup_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let row: Verification = match verification {
+        .Some(value) => value,
+        .None => return reset_invalid_token(),
+    };
+    if reset_expired(row.expires_at.clone(), reset_now_ms()) {
+        return reset_invalid_token()
+    }
+    let user_id: str = row.value.clone()
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(config.clone(), user_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_opt: Option<User> = match user_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: User = match user_opt {
+        .Some(value) => value,
+        .None => return reset_user_not_found(),
+    };
+    // Hash after user lookup, matching upstream; a hash failure leaves the
+    // token unused for retry.
+    let encoded: str = match try_hash_password(new_password) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let tx_attempt: Result<Option<Verification>, AuthError> = try {
+        let claimed: Option<Verification> =
+            sql.tx(|mut tx: sql.Tx| -> Option<Verification> {
+                provide { sql.InTx(tx.id()) } {
+                    let consumed: Option<Verification> = claim_verification_with_config(
+                        config.clone(),
+                        identifier.clone(),
+                    )?
+                    match consumed {
+                        .None => Option.None,
+                        .Some(claimed_row) => {
+                            if config.email_password.revoke_sessions_on_password_reset {
+                                delete_sessions_by_user_with_config(
+                                    config.clone(),
+                                    user.id.clone(),
+                                )?
+                            }
+                            let account_opt: Option<Account> =
+                                find_credential_account_with_config(
+                                    config.clone(),
+                                    user.id.clone(),
+                                )?
+                            match account_opt {
+                                .Some(account) => {
+                                    let updated: Option<Account> =
+                                        update_credential_account_password_with_config(
+                                            config.clone(),
+                                            account.id.clone(),
+                                            encoded.clone(),
+                                        )?
+                                    match updated {
+                                        .Some(_) => (),
+                                        .None => fail reset_storage_error(),
+                                    }
+                                },
+                                .None => {
+                                    let _created: Account =
+                                        link_credential_account_with_config(
+                                            config.clone(),
+                                            user.id.clone(),
+                                            encoded.clone(),
+                                        )?
+                                },
+                            }
+                            Option.Some(claimed_row)
+                        },
+                    }
+                }
+            })?
+        Result.Ok(claimed)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(reset_storage_error()),
+    };
+    let claimed_opt: Option<Verification> = match tx_attempt {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let claimed: Verification = match claimed_opt {
+        .Some(value) => value,
+        .None => return reset_invalid_token(),
+    };
+    // Effects and hooks run only after the transaction commits.
+    emit_verification_delete_after(claimed)
+    let hook_effects: Vec<str> = config.email_password.on_password_reset_effects.clone()
+    for effect_name in hook_effects {
+        let hook_result: Result<(), AuthError> = try {
+            EmailServices.hook(
+                "onPasswordReset".clone(),
+                effect_name.clone(),
+                user.clone(),
+            )?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        };
+        match hook_result {
+            .Ok(()) => (),
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    Reply.json(200u16, PasswordStatus { status: true })
+}

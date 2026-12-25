@@ -18,7 +18,10 @@ pub const DEFAULT_IP_FALLBACK: str = "127.0.0.1"
 pub const DEFAULT_EMAIL_VERIFICATION_EXPIRES_IN_SECONDS: u64 = 3600u64
 pub const DEFAULT_EMAIL_VERIFICATION_TEMPLATE: str = "email.verification"
 pub const DEFAULT_CHANGE_EMAIL_CONFIRMATION_TEMPLATE: str = "email.change_email_confirmation"
+pub const DEFAULT_RESET_PASSWORD_EXPIRES_IN_SECONDS: u64 = 3600u64
+pub const DEFAULT_RESET_PASSWORD_TEMPLATE: str = "email.reset_password"
 pub const MAX_EMAIL_VERIFICATION_EXPIRES_IN_SECONDS: u64 = 315_576_000u64
+pub const MAX_RESET_PASSWORD_EXPIRES_IN_SECONDS: u64 = 315_576_000u64
 pub const MAX_ERROR_PAGE_STYLE_BYTES: u64 = 4096u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
@@ -349,16 +352,28 @@ pub fn OnApiErrorSettings.default() -> OnApiErrorSettings {
     }
 }
 
-/// Matched Better Auth `emailAndPassword` options used by registration and
-/// credential sign-in. `min_password_length` and `max_password_length` of zero
-/// fall back to Better Auth's defaults (8 and 128) at use time.
-@derive(Copy, Eq)
+/// Matched Better Auth `emailAndPassword` options used by registration,
+/// credential sign-in and password recovery. `min_password_length` and
+/// `max_password_length` of zero fall back to Better Auth's defaults (8 and
+/// 128) at use time. `send_reset_password` records whether upstream's
+/// `sendResetPassword` callback is configured; `reset_password_template` and
+/// `reset_password_effects` are the typed Blood delivery mapping, while
+/// `on_password_reset_effects` maps the awaited `onPasswordReset` hook.
+/// `reset_password_token_expires_in_seconds` of zero falls back to 3600 at use
+/// time, matching upstream `resetPasswordTokenExpiresIn || 3600`.
+@derive(Eq)
 pub struct EmailPassword {
     pub auto_sign_in: bool,
     pub min_password_length: u64,
     pub max_password_length: u64,
     pub disable_sign_up: bool,
     pub require_email_verification: bool,
+    pub send_reset_password: bool,
+    pub reset_password_template: str,
+    pub reset_password_effects: Vec<str>,
+    pub reset_password_token_expires_in_seconds: u64,
+    pub revoke_sessions_on_password_reset: bool,
+    pub on_password_reset_effects: Vec<str>,
 }
 
 pub fn EmailPassword.default() -> EmailPassword {
@@ -368,6 +383,12 @@ pub fn EmailPassword.default() -> EmailPassword {
         max_password_length: 128u64,
         disable_sign_up: false,
         require_email_verification: false,
+        send_reset_password: false,
+        reset_password_template: "".clone(),
+        reset_password_effects: Vec.new<str>(),
+        reset_password_token_expires_in_seconds: DEFAULT_RESET_PASSWORD_EXPIRES_IN_SECONDS,
+        revoke_sessions_on_password_reset: false,
+        on_password_reset_effects: Vec.new<str>(),
     }
 }
 
@@ -1405,6 +1426,44 @@ priv fn validate_email_verification(config: Config) -> () fails { AuthError } {
     // apply to verification links. No further restriction is needed.
 }
 
+pub fn effective_reset_password_expiry(config: EmailPassword) -> u64 {
+    if config.reset_password_token_expires_in_seconds == 0u64 {
+        DEFAULT_RESET_PASSWORD_EXPIRES_IN_SECONDS
+    } else {
+        config.reset_password_token_expires_in_seconds
+    }
+}
+
+priv fn validate_email_password(config: Config) -> () fails { AuthError } {
+    let settings: EmailPassword = config.email_password
+    if settings.reset_password_token_expires_in_seconds > MAX_RESET_PASSWORD_EXPIRES_IN_SECONDS {
+        fail invalid_config()
+    }
+    if !valid_effect_names(settings.reset_password_effects.clone())
+        || !valid_effect_names(settings.on_password_reset_effects.clone())
+    {
+        fail invalid_config()
+    }
+    if settings.send_reset_password {
+        match config.delivery.email.clone() {
+            .Some(_) => (),
+            .None => fail missing_delivery_service(),
+        }
+        if settings.reset_password_template.is_empty()
+            || !delivery_has_email_template(
+                config.delivery.clone(),
+                settings.reset_password_template.clone(),
+            )
+        {
+            fail invalid_config()
+        }
+    } else if !settings.reset_password_template.is_empty()
+        || settings.reset_password_effects.len() > 0u64
+    {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_change_email(config: Config) -> () fails { AuthError } {
     let settings: ChangeEmailSettings = config.change_email
     if !valid_effect_names(settings.confirmation_effects.clone()) {
@@ -1460,6 +1519,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_durations(config)?
     validate_session_cache(config.clone())?
     validate_email_verification(config.clone())?
+    validate_email_password(config.clone())?
     validate_change_email(config.clone())?
     validate_on_api_error(config.clone())?
 }

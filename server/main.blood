@@ -29,6 +29,14 @@ pub service ProbeDirect {
         input: std.json.Value,
     ) -> Result<std.json.Value, IpcError>;
     fn email_event(line: str) -> ();
+    fn verification_create_before(
+        row: bloody_auth.Verification,
+    ) -> bloody_auth.VerificationHookDecision;
+    fn verification_create_after(effect: bloody_auth.VerificationEffect) -> ();
+    fn verification_delete_before(
+        row: bloody_auth.Verification,
+    ) -> bloody_auth.VerificationHookDecision;
+    fn verification_delete_after(effect: bloody_auth.VerificationEffect) -> ();
 }
 
 pub layer ProbeDirect.None: ProbeDirect {
@@ -45,11 +53,38 @@ pub layer ProbeDirect.None: ProbeDirect {
     }
 
     fn email_event(_line: str) -> () {}
+    fn verification_create_before(
+        _row: bloody_auth.Verification,
+    ) -> bloody_auth.VerificationHookDecision {
+        .Continue
+    }
+    fn verification_create_after(_effect: bloody_auth.VerificationEffect) -> () {}
+    fn verification_delete_before(
+        _row: bloody_auth.Verification,
+    ) -> bloody_auth.VerificationHookDecision {
+        .Continue
+    }
+    fn verification_delete_after(_effect: bloody_auth.VerificationEffect) -> () {}
 }
 
 priv layer EmailEventsBridge: bloody_auth.EmailEvents needs { ProbeDirect } {
     fn emit(line: str) -> () {
         ProbeDirect.email_event(line)
+    }
+}
+
+priv layer VerificationHooksBridge: bloody_auth.VerificationHooks needs { ProbeDirect } {
+    fn create_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
+        ProbeDirect.verification_create_before(row)
+    }
+    fn create_after(effect: bloody_auth.VerificationEffect) -> () {
+        ProbeDirect.verification_create_after(effect)
+    }
+    fn delete_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
+        ProbeDirect.verification_delete_before(row)
+    }
+    fn delete_after(effect: bloody_auth.VerificationEffect) -> () {
+        ProbeDirect.verification_delete_after(effect)
     }
 }
 
@@ -82,6 +117,8 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.CustomOperations,
     sql.Db,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.RateLimitMemory,
@@ -393,6 +430,8 @@ priv fn execute_direct(
     sql.Db,
     ProbeDirect,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -427,6 +466,9 @@ priv fn execute_direct(
         || operation == "setPassword"
         || operation == "verifyPassword"
         || operation == "changePassword"
+        || operation == "reset.direct.request"
+        || operation == "reset.direct.callback"
+        || operation == "reset.direct.password"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
@@ -516,6 +558,8 @@ priv fn ipc_handle_line(
     sql.Db,
     ProbeDirect,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -590,6 +634,8 @@ priv fn ipc_loop(
     sql.Db,
     ProbeDirect,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -720,6 +766,8 @@ priv fn run_ipc_context(
     std.sys.TlsRoots,
     std.sys.Stdio,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     let pool_result: Result<sql.pg.PoolConfig, bloody_auth_settings.HostError> = pool_config_for(ctx.settings)
@@ -736,6 +784,7 @@ priv fn run_ipc_context(
             sql.pg.Open(pool_cfg),
             bloody_auth.IdentityHooks.None,
             bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
             bloody_auth.PasswordKdfBudget.Limited(
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
@@ -771,6 +820,8 @@ priv fn run_ipc_shared(
     std.sys.TlsRoots,
     std.sys.Stdio,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     std.sync.Shared.with_mutex<IpcContext, bool>(
@@ -792,6 +843,8 @@ pub fn run_sidecar(path: str) -> u8 needs {
     std.sys.TlsRoots,
     std.sys.Stdio,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     let prepared: Result<IpcContext, bloody_auth_settings.HostError> = prepare_ipc(path)
@@ -816,6 +869,7 @@ pub fn run_sidecar(path: str) -> u8 needs {
             sql.pg.Open(pool_cfg),
             bloody_auth.IdentityHooks.None,
             bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
             bloody_auth.PasswordKdfBudget.Limited(
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
@@ -865,6 +919,8 @@ priv fn serve_bound(
     std.tasks.Tasks,
     sql.Db,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } fails { bloody_auth_settings.HostError } {
     let ipc_prepared: Result<IpcContext, bloody_auth_settings.HostError> = prepare_ipc(path)
@@ -995,7 +1051,8 @@ priv fn serve_bound(
                     bloody_auth.DispatchHooks.None,
                     bloody_auth.CustomOperations.None,
                     bloody_auth.IdentityHooks.None,
-                    bloody_auth.VerificationHooks.None,
+                    VerificationHooksBridge,
+                    bloody_auth.VerificationCleanup.Default,
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     EmailEventsBridge,
                     bloody_auth.EmailServices.Configured,
@@ -1061,6 +1118,8 @@ priv fn host_http(path: str, ipc: bool) -> Result<(), bloody_auth_settings.HostE
     std.sys.TlsRoots,
     std.tasks.Tasks,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     let settings_result: Result<bloody_auth_settings.Settings, bloody_auth_settings.HostError> = try {
@@ -1114,6 +1173,8 @@ pub fn run_standalone(path: str) -> u8 needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     let outcome: Result<(), bloody_auth_settings.HostError> = provide { ProbeDirect.None } {
@@ -1141,6 +1202,8 @@ pub fn run_embedded(path: str) -> u8 needs {
     std.sys.TlsRoots,
     std.tasks.Tasks,
     ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
 } {
     match host_http(path, true) {
@@ -1153,7 +1216,7 @@ pub fn run_embedded(path: str) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloody_auth.CacheSigner.Default } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default, bloody_auth.CacheSigner.Default } {
         let command: Option<str> = std.sys.Env.arg(0u64)
         let path: Option<str> = std.sys.Env.arg(1u64)
         match command {

@@ -367,9 +367,19 @@ type HostEmailPasswordOptions = {
   maxPasswordLength: number;
   disableSignUp: boolean;
   requireEmailVerification: boolean;
+  sendResetPassword: boolean;
+  resetPasswordTemplate: string;
+  resetPasswordEffects: string[];
+  resetPasswordTokenExpiresIn: number;
+  revokeSessionsOnPasswordReset: boolean;
+  onPasswordResetEffects: string[];
 };
 
-function hostEmailPasswordOptions(profile: Profile): HostEmailPasswordOptions {
+function hostEmailPasswordOptions(
+  profile: Profile,
+  resetFixtures: readonly ProfileDeliveryFixture[],
+  hookFixtures: readonly ProfileHookFixture[],
+): HostEmailPasswordOptions {
   const result: HostEmailPasswordOptions = {
     enabled: true,
     autoSignIn: true,
@@ -377,62 +387,128 @@ function hostEmailPasswordOptions(profile: Profile): HostEmailPasswordOptions {
     maxPasswordLength: 128,
     disableSignUp: false,
     requireEmailVerification: false,
+    sendResetPassword: false,
+    resetPasswordTemplate: "",
+    resetPasswordEffects: [],
+    resetPasswordTokenExpiresIn: 3600,
+    revokeSessionsOnPasswordReset: false,
+    onPasswordResetEffects: [],
   };
   const raw = profile.options.emailAndPassword;
-  if (raw === undefined) return result;
-  const options = requireRecord(raw, "options.emailAndPassword");
-  rejectUnknownKeys(
-    options,
-    [
-      "enabled",
-      "autoSignIn",
-      "minPasswordLength",
-      "maxPasswordLength",
-      "disableSignUp",
-      "requireEmailVerification",
-    ],
-    "options.emailAndPassword",
-  );
-  if (options.enabled !== undefined) {
-    if (typeof options.enabled !== "boolean") {
-      throw new Error("options.emailAndPassword.enabled must be a boolean");
+  if (raw !== undefined) {
+    const options = requireRecord(raw, "options.emailAndPassword");
+    for (const key of [
+      "sendResetPassword",
+      "onPasswordReset",
+      "password",
+      "onExistingUserSignUp",
+      "customSyntheticUser",
+    ]) {
+      if (options[key] !== undefined) {
+        throw new Error(
+          `Blood host does not support options.emailAndPassword.${key} callback; use effects fixtures and host services`,
+        );
+      }
     }
-    result.enabled = options.enabled;
-  }
-  if (options.autoSignIn !== undefined) {
-    if (typeof options.autoSignIn !== "boolean") {
-      throw new Error("options.emailAndPassword.autoSignIn must be a boolean");
+    rejectUnknownKeys(
+      options,
+      [
+        "enabled",
+        "autoSignIn",
+        "minPasswordLength",
+        "maxPasswordLength",
+        "disableSignUp",
+        "requireEmailVerification",
+        "resetPasswordTokenExpiresIn",
+        "revokeSessionsOnPasswordReset",
+      ],
+      "options.emailAndPassword",
+    );
+    if (options.enabled !== undefined) {
+      if (typeof options.enabled !== "boolean") {
+        throw new Error("options.emailAndPassword.enabled must be a boolean");
+      }
+      result.enabled = options.enabled;
     }
-    result.autoSignIn = options.autoSignIn;
-  }
-  if (options.minPasswordLength !== undefined) {
-    result.minPasswordLength = positiveInteger(
-      options.minPasswordLength,
-      "options.emailAndPassword.minPasswordLength",
-    );
-  }
-  if (options.maxPasswordLength !== undefined) {
-    result.maxPasswordLength = positiveInteger(
-      options.maxPasswordLength,
-      "options.emailAndPassword.maxPasswordLength",
-    );
-  }
-  if (options.disableSignUp !== undefined) {
-    if (typeof options.disableSignUp !== "boolean") {
-      throw new Error(
-        "options.emailAndPassword.disableSignUp must be a boolean",
+    if (options.autoSignIn !== undefined) {
+      if (typeof options.autoSignIn !== "boolean") {
+        throw new Error("options.emailAndPassword.autoSignIn must be a boolean");
+      }
+      result.autoSignIn = options.autoSignIn;
+    }
+    if (options.minPasswordLength !== undefined) {
+      result.minPasswordLength = positiveInteger(
+        options.minPasswordLength,
+        "options.emailAndPassword.minPasswordLength",
       );
     }
-    result.disableSignUp = options.disableSignUp;
-  }
-  if (options.requireEmailVerification !== undefined) {
-    if (typeof options.requireEmailVerification !== "boolean") {
-      throw new Error(
-        "options.emailAndPassword.requireEmailVerification must be a boolean",
+    if (options.maxPasswordLength !== undefined) {
+      result.maxPasswordLength = positiveInteger(
+        options.maxPasswordLength,
+        "options.emailAndPassword.maxPasswordLength",
       );
     }
-    result.requireEmailVerification = options.requireEmailVerification;
+    if (options.disableSignUp !== undefined) {
+      if (typeof options.disableSignUp !== "boolean") {
+        throw new Error(
+          "options.emailAndPassword.disableSignUp must be a boolean",
+        );
+      }
+      result.disableSignUp = options.disableSignUp;
+    }
+    if (options.requireEmailVerification !== undefined) {
+      if (typeof options.requireEmailVerification !== "boolean") {
+        throw new Error(
+          "options.emailAndPassword.requireEmailVerification must be a boolean",
+        );
+      }
+      result.requireEmailVerification = options.requireEmailVerification;
+    }
+    if (options.revokeSessionsOnPasswordReset !== undefined) {
+      if (typeof options.revokeSessionsOnPasswordReset !== "boolean") {
+        throw new Error(
+          "options.emailAndPassword.revokeSessionsOnPasswordReset must be a boolean",
+        );
+      }
+      result.revokeSessionsOnPasswordReset =
+        options.revokeSessionsOnPasswordReset;
+    }
+    if (options.resetPasswordTokenExpiresIn !== undefined) {
+      if (
+        typeof options.resetPasswordTokenExpiresIn !== "number" ||
+        !Number.isInteger(options.resetPasswordTokenExpiresIn) ||
+        options.resetPasswordTokenExpiresIn < 0 ||
+        options.resetPasswordTokenExpiresIn > 315_576_000
+      ) {
+        throw new Error(
+          "options.emailAndPassword.resetPasswordTokenExpiresIn must be a non-negative integer",
+        );
+      }
+      result.resetPasswordTokenExpiresIn =
+        options.resetPasswordTokenExpiresIn;
+    }
   }
+  const sendResetPassword = resetFixtures.length > 0;
+  let resetTemplate = "";
+  if (sendResetPassword) {
+    const first = resetFixtures[0] as { template?: string };
+    resetTemplate = first.template ?? "email.reset_password";
+    for (const fixture of resetFixtures) {
+      const current =
+        (fixture as { template?: string }).template ?? "email.reset_password";
+      if (current !== resetTemplate) {
+        throw new Error(
+          "Blood host requires all resetPassword fixtures to share one delivery template",
+        );
+      }
+    }
+  }
+  result.sendResetPassword = sendResetPassword;
+  result.resetPasswordTemplate = resetTemplate;
+  result.resetPasswordEffects = resetFixtures.map((fixture) => fixture.name);
+  result.onPasswordResetEffects = hookFixtures
+    .filter((hook) => hook.hook === "onPasswordReset")
+    .map((hook) => hook.name);
   return result;
 }
 
@@ -1548,8 +1624,6 @@ function hostOnApiErrorOptions(profile: Profile): HostOnApiErrorOptions {
 }
 
 function hostConfigToml(profile: Profile): string {
-  const emailPassword = hostEmailPasswordOptions(profile);
-  const emailAndPassword = emailPassword.enabled;
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
   const cookieSettings = hostCookieSettings(profile, sessionOptions);
@@ -1577,6 +1651,7 @@ function hostConfigToml(profile: Profile): string {
     "verification.delete.after",
     "emailVerification.before",
     "emailVerification.after",
+    "onPasswordReset",
   ]);
   for (const hook of hookFixtures) {
     if (!allowedHooks.has(hook.hook)) {
@@ -1593,6 +1668,7 @@ function hostConfigToml(profile: Profile): string {
   const deliveryFixtures: HostDeliveryFixture[] = [];
   const verificationFixtures: ProfileDeliveryFixture[] = [];
   const confirmationFixtures: ProfileDeliveryFixture[] = [];
+  const resetFixtures: ProfileDeliveryFixture[] = [];
   for (const fixture of effects?.deliveries ?? []) {
     if (fixture.delivery === "delivery") {
       deliveryFixtures.push({
@@ -1604,16 +1680,39 @@ function hostConfigToml(profile: Profile): string {
       verificationFixtures.push(fixture);
     } else if (fixture.delivery === "changeEmailConfirmation") {
       confirmationFixtures.push(fixture);
+    } else if (fixture.delivery === "resetPassword") {
+      resetFixtures.push(fixture);
     } else {
       throw new Error("Blood host does not support profile effects");
     }
   }
   if (
-    (verificationFixtures.length > 0 || confirmationFixtures.length > 0) &&
+    (verificationFixtures.length > 0 ||
+      confirmationFixtures.length > 0 ||
+      resetFixtures.length > 0) &&
     delivery === undefined
   ) {
     throw new Error(
-      "Blood host requires a delivery configuration for email verification delivery fixtures",
+      "Blood host requires a delivery configuration for email delivery fixtures",
+    );
+  }
+  const emailPassword = hostEmailPasswordOptions(
+    profile,
+    resetFixtures,
+    hookFixtures,
+  );
+  const emailAndPassword = emailPassword.enabled;
+  if (
+    emailPassword.sendResetPassword &&
+    delivery !== undefined &&
+    !delivery.templates.some(
+      (template) =>
+        template.name === emailPassword.resetPasswordTemplate &&
+        template.channel === "email",
+    )
+  ) {
+    throw new Error(
+      `Blood host reset password template ${emailPassword.resetPasswordTemplate} is not configured`,
     );
   }
   const emailVerification = hostEmailVerificationOptions(
@@ -1779,6 +1878,12 @@ function hostConfigToml(profile: Profile): string {
     `max_password_length = ${emailPassword.maxPasswordLength}`,
     `disable_sign_up = ${emailPassword.disableSignUp ? "true" : "false"}`,
     `require_email_verification = ${emailPassword.requireEmailVerification ? "true" : "false"}`,
+    `send_reset_password = ${emailPassword.sendResetPassword ? "true" : "false"}`,
+    `reset_password_template = ${tomlString(emailPassword.resetPasswordTemplate)}`,
+    `reset_password_effects = ${JSON.stringify(emailPassword.resetPasswordEffects)}`,
+    `reset_password_token_expires_in = ${emailPassword.resetPasswordTokenExpiresIn}`,
+    `revoke_sessions_on_password_reset = ${emailPassword.revokeSessionsOnPasswordReset ? "true" : "false"}`,
+    `on_password_reset_effects = ${JSON.stringify(emailPassword.onPasswordResetEffects)}`,
     "",
     "[auth.email_verification]",
     `enabled = ${emailVerification.enabled ? "true" : "false"}`,

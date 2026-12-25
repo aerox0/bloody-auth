@@ -1043,6 +1043,93 @@ async function runReferenceEmailDirect(
   }
 }
 
+async function runReferenceResetDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "reset.direct.request") {
+    if (typeof input.email !== "string") {
+      throw new Error("reset direct request requires email");
+    }
+    const redirectTo =
+      typeof input.redirectTo === "string" ? input.redirectTo : undefined;
+    methodName = "requestPasswordReset";
+    args = {
+      body: {
+        email: input.email,
+        ...(redirectTo !== undefined ? { redirectTo } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "reset.direct.callback") {
+    const token = typeof input.token === "string" ? input.token : "";
+    const callbackURL =
+      typeof input.callbackURL === "string" ? input.callbackURL : "";
+    methodName = "requestPasswordResetCallback";
+    args = {
+      params: { token },
+      query: { callbackURL },
+      headers,
+    };
+  } else if (operation === "reset.direct.password") {
+    if (typeof input.newPassword !== "string") {
+      throw new Error("reset direct password requires newPassword");
+    }
+    const token = typeof input.token === "string" ? input.token : undefined;
+    methodName = "resetPassword";
+    args = {
+      body: {
+        newPassword: input.newPassword,
+        ...(token !== undefined ? { token } : {}),
+      },
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    return {
+      ok: true,
+      value: value === undefined ? null : value,
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
 async function runReferenceCredentialDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -1439,6 +1526,8 @@ async function runReferenceWorker(): Promise<void> {
                 fixture.hook === "emailVerification.after"
               ) {
                 // Attached to options.emailVerification below.
+              } else if (fixture.hook === "onPasswordReset") {
+                // Attached to options.emailAndPassword below.
               } else {
                 throw new Error("Unsupported hook fixture");
               }
@@ -1570,11 +1659,15 @@ async function runReferenceWorker(): Promise<void> {
           const changeEmailConfirmationFixtures = deliveryFixtures.filter(
             (fixture) => fixture.delivery === "changeEmailConfirmation",
           );
+          const resetPasswordFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "resetPassword",
+          );
           for (const fixture of deliveryFixtures) {
             if (
               !isRecord(fixture) ||
               (fixture.delivery !== "emailVerification" &&
                 fixture.delivery !== "changeEmailConfirmation" &&
+                fixture.delivery !== "resetPassword" &&
                 fixture.delivery !== "delivery") ||
               typeof fixture.name !== "string" ||
               fixture.name.length === 0 ||
@@ -1584,7 +1677,8 @@ async function runReferenceWorker(): Promise<void> {
             }
             if (
               (fixture.delivery === "emailVerification" ||
-                fixture.delivery === "changeEmailConfirmation") &&
+                fixture.delivery === "changeEmailConfirmation" ||
+                fixture.delivery === "resetPassword") &&
               fixture.channel !== "email"
             ) {
               throw new Error("Unsupported delivery fixture");
@@ -1768,6 +1862,84 @@ async function runReferenceWorker(): Promise<void> {
             };
             userOptions.changeEmail = changeEmail;
             options.user = userOptions;
+          }
+          const passwordResetHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "onPasswordReset",
+          );
+          if (resetPasswordFixtures.length > 0 || passwordResetHooks.length > 0) {
+            const emailAndPassword = isRecord(options.emailAndPassword)
+              ? { ...options.emailAndPassword }
+              : {};
+            if (resetPasswordFixtures.length > 0) {
+              emailAndPassword.sendResetPassword = async (data: unknown) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error("Invalid reset-password fixture payload");
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (resetPasswordFixtures[0] as { template?: string })
+                    .template ?? "email.reset_password";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of resetPasswordFixtures) {
+                  if (fixture.delivery !== "resetPassword") continue;
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            if (passwordResetHooks.length > 0) {
+              emailAndPassword.onPasswordReset = async (data: unknown) => {
+                if (!isRecord(data) || !isRecord(data.user)) {
+                  throw new Error("Invalid onPasswordReset fixture payload");
+                }
+                for (const fixture of passwordResetHooks) {
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            options.emailAndPassword = emailAndPassword;
           }
           const auth = betterAuth(options);
           authApi = auth.api;
@@ -1992,6 +2164,16 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "email.direct.change"
           ) {
             value = await runReferenceEmailDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            message.operation === "reset.direct.request" ||
+            message.operation === "reset.direct.callback" ||
+            message.operation === "reset.direct.password"
+          ) {
+            value = await runReferenceResetDirect(
               authApi,
               message.operation,
               message.input,

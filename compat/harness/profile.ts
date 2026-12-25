@@ -41,7 +41,8 @@ export type ProfileHookFixture =
   | { hook: "verification.delete.before"; name: string; vetoValue?: string }
   | { hook: "verification.delete.after"; name: string }
   | { hook: "emailVerification.before"; name: string }
-  | { hook: "emailVerification.after"; name: string };
+  | { hook: "emailVerification.after"; name: string }
+  | { hook: "onPasswordReset"; name: string };
 
 export type NormalizedVerificationIdentifier = {
   mode: "plain" | "hashed" | "custom_sha256_hex";
@@ -65,6 +66,12 @@ export type ProfileDeliveryFixture =
     }
   | {
       delivery: "changeEmailConfirmation";
+      name: string;
+      channel: "email";
+      template?: string;
+    }
+  | {
+      delivery: "resetPassword";
       name: string;
       channel: "email";
       template?: string;
@@ -270,10 +277,83 @@ function cloneOptions(options: unknown): ProfileOptions {
   >;
   validateGenerateIdOption(cloned);
   validateVerificationOptions(cloned);
+  validateEmailPasswordOptions(cloned);
   validateEmailVerificationOptions(cloned);
   validateChangeEmailOptions(cloned);
   validateOnAPIErrorOptions(cloned);
   return cloned as ProfileOptions;
+}
+
+function validateEmailPasswordOptions(options: Record<string, unknown>): void {
+  if (options.emailAndPassword === undefined) return;
+  if (!isPlainRecord(options.emailAndPassword)) {
+    throw new TypeError("Profile options.emailAndPassword must be a plain object");
+  }
+  const record = options.emailAndPassword;
+  const allowed = new Set([
+    "enabled",
+    "autoSignIn",
+    "minPasswordLength",
+    "maxPasswordLength",
+    "disableSignUp",
+    "requireEmailVerification",
+    "resetPasswordTokenExpiresIn",
+    "revokeSessionsOnPasswordReset",
+  ]);
+  for (const key of Object.keys(record)) {
+    if (
+      key === "sendResetPassword" ||
+      key === "onPasswordReset" ||
+      key === "password" ||
+      key === "onExistingUserSignUp" ||
+      key === "customSyntheticUser"
+    ) {
+      throw new TypeError(
+        `Unsupported callback options.emailAndPassword.${key}; use effects fixtures and host services`,
+      );
+    }
+    if (!allowed.has(key)) {
+      throw new TypeError(
+        `Unsupported field options.emailAndPassword.${key}`,
+      );
+    }
+  }
+  for (const key of [
+    "enabled",
+    "autoSignIn",
+    "disableSignUp",
+    "requireEmailVerification",
+    "revokeSessionsOnPasswordReset",
+  ] as const) {
+    if (record[key] !== undefined && typeof record[key] !== "boolean") {
+      throw new TypeError(`options.emailAndPassword.${key} must be a boolean`);
+    }
+  }
+  for (const key of ["minPasswordLength", "maxPasswordLength"] as const) {
+    if (
+      record[key] !== undefined &&
+      (typeof record[key] !== "number" ||
+        !Number.isInteger(record[key]) ||
+        (record[key] as number) < 0)
+    ) {
+      throw new TypeError(
+        `options.emailAndPassword.${key} must be a non-negative integer`,
+      );
+    }
+  }
+  if (record.resetPasswordTokenExpiresIn !== undefined) {
+    const value = record.resetPasswordTokenExpiresIn;
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > 315_576_000
+    ) {
+      throw new TypeError(
+        "options.emailAndPassword.resetPasswordTokenExpiresIn must be a non-negative integer",
+      );
+    }
+  }
 }
 
 export function normalizeVerificationIdentifier(
@@ -744,6 +824,7 @@ function cloneEffects(effects: unknown): ProfileEffects {
         "verification.delete.after",
         "emailVerification.before",
         "emailVerification.after",
+        "onPasswordReset",
       ]);
       if (typeof hook.hook !== "string" || !allowedHooks.has(hook.hook)) {
         throw new TypeError(
@@ -791,7 +872,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
           | "verification.create.after"
           | "verification.delete.after"
           | "emailVerification.before"
-          | "emailVerification.after",
+          | "emailVerification.after"
+          | "onPasswordReset",
         name: hook.name,
       };
     });
@@ -809,7 +891,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
       }
       if (
         delivery.delivery === "emailVerification" ||
-        delivery.delivery === "changeEmailConfirmation"
+        delivery.delivery === "changeEmailConfirmation" ||
+        delivery.delivery === "resetPassword"
       ) {
         assertKnownKeys(
           delivery,
@@ -1221,7 +1304,8 @@ export function validateProfileDeliveryConsistency(profile: {
   for (const fixture of profile.effects?.deliveries ?? []) {
     if (
       fixture.delivery !== "emailVerification" &&
-      fixture.delivery !== "changeEmailConfirmation"
+      fixture.delivery !== "changeEmailConfirmation" &&
+      fixture.delivery !== "resetPassword"
     ) {
       continue;
     }
@@ -1229,7 +1313,9 @@ export function validateProfileDeliveryConsistency(profile: {
       fixture.template ??
       (fixture.delivery === "emailVerification"
         ? "email.verification"
-        : "email.change_email_confirmation");
+        : fixture.delivery === "changeEmailConfirmation"
+          ? "email.change_email_confirmation"
+          : "email.reset_password");
     const template = profile.delivery.templates.find(
       (entry) => entry.name === templateName,
     );

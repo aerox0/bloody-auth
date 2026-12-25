@@ -887,6 +887,153 @@ pub fn error_page_feature() -> Feature {
     }
 }
 
+/// One matched dynamic route segment (`:name`). Values are the raw path
+/// segments from the request target, matching rou3's param extraction.
+@derive(Eq)
+pub struct RouteParam {
+    pub name: str,
+    pub value: str,
+}
+
+/// Password recovery feature: request reset, dynamic callback redirect and
+/// reset redemption. All three core routes are always mounted; disabled reset
+/// email returns `RESET_PASSWORD_DISABLED` at request time.
+pub fn recovery_feature() -> Feature {
+    let request_op: Operation = Operation {
+        id: "requestPasswordReset".clone(),
+        method: .Post,
+        path: "/request-password-reset".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "RequestPasswordResetInput".clone(),
+        output_type: "RequestPasswordResetOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "RESET_PASSWORD_DISABLED".clone(),
+                status: 400u16,
+                message: "Reset password isn't enabled".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_REDIRECT_URL".clone(),
+                status: 403u16,
+                message: "Invalid redirectURL".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_CALLBACK_URL".clone(),
+                status: 403u16,
+                message: "Invalid callbackURL".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_ORIGIN".clone(),
+                status: 403u16,
+                message: "Invalid origin".clone(),
+            },
+        ],
+        ..Operation.default("requestPasswordReset", .Post, "/request-password-reset")
+    }
+    let callback_op: Operation = Operation {
+        id: "resetPasswordCallback".clone(),
+        method: .Get,
+        path: "/reset-password/:token".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ResetPasswordCallbackInput".clone(),
+        output_type: "ResetPasswordCallbackOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_CALLBACK_URL".clone(),
+                status: 403u16,
+                message: "Invalid callbackURL".clone(),
+            },
+        ],
+        ..Operation.default("resetPasswordCallback", .Get, "/reset-password/:token")
+    }
+    let reset_op: Operation = Operation {
+        id: "resetPassword".clone(),
+        method: .Post,
+        path: "/reset-password".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ResetPasswordInput".clone(),
+        output_type: "PasswordStatus".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_TOKEN".clone(),
+                status: 400u16,
+                message: "Invalid token".clone(),
+            },
+            ErrorSpec {
+                code: "USER_NOT_FOUND".clone(),
+                status: 400u16,
+                message: "User not found".clone(),
+            },
+            ErrorSpec {
+                code: "PASSWORD_TOO_SHORT".clone(),
+                status: 400u16,
+                message: "Password too short".clone(),
+            },
+            ErrorSpec {
+                code: "PASSWORD_TOO_LONG".clone(),
+                status: 400u16,
+                message: "Password too long".clone(),
+            },
+        ],
+        ..Operation.default("resetPassword", .Post, "/reset-password")
+    }
+    let request_input: PublicType = PublicType {
+        name: "RequestPasswordResetInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "redirectTo".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let request_output: PublicType = PublicType {
+        name: "RequestPasswordResetOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "message".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let callback_input: PublicType = PublicType {
+        name: "ResetPasswordCallbackInput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let callback_output: PublicType = PublicType {
+        name: "ResetPasswordCallbackOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "url".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let reset_input: PublicType = PublicType {
+        name: "ResetPasswordInput".clone(),
+        fields: [
+            PublicField { name: "newPassword".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    Feature {
+        name: "recovery".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [
+            request_input,
+            request_output,
+            callback_input,
+            callback_output,
+            reset_input,
+        ],
+        operations: [request_op, callback_op, reset_op],
+        ..Feature.new("recovery")
+    }
+}
+
 /// Join the configured base path and a route path without duplicate slashes.
 pub fn join_path(base_path: str, route_path: str) -> str {
     let end: u64 = base_path.len
@@ -909,6 +1056,42 @@ pub fn join_path(base_path: str, route_path: str) -> str {
     }
     out.push(route_path)
     out
+}
+
+/// Match one registered route pattern (which may contain `:name` dynamic
+/// segments) against a full request path. Exact routes produce an empty param
+/// list; dynamic segments require a non-empty segment and are captured raw.
+pub fn match_route_path(pattern: str, full_path: str) -> Option<Vec<RouteParam>> {
+    if pattern == full_path {
+        return Option.Some(Vec.new<RouteParam>())
+    }
+    if !pattern.contains(":") {
+        return Option.None
+    }
+    let pattern_parts: Vec<str> = pattern.split("/")
+    let path_parts: Vec<str> = full_path.split("/")
+    if pattern_parts.len() != path_parts.len() {
+        return Option.None
+    }
+    let params: Vec<RouteParam> = Vec.new<RouteParam>()
+    let i: u64 = 0u64
+    while i < pattern_parts.len() {
+        let segment: str = pattern_parts[i].clone()
+        let actual: str = path_parts[i].clone()
+        if segment.starts_with(":") {
+            if actual.is_empty() {
+                return Option.None
+            }
+            params.push(RouteParam {
+                name: segment[1u64..segment.len()].clone(),
+                value: actual,
+            })
+        } else if segment != actual {
+            return Option.None
+        }
+        i += 1u64
+    }
+    Option.Some(params)
 }
 
 /// Normalize a request path for matching: non-empty and no trailing slash
@@ -1412,27 +1595,41 @@ priv fn validate_error_spec(spec: ErrorSpec) -> () fails { AuthError } {
     }
 }
 
+/// True when an identical error spec (code, status and message) is already
+/// present. The same upstream code may legitimately carry different statuses
+/// on different routes (for example INVALID_TOKEN is 401 on verify-email and
+/// 400 on reset-password), so dedupe only exact triples.
+priv fn error_spec_exists(specs: Vec<ErrorSpec>, want: ErrorSpec) -> bool {
+    for spec in specs {
+        if spec.code == want.code
+            && spec.status == want.status
+            && spec.message == want.message
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn validate_error_against(
     existing: Vec<ErrorSpec>,
     seen: Vec<ErrorSpec>,
     spec: ErrorSpec,
 ) -> () fails { AuthError } {
     validate_error_spec(spec.clone())?
-    match error_by_code(existing, spec.code.clone()) {
-        .Some(prev) => {
-            if prev.status != spec.status || prev.message != spec.message {
-                fail error_conflict()
-            }
-        },
-        .None => {},
+    for prev in existing {
+        if prev.code == spec.code && prev.status == spec.status
+            && prev.message != spec.message
+        {
+            fail error_conflict()
+        }
     }
-    match error_by_code(seen, spec.code.clone()) {
-        .Some(prev) => {
-            if prev.status != spec.status || prev.message != spec.message {
-                fail error_conflict()
-            }
-        },
-        .None => {},
+    for prev in seen {
+        if prev.code == spec.code && prev.status == spec.status
+            && prev.message != spec.message
+        {
+            fail error_conflict()
+        }
     }
 }
 
@@ -1544,9 +1741,8 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
     let errors: Vec<ErrorSpec> = registry.errors.clone()
     for spec in feature.errors {
         validate_error_against(registry.errors.clone(), errors.clone(), spec.clone())?
-        match error_by_code(errors.clone(), spec.code.clone()) {
-            .Some(_) => {},
-            .None => errors.push(spec.clone()),
+        if !error_spec_exists(errors.clone(), spec.clone()) {
+            errors.push(spec.clone())
         }
     }
     for spec in feature.validators {
@@ -1621,9 +1817,8 @@ pub fn add_feature(mut registry: Registry, move feature: Feature) -> () fails { 
         }
         for spec in op.errors {
             validate_error_against(registry.errors.clone(), errors.clone(), spec.clone())?
-            match error_by_code(errors.clone(), spec.code.clone()) {
-                .Some(_) => {},
-                .None => errors.push(spec.clone()),
+            if !error_spec_exists(errors.clone(), spec.clone()) {
+                errors.push(spec.clone())
             }
         }
         match op.limit {

@@ -225,6 +225,9 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "setPassword"
         || operation == "verifyPassword"
         || operation == "changePassword"
+        || operation == "reset.direct.request"
+        || operation == "reset.direct.callback"
+        || operation == "reset.direct.password"
 }
 
 @derive(std.Json)
@@ -1053,6 +1056,8 @@ priv fn session_probe_execute(
     sql.Db,
     bloody_auth.CustomOperations,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -1241,6 +1246,8 @@ priv fn email_direct_probe(
     sql.Db,
     bloody_auth.CustomOperations,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -1477,6 +1484,8 @@ priv fn credential_direct_probe(
     sql.Db,
     bloody_auth.CustomOperations,
     bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
@@ -1596,6 +1605,100 @@ priv fn credential_direct_probe(
     }
 }
 
+priv fn reset_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+} {
+    let ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.library()
+    if operation == "reset.direct.request" {
+        let email: str = identity_required_str(input.clone(), "email")?
+        let redirect_to: Option<str> = identity_optional_str(input.clone(), "redirectTo")?
+        let outcome: Result<bloody_auth.RequestPasswordResetOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_request_password_reset(
+                auth,
+                ctx,
+                bloody_auth.RequestPasswordResetInput {
+                    email: email,
+                    redirect_to: redirect_to,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => email_probe_ok_value(std.json.encode(value)),
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    if operation == "reset.direct.callback" {
+        let token: str = match identity_optional_str(input.clone(), "token")? {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let callback_url: str = match identity_optional_str(input.clone(), "callbackURL")? {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let outcome: Result<bloody_auth.ResetPasswordCallbackOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_reset_password_callback(
+                auth,
+                ctx,
+                bloody_auth.ResetPasswordCallbackInput {
+                    token: token,
+                    callback_url: callback_url,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => match value.redirect {
+                .Some(true) => match value.url {
+                    .Some(location) => email_probe_ok_redirect(location),
+                    .None => email_probe_error(bloody_auth.AuthError.new(
+                        .Internal,
+                        500u16,
+                        "invalid_operation_output".clone(),
+                        "invalid operation output".clone(),
+                    )),
+                },
+                _ => email_probe_ok_value(std.json.encode(value)),
+            },
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    let new_password: str = identity_required_str(input.clone(), "newPassword")?
+    let token: Option<str> = identity_optional_str(input, "token")?
+    let outcome: Result<bloody_auth.PasswordStatus, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_reset_password(
+            auth,
+            ctx,
+            bloody_auth.ResetPasswordInput {
+                new_password: new_password,
+                token: token,
+            },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(value) => email_probe_ok_value(std.json.encode(value)),
+        .Err(err) => email_probe_error(err),
+    }
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
@@ -1615,6 +1718,12 @@ pub fn core_probe_execute(
     bloody_auth.CacheSigner,
     CredentialFixture,
 } {
+    if operation == "reset.direct.request"
+        || operation == "reset.direct.callback"
+        || operation == "reset.direct.password"
+    {
+        return reset_direct_probe(auth, operation, input)
+    }
     if operation == "credentials.fixture" {
         let cookie: Option<str> = identity_optional_str(input, "cookie".clone())?
         CredentialFixture.set_cookie(cookie)

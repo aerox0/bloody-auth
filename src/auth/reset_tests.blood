@@ -1,0 +1,778 @@
+namespace bloody_auth
+
+priv layer ResetTestRandomBytes(data: Vec<u8>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        if data.len() == 0u64 {
+            return out
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out.push(data[i % data.len()])
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn reset_test_base_config() -> Config {
+    let secret: str = "synthetic-reset-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn reset_test_delivery() -> DeliverySettings {
+    let templates: Vec<DeliveryTemplate> = Vec.with_capacity<DeliveryTemplate>(1u64)
+    templates.push(DeliveryTemplate {
+        name: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+        channel: "email".clone(),
+        body: "Reset {{name}} at {{url:link}}".clone(),
+        link: "https://example.test/reset?token={{url:token}}".clone(),
+    })
+    DeliverySettings {
+        email: .Some(DeliveryProviderSettings {
+            url_env: "SYNTHETIC_RESET_URL".clone(),
+            token_env: "SYNTHETIC_RESET_TOKEN".clone(),
+            timeout_ms: 1000u64,
+            max_response_bytes: 4096u64,
+        }),
+        templates: templates,
+        ..DeliverySettings.default()
+    }
+}
+
+test "reset_token_generation_matches_alphabet_and_rejection_sampling" {
+    // Bytes 0, 61, 62, 247 map to a,9,a,9; bytes >= 248 are rejected; then
+    // bytes 1 and 2 map to b and c.
+    let data: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    data.push(0u8)
+    data.push(61u8)
+    data.push(62u8)
+    data.push(247u8)
+    data.push(248u8)
+    data.push(249u8)
+    data.push(255u8)
+    data.push(1u8)
+    data.push(2u8)
+    data.push(3u8)
+    data.push(4u8)
+    data.push(5u8)
+    provide { ResetTestRandomBytes(data) } {
+        let token: str = new_random_alphanumeric(6u64)?
+        assert token == "a9a9bc"
+        let empty: str = new_random_alphanumeric(0u64)?
+        assert empty.is_empty()
+        let full: str = new_random_alphanumeric(24u64)?
+        assert full.len == 24u64
+    }
+}
+
+test "reset_expiry_gate_uses_strict_less_than" {
+    let expires: str = "2026-01-01T00:00:00.000Z".clone()
+    let boundary_ms: i64 = 1_767_225_600_000i64
+    assert !reset_expired(expires.clone(), boundary_ms)
+    assert reset_expired(expires.clone(), boundary_ms + 1i64)
+    assert !reset_expired(expires, boundary_ms - 1i64)
+    assert reset_expired("not-a-timestamp".clone(), boundary_ms)
+}
+
+test "reset_query_param_set_matches_url_search_params_semantics" {
+    assert reset_set_query_param(
+        "https://example.test/reset".clone(),
+        "token".clone(),
+        "abc".clone(),
+    ) == "https://example.test/reset?token=abc"
+    assert reset_set_query_param(
+        "https://example.test/reset?foo=bar&token=old&baz=1#frag".clone(),
+        "token".clone(),
+        "new".clone(),
+    ) == "https://example.test/reset?foo=bar&token=new&baz=1#frag"
+    assert reset_set_query_param(
+        "https://example.test/reset?token=a&token=b&x=1".clone(),
+        "token".clone(),
+        "new".clone(),
+    ) == "https://example.test/reset?token=new&x=1"
+    assert reset_set_query_param(
+        "https://example.test/reset?q=a%20b&r=x%7Ey".clone(),
+        "token".clone(),
+        "a b".clone(),
+    ) == "https://example.test/reset?q=a+b&r=x%7Ey&token=a+b"
+    assert reset_set_query_param(
+        "https://example.test/reset#frag".clone(),
+        "error".clone(),
+        "INVALID_TOKEN".clone(),
+    ) == "https://example.test/reset?error=INVALID_TOKEN#frag"
+    assert reset_set_query_param(
+        "https://example.test/reset?".clone(),
+        "token".clone(),
+        "v".clone(),
+    ) == "https://example.test/reset?token=v"
+}
+
+test "reset_config_validation_requires_complete_matched_reset_mapping" {
+    let base: Config = reset_test_base_config()
+    validate_config(base.clone())?
+
+    let delivery: DeliverySettings = reset_test_delivery()
+    let valid: Config = Config {
+        delivery: delivery.clone(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            reset_password_effects: ["reset.effect".clone()],
+            reset_password_token_expires_in_seconds: 0u64,
+            revoke_sessions_on_password_reset: true,
+            on_password_reset_effects: ["reset.hook".clone()],
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    validate_config(valid.clone())?
+    assert effective_reset_password_expiry(valid.email_password.clone()) == 3600u64
+
+    let missing_delivery: Config = Config {
+        delivery: DeliverySettings.default(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let missing_delivery_rejected: bool = try {
+        validate_config(missing_delivery)?
+        false
+    } catch {
+        e => e.code == "missing_delivery_service"
+    }
+    assert missing_delivery_rejected
+
+    let missing_template: Config = Config {
+        delivery: delivery.clone(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: "missing.template".clone(),
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let missing_template_rejected: bool = try {
+        validate_config(missing_template)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_template_rejected
+
+    let disabled_with_template: Config = Config {
+        delivery: delivery.clone(),
+        email_password: EmailPassword {
+            send_reset_password: false,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let disabled_template_rejected: bool = try {
+        validate_config(disabled_with_template)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_template_rejected
+
+    let disabled_with_effects: Config = Config {
+        email_password: EmailPassword {
+            send_reset_password: false,
+            reset_password_effects: ["reset.effect".clone()],
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let disabled_effects_rejected: bool = try {
+        validate_config(disabled_with_effects)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_effects_rejected
+
+    let invalid_effect: Config = Config {
+        delivery: delivery.clone(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            on_password_reset_effects: ["bad effect".clone()],
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let invalid_effect_rejected: bool = try {
+        validate_config(invalid_effect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert invalid_effect_rejected
+
+    let expiry_too_large: Config = Config {
+        delivery: delivery.clone(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            reset_password_token_expires_in_seconds: MAX_RESET_PASSWORD_EXPIRES_IN_SECONDS + 1u64,
+            ..EmailPassword.default()
+        },
+        ..base.clone()
+    }
+    let expiry_rejected: bool = try {
+        validate_config(expiry_too_large)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert expiry_rejected
+}
+
+test "reset_dynamic_route_matches_params_without_breaking_exact_routes" {
+    let config: Config = reset_test_base_config()
+    let auth: Auth = configure(config)?
+    match match_public_operation(auth.clone(), .Get, "/api/auth/reset-password/synthetic-token".clone()) {
+        .Some(matched) => {
+            assert matched.0.id == "resetPasswordCallback"
+            assert matched.1.len() == 1u64
+            assert matched.1[0u64].name == "token"
+            assert matched.1[0u64].value == "synthetic-token"
+        },
+        .None => assert false,
+    }
+    match match_public_operation(auth.clone(), .Post, "/api/auth/reset-password".clone()) {
+        .Some(matched) => {
+            assert matched.0.id == "resetPassword"
+            assert matched.1.len() == 0u64
+        },
+        .None => assert false,
+    }
+    assert match_public_operation(auth.clone(), .Get, "/api/auth/reset-password".clone()).is_none()
+    assert match_public_operation(auth.clone(), .Post, "/api/auth/reset-password/synthetic-token".clone()).is_none()
+    assert match_public_operation(auth.clone(), .Get, "/api/auth/reset-password/".clone()).is_none()
+    assert match_public_operation(auth.clone(), .Get, "/api/auth/reset-password/a/b".clone()).is_none()
+    assert match_route_path("/reset-password/:token".clone(), "/reset-password/".clone()).is_none()
+    assert match_route_path("/reset-password/:token".clone(), "/reset-password/abc".clone()) is .Some(_)
+    assert match_route_path("/reset-password".clone(), "/reset-password".clone()) is .Some(_)
+    assert match_route_path("/reset-password".clone(), "/reset-password/abc".clone()).is_none()
+}
+
+priv service ResetHandlerTrace {
+    fn record(name: str);
+    fn events() -> Vec<str>;
+    fn sqls() -> Vec<str>;
+}
+
+priv service ResetTestEmailLog {
+    fn record(name: str);
+    fn events() -> Vec<str>;
+}
+
+priv fn reset_trace_push(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    name: str,
+) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(entries, |mut xs: Vec<str>| {
+        xs.push(name.clone())
+    })
+}
+
+priv fn reset_trace_all(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(
+        entries,
+        |mut xs: Vec<str>| -> Vec<str> { xs.clone() },
+    )
+}
+
+priv layer ResetTestEmailLogMem: ResetTestEmailLog {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        reset_trace_push(log, name)
+    }
+
+    fn events() -> Vec<str> {
+        reset_trace_all(log)
+    }
+}
+
+priv layer ResetTestEmailServices(
+    fail_hook: bool,
+): EmailServices needs { ResetHandlerTrace, ResetTestEmailLog } {
+    fn send(request: EmailSendRequest) -> () fails { AuthError } {
+        ResetHandlerTrace.record("send:${request.kind}")
+        ResetTestEmailLog.record("send:${request.kind}")
+    }
+
+    fn hook(kind: str, effect_name: str, _user: User) -> () fails { AuthError } {
+        ResetHandlerTrace.record("hook:${kind}:${effect_name}")
+        ResetTestEmailLog.record("hook:${kind}:${effect_name}")
+        if fail_hook && effect_name == "reset.hook" {
+            fail AuthError.new(.Internal, 500u16, "hook_failed", "hook failed")
+        }
+    }
+}
+
+priv fn reset_handler_user_row() -> sql.Record {
+    let cols: Vec<sql.Val> = Vec.with_capacity<sql.Val>(7u64)
+    cols.push(sql.text("user-reset-1".clone()))
+    cols.push(sql.text("Reset User".clone()))
+    cols.push(sql.text("reset@example.test".clone()))
+    cols.push(sql.bool(false))
+    cols.push(sql.null())
+    cols.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+    cols.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+    sql.Record { vals: cols }
+}
+
+priv fn reset_handler_account_row() -> sql.Record {
+    let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(13u64)
+    vals.push(sql.text("account-reset-1".clone()))
+    vals.push(sql.text("user-reset-1".clone()))
+    vals.push(sql.text("credential".clone()))
+    vals.push(sql.text("user-reset-1".clone()))
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.null())
+    vals.push(sql.text("old-encoded-password".clone()))
+    vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+    vals.push(sql.text("2026-01-01T00:00:00.000Z".clone()))
+    sql.Record { vals: vals }
+}
+
+priv fn reset_handler_verification_row(row: Verification) -> sql.Record {
+    let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(6u64)
+    vals.push(sql.text(row.id.clone()))
+    vals.push(sql.text(row.identifier.clone()))
+    vals.push(sql.text(row.value.clone()))
+    vals.push(sql.text(row.expires_at.clone()))
+    vals.push(sql.text(row.created_at.clone()))
+    vals.push(sql.text(row.updated_at.clone()))
+    sql.Record { vals: vals }
+}
+
+priv fn reset_handler_columns(names: [str]) -> Vec<str> {
+    let cols: Vec<str> = Vec.with_capacity<str>(names.len())
+    for name in names {
+        cols.push(name.clone())
+    }
+    cols
+}
+
+priv layer ResetHandlerDb(
+    verification: Option<Verification>,
+    fail_update: bool,
+    fail_delete: bool,
+): sql.Db, VerificationHooks, VerificationCleanup, ResetHandlerTrace {
+    let event_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let consumed: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+
+    fn record(name: str) {
+        reset_trace_push(event_log, name)
+    }
+
+    fn events() -> Vec<str> {
+        reset_trace_all(event_log)
+    }
+
+    fn sqls() -> Vec<str> {
+        reset_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        reset_trace_push(statements, s.clone())
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("SAVEPOINT") || s.starts_with("RELEASE") || s.starts_with("ROLLBACK") {
+                    sql.BatchOut.Exec { changes: 0i64 }
+                } else if s.starts_with("DELETE FROM \"session\"") {
+                    reset_trace_push(event_log, "delete_sessions".clone())
+                    sql.BatchOut.Exec { changes: 0i64 }
+                } else if s.starts_with("DELETE FROM \"verification\"") {
+                    reset_trace_push(event_log, "delete_siblings".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.starts_with("UPDATE \"account\"") {
+                    if fail_update {
+                        fail sql.Error.Internal
+                    }
+                    reset_trace_push(event_log, "update_account".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else if s.starts_with("INSERT INTO \"account\"") {
+                    reset_trace_push(event_log, "insert_account".clone())
+                    sql.BatchOut.Exec { changes: 1i64 }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.contains("FROM \"verification\"") {
+                    let is_consumed: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+                        consumed,
+                        |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) },
+                    )
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if !is_consumed {
+                        match verification.clone() {
+                            .Some(row) => items.push(reset_handler_verification_row(row)),
+                            .None => (),
+                        }
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns([
+                                "id".clone(), "identifier".clone(), "value".clone(),
+                                "expiresAt".clone(), "createdAt".clone(), "updatedAt".clone(),
+                            ]),
+                            items: items,
+                        },
+                    }
+                } else if s.contains("FROM \"user\"") {
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns([
+                                "id".clone(), "name".clone(), "email".clone(), "emailVerified".clone(),
+                                "image".clone(), "createdAt".clone(), "updatedAt".clone(),
+                            ]),
+                            items: [reset_handler_user_row()],
+                        },
+                    }
+                } else if s.contains("FROM \"account\"") {
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns([
+                                "id".clone(), "accountId".clone(), "providerId".clone(), "userId".clone(),
+                                "accessToken".clone(), "refreshToken".clone(), "idToken".clone(),
+                                "accessTokenExpiresAt".clone(), "refreshTokenExpiresAt".clone(), "scope".clone(),
+                                "password".clone(), "createdAt".clone(), "updatedAt".clone(),
+                            ]),
+                            items: [reset_handler_account_row()],
+                        },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => {
+                if s.starts_with("DELETE FROM \"verification\"") {
+                    if fail_delete {
+                        fail sql.Error.Internal
+                    }
+                    let was_consumed: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+                        consumed,
+                        |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) },
+                    )
+                    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+                    if !was_consumed {
+                        match verification.clone() {
+                            .Some(row) => {
+                                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+                                    consumed,
+                                    |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) },
+                                )
+                                reset_trace_push(event_log, "claim".clone())
+                                items.push(reset_handler_verification_row(row))
+                            },
+                            .None => (),
+                        }
+                    }
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns([
+                                "id".clone(), "identifier".clone(), "value".clone(),
+                                "expiresAt".clone(), "createdAt".clone(), "updatedAt".clone(),
+                            ]),
+                            items: items,
+                        },
+                    }
+                } else if s.starts_with("UPDATE \"account\"") {
+                    if fail_update {
+                        fail sql.Error.Internal
+                    }
+                    reset_trace_push(event_log, "update_account".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns([
+                                "id".clone(), "accountId".clone(), "providerId".clone(), "userId".clone(),
+                                "accessToken".clone(), "refreshToken".clone(), "idToken".clone(),
+                                "accessTokenExpiresAt".clone(), "refreshTokenExpiresAt".clone(), "scope".clone(),
+                                "password".clone(), "createdAt".clone(), "updatedAt".clone(),
+                            ]),
+                            items: [reset_handler_account_row()],
+                        },
+                    }
+                } else if s.starts_with("INSERT INTO \"account\"") {
+                    reset_trace_push(event_log, "insert_account".clone())
+                    sql.BatchOut.Rows {
+                        rows: sql.Rows {
+                            columns: reset_handler_columns(["id".clone()]),
+                            items: [sql.Record { vals: [sql.text("account-reset-new".clone())] }],
+                        },
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        reset_trace_push(event_log, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        reset_trace_push(event_log, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        reset_trace_push(event_log, "rollback".clone())
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+            consumed,
+            |a: std.sync.Atomic<bool>| { a.store(false, std.sync.Ordering.Release) },
+        )
+        ()
+    }
+
+    fn claim_sweep(_now_ms: i64) -> bool { false }
+
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+
+    fn delete_before(_row: Verification) -> VerificationHookDecision {
+        reset_trace_push(event_log, "delete_before".clone())
+        .Continue
+    }
+
+    fn delete_after(_effect: VerificationEffect) -> () {
+        reset_trace_push(event_log, "delete_after".clone())
+    }
+}
+
+priv fn reset_test_handler_config() -> Config {
+    Config {
+        delivery: reset_test_delivery(),
+        email_password: EmailPassword {
+            send_reset_password: true,
+            reset_password_template: DEFAULT_RESET_PASSWORD_TEMPLATE.clone(),
+            reset_password_effects: ["reset.effect".clone()],
+            on_password_reset_effects: ["reset.hook".clone()],
+            ..EmailPassword.default()
+        },
+        ..reset_test_base_config()
+    }
+}
+
+priv fn reset_test_call(config: Config, body: str) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/reset-password".clone()),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: body.clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/reset-password".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: body.len,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn reset_handler_verification() -> Verification {
+    Verification {
+        id: "ver-reset-1".clone(),
+        identifier: "reset-password:tok".clone(),
+        value: "user-reset-1".clone(),
+        expires_at: "2026-01-01T00:05:00.000Z".clone(),
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        updated_at: "2026-01-01T00:00:00.000Z".clone(),
+    }
+}
+
+test "reset_password_commits_claim_revoke_and_account_then_runs_hooks" {
+    let config: Config = reset_test_handler_config()
+    let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
+    provide {
+        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false),
+        ResetTestEmailLogMem,
+        ResetTestEmailServices(false),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = reset_password(reset_test_call(config.clone(), body.clone()))
+        assert reply.status == 200u16
+        assert (std.bytes.to_str(reply.body.view_of()) ?? "") == "{\"status\":true}"
+        let events: Vec<str> = ResetHandlerTrace.events()
+        let commit_at: Option<u64> = try { Option.Some(events.index_of("commit".clone())?) } catch { _ => Option.None }
+        let delete_after_at: Option<u64> = try { Option.Some(events.index_of("delete_after".clone())?) } catch { _ => Option.None }
+        let hook_at: Option<u64> = try { Option.Some(events.index_of("hook:onPasswordReset:reset.hook".clone())?) } catch { _ => Option.None }
+        assert commit_at is .Some(c) && delete_after_at is .Some(d) && hook_at is .Some(h)
+        match commit_at {
+            .Some(c) => match delete_after_at {
+                .Some(d) => match hook_at {
+                    .Some(h) => {
+                        assert c < d
+                        assert d < h
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        assert events.contains("update_account".clone())
+        assert !events.contains("rollback".clone())
+        let email_events: Vec<str> = ResetTestEmailLog.events()
+        assert email_events.contains("hook:onPasswordReset:reset.hook".clone())
+    }
+}
+
+test "reset_password_rolls_back_on_account_failure_and_keeps_token_usable" {
+    let config: Config = reset_test_handler_config()
+    let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
+    provide {
+        ResetHandlerDb(Option.Some(reset_handler_verification()), true, false),
+        ResetTestEmailLogMem,
+        ResetTestEmailServices(false),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = reset_password(reset_test_call(config.clone(), body.clone()))
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
+        let events: Vec<str> = ResetHandlerTrace.events()
+        assert events.contains("rollback".clone())
+        assert !events.contains("delete_after".clone())
+        let email_events: Vec<str> = ResetTestEmailLog.events()
+        assert !email_events.contains("hook:onPasswordReset:reset.hook".clone())
+        // Token row survives rollback and remains claimable.
+        let claimed: Option<Verification> =
+            claim_verification_with_config(config.clone(), "reset-password:tok".clone())?
+        assert claimed is .Some(row) && row.id == "ver-reset-1"
+    }
+}
+
+test "reset_password_hook_failure_happens_after_commit" {
+    let config: Config = reset_test_handler_config()
+    let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
+    provide {
+        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false),
+        ResetTestEmailLogMem,
+        ResetTestEmailServices(true),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = reset_password(reset_test_call(config.clone(), body.clone()))
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
+        let events: Vec<str> = ResetHandlerTrace.events()
+        assert events.contains("commit".clone())
+        assert events.contains("update_account".clone())
+        assert events.contains("delete_after".clone())
+        assert !events.contains("rollback".clone())
+        let email_events: Vec<str> = ResetTestEmailLog.events()
+        assert email_events.contains("hook:onPasswordReset:reset.hook".clone())
+        // Committed state cannot be rolled back by the post-commit hook failure.
+        let claimed: Option<Verification> =
+            claim_verification_with_config(config.clone(), "reset-password:tok".clone())?
+        assert claimed.is_none()
+    }
+}
+
+test "registry_error_metadata_allows_same_code_different_status_only_with_same_message" {
+    let auth: Auth = configure(reset_test_base_config())?
+    let conflict: Feature = Feature {
+        name: "test.reset.error-conflict".clone(),
+        errors: [ErrorSpec {
+            code: "INVALID_TOKEN".clone(),
+            status: 400u16,
+            message: "Different message".clone(),
+        }],
+        ..Feature.new("test.reset.error-conflict")
+    }
+    let conflict_rejected: bool = try {
+        register(mut auth.registry, conflict)?
+        false
+    } catch {
+        e => e.code == "error_conflict"
+    }
+    assert conflict_rejected
+
+    let first: Feature = Feature {
+        name: "test.reset.error-first".clone(),
+        errors: [ErrorSpec {
+            code: "ROUTE_SPECIFIC_CODE".clone(),
+            status: 400u16,
+            message: "Route message".clone(),
+        }],
+        ..Feature.new("test.reset.error-first")
+    }
+    register(mut auth.registry, first)?
+    let second: Feature = Feature {
+        name: "test.reset.error-second".clone(),
+        errors: [ErrorSpec {
+            code: "ROUTE_SPECIFIC_CODE".clone(),
+            status: 401u16,
+            message: "Other status message".clone(),
+        }],
+        ..Feature.new("test.reset.error-second")
+    }
+    register(mut auth.registry, second)?
+}
