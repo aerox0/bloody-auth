@@ -1,0 +1,655 @@
+namespace bloody_auth
+
+@derive(Eq)
+priv struct DeleteUserFields {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub callback_url: BodyField,
+    pub password: BodyField,
+    pub token: BodyField,
+}
+
+priv fn delete_user_fields(body: ParsedBody) -> DeleteUserFields {
+    DeleteUserFields {
+        is_object: body.is_object,
+        root_kind: body.root_kind.clone(),
+        callback_url: body.field("callbackURL".clone()),
+        password: body.field("password".clone()),
+        token: body.field("token".clone()),
+    }
+}
+
+priv fn validate_delete_user_fields(fields: DeleteUserFields) -> Option<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if !fields.is_object {
+        let kind: str = fields.root_kind.clone()
+        errors.push("[body] Invalid input: expected object, received ${kind}")
+        return .Some(join_errors(errors))
+    }
+    check_optional_string(
+        mut errors,
+        "callbackURL".clone(),
+        fields.callback_url.clone(),
+    )
+    check_optional_string(mut errors, "password".clone(), fields.password.clone())
+    check_optional_string(mut errors, "token".clone(), fields.token.clone())
+    if errors.len() > 0u64 {
+        .Some(join_errors(errors))
+    } else {
+        .None
+    }
+}
+
+priv fn delete_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn delete_now_ts() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+priv fn delete_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "random_unavailable".clone(),
+        "secure randomness is unavailable".clone(),
+    )
+}
+
+/// Upstream `generateRandomString(32, "0-9", "a-z")`: 32 characters from the
+/// 36-symbol lowercase alphanumeric alphabet with unbiased rejection sampling
+/// (bytes >= 252 rejected).
+pub fn new_delete_account_token() -> str needs { std.sys.Random } fails { AuthError } {
+    let alphabet: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out: str = ""
+    while out.len() < 32u64 {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => fail delete_random_unavailable(),
+        };
+        if chunk.len() == 0u64 {
+            fail delete_random_unavailable()
+        }
+        for b in chunk {
+            if out.len() >= 32u64 {
+                break
+            }
+            if b.to_u64() < 252u64 {
+                let idx: u64 = b.to_u64() % 36u64
+                std.text.push_byte(mut out, alphabet.byte(idx))
+            }
+        }
+    }
+    out
+}
+
+pub fn effective_delete_token_expires_in(settings: UserDeleteSettings) -> u64 {
+    if settings.delete_token_expires_in_seconds == 0u64 {
+        DEFAULT_DELETE_ACCOUNT_TOKEN_EXPIRES_IN_SECONDS
+    } else {
+        settings.delete_token_expires_in_seconds
+    }
+}
+
+priv fn delete_invalid_token_reply(headers: Vec<Header>) -> Reply {
+    lifecycle_error_with_headers(
+        404u16,
+        "INVALID_TOKEN".clone(),
+        "Invalid token".clone(),
+        headers,
+    )
+}
+
+priv fn delete_failed_verification_reply(headers: Vec<Header>) -> Reply {
+    lifecycle_error_with_headers(
+        500u16,
+        "FAILED_TO_CREATE_VERIFICATION".clone(),
+        "Unable to create verification".clone(),
+        headers,
+    )
+}
+
+priv fn delete_blocked_reply(headers: Vec<Header>) -> Reply {
+    lifecycle_error_with_headers(
+        400u16,
+        "DELETE_BLOCKED".clone(),
+        "Deletion blocked".clone(),
+        headers,
+    )
+}
+
+/// Run `user.deleteUser.beforeDelete` hook effects, delete the user with all
+/// accounts and sessions atomically, verify the row is gone, re-delete any
+/// remaining sessions, expire the session/cache/marker cookies, then run
+/// `afterDelete` effects. Returns the final cookie headers on success.
+pub fn delete_current_user(
+    call: Call,
+    config: Config,
+    lifecycle: LifecycleSession,
+    middleware_headers: Vec<Header>,
+) -> Result<Vec<Header>, Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    IdentityHooks,
+} {
+    let user: User = lifecycle.user.clone()
+    let user_json: str = lifecycle.user_json.clone()
+    for effect in config.user_delete.before_hook_effects.clone() {
+        let decision: IdentityHookDecision = IdentityHooks.before_delete(
+            user.clone(),
+            user_json.clone(),
+            effect.name.clone(),
+            effect.veto_value.clone(),
+        )
+        match decision {
+            .Veto => return Result.Err(delete_blocked_reply(middleware_headers)),
+            .Continue => (),
+        }
+    }
+    let delete_result: Result<(), AuthError> = try {
+        Result.Ok(delete_user_with_config(config.clone(), user.id.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match delete_result {
+        .Ok(()) => (),
+        .Err(err) => if err.code == "FAILED_TO_DELETE_USER" {
+            return Result.Err(lifecycle_error_with_headers(
+                err.status,
+                err.code.clone(),
+                err.message.clone(),
+                middleware_headers,
+            ))
+        } else {
+            return Result.Err(lifecycle_append_headers(
+                Reply.empty(500u16),
+                middleware_headers,
+            ))
+        },
+    }
+    let remaining_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            user.id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match remaining_result {
+        .Ok(.Some(_)) => return Result.Err(lifecycle_error_with_headers(
+            400u16,
+            "FAILED_TO_DELETE_USER".clone(),
+            "Failed to delete user".clone(),
+            middleware_headers,
+        )),
+        .Ok(.None) => (),
+        .Err(_) => return Result.Err(lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        )),
+    }
+    let sessions_result: Result<(), AuthError> = try {
+        delete_sessions_by_user_with_config(config.clone(), user.id.clone())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    };
+    match sessions_result {
+        .Ok(()) => (),
+        .Err(_) => return Result.Err(lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        )),
+    }
+    let expired: Vec<Header> = delete_session_cookie_into_headers(
+        middleware_headers,
+        call,
+        config.clone(),
+        false,
+    );
+    for effect in config.user_delete.after_hook_effects.clone() {
+        let hook_result: Result<(), AuthError> = try {
+            IdentityHooks.after_delete(
+                user.clone(),
+                user_json.clone(),
+                effect.name.clone(),
+                effect.veto_value.clone(),
+            )?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        };
+        match hook_result {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(lifecycle_error_with_headers(
+                err.status,
+                err.code.clone(),
+                err.message.clone(),
+                expired.clone(),
+            )),
+        }
+    }
+    Result.Ok(expired)
+}
+
+priv fn delete_send_verification(
+    call: Call,
+    config: Config,
+    session: LifecycleSession,
+    callback_url: Option<str>,
+    middleware_headers: Vec<Header>,
+) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(new_delete_account_token()?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    };
+    let expires_seconds: u64 = effective_delete_token_expires_in(
+        config.user_delete.clone(),
+    );
+    let now_ts: std.time.Timestamp = delete_now_ts()
+    let expires_ts_result: Result<std.time.Timestamp, AuthError> = try {
+        Result.Ok(std.time.add(
+            now_ts,
+            std.time.seconds(expires_seconds.to_i64()),
+        )?)
+    } catch {
+        err => Result.Err(AuthError.new(
+            .Internal,
+            500u16,
+            "invalid_session".clone(),
+            "invalid expiry".clone(),
+        ))
+    };
+    let expires_at: str = match expires_ts_result {
+        .Ok(ts) => format_iso_millis(ts),
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    };
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: "delete-account-${token}".clone(),
+        value: session.user.id.clone(),
+        expires_at: expires_at,
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    };
+    let save_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), row)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let saved: Option<Verification> = match save_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            middleware_headers,
+        ),
+    };
+    match saved {
+        .None => return delete_failed_verification_reply(middleware_headers),
+        .Some(_) => (),
+    }
+    let callback_value: str = match callback_url {
+        .Some(value) => if value.is_empty() {
+            "/".clone()
+        } else {
+            value
+        },
+        .None => "/".clone(),
+    };
+    let url: str = "${auth_base_url(config.clone())}/delete-user/callback?token=${token}&callbackURL=${encode_cookie_value(callback_value)}"
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "delete_account".clone(),
+        user: session.user.clone(),
+        recipient: session.user.email.clone(),
+        url: url,
+        token: token,
+        template: config.user_delete.template.clone(),
+        effect_names: config.user_delete.effects.clone(),
+        new_email: Option.None,
+        user_json: session.user_json.clone(),
+    };
+    let delivery: Result<(), AuthError> = try {
+        EmailServices.send(request)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    };
+    let _ = delivery
+    lifecycle_append_headers(
+        Reply.json(
+            200u16,
+            DeleteUserOutput {
+                success: true,
+                message: "Verification email sent".clone(),
+            },
+        ),
+        middleware_headers,
+    )
+}
+
+/// `POST /delete-user`: authoritative Stored session, feature gate, password
+/// verification, single-use mailed token consumption before owner comparison,
+/// or verification-email/freshness deletion branches.
+pub fn delete_user_route(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    IdentityHooks,
+} {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let fields: DeleteUserFields = delete_user_fields(body);
+    match validate_delete_user_fields(fields.clone()) {
+        .Some(message) => return credential_error(400u16, "VALIDATION_ERROR", message),
+        .None => (),
+    }
+    let config: Config = call.config.clone()
+    let (lifecycle, middleware_headers): (LifecycleSession, Vec<Header>) =
+        match lifecycle_require_session(call.clone(), .Stored) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let session: LifecycleSession = lifecycle
+    if !config.user_delete.enabled {
+        return lifecycle_append_headers(Reply.empty(404u16), middleware_headers)
+    }
+    let password: str = field_text(fields.password.clone())
+    let password_present: bool = !password.is_empty()
+    if password_present {
+        if utf16_length(password.clone())
+            > effective_max_password(config.email_password.clone())
+        {
+            return lifecycle_error_with_headers(
+                400u16,
+                "PASSWORD_TOO_LONG".clone(),
+                "Password too long".clone(),
+                middleware_headers,
+            )
+        }
+        let account_result: Result<Option<Account>, AuthError> = try {
+            Result.Ok(find_credential_account_with_config(
+                config.clone(),
+                session.user.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let account_opt: Option<Account> = match account_result {
+            .Ok(value) => value,
+            .Err(_) => return lifecycle_append_headers(
+                Reply.empty(500u16),
+                middleware_headers,
+            ),
+        };
+        let account: Account = match account_opt {
+            .Some(value) => value,
+            .None => return lifecycle_error_with_headers(
+                400u16,
+                "CREDENTIAL_ACCOUNT_NOT_FOUND".clone(),
+                "Credential account not found".clone(),
+                middleware_headers,
+            ),
+        };
+        let encoded: str = match account.password.clone() {
+            .Some(value) => if value.is_empty() {
+                return lifecycle_error_with_headers(
+                    400u16,
+                    "CREDENTIAL_ACCOUNT_NOT_FOUND".clone(),
+                    "Credential account not found".clone(),
+                    middleware_headers,
+                )
+            } else {
+                value
+            },
+            .None => return lifecycle_error_with_headers(
+                400u16,
+                "CREDENTIAL_ACCOUNT_NOT_FOUND".clone(),
+                "Credential account not found".clone(),
+                middleware_headers,
+            ),
+        };
+        let verified: Result<bool, AuthError> = stored_password_verifies(
+            password.clone(),
+            encoded,
+        );
+        match verified {
+            .Ok(true) => (),
+            .Ok(false) => return lifecycle_error_with_headers(
+                400u16,
+                "INVALID_PASSWORD".clone(),
+                "Invalid password".clone(),
+                middleware_headers,
+            ),
+            .Err(_) => return lifecycle_append_headers(
+                Reply.empty(500u16),
+                middleware_headers,
+            ),
+        }
+    }
+    let token: str = field_text(fields.token.clone())
+    if !token.is_empty() {
+        let identifier: str = "delete-account-${token}"
+        let consume_result: Result<Option<Verification>, AuthError> = try {
+            Result.Ok(consume_verification_with_config(
+                config.clone(),
+                identifier,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let consumed: Option<Verification> = match consume_result {
+            .Ok(value) => value,
+            .Err(_) => return lifecycle_append_headers(
+                Reply.empty(500u16),
+                middleware_headers,
+            ),
+        };
+        let verification: Verification = match consumed {
+            .Some(value) => value,
+            .None => return delete_invalid_token_reply(middleware_headers),
+        };
+        if verification.value != session.user.id {
+            return delete_invalid_token_reply(middleware_headers)
+        }
+        return match delete_current_user(
+            call,
+            config,
+            session,
+            middleware_headers,
+        ) {
+            .Ok(headers) => lifecycle_append_headers(
+                Reply.json(
+                    200u16,
+                    DeleteUserOutput {
+                        success: true,
+                        message: "User deleted".clone(),
+                    },
+                ),
+                headers,
+            ),
+            .Err(reply) => reply,
+        }
+    }
+    if config.user_delete.send_delete_account_verification {
+        return delete_send_verification(
+            call,
+            config,
+            session,
+            optional_field_text(fields.callback_url.clone()),
+            middleware_headers,
+        )
+    }
+    if !password_present && config.durations.session_fresh_age_seconds != 0u64 {
+        let created_ms: Option<i64> =
+            session_timestamp_ms(session.session.created_at.clone())
+        let now_ms: i64 = delete_now_ms()
+        let fresh: bool = match created_ms {
+            .Some(value) => session_is_fresh(
+                value,
+                now_ms,
+                config.durations.session_fresh_age_seconds,
+            ),
+            .None => false,
+        };
+        if !fresh {
+            return lifecycle_error_with_headers(
+                400u16,
+                "SESSION_EXPIRED".clone(),
+                "Session expired. Re-authenticate to perform this action.".clone(),
+                middleware_headers,
+            )
+        }
+    }
+    match delete_current_user(call, config, session, middleware_headers) {
+        .Ok(headers) => lifecycle_append_headers(
+            Reply.json(
+                200u16,
+                DeleteUserOutput {
+                    success: true,
+                    message: "User deleted".clone(),
+                },
+            ),
+            headers,
+        ),
+        .Err(reply) => reply,
+    }
+}
+
+/// `GET /delete-user/callback`: public route with origin-checked callbackURL,
+/// authoritative session read bypassing cookie cache, single-use token
+/// consumption before owner comparison, deletion and optional redirect.
+pub fn delete_callback_route(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    IdentityHooks,
+} {
+    let token_field: BodyField = email_query_field(call.clone(), "token".clone())
+    let callback_field: BodyField =
+        email_query_field(call.clone(), "callbackURL".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    match token_field.clone() {
+        .Text { .. } => (),
+        other => errors.push(
+            "[query.token] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+    match callback_field.clone() {
+        .Missing | .Text { .. } => (),
+        other => errors.push(
+            "[query.callbackURL] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+    if errors.len() > 0u64 {
+        return credential_error(400u16, "VALIDATION_ERROR", join_errors(errors))
+    }
+    let token: str = field_text(token_field)
+    let callback_url: Option<str> = optional_field_text(callback_field)
+    if !call.context.trusted {
+        let validated: Result<(), AuthError> = try {
+            validate_query_callback_url(call.clone(), callback_url.clone())?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        };
+        match validated {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let config: Config = call.config.clone()
+    if !config.user_delete.enabled {
+        return credential_error(404u16, "NOT_FOUND".clone(), "Not found".clone())
+    }
+    let resolved: (Option<LifecycleSession>, Vec<Header>) =
+        lifecycle_optional_session(call.clone(), true)
+    let session: LifecycleSession = match resolved.0 {
+        .Some(value) => value,
+        .None => return lifecycle_error_with_headers(
+            404u16,
+            "FAILED_TO_GET_USER_INFO".clone(),
+            "Failed to get user info".clone(),
+            resolved.1,
+        ),
+    };
+    let headers: Vec<Header> = resolved.1
+    let consume_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            "delete-account-${token}",
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let consumed: Option<Verification> = match consume_result {
+        .Ok(value) => value,
+        .Err(_) => return lifecycle_append_headers(
+            Reply.empty(500u16),
+            headers,
+        ),
+    };
+    let verification: Verification = match consumed {
+        .Some(value) => value,
+        .None => return delete_invalid_token_reply(headers),
+    };
+    if verification.value != session.user.id {
+        return delete_invalid_token_reply(headers)
+    }
+    let expired: Vec<Header> = match delete_current_user(
+        call,
+        config,
+        session,
+        headers,
+    ) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    match callback_url {
+        .Some(value) => if !value.is_empty() {
+            return lifecycle_append_headers(
+                Reply.redirect(value, 302u16),
+                expired,
+            )
+        },
+        .None => (),
+    }
+    lifecycle_append_headers(
+        Reply.json(
+            200u16,
+            DeleteUserCallbackOutput {
+                success: true,
+                message: "User deleted".clone(),
+                redirect: Option.None,
+                url: Option.None,
+            },
+        ),
+        expired,
+    )
+}

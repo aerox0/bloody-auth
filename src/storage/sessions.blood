@@ -325,6 +325,91 @@ pub fn refresh_session_by_token_with_config(
     read_session_result(result)?
 }
 
+priv fn prepared_session_update_json(
+    update_json: str,
+    now_text: str,
+) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    }
+    let value: str = match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "createdAt" && key != "updatedAt" {
+                    let rendered: str = values[i].clone().encode()
+                    first = json_object_entry(mut out, first, key, rendered)
+                }
+                i += 1u64
+            }
+            json_object_entry(mut out, first, "updatedAt".clone(), json_quote(now_text.clone()))
+            out.push("}")
+            out
+        },
+        _ => return Result.Err(invalid_session()),
+    }
+    Result.Ok(value)
+}
+
+/// Update supplied fields of one session row by raw token, preserving untouched
+/// core/additional columns and refreshing `updatedAt` like upstream
+/// `internalAdapter.updateSession`. Returns the updated core session row or
+/// `None` when no row matched (for example a revoked backing session).
+pub fn update_session_by_token_with_config(
+    config: Config,
+    token: str,
+    update_json: str,
+) -> Option<Session> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if token.trim().is_empty() {
+        fail invalid_session()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let prepared: str = match prepared_session_update_json(update_json, now_text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let token_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "token".clone(),
+        token.clone(),
+    )?
+    let (statement_base, params) = build_update(
+        config.clone(),
+        "session".clone(),
+        prepared,
+        "token".clone(),
+        token_bind,
+    )?
+    let columns: str = canonical_select_list(config.clone(), "session".clone())
+    let statement: str = "${statement_base} RETURNING ${columns}"
+    let updated: Result<Option<Session>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<Session>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match updated {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Session),
+    }
+}
+
+pub fn update_session_by_token(
+    token: str,
+    update_json: str,
+) -> Option<Session> needs {
+    sql.Db,
+    std.sys.Clock,
+} fails { AuthError } {
+    update_session_by_token_with_config(Config.default(), token, update_json)?
+}
+
 /// Delete one session row by its raw token using the default configuration.
 pub fn delete_session_by_token(token: str) -> () needs { sql.Db } fails { AuthError } {
     delete_session_by_token_with_config(Config.default(), token)?

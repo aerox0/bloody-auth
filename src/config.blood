@@ -20,8 +20,11 @@ pub const DEFAULT_EMAIL_VERIFICATION_TEMPLATE: str = "email.verification"
 pub const DEFAULT_CHANGE_EMAIL_CONFIRMATION_TEMPLATE: str = "email.change_email_confirmation"
 pub const DEFAULT_RESET_PASSWORD_EXPIRES_IN_SECONDS: u64 = 3600u64
 pub const DEFAULT_RESET_PASSWORD_TEMPLATE: str = "email.reset_password"
+pub const DEFAULT_DELETE_ACCOUNT_TOKEN_EXPIRES_IN_SECONDS: u64 = 86400u64
+pub const DEFAULT_DELETE_ACCOUNT_TEMPLATE: str = "email.delete_account"
 pub const MAX_EMAIL_VERIFICATION_EXPIRES_IN_SECONDS: u64 = 315_576_000u64
 pub const MAX_RESET_PASSWORD_EXPIRES_IN_SECONDS: u64 = 315_576_000u64
+pub const MAX_DELETE_ACCOUNT_TOKEN_EXPIRES_IN_SECONDS: u64 = 315_576_000u64
 pub const MAX_ERROR_PAGE_STYLE_BYTES: u64 = 4096u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
@@ -276,6 +279,40 @@ pub fn ChangeEmailSettings.default() -> ChangeEmailSettings {
     }
 }
 
+/// One typed user-deletion lifecycle hook fixture. Production hosts use the
+/// no-op `IdentityHooks.None`; probe hosts emit the configured effect name
+/// and abort/fail when `veto_value` matches the deleted user's id or email.
+@derive(Eq)
+pub struct UserDeleteHookEffect {
+    pub name: str,
+    pub veto_value: Option<str>,
+}
+
+/// Matched `user.deleteUser` options plus typed host mappings for the mailed
+/// deletion-verification callback and before/after hooks.
+@derive(Eq)
+pub struct UserDeleteSettings {
+    pub enabled: bool,
+    pub delete_token_expires_in_seconds: u64,
+    pub send_delete_account_verification: bool,
+    pub template: str,
+    pub effects: Vec<str>,
+    pub before_hook_effects: Vec<UserDeleteHookEffect>,
+    pub after_hook_effects: Vec<UserDeleteHookEffect>,
+}
+
+pub fn UserDeleteSettings.default() -> UserDeleteSettings {
+    UserDeleteSettings {
+        enabled: false,
+        delete_token_expires_in_seconds: DEFAULT_DELETE_ACCOUNT_TOKEN_EXPIRES_IN_SECONDS,
+        send_delete_account_verification: false,
+        template: "".clone(),
+        effects: Vec.new<str>(),
+        before_hook_effects: Vec.new<UserDeleteHookEffect>(),
+        after_hook_effects: Vec.new<UserDeleteHookEffect>(),
+    }
+}
+
 /// Matched `onAPIError.customizeDefaultErrorPage` values. Empty strings fall
 /// back to the upstream defaults exactly like JavaScript `||`.
 @derive(Eq)
@@ -430,6 +467,32 @@ pub fn VerificationSettings.default() -> VerificationSettings {
         identifier_mode: .Plain,
         identifier_salt: "".clone(),
         identifier_overrides: Vec.new<VerificationIdentifierOverride>(),
+    }
+}
+
+/// One configured verification database-hook fixture (`databaseHooks.verification`
+/// create/delete before/after). Production hosts use `VerificationHooks.None`;
+/// probe hosts map these names/veto values to real effect lines.
+@derive(Eq)
+pub struct VerificationHookEffect {
+    pub name: str,
+    pub veto_value: Option<str>,
+}
+
+@derive(Eq)
+pub struct VerificationHookSettings {
+    pub create_before: Vec<VerificationHookEffect>,
+    pub create_after: Vec<VerificationHookEffect>,
+    pub delete_before: Vec<VerificationHookEffect>,
+    pub delete_after: Vec<VerificationHookEffect>,
+}
+
+pub fn VerificationHookSettings.default() -> VerificationHookSettings {
+    VerificationHookSettings {
+        create_before: Vec.new<VerificationHookEffect>(),
+        create_after: Vec.new<VerificationHookEffect>(),
+        delete_before: Vec.new<VerificationHookEffect>(),
+        delete_after: Vec.new<VerificationHookEffect>(),
     }
 }
 
@@ -674,8 +737,10 @@ pub struct Config {
     pub email_password: EmailPassword,
     pub email_verification: EmailVerificationSettings,
     pub change_email: ChangeEmailSettings,
+    pub user_delete: UserDeleteSettings,
     pub on_api_error: OnApiErrorSettings,
     pub verification: VerificationSettings,
+    pub verification_hooks: VerificationHookSettings,
     pub delivery: DeliverySettings,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
@@ -737,8 +802,10 @@ pub fn Config.default() -> Config {
         email_password: EmailPassword.default(),
         email_verification: EmailVerificationSettings.default(),
         change_email: ChangeEmailSettings.default(),
+        user_delete: UserDeleteSettings.default(),
         on_api_error: OnApiErrorSettings.default(),
         verification: VerificationSettings.default(),
+        verification_hooks: VerificationHookSettings.default(),
         delivery: DeliverySettings.default(),
         trusted_origins: Vec.new<str>(),
         trusted_proxies: Vec.new<str>(),
@@ -1489,6 +1556,95 @@ priv fn validate_change_email(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_delete_veto_value(value: str) -> bool {
+    if value.is_empty() || value.len > 512u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_delete_hook_effects(
+    effects: Vec<UserDeleteHookEffect>,
+) -> () fails { AuthError } {
+    for effect in effects {
+        if !valid_delivery_name(effect.name.clone()) {
+            fail invalid_config()
+        }
+        match effect.veto_value.clone() {
+            .Some(value) => if !valid_delete_veto_value(value) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn validate_verification_hook_effects(
+    effects: Vec<VerificationHookEffect>,
+) -> () fails { AuthError } {
+    for effect in effects {
+        if !valid_delivery_name(effect.name.clone()) {
+            fail invalid_config()
+        }
+        match effect.veto_value.clone() {
+            .Some(value) => if !valid_delete_veto_value(value) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn validate_verification_hooks(
+    settings: VerificationHookSettings,
+) -> () fails { AuthError } {
+    validate_verification_hook_effects(settings.create_before.clone())?
+    validate_verification_hook_effects(settings.create_after.clone())?
+    validate_verification_hook_effects(settings.delete_before.clone())?
+    validate_verification_hook_effects(settings.delete_after.clone())?
+}
+
+priv fn validate_user_delete(config: Config) -> () fails { AuthError } {
+    let settings: UserDeleteSettings = config.user_delete
+    if settings.delete_token_expires_in_seconds
+        > MAX_DELETE_ACCOUNT_TOKEN_EXPIRES_IN_SECONDS
+    {
+        fail invalid_config()
+    }
+    if !valid_effect_names(settings.effects.clone()) {
+        fail invalid_config()
+    }
+    validate_delete_hook_effects(settings.before_hook_effects.clone())?
+    validate_delete_hook_effects(settings.after_hook_effects.clone())?
+    if settings.send_delete_account_verification {
+        if !settings.enabled {
+            fail invalid_config()
+        }
+        match config.delivery.email.clone() {
+            .Some(_) => (),
+            .None => fail missing_delivery_service(),
+        }
+        if settings.template.is_empty()
+            || !delivery_has_email_template(
+                config.delivery.clone(),
+                settings.template.clone(),
+            )
+        {
+            fail invalid_config()
+        }
+    } else if !settings.template.is_empty() || settings.effects.len() > 0u64 {
+        fail invalid_config()
+    }
+}
+
 /// Validate a matched deployment configuration before any request is served.
 /// Error codes and messages never include configured secrets or origins.
 pub fn validate_config(config: Config) -> () fails { AuthError } {
@@ -1515,12 +1671,14 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_limits(config.limits)?
     validate_request_policy(config.clone())?
     validate_verification(config.clone())?
+    validate_verification_hooks(config.verification_hooks.clone())?
     validate_delivery_settings(config.delivery.clone())?
     validate_durations(config)?
     validate_session_cache(config.clone())?
     validate_email_verification(config.clone())?
     validate_email_password(config.clone())?
     validate_change_email(config.clone())?
+    validate_user_delete(config.clone())?
     validate_on_api_error(config.clone())?
 }
 

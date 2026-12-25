@@ -110,6 +110,72 @@ pub struct ChangePasswordInput {
     @std.Json(omit_empty: true) pub revoke_other_sessions: Option<bool> = .None,
 }
 
+/// Typed input for `POST /update-user`. Record-body additional fields are
+/// passed as a JSON object string in `additionalJson` (or via raw `invoke`).
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct UpdateUserInput {
+    @std.Json(omit_empty: true) pub name: Option<str> = .None,
+    @std.Json(omit_empty: true) pub image: Option<str> = .None,
+    @std.Json(omit_empty: true) pub clear_image: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub additional_json: Option<str> = .None,
+}
+
+/// Typed output for `POST /update-user` (`{status: true}`).
+@derive(std.Json, Eq)
+pub struct UpdateUserOutput {
+    pub status: bool,
+}
+
+/// Typed input for `POST /update-session`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct UpdateSessionInput {
+    @std.Json(omit_empty: true) pub theme: Option<str> = .None,
+    @std.Json(omit_empty: true) pub additional_json: Option<str> = .None,
+}
+
+/// Typed output for `POST /update-session` (`{session: ...}`).
+@derive(std.Json, Eq)
+pub struct UpdateSessionOutput {
+    pub session: SessionJson,
+}
+
+/// Typed input for `POST /delete-user`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteUserInput {
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(omit_empty: true) pub password: Option<str> = .None,
+    @std.Json(omit_empty: true) pub token: Option<str> = .None,
+}
+
+/// Typed output for `POST /delete-user` and JSON callback responses.
+@derive(std.Json, Eq)
+pub struct DeleteUserOutput {
+    pub success: bool,
+    pub message: str,
+}
+
+/// Typed input for `GET /delete-user/callback` direct invocation.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteUserCallbackInput {
+    pub token: str,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
+}
+
+/// Typed result for `GET /delete-user/callback`. Redirect responses surface
+/// `redirect: true` and the Location URL in `url`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteUserCallbackOutput {
+    pub success: bool,
+    pub message: str,
+    @std.Json(omit_empty: true) pub redirect: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub url: Option<str> = .None,
+}
+
 /// Typed input for `POST /request-password-reset`.
 @derive(std.Json, Eq)
 @std.Json(rename_all: "camelCase")
@@ -706,6 +772,188 @@ pub fn api_reset_password(
     let encoded: str = std.json.encode(input)
     let reply: Reply = invoke(auth, ctx, "resetPassword", encoded)?
     let output: PasswordStatus = api_decode<PasswordStatus>(reply)?
+    output
+}
+
+priv fn api_update_user_body_json(input: UpdateUserInput) -> str fails { AuthError } {
+    let body: str = "{"
+    let first: bool = true
+    match input.name {
+        .Some(value) => {
+            first = json_object_entry(mut body, first, "name".clone(), json_quote(value))
+        },
+        .None => (),
+    }
+    match input.image {
+        .Some(value) => {
+            first = json_object_entry(mut body, first, "image".clone(), json_quote(value))
+        },
+        .None => (),
+    }
+    match input.clear_image {
+        .Some(value) => if value {
+            first = json_object_entry(mut body, first, "image".clone(), "null".clone())
+        },
+        .None => (),
+    }
+    let _ = first
+    body.push("}")
+    match input.additional_json {
+        .Some(text) => {
+            if body == "{}" {
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(text.clone())?)
+                } catch {
+                    _ => Option.None,
+                };
+                match parsed {
+                    .Some(.Object { .. }) => text.clone(),
+                    _ => fail AuthError.new(.InvalidInput, 400u16, "VALIDATION_ERROR".clone(), "Invalid additionalJson".clone()),
+                }
+            } else {
+                merge_json_objects(body.clone(), text.clone())?
+            }
+        },
+        .None => body.clone(),
+    }
+}
+
+priv fn api_update_session_body_json(input: UpdateSessionInput) -> str fails { AuthError } {
+    let body: str = "{"
+    let first: bool = true
+    match input.theme {
+        .Some(value) => {
+            let _ = first
+            json_object_entry(mut body, first, "theme".clone(), json_quote(value))
+        },
+        .None => (),
+    }
+    body.push("}")
+    match input.additional_json {
+        .Some(text) => {
+            if body == "{}" {
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(text.clone())?)
+                } catch {
+                    _ => Option.None,
+                };
+                match parsed {
+                    .Some(.Object { .. }) => text.clone(),
+                    _ => fail AuthError.new(.InvalidInput, 400u16, "VALIDATION_ERROR".clone(), "Invalid additionalJson".clone()),
+                }
+            } else {
+                merge_json_objects(body.clone(), text.clone())?
+            }
+        },
+        .None => body.clone(),
+    }
+}
+
+/// Typed library façade for `POST /update-user`. Direct calls require explicit
+/// trusted context and a Session-policy principal.
+pub fn api_update_user(
+    auth: Auth,
+    ctx: TrustedContext,
+    input: UpdateUserInput,
+) -> UpdateUserOutput needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} fails { AuthError } {
+    let encoded: str = api_update_user_body_json(input)?
+    let reply: Reply = invoke(auth, ctx, "updateUser", encoded)?
+    let output: UpdateUserOutput = api_decode<UpdateUserOutput>(reply)?
+    output
+}
+
+/// Typed library façade for `POST /update-session`.
+pub fn api_update_session(
+    auth: Auth,
+    ctx: TrustedContext,
+    input: UpdateSessionInput,
+) -> UpdateSessionOutput needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} fails { AuthError } {
+    let encoded: str = api_update_session_body_json(input)?
+    let reply: Reply = invoke(auth, ctx, "updateSession", encoded)?
+    let output: UpdateSessionOutput = api_decode<UpdateSessionOutput>(reply)?
+    output
+}
+
+/// Typed library façade for `POST /delete-user`.
+pub fn api_delete_user(
+    auth: Auth,
+    ctx: TrustedContext,
+    input: DeleteUserInput,
+) -> DeleteUserOutput needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} fails { AuthError } {
+    let encoded: str = std.json.encode(input)
+    let reply: Reply = invoke(auth, ctx, "deleteUser", encoded)?
+    let output: DeleteUserOutput = api_decode<DeleteUserOutput>(reply)?
+    output
+}
+
+/// Typed library façade for `GET /delete-user/callback`. Direct calls require
+/// explicit trusted context and skip HTTP origin validation like upstream's
+/// request-less originCheck middleware.
+pub fn api_delete_user_callback(
+    auth: Auth,
+    ctx: TrustedContext,
+    input: DeleteUserCallbackInput,
+) -> DeleteUserCallbackOutput needs {
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} fails { AuthError } {
+    let encoded: str = std.json.encode(input)
+    let reply: Reply = invoke(auth, ctx, "deleteUserCallback", encoded)?
+    if reply.status >= 300u16 && reply.status < 400u16 {
+        match reply.header("Location".clone()) {
+            .Some(location) => {
+                return DeleteUserCallbackOutput {
+                    success: true,
+                    message: "User deleted".clone(),
+                    redirect: .Some(true),
+                    url: .Some(location),
+                }
+            },
+            .None => (),
+        }
+    }
+    let output: DeleteUserCallbackOutput = api_decode<DeleteUserCallbackOutput>(reply)?
     output
 }
 

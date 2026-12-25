@@ -912,7 +912,13 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     } else if (model === "user") {
       rejectUnknownKeys(
         record,
-        ["modelName", "fields", "additionalFields", "changeEmail"],
+        [
+          "modelName",
+          "fields",
+          "additionalFields",
+          "changeEmail",
+          "deleteUser",
+        ],
         `options.${model}`,
       );
     } else if (model !== "session") {
@@ -1501,6 +1507,118 @@ function validateHostErrorURL(value: string): boolean {
   }
 }
 
+type HostUserDeleteOptions = {
+  enabled: boolean;
+  deleteTokenExpiresIn: number;
+  sendVerification: boolean;
+  template: string;
+  effects: string[];
+  beforeHooks: Array<{ name: string; vetoValue?: string }>;
+  afterHooks: Array<{ name: string; vetoValue?: string }>;
+};
+
+function hostUserDeleteOptions(
+  profile: Profile,
+  deleteFixtures: readonly ProfileDeliveryFixture[],
+  hookFixtures: readonly ProfileHookFixture[],
+): HostUserDeleteOptions {
+  const options = profile.options as Record<string, unknown>;
+  let enabled = false;
+  let deleteTokenExpiresIn = 86400;
+  const rawUser = options.user;
+  if (rawUser !== undefined) {
+    const user = requireRecord(rawUser, "options.user");
+    if (user.deleteUser !== undefined) {
+      const record = requireRecord(user.deleteUser, "options.user.deleteUser");
+      for (const key of [
+        "sendDeleteAccountVerification",
+        "beforeDelete",
+        "afterDelete",
+      ]) {
+        if (record[key] !== undefined) {
+          throw new Error(
+            `Blood host does not support options.user.deleteUser.${key} callback; use effects fixtures and host services`,
+          );
+        }
+      }
+      rejectUnknownKeys(
+        record,
+        ["enabled", "deleteTokenExpiresIn"],
+        "options.user.deleteUser",
+      );
+      if (record.enabled !== undefined) {
+        if (typeof record.enabled !== "boolean") {
+          throw new Error("options.user.deleteUser.enabled must be a boolean");
+        }
+        enabled = record.enabled;
+      }
+      if (record.deleteTokenExpiresIn !== undefined) {
+        if (
+          typeof record.deleteTokenExpiresIn !== "number" ||
+          !Number.isInteger(record.deleteTokenExpiresIn) ||
+          record.deleteTokenExpiresIn < 0 ||
+          record.deleteTokenExpiresIn > 315_576_000
+        ) {
+          throw new Error(
+            "options.user.deleteUser.deleteTokenExpiresIn must be a non-negative integer",
+          );
+        }
+        deleteTokenExpiresIn = record.deleteTokenExpiresIn;
+      }
+    }
+  }
+  const sendVerification = deleteFixtures.length > 0;
+  if (sendVerification && !enabled) {
+    throw new Error(
+      "Blood host delete verification fixture requires options.user.deleteUser.enabled",
+    );
+  }
+  let template = "";
+  if (sendVerification) {
+    const first = deleteFixtures[0] as { template?: string };
+    template = first.template ?? "email.delete_account";
+    for (const fixture of deleteFixtures) {
+      const current = (fixture as { template?: string }).template ?? "email.delete_account";
+      if (current !== template) {
+        throw new Error(
+          "Blood host requires all deleteAccountVerification fixtures to share one delivery template",
+        );
+      }
+    }
+  }
+  const mapHooks = (
+    hookName: "user.delete.before" | "user.delete.after",
+  ): Array<{ name: string; vetoValue?: string }> =>
+    hookFixtures
+      .filter((hook) => hook.hook === hookName)
+      .map((hook) => {
+        if (typeof hook.name !== "string" || hook.name.length === 0) {
+          throw new Error("Blood host delete hook name must be non-empty");
+        }
+        if ("vetoValue" in hook && hook.vetoValue !== undefined) {
+          if (
+            typeof hook.vetoValue !== "string" ||
+            hook.vetoValue.length === 0 ||
+            hook.vetoValue.length > 512 ||
+            /[\u0000-\u001f\u007f]/.test(hook.vetoValue)
+          ) {
+            throw new Error("Blood host delete hook vetoValue is invalid");
+          }
+          return { name: hook.name, vetoValue: hook.vetoValue };
+        }
+        return { name: hook.name };
+      });
+  return {
+    enabled,
+    deleteTokenExpiresIn,
+    sendVerification,
+    template,
+    effects: deleteFixtures.map((fixture) => fixture.name),
+    beforeHooks: mapHooks("user.delete.before"),
+    afterHooks: mapHooks("user.delete.after"),
+  };
+}
+
 function hostOnApiErrorOptions(profile: Profile): HostOnApiErrorOptions {
   const nodeEnv = (profile as { nodeEnv?: unknown }).nodeEnv;
   if (nodeEnv !== undefined && nodeEnv !== "test" && nodeEnv !== "production") {
@@ -1652,6 +1770,8 @@ function hostConfigToml(profile: Profile): string {
     "emailVerification.before",
     "emailVerification.after",
     "onPasswordReset",
+    "user.delete.before",
+    "user.delete.after",
   ]);
   for (const hook of hookFixtures) {
     if (!allowedHooks.has(hook.hook)) {
@@ -1669,6 +1789,7 @@ function hostConfigToml(profile: Profile): string {
   const verificationFixtures: ProfileDeliveryFixture[] = [];
   const confirmationFixtures: ProfileDeliveryFixture[] = [];
   const resetFixtures: ProfileDeliveryFixture[] = [];
+  const deleteFixtures: ProfileDeliveryFixture[] = [];
   for (const fixture of effects?.deliveries ?? []) {
     if (fixture.delivery === "delivery") {
       deliveryFixtures.push({
@@ -1682,6 +1803,8 @@ function hostConfigToml(profile: Profile): string {
       confirmationFixtures.push(fixture);
     } else if (fixture.delivery === "resetPassword") {
       resetFixtures.push(fixture);
+    } else if (fixture.delivery === "deleteAccountVerification") {
+      deleteFixtures.push(fixture);
     } else {
       throw new Error("Blood host does not support profile effects");
     }
@@ -1689,7 +1812,8 @@ function hostConfigToml(profile: Profile): string {
   if (
     (verificationFixtures.length > 0 ||
       confirmationFixtures.length > 0 ||
-      resetFixtures.length > 0) &&
+      resetFixtures.length > 0 ||
+      deleteFixtures.length > 0) &&
     delivery === undefined
   ) {
     throw new Error(
@@ -1746,11 +1870,61 @@ function hostConfigToml(profile: Profile): string {
       `Blood host change email confirmation template ${changeEmail.template} is not configured`,
     );
   }
+  const userDelete = hostUserDeleteOptions(
+    profile,
+    deleteFixtures,
+    hookFixtures,
+  );
+  if (
+    userDelete.sendVerification &&
+    delivery !== undefined &&
+    !delivery.templates.some(
+      (template) =>
+        template.name === userDelete.template && template.channel === "email",
+    )
+  ) {
+    throw new Error(
+      `Blood host delete verification template ${userDelete.template} is not configured`,
+    );
+  }
   const onApiError = hostOnApiErrorOptions(profile);
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
   const verification = hostVerificationOptions(profile);
   const idOptions = hostIdGeneration(profile);
+  const verificationHookLines: string[] = [];
+  const verificationHookPhase = (
+    hook: string,
+  ): string | null => {
+    if (hook === "verification.create.before") return "create_before";
+    if (hook === "verification.create.after") return "create_after";
+    if (hook === "verification.delete.before") return "delete_before";
+    if (hook === "verification.delete.after") return "delete_after";
+    return null;
+  };
+  for (const hook of hookFixtures) {
+    const phase = verificationHookPhase(hook.hook);
+    if (phase === null) continue;
+    if (typeof hook.name !== "string" || hook.name.length === 0) {
+      throw new Error("Blood host verification hook name must be non-empty");
+    }
+    verificationHookLines.push(
+      "",
+      `[[auth.verification_hooks.${phase}]]`,
+      `name = ${tomlString(hook.name)}`,
+    );
+    if ("vetoValue" in hook && hook.vetoValue !== undefined) {
+      if (
+        typeof hook.vetoValue !== "string" ||
+        hook.vetoValue.length === 0 ||
+        hook.vetoValue.length > 512 ||
+        /[\u0000-\u001f\u007f]/.test(hook.vetoValue)
+      ) {
+        throw new Error("Blood host verification hook vetoValue is invalid");
+      }
+      verificationHookLines.push(`veto_value = ${tomlString(hook.vetoValue)}`);
+    }
+  }
   const ruleLines: string[] = [];
   for (const rule of policy.rateLimitRules) {
     ruleLines.push(
@@ -1906,6 +2080,29 @@ function hostConfigToml(profile: Profile): string {
     `confirmation_template = ${tomlString(changeEmail.template)}`,
     `confirmation_effects = ${JSON.stringify(changeEmail.effects)}`,
     "",
+    "[auth.user_delete]",
+    `enabled = ${userDelete.enabled ? "true" : "false"}`,
+    `delete_token_expires_in = ${userDelete.deleteTokenExpiresIn}`,
+    `send_delete_account_verification = ${userDelete.sendVerification ? "true" : "false"}`,
+    `template = ${tomlString(userDelete.template)}`,
+    `effects = ${JSON.stringify(userDelete.effects)}`,
+    ...userDelete.beforeHooks.flatMap((hook) => [
+      "",
+      "[[auth.user_delete.before_hooks]]",
+      `name = ${tomlString(hook.name)}`,
+      ...(hook.vetoValue !== undefined
+        ? [`veto_value = ${tomlString(hook.vetoValue)}`]
+        : []),
+    ]),
+    ...userDelete.afterHooks.flatMap((hook) => [
+      "",
+      "[[auth.user_delete.after_hooks]]",
+      `name = ${tomlString(hook.name)}`,
+      ...(hook.vetoValue !== undefined
+        ? [`veto_value = ${tomlString(hook.vetoValue)}`]
+        : []),
+    ]),
+    "",
     "[auth.on_api_error]",
     `error_url = ${tomlString(onApiError.errorURL ?? "")}`,
     `production = ${onApiError.production ? "true" : "false"}`,
@@ -1969,6 +2166,10 @@ function hostConfigToml(profile: Profile): string {
           }
           return lines;
         })()
+      : []),
+    "",
+    ...(verificationHookLines.length > 0
+      ? ["", "[auth.verification_hooks]", ...verificationHookLines]
       : []),
     "",
     "[auth.verification]",

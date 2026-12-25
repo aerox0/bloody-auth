@@ -490,6 +490,53 @@ priv fn identity_run_operation(
     }
 }
 
+priv fn identity_core_user_json(user: bloody_auth.User) -> str {
+    std.json.encode(EffectUser {
+        id: user.id.clone(),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        emailVerified: user.email_verified,
+        image: user.image.clone(),
+        createdAt: user.created_at.clone(),
+        updatedAt: user.updated_at.clone(),
+    })
+}
+
+priv fn identity_emit_delete_hook_effect_json(
+    name: str,
+    user_json: str,
+    user: bloody_auth.User,
+) needs { std.sys.Stdio } {
+    let user_text: str = if user_json.is_empty() {
+        identity_core_user_json(user)
+    } else {
+        user_json.clone()
+    }
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(bloody_auth.json_quote(name))
+    out.push(",\"data\":{\"user\":")
+    out.push(user_text)
+    out.push("}}}")
+    let output: str = "${out}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln("bloody_auth_probe: delete hook effect write failed")
+    }
+}
+
+priv fn identity_emit_delete_hook_effect(
+    name: str,
+    user: bloody_auth.User,
+) needs { std.sys.Stdio } {
+    identity_emit_delete_hook_effect_json(name, "".clone(), user)
+}
+
 priv layer ProbeIdentityHooks(
     veto: bool,
     hook_name: Option<str>,
@@ -536,6 +583,43 @@ priv layer ProbeIdentityHooks(
                 }
             },
         }
+    }
+
+    fn before_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        match veto_value {
+            .Some(value) => if value == user.id || value == user.email {
+                return .Veto
+            },
+            .None => (),
+        }
+        identity_emit_delete_hook_effect_json(effect_name, user_json, user)
+        .Continue
+    }
+
+    fn after_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        match veto_value {
+            .Some(value) => if value == user.id || value == user.email {
+                fail bloody_auth.AuthError.new(
+                    .InvalidInput,
+                    400u16,
+                    "DELETE_BLOCKED".clone(),
+                    "Deletion blocked".clone(),
+                )
+            },
+            .None => (),
+        }
+        identity_emit_delete_hook_effect_json(effect_name, user_json, user)
+        ()
     }
 }
 
@@ -609,7 +693,7 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
             bloody_auth.EmailServices.None,
             sql.pg.Pooled(pool),
             ProbeIdentityHooks(veto, hook_name.clone()),
-            ProbeVerificationHooks,
+            ProbeVerificationHooks(settings.config.verification_hooks.clone()),
             bloody_auth.CacheSigner.Default,
         } {
             provide { bloody_auth.EmailServices.None, bloody_auth.DeliveryTlsRoots(delivery_roots) } {
@@ -658,30 +742,56 @@ pub layer IdentityDirect: bloody_auth_server.ProbeDirect needs {
     }
 
     fn verification_create_before(
-        row: bloody_auth.Verification,
+        _row: bloody_auth.Verification,
     ) -> bloody_auth.VerificationHookDecision {
-        provide { ProbeVerificationHooks } {
-            bloody_auth.VerificationHooks.create_before(row)
-        }
+        .Continue
     }
 
-    fn verification_create_after(effect: bloody_auth.VerificationEffect) -> () {
-        provide { ProbeVerificationHooks } {
-            bloody_auth.VerificationHooks.create_after(effect)
-        }
-    }
+    fn verification_create_after(_effect: bloody_auth.VerificationEffect) -> () {}
 
     fn verification_delete_before(
-        row: bloody_auth.Verification,
+        _row: bloody_auth.Verification,
     ) -> bloody_auth.VerificationHookDecision {
-        provide { ProbeVerificationHooks } {
-            bloody_auth.VerificationHooks.delete_before(row)
+        .Continue
+    }
+
+    fn verification_delete_after(_effect: bloody_auth.VerificationEffect) -> () {}
+
+    fn user_delete_before(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        provide { ProbeIdentityHooks(false, Option.None) } {
+            bloody_auth.IdentityHooks.before_delete(
+                user,
+                user_json,
+                effect_name,
+                veto_value,
+            )
         }
     }
 
-    fn verification_delete_after(effect: bloody_auth.VerificationEffect) -> () {
-        provide { ProbeVerificationHooks } {
-            bloody_auth.VerificationHooks.delete_after(effect)
-        }
+    fn user_delete_after(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> Result<(), bloody_auth.AuthError> {
+        let outcome: Result<(), bloody_auth.AuthError> = try {
+            provide { ProbeIdentityHooks(false, Option.None) } {
+                bloody_auth.IdentityHooks.after_delete(
+                    user,
+                    user_json,
+                    effect_name,
+                    veto_value,
+                )?
+            }
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        };
+        outcome
     }
 }

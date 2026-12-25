@@ -42,7 +42,9 @@ export type ProfileHookFixture =
   | { hook: "verification.delete.after"; name: string }
   | { hook: "emailVerification.before"; name: string }
   | { hook: "emailVerification.after"; name: string }
-  | { hook: "onPasswordReset"; name: string };
+  | { hook: "onPasswordReset"; name: string }
+  | { hook: "user.delete.before"; name: string; vetoValue?: string }
+  | { hook: "user.delete.after"; name: string; vetoValue?: string };
 
 export type NormalizedVerificationIdentifier = {
   mode: "plain" | "hashed" | "custom_sha256_hex";
@@ -72,6 +74,12 @@ export type ProfileDeliveryFixture =
     }
   | {
       delivery: "resetPassword";
+      name: string;
+      channel: "email";
+      template?: string;
+    }
+  | {
+      delivery: "deleteAccountVerification";
       name: string;
       channel: "email";
       template?: string;
@@ -506,34 +514,87 @@ function validateChangeEmailOptions(options: Record<string, unknown>): void {
   if (!isPlainRecord(options.user)) {
     throw new TypeError("Profile options.user must be a plain object");
   }
-  const changeEmail = options.user.changeEmail;
-  if (changeEmail === undefined) return;
-  if (!isPlainRecord(changeEmail)) {
-    throw new TypeError("Profile options.user.changeEmail must be a plain object");
-  }
-  const allowed = new Set(["enabled", "updateEmailWithoutVerification"]);
-  for (const key of Object.keys(changeEmail)) {
-    if (key === "sendChangeEmailConfirmation") {
-      throw new TypeError(
-        "Unsupported callback options.user.changeEmail.sendChangeEmailConfirmation; use effects fixtures and host services",
-      );
-    }
-    if (!allowed.has(key)) {
-      throw new TypeError(
-        `Unsupported field options.user.changeEmail.${key}`,
-      );
+  const user = options.user;
+  const allowedUserKeys = new Set([
+    "modelName",
+    "fields",
+    "additionalFields",
+    "changeEmail",
+    "deleteUser",
+  ]);
+  for (const key of Object.keys(user)) {
+    if (!allowedUserKeys.has(key)) {
+      throw new TypeError(`Unsupported field options.user.${key}`);
     }
   }
-  if (changeEmail.enabled !== undefined && typeof changeEmail.enabled !== "boolean") {
-    throw new TypeError("options.user.changeEmail.enabled must be a boolean");
+  const changeEmail = user.changeEmail;
+  if (changeEmail !== undefined) {
+    if (!isPlainRecord(changeEmail)) {
+      throw new TypeError("Profile options.user.changeEmail must be a plain object");
+    }
+    const allowed = new Set(["enabled", "updateEmailWithoutVerification"]);
+    for (const key of Object.keys(changeEmail)) {
+      if (key === "sendChangeEmailConfirmation") {
+        throw new TypeError(
+          "Unsupported callback options.user.changeEmail.sendChangeEmailConfirmation; use effects fixtures and host services",
+        );
+      }
+      if (!allowed.has(key)) {
+        throw new TypeError(
+          `Unsupported field options.user.changeEmail.${key}`,
+        );
+      }
+    }
+    if (changeEmail.enabled !== undefined && typeof changeEmail.enabled !== "boolean") {
+      throw new TypeError("options.user.changeEmail.enabled must be a boolean");
+    }
+    if (
+      changeEmail.updateEmailWithoutVerification !== undefined &&
+      typeof changeEmail.updateEmailWithoutVerification !== "boolean"
+    ) {
+      throw new TypeError(
+        "options.user.changeEmail.updateEmailWithoutVerification must be a boolean",
+      );
+    }
   }
-  if (
-    changeEmail.updateEmailWithoutVerification !== undefined &&
-    typeof changeEmail.updateEmailWithoutVerification !== "boolean"
-  ) {
-    throw new TypeError(
-      "options.user.changeEmail.updateEmailWithoutVerification must be a boolean",
-    );
+  const deleteUser = user.deleteUser;
+  if (deleteUser !== undefined) {
+    if (!isPlainRecord(deleteUser)) {
+      throw new TypeError("Profile options.user.deleteUser must be a plain object");
+    }
+    const allowed = new Set(["enabled", "deleteTokenExpiresIn"]);
+    for (const key of Object.keys(deleteUser)) {
+      if (
+        key === "sendDeleteAccountVerification" ||
+        key === "beforeDelete" ||
+        key === "afterDelete"
+      ) {
+        throw new TypeError(
+          `Unsupported callback options.user.deleteUser.${key}; use effects fixtures and host services`,
+        );
+      }
+      if (!allowed.has(key)) {
+        throw new TypeError(
+          `Unsupported field options.user.deleteUser.${key}`,
+        );
+      }
+    }
+    if (deleteUser.enabled !== undefined && typeof deleteUser.enabled !== "boolean") {
+      throw new TypeError("options.user.deleteUser.enabled must be a boolean");
+    }
+    if (deleteUser.deleteTokenExpiresIn !== undefined) {
+      const value = deleteUser.deleteTokenExpiresIn;
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < 0 ||
+        value > 315_576_000
+      ) {
+        throw new TypeError(
+          "options.user.deleteUser.deleteTokenExpiresIn must be a non-negative integer",
+        );
+      }
+    }
   }
 }
 
@@ -825,6 +886,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
         "emailVerification.before",
         "emailVerification.after",
         "onPasswordReset",
+        "user.delete.before",
+        "user.delete.after",
       ]);
       if (typeof hook.hook !== "string" || !allowedHooks.has(hook.hook)) {
         throw new TypeError(
@@ -833,7 +896,9 @@ function cloneEffects(effects: unknown): ProfileEffects {
       }
       const supportsVeto =
         hook.hook === "verification.create.before" ||
-        hook.hook === "verification.delete.before";
+        hook.hook === "verification.delete.before" ||
+        hook.hook === "user.delete.before" ||
+        hook.hook === "user.delete.after";
       assertKnownKeys(
         hook,
         supportsVeto
@@ -860,7 +925,9 @@ function cloneEffects(effects: unknown): ProfileEffects {
         return {
           hook: hook.hook as
             | "verification.create.before"
-            | "verification.delete.before",
+            | "verification.delete.before"
+            | "user.delete.before"
+            | "user.delete.after",
           name: hook.name,
           ...(hook.vetoValue !== undefined
             ? { vetoValue: hook.vetoValue as string }
@@ -892,7 +959,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
       if (
         delivery.delivery === "emailVerification" ||
         delivery.delivery === "changeEmailConfirmation" ||
-        delivery.delivery === "resetPassword"
+        delivery.delivery === "resetPassword" ||
+        delivery.delivery === "deleteAccountVerification"
       ) {
         assertKnownKeys(
           delivery,
@@ -1305,7 +1373,8 @@ export function validateProfileDeliveryConsistency(profile: {
     if (
       fixture.delivery !== "emailVerification" &&
       fixture.delivery !== "changeEmailConfirmation" &&
-      fixture.delivery !== "resetPassword"
+      fixture.delivery !== "resetPassword" &&
+      fixture.delivery !== "deleteAccountVerification"
     ) {
       continue;
     }
@@ -1315,7 +1384,9 @@ export function validateProfileDeliveryConsistency(profile: {
         ? "email.verification"
         : fixture.delivery === "changeEmailConfirmation"
           ? "email.change_email_confirmation"
-          : "email.reset_password");
+          : fixture.delivery === "deleteAccountVerification"
+            ? "email.delete_account"
+            : "email.reset_password");
     const template = profile.delivery.templates.find(
       (entry) => entry.name === templateName,
     );

@@ -34,12 +34,41 @@ pub service IdentityHooks {
     /// Runs once after the transaction has committed. A rolled-back or vetoed
     /// attempt never calls this method.
     fn after_create(effect: IdentityEffect) -> ();
+    /// Runs one configured `user.deleteUser.beforeDelete` hook effect before
+    /// deletion. `Veto` aborts deletion without touching rows.
+    fn before_delete(
+        user: User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> IdentityHookDecision;
+    /// Runs one configured `user.deleteUser.afterDelete` hook effect after the
+    /// deletion transaction commits and cookies are expired. A failure is
+    /// propagated after the committed deletion.
+    fn after_delete(
+        user: User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { AuthError };
 }
 
 /// Default no-op hooks used by hosts without custom lifecycle behavior.
 pub layer IdentityHooks.None: IdentityHooks {
     fn before_commit(_user: User) -> IdentityHookDecision { .Continue }
     fn after_create(_effect: IdentityEffect) -> () {}
+    fn before_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> IdentityHookDecision { .Continue }
+    fn after_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
 }
 
 const TEXT_ID_LENGTH: u64 = 32u64
@@ -118,6 +147,15 @@ priv fn session_not_created() -> AuthError {
         500u16,
         "session_not_created",
         "session was not created",
+    )
+}
+
+priv fn delete_user_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "FAILED_TO_DELETE_USER",
+        "Failed to delete user",
     )
 }
 
@@ -1121,4 +1159,105 @@ pub fn link_credential_account(
     std.sys.Random,
 } fails { AuthError } {
     link_credential_account_with_config(Config.default(), user_id, encoded)?
+}
+
+priv fn delete_rows_for_user(
+    config: Config,
+    model: str,
+    field: str,
+    value_bind: sql.Val,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let column: str = match model_column(config, model, field.clone()) {
+        .Some(value) => value,
+        .None => field,
+    }
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(column)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [value_bind.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail storage_error(),
+    }
+}
+
+/// Delete one user with every owned account and session row in a single
+/// PostgreSQL transaction, matching upstream `internalAdapter.deleteUser`
+/// ordering (sessions, accounts, user) and verifying the user row is gone
+/// before commit. A skipped row-level delete maps to FAILED_TO_DELETE_USER and
+/// rolls back all staged deletes; driver failures also roll back everything
+/// and map to a sanitized 500.
+pub fn delete_user_with_config(
+    config: Config,
+    user_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    let account_user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let session_user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let attempt: Result<(), AuthError> = try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                delete_rows_for_user(
+                    config.clone(),
+                    "session".clone(),
+                    "userId".clone(),
+                    session_user_bind.clone(),
+                )?
+                delete_rows_for_user(
+                    config.clone(),
+                    "account".clone(),
+                    "userId".clone(),
+                    account_user_bind.clone(),
+                )?
+                delete_rows_for_user(
+                    config.clone(),
+                    "user".clone(),
+                    "id".clone(),
+                    user_bind.clone(),
+                )?
+                match find_user_by_id_with_config(config.clone(), user_id.clone())? {
+                    .Some(_) => fail delete_user_failed(),
+                    .None => (),
+                }
+            }
+        })?
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(storage_error()),
+    }
+    match attempt {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn delete_user(user_id: str) -> () needs { sql.Db } fails { AuthError } {
+    delete_user_with_config(Config.default(), user_id)?
 }

@@ -1043,6 +1043,80 @@ async function runReferenceEmailDirect(
   }
 }
 
+async function runReferenceUserDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "user.direct.update") {
+    methodName = "updateUser";
+    args = {
+      body: isRecord(input.body) ? input.body : {},
+      headers,
+    };
+  } else if (operation === "user.direct.updateSession") {
+    methodName = "updateSession";
+    args = {
+      body: isRecord(input.body) ? input.body : {},
+      headers,
+    };
+  } else if (operation === "user.direct.delete") {
+    methodName = "deleteUser";
+    args = {
+      body: isRecord(input.body) ? input.body : {},
+      headers,
+    };
+  } else if (operation === "user.direct.deleteCallback") {
+    methodName = "deleteUserCallback";
+    args = {
+      query: isRecord(input.query) ? input.query : {},
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    return { ok: true, value: value === undefined ? null : value };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
 async function runReferenceResetDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -1528,6 +1602,11 @@ async function runReferenceWorker(): Promise<void> {
                 // Attached to options.emailVerification below.
               } else if (fixture.hook === "onPasswordReset") {
                 // Attached to options.emailAndPassword below.
+              } else if (
+                fixture.hook === "user.delete.before" ||
+                fixture.hook === "user.delete.after"
+              ) {
+                // Attached to options.user.deleteUser below.
               } else {
                 throw new Error("Unsupported hook fixture");
               }
@@ -1662,12 +1741,16 @@ async function runReferenceWorker(): Promise<void> {
           const resetPasswordFixtures = deliveryFixtures.filter(
             (fixture) => fixture.delivery === "resetPassword",
           );
+          const deleteAccountFixtures = deliveryFixtures.filter(
+            (fixture) => fixture.delivery === "deleteAccountVerification",
+          );
           for (const fixture of deliveryFixtures) {
             if (
               !isRecord(fixture) ||
               (fixture.delivery !== "emailVerification" &&
                 fixture.delivery !== "changeEmailConfirmation" &&
                 fixture.delivery !== "resetPassword" &&
+                fixture.delivery !== "deleteAccountVerification" &&
                 fixture.delivery !== "delivery") ||
               typeof fixture.name !== "string" ||
               fixture.name.length === 0 ||
@@ -1678,7 +1761,8 @@ async function runReferenceWorker(): Promise<void> {
             if (
               (fixture.delivery === "emailVerification" ||
                 fixture.delivery === "changeEmailConfirmation" ||
-                fixture.delivery === "resetPassword") &&
+                fixture.delivery === "resetPassword" ||
+                fixture.delivery === "deleteAccountVerification") &&
               fixture.channel !== "email"
             ) {
               throw new Error("Unsupported delivery fixture");
@@ -1861,6 +1945,142 @@ async function runReferenceWorker(): Promise<void> {
               }
             };
             userOptions.changeEmail = changeEmail;
+            options.user = userOptions;
+          }
+          const beforeDeleteHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "user.delete.before",
+          );
+          const afterDeleteHooks = hookFixtures.filter(
+            (fixture) => fixture.hook === "user.delete.after",
+          );
+          if (
+            beforeDeleteHooks.length > 0 ||
+            afterDeleteHooks.length > 0 ||
+            deleteAccountFixtures.length > 0
+          ) {
+            const userOptions = isRecord(options.user)
+              ? { ...options.user }
+              : {};
+            const deleteUser = isRecord(userOptions.deleteUser)
+              ? { ...userOptions.deleteUser }
+              : {};
+            const matchesVeto = (
+              fixture: ProfileHookFixture,
+              user: unknown,
+            ): boolean => {
+              if (
+                !("vetoValue" in fixture) ||
+                fixture.vetoValue === undefined ||
+                !isRecord(user)
+              ) {
+                return false;
+              }
+              return (
+                user.id === fixture.vetoValue ||
+                user.email === fixture.vetoValue
+              );
+            };
+            const deleteBlocked = (): Error => {
+              const failure = new Error("Deletion blocked");
+              failure.name = "APIError";
+              return Object.assign(failure, {
+                status: "BAD_REQUEST",
+                statusCode: 400,
+                body: { message: "Deletion blocked", code: "DELETE_BLOCKED" },
+                headers: {},
+              });
+            };
+            if (beforeDeleteHooks.length > 0) {
+              deleteUser.beforeDelete = async (user: unknown) => {
+                for (const fixture of beforeDeleteHooks) {
+                  if (matchesVeto(fixture, user)) throw deleteBlocked();
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (afterDeleteHooks.length > 0) {
+              deleteUser.afterDelete = async (user: unknown) => {
+                for (const fixture of afterDeleteHooks) {
+                  if (matchesVeto(fixture, user)) throw deleteBlocked();
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "hook",
+                      name: fixture.name,
+                      data: { user },
+                    },
+                  });
+                }
+              };
+            }
+            if (deleteAccountFixtures.length > 0) {
+              deleteUser.sendDeleteAccountVerification = async (
+                data: unknown,
+              ) => {
+                if (
+                  !isRecord(data) ||
+                  typeof data.url !== "string" ||
+                  typeof data.token !== "string" ||
+                  !isRecord(data.user)
+                ) {
+                  throw new Error(
+                    "Invalid delete-account verification fixture payload",
+                  );
+                }
+                const target =
+                  typeof data.user.email === "string" ? data.user.email : "";
+                const template =
+                  (deleteAccountFixtures[0] as { template?: string })
+                    .template ?? "email.delete_account";
+                if (workerConfig.profile.delivery !== undefined) {
+                  await deliverProfileMessage(
+                    workerConfig.profile,
+                    {
+                      channel: "email",
+                      recipient: target,
+                      template,
+                      variables: {
+                        name:
+                          typeof data.user.name === "string"
+                            ? data.user.name
+                            : "",
+                        email: target,
+                        token: data.token,
+                        link: data.url,
+                        url: data.url,
+                      },
+                    },
+                    process.env,
+                  );
+                }
+                for (const fixture of deleteAccountFixtures) {
+                  if (
+                    fixture.delivery !== "deleteAccountVerification"
+                  ) {
+                    continue;
+                  }
+                  send({
+                    type: "effect",
+                    effect: {
+                      kind: "delivery",
+                      name: fixture.name,
+                      channel: fixture.channel,
+                      target,
+                      url: data.url,
+                      data: { token: data.token, user: data.user },
+                    },
+                  });
+                }
+              };
+            }
+            userOptions.deleteUser = deleteUser;
             options.user = userOptions;
           }
           const passwordResetHooks = hookFixtures.filter(
@@ -2174,6 +2394,17 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "reset.direct.password"
           ) {
             value = await runReferenceResetDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            message.operation === "user.direct.update" ||
+            message.operation === "user.direct.updateSession" ||
+            message.operation === "user.direct.delete" ||
+            message.operation === "user.direct.deleteCallback"
+          ) {
+            value = await runReferenceUserDirect(
               authApi,
               message.operation,
               message.input,

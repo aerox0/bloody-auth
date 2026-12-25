@@ -124,33 +124,48 @@ priv fn verification_emit_effect(
     }
 }
 
-/// Probe-only verification hooks implementing the claims veto/after-effect
-/// fixtures on the Blood side. Never provided by the production server.
-pub layer ProbeVerificationHooks: bloody_auth.VerificationHooks needs {
+/// Probe-only verification hooks implementing configured
+/// `databaseHooks.verification` veto/after-effect fixtures on the Blood side.
+/// Never provided by the production server.
+pub layer ProbeVerificationHooks(
+    hooks: bloody_auth.VerificationHookSettings,
+): bloody_auth.VerificationHooks needs {
     std.sys.Stdio,
 } {
     fn create_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
-        if row.value == VERIFICATION_VETO_CREATE_VALUE {
-            .Veto
-        } else {
-            .Continue
+        for effect in hooks.create_before.clone() {
+            match effect.veto_value {
+                .Some(value) => if row.value == value {
+                    return .Veto
+                },
+                .None => (),
+            }
         }
+        .Continue
     }
 
     fn create_after(effect: bloody_auth.VerificationEffect) -> () {
-        verification_emit_effect("verification.create.after".clone(), effect.row)
-    }
-
-    fn delete_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
-        if row.value == VERIFICATION_VETO_DELETE_VALUE {
-            .Veto
-        } else {
-            .Continue
+        for hook in hooks.create_after.clone() {
+            verification_emit_effect(hook.name.clone(), effect.row.clone())
         }
     }
 
+    fn delete_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
+        for effect in hooks.delete_before.clone() {
+            match effect.veto_value {
+                .Some(value) => if row.value == value {
+                    return .Veto
+                },
+                .None => (),
+            }
+        }
+        .Continue
+    }
+
     fn delete_after(effect: bloody_auth.VerificationEffect) -> () {
-        verification_emit_effect("verification.delete.after".clone(), effect.row)
+        for hook in hooks.delete_after.clone() {
+            verification_emit_effect(hook.name.clone(), effect.row.clone())
+        }
     }
 }
 
@@ -228,6 +243,10 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "reset.direct.request"
         || operation == "reset.direct.callback"
         || operation == "reset.direct.password"
+        || operation == "user.direct.update"
+        || operation == "user.direct.updateSession"
+        || operation == "user.direct.delete"
+        || operation == "user.direct.deleteCallback"
 }
 
 @derive(std.Json)
@@ -1699,6 +1718,137 @@ priv fn reset_direct_probe(
     }
 }
 
+priv fn user_probe_reply_envelope(
+    reply: bloody_auth.Reply,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    if reply.status >= 300u16 && reply.status < 400u16 {
+        match reply.header("Location".clone()) {
+            .Some(location) => return email_probe_ok_redirect(location),
+            .None => (),
+        }
+    }
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    if reply.status >= 400u16 {
+        let trimmed: str = text.trim().clone()
+        let code: str = ""
+        let message: str = ""
+        if !trimmed.is_empty() {
+            let parsed: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(trimmed)?)
+            } catch {
+                _ => Option.None,
+            };
+            match parsed {
+                .Some(.Object { keys, values }) => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        if keys[i] == "code" {
+                            match values[i].clone() {
+                                .Str { value } => code = value,
+                                _ => (),
+                            }
+                        } else if keys[i] == "message" {
+                            match values[i].clone() {
+                                .Str { value } => message = value,
+                                _ => (),
+                            }
+                        }
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        }
+        let cause: bloody_auth.ErrorCause = if reply.status >= 500u16 {
+            .Internal
+        } else {
+            .InvalidInput
+        };
+        return email_probe_error(bloody_auth.AuthError.new(
+            cause,
+            reply.status,
+            code,
+            message,
+        ))
+    }
+    let trimmed: str = text.trim().clone()
+    email_probe_ok_value(trimmed)
+}
+
+priv fn user_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+} {
+    let resolved_ctx: bloody_auth.TrustedContext =
+        email_probe_context(auth.clone(), input.clone(), true)?
+    let ctx: bloody_auth.TrustedContext = match resolved_ctx.principal {
+        .Some(_) => resolved_ctx,
+        .None => bloody_auth.TrustedContext.library_as(
+            bloody_auth.Principal.new("".clone(), "".clone()),
+        ),
+    };
+    if operation == "user.direct.deleteCallback" {
+        let query_value: std.json.Value = match identity_field_value(input, "query".clone()) {
+            .Some(value) => value,
+            .None => std.json.Value.Object {
+                keys: std.buf.new<str>(),
+                values: std.buf.new<std.json.Value>(),
+            },
+        };
+        let payload: str = query_value.encode()
+        let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.invoke(
+                auth,
+                ctx,
+                "deleteUserCallback".clone(),
+                payload,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(reply) => user_probe_reply_envelope(reply),
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    let body_value: std.json.Value = match identity_field_value(input, "body".clone()) {
+        .Some(value) => value,
+        .None => std.json.Value.Object {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        },
+    };
+    let payload: str = body_value.encode()
+    let op_id: str = if operation == "user.direct.update" {
+        "updateUser".clone()
+    } else if operation == "user.direct.updateSession" {
+        "updateSession".clone()
+    } else {
+        "deleteUser".clone()
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(reply) => user_probe_reply_envelope(reply),
+        .Err(err) => email_probe_error(err),
+    }
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
@@ -1718,6 +1868,13 @@ pub fn core_probe_execute(
     bloody_auth.CacheSigner,
     CredentialFixture,
 } {
+    if operation == "user.direct.update"
+        || operation == "user.direct.updateSession"
+        || operation == "user.direct.delete"
+        || operation == "user.direct.deleteCallback"
+    {
+        return user_direct_probe(auth, operation, input)
+    }
     if operation == "reset.direct.request"
         || operation == "reset.direct.callback"
         || operation == "reset.direct.password"

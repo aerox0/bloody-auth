@@ -37,6 +37,18 @@ pub service ProbeDirect {
         row: bloody_auth.Verification,
     ) -> bloody_auth.VerificationHookDecision;
     fn verification_delete_after(effect: bloody_auth.VerificationEffect) -> ();
+    fn user_delete_before(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision;
+    fn user_delete_after(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> Result<(), bloody_auth.AuthError>;
 }
 
 pub layer ProbeDirect.None: ProbeDirect {
@@ -65,6 +77,56 @@ pub layer ProbeDirect.None: ProbeDirect {
         .Continue
     }
     fn verification_delete_after(_effect: bloody_auth.VerificationEffect) -> () {}
+    fn user_delete_before(
+        _user: bloody_auth.User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        .Continue
+    }
+    fn user_delete_after(
+        _user: bloody_auth.User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> Result<(), bloody_auth.AuthError> {
+        Result.Ok(())
+    }
+}
+
+priv layer IdentityHooksBridge: bloody_auth.IdentityHooks needs { ProbeDirect } {
+    fn before_commit(_user: bloody_auth.User) -> bloody_auth.IdentityHookDecision {
+        .Continue
+    }
+
+    fn after_create(_effect: bloody_auth.IdentityEffect) -> () {}
+
+    fn before_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> bloody_auth.IdentityHookDecision {
+        ProbeDirect.user_delete_before(user, user_json, effect_name, veto_value)
+    }
+
+    fn after_delete(
+        user: bloody_auth.User,
+        user_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        match ProbeDirect.user_delete_after(
+            user,
+            user_json,
+            effect_name,
+            veto_value,
+        ) {
+            .Ok(()) => (),
+            .Err(err) => fail err,
+        }
+    }
 }
 
 priv layer EmailEventsBridge: bloody_auth.EmailEvents needs { ProbeDirect } {
@@ -73,18 +135,66 @@ priv layer EmailEventsBridge: bloody_auth.EmailEvents needs { ProbeDirect } {
     }
 }
 
-priv layer VerificationHooksBridge: bloody_auth.VerificationHooks needs { ProbeDirect } {
+priv layer VerificationHooksBridge(
+    active: bool,
+    hooks: bloody_auth.VerificationHookSettings,
+): bloody_auth.VerificationHooks needs { ProbeDirect } {
     fn create_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
-        ProbeDirect.verification_create_before(row)
+        if !active {
+            return .Continue
+        }
+        for effect in hooks.create_before.clone() {
+            match effect.veto_value {
+                .Some(value) => if row.value == value {
+                    return .Veto
+                },
+                .None => (),
+            }
+        }
+        .Continue
     }
+
     fn create_after(effect: bloody_auth.VerificationEffect) -> () {
-        ProbeDirect.verification_create_after(effect)
+        if !active {
+            return
+        }
+        for hook in hooks.create_after.clone() {
+            ProbeDirect.email_event(
+                bloody_auth.verification_hook_effect_line(
+                    hook.name.clone(),
+                    effect.row.clone(),
+                ),
+            )
+        }
     }
+
     fn delete_before(row: bloody_auth.Verification) -> bloody_auth.VerificationHookDecision {
-        ProbeDirect.verification_delete_before(row)
+        if !active {
+            return .Continue
+        }
+        for effect in hooks.delete_before.clone() {
+            match effect.veto_value {
+                .Some(value) => if row.value == value {
+                    return .Veto
+                },
+                .None => (),
+            }
+        }
+        .Continue
     }
+
     fn delete_after(effect: bloody_auth.VerificationEffect) -> () {
-        ProbeDirect.verification_delete_after(effect)
+        if !active {
+            return
+        }
+        for hook in hooks.delete_after.clone() {
+            ProbeDirect.email_event(
+                bloody_auth.verification_hook_effect_line(
+                    hook.name.clone(),
+                    effect.row.clone(),
+                ),
+            )
+        }
     }
 }
 
@@ -469,6 +579,10 @@ priv fn execute_direct(
         || operation == "reset.direct.request"
         || operation == "reset.direct.callback"
         || operation == "reset.direct.password"
+        || operation == "user.direct.update"
+        || operation == "user.direct.updateSession"
+        || operation == "user.direct.delete"
+        || operation == "user.direct.deleteCallback"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
@@ -1050,8 +1164,8 @@ priv fn serve_bound(
                     AuthExchange(auth),
                     bloody_auth.DispatchHooks.None,
                     bloody_auth.CustomOperations.None,
-                    bloody_auth.IdentityHooks.None,
-                    VerificationHooksBridge,
+                    IdentityHooksBridge,
+                    VerificationHooksBridge(ipc, auth.config.verification_hooks.clone()),
                     bloody_auth.VerificationCleanup.Default,
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     EmailEventsBridge,
