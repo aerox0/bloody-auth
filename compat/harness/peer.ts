@@ -940,6 +940,109 @@ async function joseLegacyGcmDecode(
   return null;
 }
 
+function referenceErrorLocation(error: Record<string, unknown>): string | undefined {
+  const headers = error.headers;
+  if (headers instanceof Headers) {
+    return headers.get("location") ?? headers.get("Location") ?? undefined;
+  }
+  if (isRecord(headers)) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === "location" && typeof value === "string") {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+async function runReferenceEmailDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const callbackURL =
+    typeof input.callbackURL === "string" ? input.callbackURL : undefined;
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "email.direct.send") {
+    if (typeof input.email !== "string") {
+      throw new Error("email direct send requires email");
+    }
+    methodName = "sendVerificationEmail";
+    args = {
+      body: {
+        email: input.email,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "email.direct.verify") {
+    if (typeof input.token !== "string") {
+      throw new Error("email direct verify requires token");
+    }
+    methodName = "verifyEmail";
+    args = {
+      query: {
+        token: input.token,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else if (operation === "email.direct.change") {
+    if (typeof input.newEmail !== "string") {
+      throw new Error("email direct change requires newEmail");
+    }
+    methodName = "changeEmail";
+    args = {
+      body: {
+        newEmail: input.newEmail,
+        ...(callbackURL !== undefined ? { callbackURL } : {}),
+      },
+      headers,
+    };
+  } else {
+    throw new Error(`Unknown direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Unknown direct operation: ${methodName}`);
+  }
+  try {
+    const value = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    return { ok: true, value: value === undefined ? null : value };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : undefined;
+    if (statusCode === undefined) throw error;
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error);
+      if (location !== undefined) {
+        return { ok: true, redirect: true, location };
+      }
+    }
+    const body = isRecord(error.body) ? error.body : {};
+    const code = typeof body.code === "string" ? body.code : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return { ok: false, status: statusCode, code, message };
+  }
+}
+
 async function runReferenceJoseDirect(
   profile: ReferenceProfile,
   operation: string,
@@ -1826,6 +1929,16 @@ async function runReferenceWorker(): Promise<void> {
               }
               value = verificationView(row);
             }
+          } else if (
+            message.operation === "email.direct.send" ||
+            message.operation === "email.direct.verify" ||
+            message.operation === "email.direct.change"
+          ) {
+            value = await runReferenceEmailDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
           } else {
             if (
               !Object.prototype.hasOwnProperty.call(

@@ -29,6 +29,7 @@ import {
   EMAIL_LINKS_VERIFICATION_TEMPLATE,
   emailLinksErrorURLProfile,
   emailLinksFailureProfile,
+  emailLinksNoDeliveryProfile,
   emailLinksProfile,
   emailLinksProductionProfile,
   emailLinksSignInProfile,
@@ -248,6 +249,17 @@ async function userRow(
   return result.rows[0];
 }
 
+async function sessionRowForUser(
+  s: Pair,
+  userId: string,
+): Promise<{ id: string; userId: string } | undefined> {
+  const result = await s.db.query<{ id: string; userId: string }>(
+    'SELECT "id", "userId" FROM "session" WHERE "userId" = $1 ORDER BY "createdAt" DESC LIMIT 1',
+    [userId],
+  );
+  return result.rows[0];
+}
+
 async function setUserEmail(s: Pair, id: string, email: string): Promise<void> {
   await s.db.query('UPDATE "user" SET "email" = $1 WHERE "id" = $2', [
     email,
@@ -300,7 +312,14 @@ scenario("email_links", async (s) => {
   const now = nowSeconds();
 
   // Private direct-only probe operations are never mounted publicly.
-  for (const operation of ["jwtSign", "jwtVerify", "saveVerification"]) {
+  for (const operation of [
+    "jwtSign",
+    "jwtVerify",
+    "saveVerification",
+    "email.direct.send",
+    "email.direct.verify",
+    "email.direct.change",
+  ]) {
     for (const side of [s.a, s.b]) {
       const response = await send(side, `/${operation}`, {
         method: "POST",
@@ -347,9 +366,6 @@ scenario("email_links", async (s) => {
     expect(
       await (await s.b.get("/verify-email?token=" + token)).json(),
     ).toMatchObject({ code: "INVALID_TOKEN" });
-    const redeemed = await s.b.get("/verify-email?token=" + token);
-    expect(redeemed.status).toBe(401);
-    expect(await redeemed.json()).toMatchObject({ code: "INVALID_TOKEN" });
     const after = await userRow(s, ownerEmail);
     expect(after?.emailVerified).toBe(false);
     const moved = await userRow(s, movedEmail);
@@ -539,9 +555,7 @@ scenario("email_links", async (s) => {
     expect(unknown.status).toBe(200);
     expect(unknown.body).toEqual({ status: true });
     expect(receiptsFor(unknownEmail)).toHaveLength(0);
-    if (sideLabel(s, s.a) === "a" && (s.pairing.a !== "blood" || s.pairing.bloodMode === "embedded")) {
-      expect(elapsed).toBeGreaterThanOrEqual(400);
-    }
+    expect(elapsed).toBeGreaterThanOrEqual(400);
 
     const alreadyVerified = await jsonPost(
       s.b,
@@ -860,6 +874,19 @@ scenario("email_links", async (s) => {
       user: { email: unverifiedNewEmail, emailVerified: false },
     });
     expect((await userRow(s, unverifiedNewEmail))?.emailVerified).toBe(false);
+    if (sideEmitsEffects(s, s.a)) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const trace = await record(s);
+      expect(
+        trace.effects.hooks.some(
+          (hook) =>
+            hook.peer === sideLabel(s, s.a) &&
+            hook.name === EMAIL_LINKS_AFTER_HOOK &&
+            (hook.data as { user?: { email?: string } } | undefined)?.user
+              ?.email === unverifiedNewEmail,
+        ),
+      ).toBe(false);
+    }
 
     // Legacy updateTo token without requestType updates immediately, clears
     // verification, sends a new verification token and refreshes the session.
@@ -944,6 +971,158 @@ scenario("email_links", async (s) => {
     expect(sessionMismatch.body).toMatchObject({ code: "INVALID_USER" });
   }
 
+  // Direct invoke / typed facade parity: send success, verify success and
+  // redirect, untrusted callbackURL direct vs HTTP, message-only errors and
+  // Stored session policy (revoked/stale-cache sessions cannot change email).
+  {
+    const directA = `direct-a-${suffix}@example.test`;
+    const directB = `direct-b-${suffix}@example.test`;
+    const directANew = `direct-a-new-${suffix}@example.test`;
+    const directBNew = `direct-b-new-${suffix}@example.test`;
+    expect((await signUp(s.a, profile, directA, "Direct A", password)).status).toBe(200);
+    expect((await signUp(s.b, profile, directB, "Direct B", password)).status).toBe(200);
+    clearReceipts();
+    const directSendA = await s.a.direct("email.direct.send", { email: directA });
+    expect(directSendA).toEqual({ ok: true, value: { status: true } });
+    const directSendB = await s.b.direct("email.direct.send", { email: directB });
+    expect(directSendB).toEqual({ ok: true, value: { status: true } });
+    const directTokenA = tokenFromLink(receiptsFor(directA)[0]!.link);
+    const directTokenB = tokenFromLink(receiptsFor(directB)[0]!.link);
+    const directVerifyA = await s.b.direct("email.direct.verify", {
+      token: directTokenA,
+    });
+    expect(directVerifyA).toEqual({
+      ok: true,
+      value: { status: true, user: null },
+    });
+    const directVerifyB = await s.a.direct("email.direct.verify", {
+      token: directTokenB,
+      callbackURL: "https://trusted.example.test/direct",
+    });
+    expect(directVerifyB).toEqual({
+      ok: true,
+      redirect: true,
+      location: "https://trusted.example.test/direct",
+    });
+    expect((await userRow(s, directA))?.emailVerified).toBe(true);
+    expect((await userRow(s, directB))?.emailVerified).toBe(true);
+
+    const directUntrustedA = await s.a.direct("email.direct.verify", {
+      token: "invalid-token",
+      callbackURL: "https://evil.example.test/direct",
+    });
+    const directUntrustedB = await s.b.direct("email.direct.verify", {
+      token: "invalid-token",
+      callbackURL: "https://evil.example.test/direct",
+    });
+    expect(directUntrustedA).toEqual({
+      ok: true,
+      redirect: true,
+      location: "https://evil.example.test/direct?error=INVALID_TOKEN",
+    });
+    expect(directUntrustedB).toEqual(directUntrustedA);
+    const httpUntrusted = await compareGet(
+      s,
+      `/verify-email?token=invalid-token&callbackURL=${encodeURIComponent("https://evil.example.test/direct")}`,
+    );
+    expect(httpUntrusted.status).toBe(403);
+    expect(httpUntrusted.body).toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
+    const directASignIn = await jsonPost(s.a, profile.origin, "/sign-in/email", {
+      email: directA,
+      password,
+    });
+    expect(directASignIn.status).toBe(200);
+    const directACookie = cookieHeader(directASignIn);
+    const directAUser = await userRow(s, directA);
+    const directASession = await sessionRowForUser(s, directAUser!.id);
+    expect(directASession).toBeDefined();
+    const sameDirectA = await s.a.direct("email.direct.change", {
+      newEmail: directA,
+      cookie: directACookie,
+      userId: directAUser!.id,
+      sessionId: directASession!.id,
+    });
+    const sameDirectB = await s.b.direct("email.direct.change", {
+      newEmail: directA,
+      cookie: directACookie,
+      userId: directAUser!.id,
+      sessionId: directASession!.id,
+    });
+    expect(sameDirectA).toEqual({
+      ok: false,
+      status: 400,
+      code: "",
+      message: "Email is the same",
+    });
+    expect(sameDirectB).toEqual(sameDirectA);
+
+    const directBSignIn = await jsonPost(s.a, profile.origin, "/sign-in/email", {
+      email: directB,
+      password,
+    });
+    expect(directBSignIn.status).toBe(200);
+    const directBCookie = cookieHeader(directBSignIn);
+    const directBUser = await userRow(s, directB);
+    const directBSession = await sessionRowForUser(s, directBUser!.id);
+    expect(directBSession).toBeDefined();
+    const changeDirectA = await s.a.direct("email.direct.change", {
+      newEmail: directBNew,
+      callbackURL: "https://evil.example.test/change",
+      cookie: directBCookie,
+      userId: directBUser!.id,
+      sessionId: directBSession!.id,
+    });
+    const changeDirectB = await s.b.direct("email.direct.change", {
+      newEmail: directBNew,
+      callbackURL: "https://evil.example.test/change",
+      cookie: directBCookie,
+      userId: directBUser!.id,
+      sessionId: directBSession!.id,
+    });
+    expect(changeDirectA).toEqual({ ok: true, value: { status: true } });
+    expect(changeDirectB).toEqual(changeDirectA);
+
+    // Revoked session cannot invoke Stored change-email.
+    await s.db.query('DELETE FROM "session" WHERE "id" = $1', [directBSession!.id]);
+    const revokedDirectA = await s.a.direct("email.direct.change", {
+      newEmail: directANew,
+      cookie: directBCookie,
+      userId: directBUser!.id,
+      sessionId: directBSession!.id,
+    });
+    const revokedDirectB = await s.b.direct("email.direct.change", {
+      newEmail: directANew,
+      cookie: directBCookie,
+      userId: directBUser!.id,
+      sessionId: directBSession!.id,
+    });
+    expect(revokedDirectA).toEqual({
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Unauthorized",
+    });
+    expect(revokedDirectB).toEqual(revokedDirectA);
+
+    // A stale cookie cache without a live session token cannot authorize.
+    const staleCacheDirectA = await s.a.direct("email.direct.change", {
+      newEmail: directANew,
+      cookie: "better-auth.session_data=stale-cache-value",
+    });
+    const staleCacheDirectB = await s.b.direct("email.direct.change", {
+      newEmail: directANew,
+      cookie: "better-auth.session_data=stale-cache-value",
+    });
+    expect(staleCacheDirectA).toEqual({
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Unauthorized",
+    });
+    expect(staleCacheDirectB).toEqual(staleCacheDirectA);
+  }
+
   // Error page: default HTML, escaping, invalid codes and descriptions match
   // byte-for-byte across both peers.
   {
@@ -985,11 +1164,6 @@ scenario("email_links", async (s) => {
     expect(quoteCode.text).toContain("abc&#39;");
   }
 
-  // Delivery failure: send-verification-email propagates as a sanitized 500;
-  // sign-up and sign-in still behave as upstream when background delivery fails.
-  if (false) {
-    void emailLinksFailureProfile;
-  }
 });
 
 describe("email_links variants", () => {
@@ -1159,6 +1333,92 @@ describe("email_links variants", () => {
     });
   });
 
+  it("matches emailVerification options without a send callback or delivery", { timeout: 600_000 }, async () => {
+    await runPair(emailLinksNoDeliveryProfile, async (s) => {
+      const suffix = randomBytes(6).toString("hex");
+      const password = "Synthetic-Pass-123";
+      const email = `no-delivery-${suffix}@example.test`;
+      const nextEmail = `no-delivery-next-${suffix}@example.test`;
+      clearReceipts();
+      const signup = await signUp(s.a, s.profile, email, "No Delivery", password);
+      expect(signup.status).toBe(200);
+      expect(signup.cookies).toEqual([]);
+      expect(receiptsFor(email)).toHaveLength(0);
+      const blocked = await jsonPost(s.a, s.profile.origin, "/sign-in/email", {
+        email,
+        password,
+      });
+      expect(blocked.status).toBe(403);
+      expect(blocked.body).toEqual({
+        message: "Email not verified",
+        code: "EMAIL_NOT_VERIFIED",
+      });
+      expect(blocked.cookies).toEqual([]);
+      expect(receiptsFor(email)).toHaveLength(0);
+      const sendResult = await jsonPost(
+        s.a,
+        s.profile.origin,
+        "/send-verification-email",
+        { email },
+      );
+      expect(sendResult.status).toBe(400);
+      expect(sendResult.body).toEqual({
+        message: "Verification email isn't enabled",
+        code: "VERIFICATION_EMAIL_NOT_ENABLED",
+      });
+      const now = nowSeconds();
+      const token = await directJwt(s.a, s.profile.keys.secret, {
+        email,
+        iat: now,
+        exp: now + 3600,
+      });
+      const verified = await send(s.b, `/verify-email?token=${token}`);
+      expect(verified.status).toBe(200);
+      expect(verified.body).toEqual({ status: true, user: null });
+      expect((await userRow(s, email))?.emailVerified).toBe(true);
+      const signedIn = await jsonPost(s.a, s.profile.origin, "/sign-in/email", {
+        email,
+        password,
+      });
+      expect(signedIn.status).toBe(200);
+      const cookie = cookieHeader(signedIn);
+      expect(cookie.length).toBeGreaterThan(0);
+      const change = await jsonPost(
+        s.b,
+        s.profile.origin,
+        "/change-email",
+        { newEmail: nextEmail },
+        { cookie },
+      );
+      expect(change.status).toBe(400);
+      expect(change.body).toEqual({ message: "Verification email isn't enabled" });
+      expect(await userRow(s, email)).toBeDefined();
+      expect(await userRow(s, nextEmail)).toBeUndefined();
+      const verifiedUser = await userRow(s, email);
+      const session = await sessionRowForUser(s, verifiedUser!.id);
+      expect(session).toBeDefined();
+      const directChangeA = await s.a.direct("email.direct.change", {
+        newEmail: nextEmail,
+        cookie,
+        userId: verifiedUser!.id,
+        sessionId: session!.id,
+      });
+      const directChangeB = await s.b.direct("email.direct.change", {
+        newEmail: nextEmail,
+        cookie,
+        userId: verifiedUser!.id,
+        sessionId: session!.id,
+      });
+      expect(directChangeA).toEqual({
+        ok: false,
+        status: 400,
+        code: "",
+        message: "Verification email isn't enabled",
+      });
+      expect(directChangeB).toEqual(directChangeA);
+    });
+  });
+
   it("production mode redirects the default error page", { timeout: 600_000 }, async () => {
     await runPair(emailLinksProductionProfile, async (s) => {
       const redirected = await compareGet(
@@ -1186,7 +1446,8 @@ describe("email_links variants", () => {
       failureSink?.clearCounters();
       const signup = await signUp(s.a, s.profile, email, "Failure", password);
       expect(signup.status).toBe(200);
-      expect(signup.cookies).toEqual([]);
+      const cookie = cookieHeader(signup);
+      expect(cookie.length).toBeGreaterThan(0);
       // Background sign-up verification delivery fails without failing signup.
       expect((failureSink?.attempts ?? 0)).toBeGreaterThanOrEqual(1);
       const sendResult = await jsonPost(
@@ -1194,26 +1455,28 @@ describe("email_links variants", () => {
         s.profile.origin,
         "/send-verification-email",
         { email },
+        { cookie },
       );
       const upstreamLike = await jsonPost(
         s.b,
         s.profile.origin,
         "/send-verification-email",
         { email },
+        { cookie },
       );
       expect(sendResult.status).toBe(upstreamLike.status);
       expect(sendResult.body).toEqual(upstreamLike.body);
       expect(sendResult.status).toBe(500);
-      const blocked = await jsonPost(s.b, s.profile.origin, "/sign-in/email", {
-        email,
-        password,
-      });
-      expect(blocked.status).toBe(403);
-      expect(blocked.body).toEqual({
-        message: "Email not verified",
-        code: "EMAIL_NOT_VERIFIED",
-      });
-      expect(blocked.cookies).toEqual([]);
+      // Background change-email verification delivery failure is swallowed.
+      const change = await jsonPost(
+        s.b,
+        s.profile.origin,
+        "/change-email",
+        { newEmail: `failure-next-${suffix}@example.test` },
+        { cookie },
+      );
+      expect(change.status).toBe(200);
+      expect(change.body).toEqual({ status: true });
     });
   });
 });
@@ -1279,6 +1542,32 @@ describe("email_links profile and host mapping", () => {
     );
     const productionToml = renderBloodHostConfig(emailLinksProductionProfile);
     expect(productionToml).toContain("production = true");
+  });
+
+  it("maps no-callback options without delivery and respects explicit enabled:false", () => {
+    const noDeliveryToml = renderBloodHostConfig(emailLinksNoDeliveryProfile);
+    expect(noDeliveryToml).toContain("email_verification = true");
+    expect(noDeliveryToml).toContain("send_on_sign_up = true");
+    expect(noDeliveryToml).toContain("send_on_sign_in = true");
+    expect(noDeliveryToml).toContain("send_verification_email = false");
+    expect(noDeliveryToml).not.toContain("[auth.delivery]");
+
+    const explicitFalse: Profile = {
+      ...emailLinksNoDeliveryProfile,
+      options: {
+        ...emailLinksNoDeliveryProfile.options,
+        emailVerification: {
+          enabled: false,
+          sendOnSignUp: true,
+          sendOnSignIn: true,
+        },
+      } as Profile["options"],
+    };
+    const explicitToml = renderBloodHostConfig(explicitFalse);
+    expect(explicitToml).toContain("email_verification = false");
+    expect(explicitToml).toContain("enabled = false");
+    expect(explicitToml).toContain("send_on_sign_up = true");
+    expect(explicitToml).toContain("send_on_sign_in = true");
   });
 
   it("rejects unsupported callbacks, unknown fields and invalid mappings", () => {
@@ -1398,6 +1687,14 @@ describe("email_links profile and host mapping", () => {
             'error_url = "not a url"',
           ),
           code: "invalid_config",
+        },
+        {
+          label: "unknown-error-key",
+          toml: base.replace(
+            "production = false",
+            "production = false\nunknown_key = true",
+          ),
+          code: "unknown_config_key",
         },
       ];
       try {

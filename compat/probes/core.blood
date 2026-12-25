@@ -177,6 +177,9 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "revokeSession"
         || operation == "revokeSessions"
         || operation == "revokeOtherSessions"
+        || operation == "email.direct.send"
+        || operation == "email.direct.verify"
+        || operation == "email.direct.change"
 }
 
 @derive(std.Json)
@@ -1079,6 +1082,203 @@ priv fn session_probe_execute(
     Result.Err(identity_input_error("unknown session direct operation"))
 }
 
+priv fn email_probe_parse_json(text: str) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(identity_input_error("email direct probe produced invalid json")),
+    }
+}
+
+priv fn email_probe_ok_value(value_json: str) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = "{\"ok\":true,\"value\":${value_json}}"
+    email_probe_parse_json(text)
+}
+
+priv fn email_probe_ok_redirect(location: str) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = "{\"ok\":true,\"redirect\":true,\"location\":${bloody_auth.json_quote(location)}}"
+    email_probe_parse_json(text)
+}
+
+priv fn email_probe_error(err: bloody_auth.AuthError) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let status_text: str = std.text.show(err.status.to_u64())
+    let text: str = "{\"ok\":false,\"status\":${status_text},\"code\":${bloody_auth.json_quote(err.code)},\"message\":${bloody_auth.json_quote(err.message)}}"
+    email_probe_parse_json(text)
+}
+
+priv fn email_probe_context(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+    require_principal: bool,
+) -> Result<bloody_auth.TrustedContext, bloody_auth_server.IpcError> needs {
+    sql.Db,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie")?
+    if require_principal {
+        match cookie {
+            .Some(wire) => {
+                let call: bloody_auth.Call =
+                    probe_call_with_cookie(auth.config.clone(), Option.Some(wire))
+                match bloody_auth.session_token_from_cookie(
+                    call,
+                    auth.config.cookies.clone(),
+                ) {
+                    .Some(token) => {
+                        let found: Result<Option<bloody_auth.Session>, bloody_auth.AuthError> = try {
+                            Result.Ok(bloody_auth.find_session_by_token_with_config(
+                                auth.config.clone(),
+                                token,
+                            )?)
+                        } catch {
+                            _ => Result.Ok(Option.None),
+                        }
+                        match found {
+                            .Ok(.Some(session)) => {
+                                return Result.Ok(
+                                    bloody_auth.TrustedContext.library_as(
+                                        bloody_auth.Principal.new(
+                                            session.user_id.clone(),
+                                            session.id.clone(),
+                                        ),
+                                    ),
+                                )
+                            },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+                // A cookie that does not name a live session must fail the
+                // Stored policy authoritatively, matching upstream.
+                return Result.Ok(
+                    bloody_auth.TrustedContext.library_as(
+                        bloody_auth.Principal.new(
+                            "".clone(),
+                            "".clone(),
+                        ),
+                    ),
+                )
+            },
+            .None => (),
+        }
+        let user_id: Option<str> = identity_optional_str(input.clone(), "userId")?
+        let session_id: Option<str> = identity_optional_str(input, "sessionId")?
+        match user_id {
+            .Some(uid) => match session_id {
+                .Some(sid) => return Result.Ok(
+                    bloody_auth.TrustedContext.library_as(
+                        bloody_auth.Principal.new(uid, sid),
+                    ),
+                ),
+                .None => (),
+            },
+            .None => (),
+        }
+        return Result.Ok(bloody_auth.TrustedContext.library())
+    }
+    match cookie {
+        .Some(wire) => Result.Ok(
+            bloody_auth.TrustedContext.library().with_cookie(wire),
+        ),
+        .None => Result.Ok(bloody_auth.TrustedContext.library()),
+    }
+}
+
+priv fn email_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+} {
+    if operation == "email.direct.send" {
+        let email: str = identity_required_str(input.clone(), "email")?
+        let callback_url: Option<str> = identity_optional_str(input.clone(), "callbackURL")?
+        let ctx: bloody_auth.TrustedContext =
+            email_probe_context(auth.clone(), input, false)?
+        let outcome: Result<bloody_auth.EmailActionStatus, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_send_verification_email(
+                auth,
+                ctx,
+                bloody_auth.SendVerificationEmailInput {
+                    email: email,
+                    callback_url: callback_url,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => email_probe_ok_value(std.json.encode(value)),
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    if operation == "email.direct.verify" {
+        let token: str = identity_required_str(input.clone(), "token")?
+        let callback_url: Option<str> = identity_optional_str(input.clone(), "callbackURL")?
+        let ctx: bloody_auth.TrustedContext =
+            email_probe_context(auth.clone(), input, false)?
+        let outcome: Result<bloody_auth.VerifyEmailOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_verify_email(
+                auth,
+                ctx,
+                bloody_auth.VerifyEmailInput {
+                    token: token,
+                    callback_url: callback_url,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(value) => match value.redirect {
+                .Some(true) => match value.url {
+                    .Some(location) => email_probe_ok_redirect(location),
+                    .None => email_probe_error(bloody_auth.AuthError.new(
+                        .Internal,
+                        500u16,
+                        "invalid_operation_output".clone(),
+                        "invalid operation output".clone(),
+                    )),
+                },
+                _ => email_probe_ok_value(std.json.encode(value)),
+            },
+            .Err(err) => email_probe_error(err),
+        }
+    }
+    let new_email: str = identity_required_str(input.clone(), "newEmail")?
+    let callback_url: Option<str> = identity_optional_str(input.clone(), "callbackURL")?
+    let ctx: bloody_auth.TrustedContext =
+        email_probe_context(auth.clone(), input, true)?
+    let outcome: Result<bloody_auth.EmailActionStatus, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_change_email(
+            auth,
+            ctx,
+            bloody_auth.ChangeEmailInput {
+                new_email: new_email,
+                callback_url: callback_url,
+            },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(value) => email_probe_ok_value(std.json.encode(value)),
+        .Err(err) => email_probe_error(err),
+    }
+}
+
 pub fn core_probe_execute(
     auth: bloody_auth.Auth,
     operation: str,
@@ -1097,6 +1297,12 @@ pub fn core_probe_execute(
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
 } {
+    if operation == "email.direct.send"
+        || operation == "email.direct.verify"
+        || operation == "email.direct.change"
+    {
+        return email_direct_probe(auth, operation, input)
+    }
     if operation == "seal" {
         return envelope_probe_seal(auth, input)
     }

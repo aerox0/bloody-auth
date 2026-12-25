@@ -19,7 +19,7 @@ pub struct SignUpEmailInput {
     pub email: str,
     pub password: str,
     @std.Json(omit_empty: true) pub image: Option<str> = .None,
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
     @std.Json(omit_empty: true) pub remember_me: Option<bool> = .None,
 }
 
@@ -29,7 +29,7 @@ pub struct SignUpEmailInput {
 pub struct SignInEmailInput {
     pub email: str,
     pub password: str,
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
     @std.Json(omit_empty: true) pub remember_me: Option<bool> = .None,
 }
 
@@ -41,7 +41,7 @@ pub struct GetSessionInput {}
 @derive(std.Json, Eq)
 @std.Json(rename_all: "camelCase")
 pub struct SignOutInput {
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
     @std.Json(omit_empty: true) pub disable_redirect: Option<bool> = .None,
     @std.Json(omit_empty: true) pub state: Option<str> = .None,
 }
@@ -51,7 +51,7 @@ pub struct SignOutInput {
 @std.Json(rename_all: "camelCase")
 pub struct SendVerificationEmailInput {
     pub email: str,
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
 }
 
 /// Typed output for `{status: true}` routes.
@@ -65,15 +65,19 @@ pub struct EmailActionStatus {
 @std.Json(rename_all: "camelCase")
 pub struct VerifyEmailInput {
     pub token: str,
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
 }
 
-/// Typed output for `GET /verify-email` JSON responses.
+/// Typed output for `GET /verify-email` responses. JSON responses use
+/// `{status, user}`; callbackURL redirects surface `redirect: true` and the
+/// Location URL in `url`, matching the typed sign-in redirect shape.
 @derive(std.Json, Eq)
 @std.Json(rename_all: "camelCase")
 pub struct VerifyEmailOutput {
     pub status: bool,
-    @std.Json(omit_empty: true) pub user: Option<SignUpUser> = .None,
+    pub user: Option<SignUpUser> = .None,
+    @std.Json(omit_empty: true) pub redirect: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub url: Option<str> = .None,
 }
 
 /// Typed input for `POST /change-email`.
@@ -81,7 +85,7 @@ pub struct VerifyEmailOutput {
 @std.Json(rename_all: "camelCase")
 pub struct ChangeEmailInput {
     pub new_email: str,
-    @std.Json(omit_empty: true) pub callback_url: Option<str> = .None,
+    @std.Json(rename: "callbackURL", omit_empty: true) pub callback_url: Option<str> = .None,
 }
 
 /// Typed input for `GET /error` direct invocation.
@@ -102,12 +106,6 @@ pub struct ErrorPageOutput {
     @std.Json(omit_empty: true) pub body: Option<str> = .None,
 }
 
-@derive(std.Json, Eq)
-priv struct ApiErrorBody {
-    pub message: str,
-    pub code: str,
-}
-
 priv fn invalid_operation_output() -> AuthError {
     AuthError.new(
         .Internal,
@@ -117,27 +115,60 @@ priv fn invalid_operation_output() -> AuthError {
     )
 }
 
+/// Decode an error reply body. Upstream `APIError.fromStatus` bodies may carry
+/// only `message` (e.g. "Email is the same"), so `code` is optional and maps
+/// to an empty code on the Blood AuthError surface instead of turning a 400
+/// into an internal decode failure.
+priv fn api_decode_error(reply: Reply) -> AuthError {
+    let parsed_result: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.decode_bytes<std.json.Value>(reply.body.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let parsed: std.json.Value = match parsed_result {
+        .Ok(value) => value,
+        .Err(_) => return invalid_operation_output(),
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let message: Option<str> = Option.None
+            let code: str = ""
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "message" {
+                    match values[i].clone() {
+                        .Str { value: text } => message = .Some(text),
+                        _ => return invalid_operation_output(),
+                    }
+                } else if keys[i] == "code" {
+                    match values[i].clone() {
+                        .Str { value: text } => code = text,
+                        _ => return invalid_operation_output(),
+                    }
+                }
+                i += 1u64
+            }
+            let message_text: str = match message {
+                .Some(value) => value,
+                .None => return invalid_operation_output(),
+            }
+            let cause: ErrorCause = if reply.status >= 500u16 {
+                .Internal
+            } else {
+                .InvalidInput
+            }
+            AuthError.new(cause, reply.status, code, message_text)
+        },
+        _ => invalid_operation_output(),
+    }
+}
+
 /// Decode a direct operation reply. Error replies keep their safe public
 /// status/code/message; malformed or mismatched payloads become a sanitized
 /// internal error without echoing body contents.
 priv fn api_decode<T: std.Json>(reply: Reply) -> T fails { AuthError } {
     if reply.status >= 400u16 {
-        let parsed: ApiErrorBody = try {
-            std.json.decode_bytes<ApiErrorBody>(reply.body.view_of())?
-        } catch {
-            _ => fail invalid_operation_output(),
-        }
-        let cause: ErrorCause = if reply.status >= 500u16 {
-            .Internal
-        } else {
-            .InvalidInput
-        }
-        fail AuthError.new(
-            cause,
-            reply.status,
-            parsed.code.clone(),
-            parsed.message.clone(),
-        )
+        fail api_decode_error(reply)
     }
     let output: T = try {
         std.json.decode_bytes<T>(reply.body.view_of())?
@@ -377,6 +408,19 @@ pub fn api_verify_email(
 } fails { AuthError } {
     let encoded: str = std.json.encode(input)
     let reply: Reply = invoke(auth, ctx, "email.verify", encoded)?
+    if reply.status >= 300u16 && reply.status < 400u16 {
+        match reply.header("Location".clone()) {
+            .Some(location) => {
+                return VerifyEmailOutput {
+                    status: true,
+                    user: Option.None,
+                    redirect: .Some(true),
+                    url: .Some(location),
+                }
+            },
+            .None => (),
+        }
+    }
     let output: VerifyEmailOutput = api_decode<VerifyEmailOutput>(reply)?
     output
 }

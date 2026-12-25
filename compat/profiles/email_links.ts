@@ -342,7 +342,7 @@ export const emailLinksFailureProfile: Profile = emailLinksProfileFor({
       minPasswordLength: 8,
       maxPasswordLength: 128,
       disableSignUp: false,
-      requireEmailVerification: true,
+      requireEmailVerification: false,
     },
     emailVerification: {
       enabled: true,
@@ -370,5 +370,36 @@ export const emailLinksFailureProfile: Profile = emailLinksProfileFor({
     ],
   },
 });
+
+/// Matched upstream emailVerification options with no send callback and no
+/// delivery configuration: sends are no-ops, the send endpoint is disabled and
+/// change-email reports the availability error.
+export const emailLinksNoDeliveryProfile: Profile = {
+  ...defaultProfile,
+  id: "email-links-no-delivery",
+  keys: {
+    secret: randomBytes(32).toString("base64url"),
+  },
+  options: {
+    ...baseOptions(),
+    emailAndPassword: {
+      enabled: true,
+      autoSignIn: true,
+      minPasswordLength: 8,
+      maxPasswordLength: 128,
+      disableSignUp: false,
+      requireEmailVerification: true,
+    },
+    emailVerification: {
+      sendOnSignUp: true,
+      sendOnSignIn: true,
+    },
+    user: {
+      changeEmail: {
+        enabled: true,
+      },
+    },
+  } as Profile["options"],
+};
 
 export default emailLinksProfile;

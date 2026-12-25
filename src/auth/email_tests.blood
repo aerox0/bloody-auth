@@ -387,7 +387,7 @@ test "email_error_page_sanitize_html_customize_redirects_and_validation" {
     let error_url_config: Config = Config {
         on_api_error: OnApiErrorSettings {
             error_url: "https://trusted.example.test/error-page?existing=1#frag".clone(),
-            production: false,
+            production: true,
             customize_default_error_page: .None,
         },
         ..base.clone()
@@ -550,6 +550,67 @@ test "email_services_configured_effects_hooks_and_none_refusal" {
         }
         assert code == "delivery_unavailable"
         EmailServices.hook("after".clone(), "".clone(), user)?
+    }
+}
+
+test "email_verify_direct_invoke_skips_query_origin_check_but_http_enforces" {
+    let config: Config = email_test_base_config()
+    let auth: Auth = configure(config.clone())?
+    provide {
+        EmailServices.None,
+        EmailTestDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let untrusted_call: Call = email_test_call(
+            config.clone(),
+            .Get,
+            "/api/auth/verify-email".clone(),
+            "token=invalid-token&callbackURL=https%3A%2F%2Fevil.example.test%2Fx".clone(),
+            "".clone(),
+        )
+        let http_reply: Reply = verify_email(untrusted_call)
+        assert http_reply.status == 403u16
+        let http_body: str = std.bytes.to_str(http_reply.body.view_of()) ?? ""
+        assert http_body.contains("INVALID_CALLBACK_URL")
+
+        let trusted_call: Call = email_test_call(
+            config.clone(),
+            .Get,
+            "/api/auth/verify-email".clone(),
+            "token=invalid-token&callbackURL=https%3A%2F%2Fevil.example.test%2Fx".clone(),
+            "".clone(),
+        )
+        trusted_call.context = TrustedContext.library()
+        let direct_reply: Reply = verify_email(trusted_call)
+        assert direct_reply.status == 302u16
+        assert direct_reply.header("Location".clone()) == .Some(
+            "https://evil.example.test/x?error=INVALID_TOKEN".clone(),
+        )
+    }
+    provide {
+        EmailServices.None,
+        CustomOperations.None,
+        EmailTestDb,
+        IdentityHooks.None,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let output: VerifyEmailOutput = api_verify_email(
+            auth,
+            TrustedContext.library(),
+            VerifyEmailInput {
+                token: "invalid-token".clone(),
+                callback_url: .Some("https://evil.example.test/x".clone()),
+            },
+        )?
+        assert output.status
+        assert output.redirect == .Some(true)
+        assert output.url == .Some("https://evil.example.test/x?error=INVALID_TOKEN".clone())
     }
 }
 

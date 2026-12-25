@@ -1287,19 +1287,19 @@ function hostEmailVerificationOptions(
   const afterEffects = hookFixtures
     .filter((hook) => hook.hook === "emailVerification.after")
     .map((hook) => hook.name);
-  if (verificationFixtures.length > 0 || beforeEffects.length > 0 || afterEffects.length > 0) {
-    if (!explicitEnabled || raw === undefined) {
+  if (!explicitEnabled) {
+    if (
+      verificationFixtures.length > 0 ||
+      beforeEffects.length > 0 ||
+      afterEffects.length > 0 ||
+      (raw !== undefined &&
+        (sendOnSignUp !== undefined ||
+          sendOnSignIn ||
+          autoSignInAfterVerification ||
+          expiresIn !== 3600))
+    ) {
       enabled = true;
     }
-  }
-  if (
-    raw !== undefined &&
-    (sendOnSignUp !== undefined ||
-      sendOnSignIn ||
-      autoSignInAfterVerification ||
-      expiresIn !== 3600)
-  ) {
-    enabled = true;
   }
   const sendVerificationEmail = verificationFixtures.length > 0;
   let template = "";
