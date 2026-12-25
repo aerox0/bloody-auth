@@ -445,45 +445,50 @@ priv fn accounts_session_error(err: AuthError) -> Reply {
     error_reply(err)
 }
 
+/// Prepend session-resolver Set-Cookie headers so route-specific cookie writes
+/// (for example refreshed account_data) follow them, matching upstream
+/// getSessionFromCtx copying middleware headers before the handler runs.
+priv fn accounts_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
 priv fn accounts_require_session_user(
     call: Call,
     policy: Policy,
-) -> Result<(Session, User), Reply> needs { sql.Db, std.sys.Clock } {
-    let session_result: Result<Session, AuthError> = try {
-        Result.Ok(require_session(call.clone(), policy)?)
-    } catch {
-        err => Result.Err(err),
-    };
-    let session: Session = match session_result {
-        .Ok(value) => value,
-        .Err(err) => return Result.Err(accounts_session_error(err)),
-    };
-    let user_result: Result<Option<User>, AuthError> = try {
-        Result.Ok(find_user_by_id_with_config(
-            call.config.clone(),
-            session.user_id.clone(),
-        )?)
-    } catch {
-        err => Result.Err(err),
-    };
-    let user: Option<User> = match user_result {
-        .Ok(value) => value,
-        .Err(err) => return Result.Err(accounts_session_error(err)),
-    };
-    match user {
-        .Some(value) => Result.Ok((session, value)),
-        .None => Result.Err(credential_error(
-            401u16,
-            "UNAUTHORIZED".clone(),
-            "Unauthorized".clone(),
-        )),
+) -> Result<(Session, User, Vec<Header>), Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call, policy)
+    match resolved {
+        .Ok(value) => Result.Ok((value.0.session, value.0.user, value.1)),
+        .Err(reply) => Result.Err(reply),
     }
 }
 
 priv fn accounts_resolve_user(
     call: Call,
     supplied_user_id: Option<str>,
-) -> Result<str, Reply> needs { sql.Db, std.sys.Clock } {
+) -> Result<(str, Vec<Header>), Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
     let trusted: bool = call.context.trusted
     let has_cookie: bool = match call.cookie.clone() {
         .Some(wire) => !wire.is_empty(),
@@ -491,32 +496,26 @@ priv fn accounts_resolve_user(
     };
     let has_principal: bool = call.principal is Option.Some { .. }
     let can_resolve: bool = !trusted || has_cookie || has_principal
-    let mut_session: Option<Session> = Option.None
     if can_resolve {
-        let session_result: Result<Session, AuthError> = try {
-            Result.Ok(require_session(call.clone(), .Stored)?)
-        } catch {
-            err => Result.Err(err),
-        };
-        match session_result {
-            .Ok(value) => mut_session = Option.Some(value),
-            .Err(_) => mut_session = Option.None,
+        let resolved: (Option<SessionContext>, Vec<Header>) =
+            resolve_session_context(call.clone(), .Stored)
+        match resolved.0 {
+            .Some(context) => return Result.Ok((context.session.user_id, resolved.1)),
+            .None => {
+                return Result.Err(accounts_append_headers(
+                    credential_error(
+                        401u16,
+                        "UNAUTHORIZED".clone(),
+                        "Unauthorized".clone(),
+                    ),
+                    resolved.1,
+                ))
+            },
         }
-    }
-    match mut_session {
-        .Some(session) => return Result.Ok(session.user_id.clone()),
-        .None => (),
-    }
-    if !trusted || has_cookie || has_principal {
-        return Result.Err(credential_error(
-            401u16,
-            "UNAUTHORIZED".clone(),
-            "Unauthorized".clone(),
-        ))
     }
     match supplied_user_id {
         .Some(value) => if !value.is_empty() {
-            Result.Ok(value.clone())
+            Result.Ok((value.clone(), Vec.new<Header>()))
         } else {
             Result.Err(credential_error(
                 400u16,
@@ -879,18 +878,37 @@ priv fn accounts_json_add_str(
 }
 
 /// `GET /list-accounts` — list all accounts linked to the current user.
-pub fn list_accounts(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
+pub fn list_accounts(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
     let config: Config = call.config.clone()
-    let session_result: Result<(Session, User), Reply> =
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
         accounts_require_session_user(call.clone(), .Session)
-    let resolved: (Session, User) = match session_result {
+    let resolved: (Session, User, Vec<Header>) = match session_result {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
+    let reply: Reply = list_accounts_inner(
+        call.clone(),
+        config.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn list_accounts_inner(
+    call: Call,
+    config: Config,
+    session: Session,
+) -> Reply needs { sql.Db } {
+    let _ = call
     let accounts_result: Result<Vec<Account>, AuthError> = try {
         Result.Ok(find_accounts_by_user_with_config(
             config.clone(),
-            resolved.0.user_id.clone(),
+            session.user_id.clone(),
         )?)
     } catch {
         err => Result.Err(err),
@@ -963,14 +981,6 @@ pub fn link_social(call: Call) -> Reply needs {
     OAuthContext,
 } {
     let config: Config = call.config.clone()
-    let session_result: Result<(Session, User), Reply> =
-        accounts_require_session_user(call.clone(), .Stored)
-    let resolved: (Session, User) = match session_result {
-        .Ok(value) => value,
-        .Err(reply) => return reply,
-    };
-    let session: Session = resolved.0.clone()
-    let user: User = resolved.1.clone()
     let root: std.json.Value = match accounts_parse_body(call.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
@@ -1100,6 +1110,44 @@ pub fn link_social(call: Call) -> Reply needs {
     if errors.len() > 0u64 {
         return credential_error(400u16, "VALIDATION_ERROR".clone(), join_errors(errors))
     }
+    // Upstream validates the body schema before sensitiveSessionMiddleware.
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
+        accounts_require_session_user(call.clone(), .Stored)
+    let resolved: (Session, User, Vec<Header>) = match session_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = link_social_inner(
+        call.clone(),
+        config.clone(),
+        root.clone(),
+        resolved.0.clone(),
+        resolved.1.clone(),
+        has_id_token,
+        mut_id_token.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn link_social_inner(
+    call: Call,
+    config: Config,
+    root: std.json.Value,
+    session: Session,
+    user: User,
+    has_id_token: bool,
+    mut_id_token: IdToken,
+) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OAuthProviderService,
+    OAuthContext,
+} {
     let provider_id: str = accounts_str_field(root.clone(), "provider".clone()) ?? "".clone()
     let provider: Provider = match configured_provider(config.clone(), provider_id.clone()) {
         .Some(value) => value,
@@ -1345,8 +1393,8 @@ pub fn link_social(call: Call) -> Reply needs {
     }
     let callback_field: Option<str> = accounts_str_field(root.clone(), "callbackURL".clone())
     let callback_url: str = match callback_field {
-        .Some(value) => if value.is_empty() { auth_base_url(config.clone()) } else { value },
-        .None => auth_base_url(config.clone()),
+        .Some(value) => if value.is_empty() { config.origin.clone() } else { value },
+        .None => config.origin.clone(),
     }
     let error_url: Option<str> = accounts_str_field(root.clone(), "errorCallbackURL".clone())
     let additional_data_json: Option<str> = match accounts_field(root.clone(), "additionalData".clone()) {
@@ -1432,14 +1480,13 @@ pub fn link_social(call: Call) -> Reply needs {
 
 /// `POST /unlink-account` — remove one of the current user's local account
 /// rows. Requires a fresh authoritative session.
-pub fn unlink_account(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
+pub fn unlink_account(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
     let config: Config = call.config.clone()
-    let session_result: Result<(Session, User), Reply> =
-        accounts_require_session_user(call.clone(), .Fresh)
-    let resolved: (Session, User) = match session_result {
-        .Ok(value) => value,
-        .Err(reply) => return reply,
-    };
     let root: std.json.Value = match accounts_parse_body(call.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
@@ -1464,10 +1511,33 @@ pub fn unlink_account(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
             "[body.accountId] Invalid input: expected string, received undefined".clone(),
         ),
     };
+    // Upstream validates the body schema before freshSessionMiddleware.
+    let session_result: Result<(Session, User, Vec<Header>), Reply> =
+        accounts_require_session_user(call.clone(), .Fresh)
+    let resolved: (Session, User, Vec<Header>) = match session_result {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let reply: Reply = unlink_account_inner(
+        call.clone(),
+        config.clone(),
+        account_id.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.2)
+}
+
+priv fn unlink_account_inner(
+    call: Call,
+    config: Config,
+    account_id: str,
+    session: Session,
+) -> Reply needs { sql.Db } {
+    let _ = call
     let accounts_result: Result<Vec<Account>, AuthError> = try {
         Result.Ok(find_accounts_by_user_with_config(
             config.clone(),
-            resolved.0.user_id.clone(),
+            session.user_id.clone(),
         )?)
     } catch {
         err => Result.Err(err),
@@ -1500,7 +1570,7 @@ pub fn unlink_account(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
     let delete_result: Result<(), AuthError> = try {
         delete_user_account_with_config(
             config.clone(),
-            resolved.0.user_id.clone(),
+            session.user_id.clone(),
             found.id.clone(),
         )?
         Result.Ok(())
@@ -1519,6 +1589,7 @@ pub fn get_access_token(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    CacheSigner,
     OAuthProviderService,
 } {
     let config: Config = call.config.clone()
@@ -1526,10 +1597,30 @@ pub fn get_access_token(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let resolved_user_id: str = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
+    let reply: Reply = get_access_token_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn get_access_token_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
     let tokens_result: Result<ValidTokens, Reply> = accounts_get_valid_access_token(
         call.clone(),
         config.clone(),
@@ -1577,6 +1668,7 @@ pub fn refresh_token(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    CacheSigner,
     OAuthProviderService,
 } {
     let config: Config = call.config.clone()
@@ -1584,10 +1676,30 @@ pub fn refresh_token(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let resolved_user_id: str = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
+    let reply: Reply = refresh_token_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn refresh_token_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
     let resolved: ResolvedAccount = match accounts_resolve_account(
         call.clone(),
         config.clone(),
@@ -1772,6 +1884,7 @@ pub fn account_info(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    CacheSigner,
     OAuthProviderService,
 } {
     let config: Config = call.config.clone()
@@ -1779,10 +1892,30 @@ pub fn account_info(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let resolved_user_id: str = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
+    let resolved: (str, Vec<Header>) = match accounts_resolve_user(call.clone(), selection.user_id.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
+    let reply: Reply = account_info_inner(
+        call.clone(),
+        config.clone(),
+        selection.clone(),
+        resolved.0.clone(),
+    );
+    accounts_append_headers(reply, resolved.1)
+}
+
+priv fn account_info_inner(
+    call: Call,
+    config: Config,
+    selection: AccountSelection,
+    resolved_user_id: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+} {
     let resolved: ResolvedAccount = match accounts_resolve_account(
         call.clone(),
         config.clone(),

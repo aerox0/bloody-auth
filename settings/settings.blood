@@ -317,8 +317,11 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                         let type_text: str = required_str(item.clone(), "type")?
                         let field_type: bloody_auth.FieldType = parse_field_type(type_text)?
                         let is_bigint: bool = opt_bool(item.clone(), "bigint", false)?
+                        if is_bigint && !(field_type is bloody_auth.FieldType.Integer) {
+                            fail invalid_config("bigint requires integer additional field type")
+                        }
                         let resolved_type: bloody_auth.FieldType =
-                            if is_bigint && (field_type is bloody_auth.FieldType.Integer) {
+                            if is_bigint {
                                 .BigInt
                             } else {
                                 field_type
@@ -544,6 +547,29 @@ priv fn resolve_key_ring(
     match legacy {
         .Some(value) => bloody_auth.KeyRing.single(value),
         .None => fail HostError.new("missing_key", "missing required authentication secret"),
+    }
+}
+
+/// Match upstream `getIP` fallback: localhost only under test/development
+/// (`NODE_ENV=test|dev|development` or truthy `TEST`), otherwise `null` so the
+/// rate-limit key uses `no-trusted-ip` and cannot collide with real loopback
+/// clients.
+priv fn default_ip_fallback_text() -> str needs { std.sys.Env } {
+    let node_env: Option<str> = std.sys.Env.var("NODE_ENV")
+    let dev_test: bool = match node_env {
+        .Some(value) => value == "test" || value == "dev" || value == "development",
+        .None => false,
+    }
+    if dev_test {
+        return bloody_auth.DEFAULT_IP_FALLBACK.clone()
+    }
+    match std.sys.Env.var("TEST") {
+        .Some(value) => if !value.is_empty() && value != "false" {
+            bloody_auth.DEFAULT_IP_FALLBACK.clone()
+        } else {
+            "".clone()
+        },
+        .None => "".clone(),
     }
 }
 
@@ -840,6 +866,66 @@ priv fn parse_delivery(
     }
 }
 
+priv fn delivery_find_or(text: str, needle: str, fallback: u64) -> u64 {
+    let found: Option<u64> = try {
+        Option.Some(text.find(needle)?)
+    } catch {
+        _ => Option.None,
+    }
+    match found {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+priv fn valid_delivery_host(host: str) -> bool {
+    if host.is_empty() || host.len > 253u64 {
+        return false
+    }
+    if host.byte(0u64) == 91u8 && host.byte(host.len - 1u64) == 93u8 && host.len > 2u64 {
+        let inner: str = host[1u64..host.len - 1u64].clone()
+        let v6: Option<std.sys.Ipv6Addr> = try {
+            Option.Some(std.sys.Ipv6Addr.parse(inner)?)
+        } catch {
+            _ => Option.None,
+        }
+        return v6 is .Some(_)
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        Option.Some(std.sys.Ipv4Addr.parse(host.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    if v4 is .Some(_) {
+        return true
+    }
+    let label_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < host.len {
+        let b: u8 = host.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if b == 46u8 {
+            if label_len == 0u64 || label_len > 63u64 {
+                return false
+            }
+            label_len = 0u64
+        } else if alpha || digit || b == 45u8 {
+            if label_len == 0u64 && b == 45u8 {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    label_len > 0u64 && host.byte(host.len - 1u64) != 45u8
+}
+
 priv fn valid_delivery_url(text: str) -> bool {
     if !text.starts_with("https://") || text.len <= 8u64 || text.len > 2048u64 {
         return false
@@ -852,7 +938,78 @@ priv fn valid_delivery_url(text: str) -> bool {
         }
         i += 1u64
     }
-    true
+    // Fragments and userinfo are rejected at configuration time.
+    if text.contains("#".clone()) {
+        return false
+    }
+    let rest: str = text[8u64..text.len].clone()
+    let slash_at: u64 = delivery_find_or(rest.clone(), "/".clone(), rest.len)
+    let query_at: u64 = delivery_find_or(rest.clone(), "?".clone(), rest.len)
+    let authority_end: u64 = if slash_at < query_at { slash_at } else { query_at }
+    let authority: str = rest[0u64..authority_end].clone()
+    if authority.is_empty() || authority.contains("@".clone()) {
+        return false
+    }
+    let host: str = ""
+    let port_text: str = ""
+    if authority.byte(0u64) == 91u8 {
+        let close_at: u64 = delivery_find_or(authority.clone(), "]".clone(), authority.len)
+        if close_at >= authority.len {
+            return false
+        }
+        host = authority[0u64..close_at + 1u64].clone()
+        if close_at + 1u64 < authority.len {
+            if authority.byte(close_at + 1u64) != 58u8 {
+                return false
+            }
+            port_text = authority[close_at + 2u64..authority.len].clone()
+        }
+    } else {
+        let colon: Option<u64> = .None
+        let count: u64 = 0u64
+        let k: u64 = 0u64
+        while k < authority.len {
+            if authority.byte(k) == 58u8 {
+                colon = .Some(k)
+                count += 1u64
+            }
+            k += 1u64
+        }
+        if count > 1u64 {
+            return false
+        }
+        match colon {
+            .None => host = authority,
+            .Some(at) => {
+                if at == 0u64 {
+                    return false
+                }
+                host = authority[0u64..at].clone()
+                port_text = authority[at + 1u64..authority.len].clone()
+            },
+        }
+    }
+    if !valid_delivery_host(host) {
+        return false
+    }
+    if !port_text.is_empty() {
+        let port: Option<u64> = try { Option.Some(std.num.parse_u64(port_text)?) } catch { _ => Option.None }
+        match port {
+            .Some(value) => if value == 0u64 || value > 65535u64 {
+                return false
+            },
+            .None => return false,
+        }
+    }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(value) => value.href().starts_with("https://") && value.origin() != "null",
+        .None => false,
+    }
 }
 
 priv fn valid_delivery_token(text: str) -> bool {
@@ -2321,6 +2478,35 @@ priv fn reject_plugins(auth: toml.Value) -> () fails { HostError } {
     }
 }
 
+/// Standalone production hosts have no probe bridge (`ProbeDirect.None`), so
+/// probe-only hook/effect/veto fixtures would silently no-op. Reject any
+/// non-empty probe-only setting at startup; embedded probe hosts keep fixtures.
+pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError } {
+    let config: bloody_auth.Config = settings.config
+    let has_fixture: bool =
+        config.email_verification.verification_effects.len() > 0u64
+        || config.email_verification.before_hook_effects.len() > 0u64
+        || config.email_verification.after_hook_effects.len() > 0u64
+        || config.change_email.confirmation_effects.len() > 0u64
+        || config.email_password.reset_password_effects.len() > 0u64
+        || config.email_password.on_password_reset_effects.len() > 0u64
+        || config.user_delete.effects.len() > 0u64
+        || config.user_delete.before_hook_effects.len() > 0u64
+        || config.user_delete.after_hook_effects.len() > 0u64
+        || config.verification_hooks.create_before.len() > 0u64
+        || config.verification_hooks.create_after.len() > 0u64
+        || config.verification_hooks.delete_before.len() > 0u64
+        || config.verification_hooks.delete_after.len() > 0u64
+        || config.identity_hooks.after_create.len() > 0u64
+        || config.delivery.effects.len() > 0u64
+    if has_fixture {
+        fail HostError.new(
+            "probe_only_config",
+            "probe-only hook/effect settings require the embedded probe host",
+        )
+    }
+}
+
 /// Load a host configuration file. Secrets and the database URL are resolved
 /// from environment variable references, never from embedded TOML values.
 pub fn load_settings(
@@ -2534,10 +2720,11 @@ pub fn load_settings(
         opt_bool(auth.clone(), "disable_origin_check", false)?
     let disable_csrf_check: bool =
         opt_bool(auth.clone(), "disable_csrf_check", false)?
+    let default_ip_fallback: str = default_ip_fallback_text()
     let ip_fallback_text: str = opt_str(
         auth.clone(),
         "ip_fallback",
-        bloody_auth.DEFAULT_IP_FALLBACK.clone(),
+        default_ip_fallback,
     )?
     let ip_fallback: Option<str> = if ip_fallback_text.is_empty() {
         .None

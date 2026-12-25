@@ -197,7 +197,11 @@ priv layer SignupTestStore(
                     if mode == 2u64 {
                         fail sql.Error.UniqueViolation
                     }
-                    sql.BatchOut.Exec { changes: 1i64 }
+                    if mode == 5u64 {
+                        sql.BatchOut.Exec { changes: 0i64 }
+                    } else {
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    }
                 } else {
                     fail sql.Error.Internal
                 }
@@ -256,6 +260,21 @@ priv layer SignupTestRandom: std.sys.Random {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
         let seed: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
         std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv layer SignupFailingCacheSigner: CacheSigner {
+    fn sign(_call: Call, _data: str, _ttl_seconds: i64) -> str fails { AuthError } {
+        fail AuthError.new(
+            .Internal,
+            500u16,
+            "cache_sign_failed".clone(),
+            "cache sign failed".clone(),
+        )
+    }
+
+    fn verify(_call: Call, _token: str) -> Option<VerifiedCache> {
+        Option.None
     }
 }
 
@@ -781,11 +800,37 @@ test "signup_auto_sign_in_cookies_and_failures" {
             .Some("application/json".clone()),
             .None,
         ))
-        assert reply.status == 422u16
+        // A thrown session insert error surfaces as the sanitized empty 500
+        // (matching upstream's uncaught createSession failure), not 422.
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
         assert signup_test_cookies(reply.clone()).len() == 0u64
-        assert signup_test_text(reply).contains("\"code\":\"FAILED_TO_CREATE_USER\"")
         let events: Vec<str> = SignupTestTrace.all()
         assert events[events.len() - 1u64] == "rollback"
+    }
+
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(5u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body.clone(),
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 400u16
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let text: str = signup_test_text(reply)
+        assert text.contains("\"code\":\"FAILED_TO_CREATE_SESSION\"")
+        assert text.contains("\"message\":\"Failed to create session\"")
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events[events.len() - 1u64] == "rollback"
+        assert !events.contains("commit")
     }
 
     provide {
@@ -1114,5 +1159,46 @@ test "signup_enforces_validate_user_info_create_user" {
             .None,
         ))
         assert allowed.status == 200u16
+    }
+}
+
+test "signup_cache_failure_returns_empty_500" {
+    let base: Config = signup_test_config()
+    let config: Config = Config {
+        features: Features {
+            session_cache: true,
+            ..base.features.clone()
+        },
+        session_cache: SessionCacheSettings {
+            enabled: true,
+            strategy: .Jwt,
+            ..base.session_cache.clone()
+        },
+        ..base.clone()
+    }
+    let body: str = signup_test_json_body(
+        "cache-failure@example.test".clone(),
+        "Cache Failure".clone(),
+        "synthetic-pass-1".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.VerificationHooks.None, bloody_auth.VerificationCleanup.Default,
+        SignupTestStore(0u64, false, false),
+        SignupTestRandom,
+        std.sys.Clock.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        SignupFailingCacheSigner,
+    } {
+        let reply: Reply = sign_up_email(signup_test_call(
+            config.clone(),
+            body,
+            .Some("application/json".clone()),
+            .None,
+        ))
+        assert reply.status == 500u16
+        assert reply.body.len() == 0u64
+        assert signup_test_cookies(reply.clone()).len() == 0u64
+        let events: Vec<str> = SignupTestTrace.all()
+        assert events.contains("commit")
     }
 }

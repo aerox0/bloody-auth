@@ -340,13 +340,19 @@ priv fn print_ready(public_port: u16, ready_port: u16, with_urls: bool) -> () ne
     }
 }
 
-priv fn ready_response(ok: bool) -> str {
+priv fn ready_response(known_path: bool, ok: bool) -> str {
     let body: str = if ok {
         "{\"ready\":true}\n"
     } else {
         "{\"ready\":false}\n"
     }
-    let status: str = if ok { "200 OK" } else { "404 Not Found" }
+    let status: str = if !known_path {
+        "404 Not Found"
+    } else if ok {
+        "200 OK"
+    } else {
+        "503 Service Unavailable"
+    }
     let response: str = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: "
     std.text.push_u64(mut response, body.len)
     response.push("\r\nConnection: close\r\n\r\n")
@@ -354,8 +360,12 @@ priv fn ready_response(ok: bool) -> str {
     response
 }
 
-priv fn ready_conn(move conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+priv fn ready_conn(
+    move conn: std.os.Fd,
+    move handle: http.ServerHandle,
+) needs { std.sys.Net, std.sys.Poll } {
     defer std.sys.Net.close_quiet(move conn)
+    defer http.ServerHandle.release(move handle)
     let _ = try { std.sys.Net.set_nonblocking(conn, true)? } catch { _ => return }
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
@@ -385,7 +395,10 @@ priv fn ready_conn(move conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
         _ => return,
     }
     let request: str = std.bytes.to_str(rx.view_of()) ?? ""
-    let response: str = ready_response(request.starts_with("GET /ready") || request.starts_with("GET /healthz"))
+    let known_path: bool =
+        request.starts_with("GET /ready") || request.starts_with("GET /healthz")
+    let draining: bool = http.ServerHandle.is_stopping(handle)
+    let response: str = ready_response(known_path, known_path && !draining)
     let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(response.len)
     tx.push_str(response)
     let sent: u64 = 0u64
@@ -406,9 +419,11 @@ priv fn ready_conn(move conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
 priv fn ready_loop(
     listener_raw: i32,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move handle: http.ServerHandle,
 ) needs { std.sys.Net, std.sys.Poll } {
     let listener: std.os.Fd = std.os.from_raw(listener_raw)
     defer std.sys.Net.close_quiet(move listener)
+    defer http.ServerHandle.release(move handle)
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
@@ -446,7 +461,7 @@ priv fn ready_loop(
                     _ => Option.None,
                 }
             match accepted {
-                .Some(conn) => ready_conn(move conn),
+                .Some(conn) => ready_conn(move conn, handle.share()),
                 .None => accepting = false,
             }
             }
@@ -582,6 +597,7 @@ priv fn execute_direct(
         || operation == "email.direct.change"
         || operation == "credentials.fixture"
         || operation == "setPassword"
+        || operation == "setPassword.cookieReply"
         || operation == "verifyPassword"
         || operation == "changePassword"
         || operation == "reset.direct.request"
@@ -1105,10 +1121,20 @@ priv fn serve_bound(
     bloody_auth.CacheSigner,
     bloody_auth.OAuthCustomProvider,
 } fails { bloody_auth_settings.HostError } {
-    let ipc_prepared: Result<IpcContext, bloody_auth_settings.HostError> = prepare_ipc(path)
-    let ipc_context: IpcContext = match ipc_prepared {
-        .Ok(value) => value,
-        .Err(err) => fail err,
+    let ipc_context: IpcContext = if ipc {
+        let ipc_prepared: Result<IpcContext, bloody_auth_settings.HostError> =
+            prepare_ipc(path)
+        match ipc_prepared {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    } else {
+        // Standalone production hosts already loaded settings/auth in
+        // host_http; never reload config or fork the probe IPC task.
+        IpcContext {
+            settings: settings.clone(),
+            auth: auth.clone(),
+        }
     }
     let server_config: http.ServerConfig = http.ServerConfig {
         addr: settings.listen_addr,
@@ -1212,7 +1238,7 @@ priv fn serve_bound(
     let outcome: Result<(), bloody_auth_settings.HostError> = scope {
         let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
         let ready_task = fork {
-            ready_loop(ready_raw, stop)
+            ready_loop(ready_raw, stop, public_handle.share())
         }
         let ipc_handle: http.ServerHandle = public_handle.share()
         defer ipc_handle.release()
@@ -1316,6 +1342,18 @@ priv fn host_http(path: str, ipc: bool) -> Result<(), bloody_auth_settings.HostE
     let settings: bloody_auth_settings.Settings = match settings_result {
         .Ok(value) => value,
         .Err(err) => return Result.Err(err),
+    }
+    if !ipc {
+        let validation: Result<(), bloody_auth_settings.HostError> = try {
+            bloody_auth_settings.validate_standalone_settings(settings.clone())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        };
+        match validation {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
     }
     let auth_result: Result<bloody_auth.Auth, bloody_auth_settings.HostError> = try {
         Result.Ok(bloody_auth.configure(settings.config.clone())?)

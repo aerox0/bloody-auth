@@ -1242,6 +1242,41 @@ describe("linked account cookies and token refresh", () => {
 
     });
   });
+
+  it("refreshes due sessions on list-accounts", { timeout: 600_000 }, async () => {
+    await runPair(linkedAccountsProfile, async (s) => {
+      const email = `list-due-${randomBytes(6).toString("hex")}@example.test`;
+      const local = await createLocalUser(s, s.a, email);
+      const p = physicalFor(s.profile);
+      const token = signedToken(local.cookie);
+      await s.db.query(
+        `UPDATE ${qt(p.schema, p.session.table)}
+            SET ${qi(p.session.expiresAt)} = $2
+          WHERE ${qi(p.session.token)} = $1`,
+        [token, new Date(Date.now() + 60_000).toISOString()],
+      );
+      const response = await getJson(s.b, "/list-accounts", {
+        cookie: local.cookie,
+      });
+      expect(response.status).toBe(200);
+      const cookies = setCookies(response);
+      expect(
+        cookies.some((cookie) => cookieName(cookie) === "better-auth.session_token"),
+      ).toBe(true);
+      expect(
+        cookies.some((cookie) => cookieName(cookie) === "better-auth.session_data"),
+      ).toBe(true);
+      const row = await s.db.query<{ expiresAt: string }>(
+        `SELECT ${qi(p.session.expiresAt)}::text AS "expiresAt"
+           FROM ${qt(p.schema, p.session.table)}
+          WHERE ${qi(p.session.token)} = $1`,
+        [token],
+      );
+      expect(new Date(row.rows[0]!.expiresAt).getTime()).toBeGreaterThan(
+        Date.now() + 3_000_000,
+      );
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1486,6 +1521,223 @@ describe("linked account fields and validation", () => {
       const location = callback.headers.get("location") ?? "";
       expect(location).toContain("error=validation_failed");
       expect(location).toContain("error_description=User+validation+failed");
+    });
+  });
+
+  it("returns 403 for id-token sign-in validateUserInfo rejections", { timeout: 600_000 }, async () => {
+    const profile: Profile = {
+      ...linkedAccountsValidateSignInProfile,
+      id: "linked_accounts_validate_sign_in_fixture",
+      options: {
+        ...(linkedAccountsValidateSignInProfile.options as Record<string, unknown>),
+        user: {
+          ...(((linkedAccountsValidateSignInProfile.options as Record<string, unknown>)
+            .user as Record<string, unknown>) ?? {}),
+          validateUserInfo: {
+            action: "sign-in",
+            providerId: "fixture",
+            errorCode: "signin_blocked",
+            errorDescription: "Sign-in is blocked",
+          },
+        },
+      } as unknown as Profile["options"],
+    };
+    await runPair(profile, async (s) => {
+      const suffix = randomBytes(6).toString("hex");
+      const email = `signin-idtoken-${suffix}@example.test`;
+      const subject = `signin-subject-${suffix}`;
+      await s.a.direct("oauth.fixture.configure", {
+        id: "fixture",
+        supportsIdToken: true,
+        profile: { name: "SignIn", email, emailVerified: true, subject },
+      });
+      const first = (await s.a.direct("linked.direct.signInSocial", {
+        body: { provider: "fixture", idToken: { token: "valid-token" } },
+      })) as { ok: boolean; status?: number; code?: string; message?: string };
+      expect(first.ok).toBe(true);
+      expect(await userRows(s)).toHaveLength(1);
+      await s.a.direct("oauth.fixture.configure", {
+        id: "fixture",
+        supportsIdToken: true,
+        profile: { name: "SignIn", email, emailVerified: true, subject },
+      });
+      const second = (await s.a.direct("linked.direct.signInSocial", {
+        body: { provider: "fixture", idToken: { token: "valid-token" } },
+      })) as { ok: boolean; status?: number; code?: string; message?: string };
+      expect(second.ok).toBe(false);
+      expect(second.status).toBe(403);
+      expect(second.code).toBe("signin_blocked");
+      expect(second.message).toBe("Sign-in is blocked");
+    });
+  });
+
+  it("validates link/unlink bodies before session and defaults link callback to origin", { timeout: 600_000 }, async () => {
+    await runPair(linkedAccountsProfile, async (s) => {
+      for (const side of [s.a, s.b]) {
+        const invalidLink = await postJson(
+          side,
+          s.profile.origin,
+          "/link-social",
+          { provider: 7 },
+          {},
+        );
+        expect(invalidLink.status).toBe(400);
+        expect(await invalidLink.json()).toMatchObject({ code: "VALIDATION_ERROR" });
+        const invalidUnlink = await postJson(
+          side,
+          s.profile.origin,
+          "/unlink-account",
+          { accountId: 7 },
+          {},
+        );
+        expect(invalidUnlink.status).toBe(400);
+        expect(await invalidUnlink.json()).toMatchObject({ code: "VALIDATION_ERROR" });
+        const validLink = await postJson(
+          side,
+          s.profile.origin,
+          "/link-social",
+          { provider: "github", callbackURL: "/done" },
+          {},
+        );
+        expect(validLink.status).toBe(401);
+        expect(await validLink.json()).toMatchObject({ code: "UNAUTHORIZED" });
+        const validUnlink = await postJson(
+          side,
+          s.profile.origin,
+          "/unlink-account",
+          { accountId: "synthetic-account-id" },
+          {},
+        );
+        expect(validUnlink.status).toBe(401);
+        expect(await validUnlink.json()).toMatchObject({ code: "UNAUTHORIZED" });
+      }
+
+      for (const [index, body] of [
+        { provider: "github" },
+        { provider: "github", callbackURL: "" },
+      ].entries()) {
+        const suffix = randomBytes(6).toString("hex");
+        const email = `link-default-${index}-${suffix}@example.test`;
+        const local = await createLocalUser(s, s.a, email);
+        const githubId = 610000 + index;
+        requirePeer().reset();
+        requirePeer().setBehavior(
+          githubBehavior(email, {
+            profile: { login: `default-${index}`, id: githubId, email },
+          }),
+        );
+        const start = await postJson(
+          s.a,
+          s.profile.origin,
+          "/link-social",
+          body,
+          { cookie: local.cookie },
+        );
+        expect(start.status).toBe(200);
+        const startBody = (await start.json()) as { url: string };
+        const state = new URL(startBody.url).searchParams.get("state") ?? "";
+        const startCookies = setCookies(start);
+        const stateHeader =
+          startCookies.find((cookie) => cookieName(cookie) === "better-auth.state") ??
+          startCookies.find((cookie) => cookieName(cookie) === "better-auth.oauth_state");
+        expect(stateHeader).toBeDefined();
+        const auth = requirePeer().authorizeFromUrl(startBody.url);
+        const callback = await s.b.request(
+          `/callback/github?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(state)}`,
+          {
+            method: "GET",
+            headers: {
+              cookie: `${local.cookie}; ${cookiePair(stateHeader!)}`,
+            },
+          },
+        );
+        expect(callback.status).toBe(302);
+        expect(callback.headers.get("location")).toBe(s.profile.origin);
+      }
+    });
+  });
+
+  it("propagates promote and override user update failures as empty 500", { timeout: 600_000 }, async () => {
+    const withUpdateFailure = async (
+      s: Pair,
+      table: string,
+      run: () => Promise<void>,
+    ): Promise<void> => {
+      const name = `fail_user_update_${randomBytes(5).toString("hex")}`;
+      const trg = `${name}_trg`;
+      await s.db.query(
+        `CREATE OR REPLACE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE EXCEPTION 'synthetic user update failure';
+         END
+         $$`,
+      );
+      await s.db.query(
+        `CREATE TRIGGER "${trg}" BEFORE UPDATE ON ${table}
+         FOR EACH ROW EXECUTE FUNCTION "${name}"()`,
+      );
+      try {
+        await run();
+      } finally {
+        await s.db.query(`DROP TRIGGER IF EXISTS "${trg}" ON ${table}`);
+        await s.db.query(`DROP FUNCTION IF EXISTS public."${name}"()`);
+      }
+    };
+
+    // Promote unverified local user on github sign-in: updateUser failure must
+    // propagate as an uncaught empty 500 rather than being swallowed.
+    await runPair(linkedAccountsLinkProfile, async (s) => {
+      const email = `promote-fail-${randomBytes(6).toString("hex")}@example.test`;
+      const local = await createLocalUser(s, s.a, email);
+      const p = physicalFor(s.profile);
+      const linked = await linkGithub(s, local.cookie, email);
+      expect(linked.status).toBe(302);
+      const before = await s.db.query<{ emailVerified: boolean }>(
+        `SELECT ${qi(p.user.emailVerified)} AS "emailVerified"
+           FROM ${qt(p.schema, p.user.table)}
+          WHERE ${qi(p.user.id)} = $1`,
+        [local.userId],
+      );
+      expect(before.rows[0]?.emailVerified).toBe(false);
+      await withUpdateFailure(
+        s,
+        qt(p.schema, p.user.table),
+        async () => {
+          const failed = await oauthSignIn(s, email);
+          expect(failed.response.status).toBe(500);
+          expect(await failed.response.text()).toBe("");
+        },
+      );
+    });
+
+    // overrideUserInfoOnSignIn updateUser failure propagates the same way.
+    const baseOAuth = (linkedAccountsProfile.oauth ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const baseGithub = (baseOAuth.github ?? {}) as Record<string, unknown>;
+    const overrideProfile: Profile = {
+      ...linkedAccountsProfile,
+      id: "linked_accounts_override_failure",
+      oauth: {
+        ...baseOAuth,
+        github: { ...baseGithub, overrideUserInfoOnSignIn: true },
+      } as unknown as NonNullable<Profile["oauth"]>,
+    };
+    await runPair(overrideProfile, async (s) => {
+      const email = `override-fail-${randomBytes(6).toString("hex")}@example.test`;
+      const first = await oauthSignIn(s, email);
+      expect(first.location).toBe("/done");
+      const p = physicalFor(s.profile);
+      await withUpdateFailure(
+        s,
+        qt(p.schema, p.user.table),
+        async () => {
+          const failed = await oauthSignIn(s, email);
+          expect(failed.response.status).toBe(500);
+          expect(await failed.response.text()).toBe("");
+        },
+      );
     });
   });
 });

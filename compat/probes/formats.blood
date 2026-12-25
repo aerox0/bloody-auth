@@ -259,14 +259,72 @@ priv fn envelope_version_matches(bytes: str, expected_version: u64) -> bool {
     version == expected_version
 }
 
-priv fn probe_password(case: FormatCase) -> FormatsResult {
+priv fn probe_password(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let password: str = field_str(case.parameters, "password")?
+    let normalized: str = field_str(case.parameters, "normalizedPassword")?
+    let salt_hex: str = field_str(case.parameters, "saltHex")?
+    let salt_encoding: str = field_str(case.parameters, "saltEncoding")?
+    let expected_key: str = field_str(case.expected, "keyHex")?
+    let stored_hash: str = field_str(case.expected, "storedHash")?
+    let expected_fullwidth: bool = opt_bool(case.expected, "verifyFullwidth", false)?
+    let expected_ascii: bool = opt_bool(case.expected, "verifyAscii", false)?
+    let expected_wrong: bool = opt_bool(case.expected, "verifyWrongPassword", false)?
+    if salt_encoding != "text" && salt_encoding != "binary" {
+        fail FormatsFailure { msg: "unknown password saltEncoding" }
+    }
     let result: FormatsResult = base_result(case.name, case.family)
-    result.status = "blocked"
-    result.matched = false
-    result.missing.push("nfkc_normalization")
-    result.missing.push("scrypt_password_kdf")
-    result.tasks.push("2.1")
-    result.tasks.push("2.2")
+    result.status = "compared"
+    try {
+        let computed_key: str = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.derive_password_key_hex(password.clone(), salt_hex.clone())?
+        }
+        result.computedKeyHex = computed_key.clone()
+        let verified_fullwidth: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password(password.clone(), stored_hash.clone())?
+        }
+        let verified_ascii: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password(normalized.clone(), stored_hash.clone())?
+        }
+        let verified_wrong: bool = provide {
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            bloody_auth.verify_password("Abc12346".clone(), stored_hash.clone())?
+        }
+        if salt_encoding == "text" {
+            result.keyMatched = computed_key == expected_key
+        } else {
+            // Control vector: the stored hash uses raw binary salt bytes, so
+            // Blood's text-salt derivation must differ and verification must
+            // reject rather than silently accept a different salt encoding.
+            result.keyMatched = computed_key != expected_key
+        }
+        result.structureMatched = true
+        result.verified = verified_fullwidth == expected_fullwidth
+            && verified_ascii == expected_ascii
+            && verified_wrong == expected_wrong
+        result.matched = result.keyMatched && result.verified
+    } catch {
+        e => {
+            result.status = "rejected"
+            result.rejected = true
+            result.errorCode = e.code
+            result.matched = false
+        },
+    }
     result
 }
 
@@ -1094,7 +1152,7 @@ priv fn dispatch_operation(
 
 priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner } fails { FormatsFailure } {
     if case.family == "password" {
-        probe_password(case)
+        probe_password(case)?
     } else if case.family == "compact" {
         probe_compact(case)?
     } else if case.family == "jwt" {

@@ -376,7 +376,8 @@ scenario("email_links", async (s) => {
     );
     expect(redirected.status).toBe(302);
     expect(redirected.headers.get("location")).toBe("/done?x=1&error=INVALID_TOKEN");
-    await redirected.text();
+    expect(redirected.headers.get("content-type")).toBe("application/json");
+    expect(await redirected.text()).toBe("");
   }
 
   // Normal verification across sides: hooks, replay, legacy no-userId link,
@@ -491,6 +492,8 @@ scenario("email_links", async (s) => {
     );
     expect(expiredRedirect.status).toBe(302);
     expect(expiredRedirect.location).toBe("/done?x=1&error=TOKEN_EXPIRED#frag");
+    expect(expiredRedirect.contentType).toBe("application/json");
+    expect(expiredRedirect.text).toBe("");
     expect((await userRow(s, expiredEmail))?.emailVerified).toBe(false);
 
     // Malformed and wrong-algorithm tokens are invalid tokens.
@@ -531,6 +534,8 @@ scenario("email_links", async (s) => {
     );
     expect(trusted.status).toBe(302);
     expect(trusted.location).toBe("https://trusted.example.test/done");
+    expect(trusted.contentType).toBe("application/json");
+    expect(trusted.text).toBe("");
     expect((await userRow(s, callbackEmail))?.emailVerified).toBe(true);
 
     // Query validation parity (no mutation).
@@ -747,6 +752,8 @@ scenario("email_links", async (s) => {
     );
     expect(confirmation.status).toBe(302);
     expect(confirmation.location).toBe("https://trusted.example.test/changed");
+    expect(confirmation.contentType).toBe("application/json");
+    expect(confirmation.text).toBe("");
     const verificationReceipt = receiptsFor(confirmedEmail)[0];
     expect(verificationReceipt).toBeDefined();
     const verificationToken = tokenFromLink(verificationReceipt!.link);
@@ -1164,6 +1171,83 @@ scenario("email_links", async (s) => {
     expect(quoteCode.text).toContain("abc&#39;");
   }
 
+  // Due-session middleware refresh on Stored change-email and optional-session
+  // send-verification-email routes: both refresh the DB expiry and emit
+  // replacement session_token + session_data cookies.
+  {
+    const dueSessionToken = (cookie: string): string => {
+      const pair = cookie
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("better-auth.session_token="));
+      expect(pair).toBeDefined();
+      return pair!.split("=")[1]!.split(".")[0]!;
+    };
+    const sessionExpiry = async (token: string): Promise<number> => {
+      const row = await s.db.query<{ expiresAt: string }>(
+        'SELECT "expiresAt"::text AS "expiresAt" FROM "session" WHERE "token" = $1',
+        [token],
+      );
+      return new Date(row.rows[0]!.expiresAt).getTime();
+    };
+    const dueAt = () => new Date(Date.now() + 86_400_000).toISOString();
+
+    const changeEmail = `due-change-${suffix}@example.test`;
+    const changeSignup = await signUp(s.a, profile, changeEmail);
+    expect(changeSignup.status).toBe(200);
+    let changeCookie = cookieHeader(changeSignup);
+    const changeToken = dueSessionToken(changeCookie);
+    await s.db.query(
+      'UPDATE "session" SET "expiresAt" = $2 WHERE "token" = $1',
+      [changeToken, dueAt()],
+    );
+    const changed = await jsonPost(
+      s.a,
+      profile.origin,
+      "/change-email",
+      { newEmail: `due-change-new-${suffix}@example.test` },
+      { cookie: changeCookie },
+    );
+    expect(changed.status, changed.text).toBe(200);
+    expect(cookieNames(changed).some((name) => name.includes("session_token"))).toBe(true);
+    expect(cookieNames(changed).some((name) => name.includes("session_data"))).toBe(true);
+    expect(await sessionExpiry(changeToken)).toBeGreaterThan(Date.now() + 6 * 86_400_000);
+    changeCookie = cookieHeader({
+      ...changed,
+      cookies: [...changed.cookies],
+    });
+    expect(changeCookie.length).toBeGreaterThan(0);
+
+    const optionalEmail = `due-optional-${suffix}@example.test`;
+    const optionalSignup = await signUp(s.a, profile, optionalEmail);
+    expect(optionalSignup.status).toBe(200);
+    // Strip the cookie cache so upstream's getSessionFromCtx (which trusts a
+    // valid session_data cache) also performs the DB read and refreshes; Blood
+    // forces disableCookieCache=true regardless (documented stricter authority).
+    const optionalCookie = cookieHeader({
+      ...optionalSignup,
+      cookies: optionalSignup.cookies.filter(
+        (cookie) => !cookie.startsWith("better-auth.session_data="),
+      ),
+    });
+    const optionalToken = dueSessionToken(optionalCookie);
+    await s.db.query(
+      'UPDATE "session" SET "expiresAt" = $2 WHERE "token" = $1',
+      [optionalToken, dueAt()],
+    );
+    const sent = await jsonPost(
+      s.a,
+      profile.origin,
+      "/send-verification-email",
+      { email: optionalEmail },
+      { cookie: optionalCookie },
+    );
+    expect(sent.status, sent.text).toBe(200);
+    expect(cookieNames(sent).some((name) => name.includes("session_token"))).toBe(true);
+    expect(cookieNames(sent).some((name) => name.includes("session_data"))).toBe(true);
+    expect(await sessionExpiry(optionalToken)).toBeGreaterThan(Date.now() + 6 * 86_400_000);
+  }
+
 });
 
 describe("email_links variants", () => {
@@ -1299,6 +1383,7 @@ describe("email_links variants", () => {
       expect(redirected.location).toBe(
         "https://trusted.example.test/error-page?existing=1&error=INVALID_TOKEN&error_description=raw+description+%26+more#frag",
       );
+      expect(redirected.contentType).toBeNull();
       expect(redirected.text).toBe("");
 
       const email = `disabled-${suffix}@example.test`;
@@ -1431,6 +1516,7 @@ describe("email_links variants", () => {
       expect(redirected.location).toBe(
         "/?error=TOKEN_EXPIRED&error_description=expired+%26+raw",
       );
+      expect(redirected.contentType).toBeNull();
       expect(redirected.text).toBe("");
       const defaultCode = await compareGet(s, "/error");
       expect(defaultCode.status).toBe(302);

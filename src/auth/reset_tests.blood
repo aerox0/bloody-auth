@@ -381,6 +381,7 @@ priv layer ResetHandlerDb(
     verification: Option<Verification>,
     fail_update: bool,
     fail_delete: bool,
+    expire_on_claim: bool,
 ): sql.Db, VerificationHooks, VerificationCleanup, ResetHandlerTrace {
     let event_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
@@ -500,7 +501,15 @@ priv layer ResetHandlerDb(
                                     |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) },
                                 )
                                 reset_trace_push(event_log, "claim".clone())
-                                items.push(reset_handler_verification_row(row))
+                                let claimed_row: Verification = if expire_on_claim {
+                                    Verification {
+                                        expires_at: "2025-12-31T23:59:59.999Z".clone(),
+                                        ..row.clone()
+                                    }
+                                } else {
+                                    row.clone()
+                                }
+                                items.push(reset_handler_verification_row(claimed_row))
                             },
                             .None => (),
                         }
@@ -647,7 +656,7 @@ test "reset_password_commits_claim_revoke_and_account_then_runs_hooks" {
     let config: Config = reset_test_handler_config()
     let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
     provide {
-        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false),
+        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false, false),
         ResetTestEmailLogMem,
         ResetTestEmailServices(false),
         std.sys.Clock.Fixed,
@@ -686,7 +695,7 @@ test "reset_password_rolls_back_on_account_failure_and_keeps_token_usable" {
     let config: Config = reset_test_handler_config()
     let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
     provide {
-        ResetHandlerDb(Option.Some(reset_handler_verification()), true, false),
+        ResetHandlerDb(Option.Some(reset_handler_verification()), true, false, false),
         ResetTestEmailLogMem,
         ResetTestEmailServices(false),
         std.sys.Clock.Fixed,
@@ -708,11 +717,44 @@ test "reset_password_rolls_back_on_account_failure_and_keeps_token_usable" {
     }
 }
 
+test "reset_password_expired_claim_emits_delete_after_after_commit" {
+    let config: Config = reset_test_handler_config()
+    let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
+    provide {
+        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false, true),
+        ResetTestEmailLogMem,
+        ResetTestEmailServices(false),
+        VerificationTestClock(1_767_225_600_000i64),
+        std.sys.Random.Fixed,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+    } {
+        let reply: Reply = reset_password(reset_test_call(config.clone(), body.clone()))
+        assert reply.status == 400u16
+        let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+        assert text.contains("\"code\":\"INVALID_TOKEN\"")
+        let events: Vec<str> = ResetHandlerTrace.events()
+        let commit_at: Option<u64> = try { Option.Some(events.index_of("commit".clone())?) } catch { _ => Option.None }
+        let delete_after_at: Option<u64> = try { Option.Some(events.index_of("delete_after".clone())?) } catch { _ => Option.None }
+        match commit_at {
+            .Some(c) => match delete_after_at {
+                .Some(d) => assert c < d,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        assert events.contains("claim".clone())
+        assert !events.contains("update_account".clone())
+        assert !events.contains("rollback".clone())
+        let hook_events: Vec<str> = ResetTestEmailLog.events()
+        assert !hook_events.contains("hook:onPasswordReset:reset.hook".clone())
+    }
+}
+
 test "reset_password_hook_failure_happens_after_commit" {
     let config: Config = reset_test_handler_config()
     let body: str = "{\"token\":\"tok\",\"newPassword\":\"New-Password-123\"}".clone()
     provide {
-        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false),
+        ResetHandlerDb(Option.Some(reset_handler_verification()), false, false, false),
         ResetTestEmailLogMem,
         ResetTestEmailServices(true),
         std.sys.Clock.Fixed,

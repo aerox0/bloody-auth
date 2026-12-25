@@ -100,7 +100,8 @@ scenario("safe methods and unsafe route rejection", async (s) => {
       },
       body: "{}",
     });
-    expect([404, 405]).toContain(response.status);
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toBeNull();
     expect(response.headers.getSetCookie()).toEqual([]);
   }
 });
@@ -192,6 +193,58 @@ it(
         'SELECT "key", "count" FROM "rateLimit" ORDER BY "key"',
       );
       expect(rows.rows).toEqual([{ key: "127.0.0.1|/ok", count: 3 }]);
+    });
+  },
+);
+
+it(
+  "uses the no-trusted-ip bucket without colliding with loopback clients in production",
+  { timeout: 240_000 },
+  async () => {
+    const profile = {
+      ...policyProfile,
+      id: "policy-production-fallback",
+      nodeEnv: "production" as const,
+      options: {
+        ...policyProfile.options,
+        rateLimit: {
+          enabled: true,
+          storage: "database" as const,
+          window: 10,
+          max: 2,
+        },
+      },
+    };
+    await runPair(profile, async (s) => {
+      // No trusted forwarded header: production fallback is null, so requests
+      // share the no-trusted-ip bucket.
+      for (let i = 0; i < 2; i++) {
+        const response = await s.a.get("/ok");
+        expect(response.status).toBe(200);
+      }
+      // A forwarded chain resolved through the trusted proxy yields a real
+      // loopback client bucket distinct from the fallback bucket.
+      for (let i = 0; i < 2; i++) {
+        const response = await s.b.request("/ok", {
+          headers: { "x-forwarded-for": "127.0.0.1, 10.0.0.5" },
+        });
+        expect(response.status).toBe(200);
+      }
+      const fallbackBlocked = await s.a.get("/ok");
+      expect(fallbackBlocked.status).toBe(429);
+      await expectRateLimitBody(fallbackBlocked);
+      const loopbackBlocked = await s.b.request("/ok", {
+        headers: { "x-forwarded-for": "127.0.0.1, 10.0.0.5" },
+      });
+      expect(loopbackBlocked.status).toBe(429);
+      await expectRateLimitBody(loopbackBlocked);
+      const rows = await s.db.query<{ key: string; count: number }>(
+        'SELECT "key", "count" FROM "rateLimit" ORDER BY "key"',
+      );
+      expect(rows.rows).toEqual([
+        { key: "127.0.0.1|/ok", count: 2 },
+        { key: "no-trusted-ip|/ok", count: 2 },
+      ]);
     });
   },
 );

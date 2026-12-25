@@ -16,6 +16,16 @@ pub struct VerificationEffect {
     pub row: Verification,
 }
 
+/// Result of claiming the newest verification row for one identifier. `row`
+/// carries the claimed row even when it has expired (upstream
+/// `consumeOneWithHooks` still queues `delete.after` before the expiry gate);
+/// `expired` records whether the strict expiry gate rejected it.
+@derive(Eq)
+pub struct VerificationClaim {
+    pub row: Option<Verification>,
+    pub expired: bool,
+}
+
 /// Host-provided verification lifecycle hooks matching Better Auth's
 /// `databaseHooks.verification` create/delete before and after hooks. Before
 /// hooks run inside the write transaction; a veto aborts without a write or
@@ -488,13 +498,14 @@ priv fn delete_verifications_by_scope(
 @derive(Eq)
 priv enum VerificationDeleteScope {
     AllExpired { now_iso: str },
-    IdentifierUpto { identifier: str, created_at: str },
+    IdentifierUpto { identifier: str, created_at: str, id: str },
 }
 
 priv fn select_verification_rows_upto(
     config: Config,
     identifier: str,
     created_at: str,
+    id: str,
 ) -> Vec<Verification> needs { sql.Db } fails { AuthError } {
     let columns: str = canonical_select_list(config.clone(), "verification".clone())
     let table: str = qualified_table(config.clone(), "verification".clone())
@@ -509,11 +520,22 @@ priv fn select_verification_rows_upto(
         "identifier".clone(),
         identifier.clone(),
     )?
-    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(created_col)} <= CAST(? AS timestamptz) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} <= ?)) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
     let result: Result<Vec<Verification>, sql.Error> = try {
         Result.Ok(sql.query_as<Verification>(
             statement,
-            [identifier_bind, sql.text(normalize_iso_millis(created_at))],
+            [
+                identifier_bind,
+                sql.text(created_at.clone()),
+                sql.text(created_at),
+                id_bind,
+            ],
         )?)
     } catch {
         err => Result.Err(err),
@@ -528,23 +550,36 @@ priv fn delete_verifications_by_identifier_upto(
     config: Config,
     identifier: str,
     created_at: str,
+    id: str,
 ) -> () needs { sql.Db } fails { AuthError } {
     let table: str = qualified_table(config.clone(), "verification".clone())
     let identifier_col: str =
         verification_col(config.clone(), "identifier".clone(), "identifier".clone())
     let created_col: str =
         verification_col(config.clone(), "createdAt".clone(), "createdAt".clone())
+    let id_col: str = verification_col(config.clone(), "id".clone(), "id".clone())
     let identifier_bind: sql.Val = bind_field_text(
         config.clone(),
         "verification".clone(),
         "identifier".clone(),
         identifier.clone(),
     )?
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(created_col)} <= CAST(? AS timestamptz)"
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} <= ?))"
     let result: Result<i64, sql.Error> = try {
         Result.Ok(sql.exec(
             statement,
-            [identifier_bind, sql.text(normalize_iso_millis(created_at))],
+            [
+                identifier_bind,
+                sql.text(created_at.clone()),
+                sql.text(created_at),
+                id_bind,
+            ],
         )?)
     } catch {
         err => Result.Err(err),
@@ -590,11 +625,12 @@ priv fn delete_verifications_with_hooks(
                                 now_iso,
                             )?
                         },
-                        .IdentifierUpto { identifier, created_at } => {
+                        .IdentifierUpto { identifier, created_at, id } => {
                             delete_verifications_by_identifier_upto(
                                 config.clone(),
                                 identifier,
                                 created_at,
+                                id,
                             )?
                         },
                     }
@@ -657,6 +693,13 @@ pub fn find_verification_with_config(
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: i64 = now_ts.ns / 1_000_000i64
     let now_iso: str = format_iso_millis(now_ts)
+    let found_expired: bool = match found.clone() {
+        .Some(row) => match verification_timestamp_ms(row.expires_at.clone()) {
+            .Some(ms) => ms < now_ms,
+            .None => true,
+        },
+        .None => false,
+    }
     if VerificationCleanup.claim_sweep(now_ms) {
         let expired: Vec<Verification> =
             select_expired_verifications(config.clone(), Option.None, now_iso.clone())?
@@ -665,32 +708,31 @@ pub fn find_verification_with_config(
             expired,
             .AllExpired { now_iso: now_iso.clone() },
         )?
-    } else {
+    }
+    if found_expired {
+        // The newest row for this identifier is expired (whether this lookup
+        // ran the throttled global sweep or not). Remove every remaining row
+        // up to it using full-precision (createdAt, id) ordering so an older
+        // valid duplicate cannot surface on the next lookup and revive the
+        // challenge. On a sweep tick the expired row was already deleted above
+        // with its hooks, so the query below only returns surviving siblings.
         match found.clone() {
             .Some(row) => {
-                let expired_row: bool = match verification_timestamp_ms(row.expires_at.clone()) {
-                    .Some(ms) => ms < now_ms,
-                    .None => true,
-                }
-                if expired_row {
-                    // The newest row for this identifier is expired. Remove
-                    // every row up to it (not just expired ones) so an older
-                    // valid duplicate cannot surface on the next lookup and
-                    // revive the challenge.
-                    let siblings: Vec<Verification> = select_verification_rows_upto(
-                        config.clone(),
-                        row.identifier.clone(),
-                        row.created_at.clone(),
-                    )?
-                    delete_verifications_with_hooks(
-                        config.clone(),
-                        siblings,
-                        .IdentifierUpto {
-                            identifier: row.identifier.clone(),
-                            created_at: row.created_at.clone(),
-                        },
-                    )?
-                }
+                let siblings: Vec<Verification> = select_verification_rows_upto(
+                    config.clone(),
+                    row.identifier.clone(),
+                    row.created_at.clone(),
+                    row.id.clone(),
+                )?
+                delete_verifications_with_hooks(
+                    config.clone(),
+                    siblings,
+                    .IdentifierUpto {
+                        identifier: row.identifier.clone(),
+                        created_at: row.created_at.clone(),
+                        id: row.id.clone(),
+                    },
+                )?
             },
             .None => (),
         }
@@ -731,12 +773,17 @@ priv fn delete_stale_verification_siblings(
         "id".clone(),
         latest.id.clone(),
     )?
-    let created_bind: sql.Val = sql.text(normalize_iso_millis(latest.created_at.clone()))
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(id_col)} <> ? AND ${quote_ident(created_col)} <= CAST(? AS timestamptz)"
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(id_col)} <> ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} < ?))"
     let result: Result<i64, sql.Error> = try {
         Result.Ok(sql.exec(
             statement,
-            [identifier_bind, id_bind, created_bind],
+            [
+                identifier_bind,
+                id_bind.clone(),
+                sql.text(latest.created_at.clone()),
+                sql.text(latest.created_at.clone()),
+                id_bind,
+            ],
         )?)
     } catch {
         err => Result.Err(err),
@@ -942,13 +989,15 @@ pub fn consume_verification_with_config(
 }
 
 /// Claim the newest verification row inside the caller's transaction without
-/// emitting delete.after effects. Returns None when missing, vetoed, already
-/// claimed, or expired. The caller must emit delete.after after its enclosing
-/// transaction commits (see `emit_verification_delete_after`).
-pub fn claim_verification_with_config(
+/// emitting delete.after effects. Returns the claimed row plus whether the
+/// strict expiry gate rejected it. The caller must emit delete.after after its
+/// enclosing transaction commits (see `emit_verification_delete_after`); an
+/// expired row is still reported as claimed because upstream
+/// `consumeOneWithHooks` queues `delete.after` before the expiry gate.
+pub fn claim_verification_with_config_result(
     config: Config,
     identifier: str,
-) -> Option<Verification> needs {
+) -> VerificationClaim needs {
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
@@ -967,19 +1016,42 @@ pub fn claim_verification_with_config(
     let consumed: Option<Verification> =
         claim_verification_by_candidates(config.clone(), candidates)?
     match consumed {
-        .None => Option.None,
+        .None => VerificationClaim {
+            row: Option.None,
+            expired: false,
+        },
         .Some(row) => {
             let now_ms: i64 = verification_now_ms()
             let expired: bool = match verification_timestamp_ms(row.expires_at.clone()) {
                 .Some(ms) => ms < now_ms,
                 .None => true,
             }
-            if expired {
-                Option.None
-            } else {
-                Option.Some(row)
+            VerificationClaim {
+                row: Option.Some(row),
+                expired: expired,
             }
         },
+    }
+}
+
+/// Claim the newest live verification row inside the caller's transaction
+/// without emitting delete.after effects. Returns None when missing, vetoed,
+/// already claimed, or expired. The caller must emit delete.after after its
+/// enclosing transaction commits (see `emit_verification_delete_after`).
+pub fn claim_verification_with_config(
+    config: Config,
+    identifier: str,
+) -> Option<Verification> needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+} fails { AuthError } {
+    let claim: VerificationClaim =
+        claim_verification_with_config_result(config, identifier)?
+    if claim.expired {
+        Option.None
+    } else {
+        claim.row
     }
 }
 

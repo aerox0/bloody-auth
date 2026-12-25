@@ -715,6 +715,357 @@ priv fn session_from_cookie(
     session
 }
 
+/// Parsed session/user context returned by the shared getSessionFromCtx
+/// equivalent. `session_json` and `user_json` preserve the exact JSON objects
+/// (including returned additional fields) for cookie-cache payloads.
+@derive(Eq)
+pub struct SessionContext {
+    pub session: Session,
+    pub user: User,
+    pub session_json: str,
+    pub user_json: str,
+}
+
+priv fn session_ctx_field(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn session_ctx_str(value: std.json.Value, name: str) -> Option<str> {
+    match session_ctx_field(value, name) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn session_ctx_opt_str(
+    value: std.json.Value,
+    name: str,
+) -> Option<Option<str>> {
+    match session_ctx_field(value, name) {
+        .Some(.Null) | .None => Option.Some(Option.None),
+        .Some(.Str { value }) => Option.Some(Option.Some(value)),
+        _ => Option.None,
+    }
+}
+
+priv fn session_ctx_bool(value: std.json.Value, name: str) -> Option<bool> {
+    match session_ctx_field(value, name) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+/// Parse one `/get-session` response body into core Session/User rows plus raw
+/// JSON snapshots. Mirrors the lifecycle parser and returns None for malformed
+/// or null bodies.
+pub fn parse_session_context_body(body_text: str) -> Option<SessionContext> {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(body_text)?)
+    } catch {
+        _ => Option.None,
+    }
+    let root: std.json.Value = match parsed_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let session_value: std.json.Value = match session_ctx_field(
+        root.clone(),
+        "session".clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_value: std.json.Value = match session_ctx_field(root, "user".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let expires_at: str = match session_ctx_str(session_value.clone(), "expiresAt".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let token: str = match session_ctx_str(session_value.clone(), "token".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let created_at: str = match session_ctx_str(session_value.clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let updated_at: str = match session_ctx_str(session_value.clone(), "updatedAt".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let ip_address: Option<str> =
+        match session_ctx_opt_str(session_value.clone(), "ipAddress".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let user_agent: Option<str> =
+        match session_ctx_opt_str(session_value.clone(), "userAgent".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let user_id: str = match session_ctx_str(session_value.clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let session_id: str = match session_ctx_str(session_value.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let name: str = match session_ctx_str(user_value.clone(), "name".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let email: str = match session_ctx_str(user_value.clone(), "email".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let email_verified: bool =
+        match session_ctx_bool(user_value.clone(), "emailVerified".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let image: Option<str> =
+        match session_ctx_opt_str(user_value.clone(), "image".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let user_created_at: str =
+        match session_ctx_str(user_value.clone(), "createdAt".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let user_updated_at: str =
+        match session_ctx_str(user_value.clone(), "updatedAt".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let id: str = match session_ctx_str(user_value.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let session_json: str = session_value.encode()
+    let user_json: str = user_value.encode()
+    Option.Some(SessionContext {
+        session: Session {
+            id: session_id,
+            expires_at: expires_at,
+            token: token,
+            created_at: created_at,
+            updated_at: updated_at,
+            ip_address: ip_address,
+            user_agent: user_agent,
+            user_id: user_id,
+        },
+        user: User {
+            id: id,
+            name: name,
+            email: email,
+            email_verified: email_verified,
+            image: image,
+            created_at: user_created_at,
+            updated_at: user_updated_at,
+        },
+        session_json: session_json,
+        user_json: user_json,
+    })
+}
+
+priv fn session_context_set_cookie_headers(reply: Reply) -> Vec<Header> {
+    let headers: Vec<Header> = Vec.new<Header>()
+    for header in reply.headers {
+        if header.name.eq_ignore_ascii_case("set-cookie") {
+            headers.push(header.clone())
+        }
+    }
+    headers
+}
+
+pub fn session_error_reply_with_headers(
+    status: u16,
+    code: str,
+    message: str,
+    headers: Vec<Header>,
+) -> Reply {
+    let reply: Reply = session_error_reply(status, code, message)
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+pub fn session_unauthorized_reply_with_headers(headers: Vec<Header>) -> Reply {
+    session_error_reply_with_headers(
+        401u16,
+        "UNAUTHORIZED".clone(),
+        "Unauthorized".clone(),
+        headers,
+    )
+}
+
+/// Shared getSessionFromCtx equivalent for built-in routes. Performs an
+/// authoritative PostgreSQL read (`disableCookieCache=true`, matching
+/// stateful Better Auth middleware) through the real `/get-session` semantics,
+/// so due sessions refresh with replacement `session_token`/`session_data`
+/// cookies, non-due sessions emit cache headers, missing/expired sessions emit
+/// cleanup cookies, and thrown get-session failures become a bare null result
+/// with no headers (upstream `.catch(() => null)`).
+pub fn resolve_session_context(
+    call: Call,
+    policy: Policy,
+) -> (Option<SessionContext>, Vec<Header>) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let has_cookie: bool = match call.cookie.clone() {
+        .Some(wire) => !wire.is_empty(),
+        .None => false,
+    };
+    if call.context.trusted && !has_cookie && call.principal is .Some { .. } {
+        let session_result: Result<Session, AuthError> = try {
+            Result.Ok(require_session(call.clone(), policy)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let session: Session = match session_result {
+            .Ok(value) => value,
+            .Err(_) => return (Option.None, Vec.new<Header>()),
+        };
+        let config: Config = call.config.clone()
+        let user_result: Result<Option<User>, AuthError> = try {
+            Result.Ok(find_user_by_id_with_config(
+                config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let user: User = match user_result {
+            .Ok(.Some(value)) => value,
+            _ => return (Option.None, Vec.new<Header>()),
+        };
+        let session_json_result: Result<str, AuthError> = try {
+            Result.Ok(session_json_text(config.clone(), session.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let session_json: str = match session_json_result {
+            .Ok(value) => value,
+            .Err(_) => return (Option.None, Vec.new<Header>()),
+        };
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return (Option.None, Vec.new<Header>()),
+        };
+        return (
+            Option.Some(SessionContext {
+                session: session,
+                user: user,
+                session_json: session_json,
+                user_json: user_json,
+            }),
+            Vec.new<Header>(),
+        )
+    }
+    let get_call: Call = call.clone()
+    get_call.method = http.Method.Get
+    get_call.path = join_path(call.base_path.clone(), "/get-session".clone())
+    get_call.route_params = Vec.new<RouteParam>()
+    get_call.input = "".clone()
+    get_call.body_len = 0u64
+    get_call.content_type = Option.None
+    if get_call.query.is_empty() {
+        get_call.query = "disableCookieCache=true".clone()
+    } else {
+        get_call.query = "${get_call.query}&disableCookieCache=true"
+    }
+    let reply: Reply = get_session(get_call)
+    let headers: Vec<Header> = session_context_set_cookie_headers(reply.clone())
+    if reply.status != 200u16 {
+        return (Option.None, Vec.new<Header>())
+    }
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() || trimmed == "null" {
+        return (Option.None, headers)
+    }
+    match parse_session_context_body(trimmed) {
+        .Some(context) => (Option.Some(context), headers),
+        .None => (Option.None, headers),
+    }
+}
+
+/// Require a live session for a built-in route and enforce Fresh policy.
+pub fn require_session_context(
+    call: Call,
+    policy: Policy,
+) -> Result<(SessionContext, Vec<Header>), Reply> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let resolved: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), policy)
+    let context: SessionContext = match resolved.0 {
+        .Some(value) => value,
+        .None => return Result.Err(session_unauthorized_reply_with_headers(resolved.1)),
+    };
+    if policy is Policy.Fresh {
+        let created_ms: Option<i64> =
+            session_timestamp_ms(context.session.created_at.clone())
+        let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        let fresh: bool = match created_ms {
+            .Some(created) => session_is_fresh(
+                created,
+                now_ms,
+                call.config.durations.session_fresh_age_seconds,
+            ),
+            .None => false,
+        }
+        if !fresh {
+            return Result.Err(session_error_reply_with_headers(
+                403u16,
+                "SESSION_NOT_FRESH".clone(),
+                "Session is not fresh".clone(),
+                resolved.1,
+            ))
+        }
+    }
+    Result.Ok((context, resolved.1))
+}
+
+/// Optional variant of the shared resolver for routes that inspect the caller
+/// without requiring a session (verify-email, send-verification-email).
+pub fn optional_session_context(call: Call) -> (Option<SessionContext>, Vec<Header>) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    resolve_session_context(call, .Session)
+}
+
 /// Resolve an optional authoritative session for public routes that inspect
 /// the current session without requiring one (verify-email,
 /// send-verification-email). Invalid, expired or missing credentials yield

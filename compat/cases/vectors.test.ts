@@ -75,7 +75,12 @@ type FormatsContract = {
   };
   claims: { productionInterop: boolean; fixtureOnly: boolean };
   vectorsSha256: string;
-  blood: { version: string; compilerRevision: string };
+  blood: {
+    version: string;
+    compilerRevision: string;
+    availablePrimitives: Record<string, string>;
+    missingPrimitives: Record<string, unknown>;
+  };
   formats: FormatContractEntry[];
 };
 
@@ -390,6 +395,9 @@ it("runs the native probe and records every missing capability", async () => {
   expect(contract.blood.compilerRevision).toBe(
     contract.provenance.blood.compilerRevision,
   );
+  expect(contract.blood.missingPrimitives).toEqual({});
+  expect(contract.blood.availablePrimitives.nfkc_normalization).toBeTruthy();
+  expect(contract.blood.availablePrimitives.scrypt_password_kdf).toBeTruthy();
 
   const all = await vectors();
   const digest = createHash("sha256").update(JSON.stringify(all)).digest("hex");
@@ -397,6 +405,14 @@ it("runs the native probe and records every missing capability", async () => {
   expect(new Set(contract.formats.map((entry) => entry.family))).toEqual(
     new Set(FAMILIES),
   );
+  const passwordEntry = contract.formats.find(
+    (entry) => entry.family === "password",
+  );
+  expect(passwordEntry?.probeStatus).toBe("compared");
+  expect(passwordEntry?.fixtureInterop).toBe(true);
+  expect(passwordEntry?.productionInterop).toBe(false);
+  expect(passwordEntry?.uncovered).toBe(false);
+  expect(passwordEntry?.missing).toEqual([]);
 
   const probePath = await ensureProbe("formats");
 
@@ -446,7 +462,18 @@ it("runs the native probe and records every missing capability", async () => {
     );
     if (entry.probeStatus === "compared") {
       expect(result.matched).toBe(true);
-      if (
+      if (vector.family === "password") {
+        expect(result.keyMatched).toBe(true);
+        expect(result.structureMatched).toBe(true);
+        expect(result.verified).toBe(true);
+        if (paramString(vector, "saltEncoding") === "text") {
+          expect(result.computedKeyHex).toBe(expectedString(vector, "keyHex"));
+        } else {
+          expect(result.computedKeyHex).not.toBe(
+            expectedString(vector, "keyHex"),
+          );
+        }
+      } else if (
         vector.family === "versioned-encryption" ||
         vector.family === "oauth-purpose"
       ) {

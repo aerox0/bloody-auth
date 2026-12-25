@@ -2135,6 +2135,192 @@ describe("credentials variants", () => {
       );
       expect(newVerify.status).toBe(401);
       expect(afterDenied.password).toMatch(PASSWORD_RECORD);
+
+  // -------------------------------------------------------------------------
+  // Session middleware response semantics: due sessions refresh the DB row
+  // and emit replacement session_token + session_data cookies; the
+  // FAILED_TO_GET_SESSION APIError carries the resolver cache headers.
+  // -------------------------------------------------------------------------
+  {
+    const email = uniqueEmail("due-refresh");
+    const password = "Due-Refresh-Pass-1";
+    const signup = await signUp(s, s.a, email, password);
+    let cookie = cookieHeaderFrom(signup.cookies);
+    const p = physicalFor(s.profile);
+    const token = cookieNamed(cookie, "session_token").split("=")[1]!.split(".")[0]!;
+    const dueAt = () => new Date(Date.now() + 86_400_000).toISOString();
+    const sessionExpiry = async (): Promise<number> => {
+      const row = await s.db.query<{ expiresAt: string }>(
+        `SELECT ${qi(p.session.expiresAt)}::text AS "expiresAt"
+           FROM ${qt(p.schema, p.session.table)}
+          WHERE ${qi(p.session.token)} = $1`,
+        [token],
+      );
+      return new Date(row.rows[0]!.expiresAt).getTime();
+    };
+    await s.db.query(
+      `UPDATE ${qt(p.schema, p.session.table)}
+          SET ${qi(p.session.expiresAt)} = $2
+        WHERE ${qi(p.session.token)} = $1`,
+      [token, dueAt()],
+    );
+    const verify = await jsonPost(
+      s.a,
+      origin,
+      "/verify-password",
+      { password },
+      { cookie },
+    );
+    expect(verify.status, verify.text).toBe(200);
+    expect(cookieNames(verify.cookies).some((name) => name.includes("session_token"))).toBe(true);
+    expect(cookieNames(verify.cookies).some((name) => name.includes("session_data"))).toBe(true);
+    expect(await sessionExpiry()).toBeGreaterThan(Date.now() + 6 * 86_400_000);
+    cookie = mergeCookieHeader(cookie, verify.cookies);
+
+    await s.db.query(
+      `UPDATE ${qt(p.schema, p.session.table)}
+          SET ${qi(p.session.expiresAt)} = $2
+        WHERE ${qi(p.session.token)} = $1`,
+      [token, dueAt()],
+    );
+    const changed = await jsonPost(
+      s.a,
+      origin,
+      "/change-password",
+      { newPassword: "Due-Refresh-Pass-2", currentPassword: password },
+      { cookie },
+    );
+    expect(changed.status, changed.text).toBe(200);
+    expect(cookieNames(changed.cookies).some((name) => name.includes("session_token"))).toBe(true);
+    expect(cookieNames(changed.cookies).some((name) => name.includes("session_data"))).toBe(true);
+    expect(await sessionExpiry()).toBeGreaterThan(Date.now() + 6 * 86_400_000);
+
+    // Trigger returning NULL skips the replacement session insert: Blood and
+    // pinned both surface 500 FAILED_TO_GET_SESSION with middleware cache
+    // headers and roll back the password/session changes.
+    const emailFail = uniqueEmail("failed-session");
+    const oldPass = "Failed-Session-Old-1";
+    const newPass = "Failed-Session-New-2";
+    const failSignup = await signUp(s, s.a, emailFail, oldPass);
+    const failCookie = cookieHeaderFrom(failSignup.cookies);
+    const failToken = cookieNamed(failCookie, "session_token").split("=")[1]!.split(".")[0]!;
+    const fn = `cred_null_session_${randomBytes(5).toString("hex")}`;
+    const trg = `${fn}_trg`;
+    await s.db.query(
+      `CREATE OR REPLACE FUNCTION ${qi(fn)}() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         RETURN NULL;
+       END
+       $$`,
+    );
+    await s.db.query(
+      `CREATE TRIGGER ${qi(trg)} BEFORE INSERT ON ${qt(p.schema, p.session.table)}
+       FOR EACH ROW EXECUTE FUNCTION ${qi(fn)}()`,
+    );
+    try {
+      const failed = await jsonPost(
+        s.a,
+        origin,
+        "/change-password",
+        { newPassword: newPass, currentPassword: oldPass, revokeOtherSessions: true },
+        { cookie: failCookie },
+      );
+      expect(failed.status).toBe(500);
+      expect(failed.body).toEqual({
+        message: "Failed to get session",
+        code: "FAILED_TO_GET_SESSION",
+      });
+      expect(cookieNames(failed.cookies).some((name) => name.includes("session_data"))).toBe(true);
+      const oldVerify = await jsonPost(
+        s.a,
+        origin,
+        "/verify-password",
+        { password: oldPass },
+        { cookie: failCookie },
+      );
+      expect(oldVerify.status).toBe(200);
+      const still = await s.db.query<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM ${qt(p.schema, p.session.table)}
+          WHERE ${qi(p.session.token)} = $1`,
+        [failToken],
+      );
+      expect(still.rows[0]!.n).toBe(1);
+    } finally {
+      await s.db.query(`DROP TRIGGER IF EXISTS ${qi(trg)} ON ${qt(p.schema, p.session.table)}`);
+      await s.db.query(`DROP FUNCTION IF EXISTS public.${qi(fn)}()`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // setPassword route middleware headers (server-only probe exposes the raw
+  // Reply): due sessions refresh session_token/session_data and DB expiry;
+  // non-due sessions emit only the cache header.
+  // -------------------------------------------------------------------------
+  {
+    const bloodSide =
+      s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+    if (bloodSide) {
+      const p = physicalFor(s.profile);
+      const dueAt = () => new Date(Date.now() + 86_400_000).toISOString();
+      const expiry = async (token: string): Promise<number> => {
+        const row = await s.db.query<{ expiresAt: string }>(
+          `SELECT ${qi(p.session.expiresAt)}::text AS "expiresAt"
+             FROM ${qt(p.schema, p.session.table)}
+            WHERE ${qi(p.session.token)} = $1`,
+          [token],
+        );
+        return new Date(row.rows[0]!.expiresAt).getTime();
+      };
+
+      const dueEmail = uniqueEmail("set-password-due");
+      const dueSignup = await signUp(s, bloodSide, dueEmail, "Set-Due-Pass-1");
+      await deleteCredentialAccount(s, s.profile, dueSignup.userId);
+      const dueCookie = cookieHeaderFrom(dueSignup.cookies);
+      const dueToken = cookieNamed(dueCookie, "session_token")
+        .split("=")[1]!
+        .split(".")[0]!;
+      await s.db.query(
+        `UPDATE ${qt(p.schema, p.session.table)}
+            SET ${qi(p.session.expiresAt)} = $2
+          WHERE ${qi(p.session.token)} = $1`,
+        [dueToken, dueAt()],
+      );
+      const dueReply = (await bloodSide.direct("setPassword.cookieReply", {
+        cookie: dueCookie,
+        newPassword: "Set-Due-Pass-2",
+      })) as { status: number; headers: Array<[string, string]> };
+      expect(dueReply.status).toBe(200);
+      const dueCookies = dueReply.headers
+        .filter(([name]) => name === "set-cookie")
+        .map(([, value]) => value);
+      expect(
+        dueCookies.some((value) => value.startsWith("better-auth.session_token=")),
+      ).toBe(true);
+      expect(
+        dueCookies.some((value) => value.startsWith("better-auth.session_data=")),
+      ).toBe(true);
+      expect(await expiry(dueToken)).toBeGreaterThan(Date.now() + 6 * 86_400_000);
+
+      const freshEmail = uniqueEmail("set-password-fresh");
+      const freshSignup = await signUp(s, bloodSide, freshEmail, "Set-Fresh-Pass-1");
+      await deleteCredentialAccount(s, s.profile, freshSignup.userId);
+      const freshCookie = cookieHeaderFrom(freshSignup.cookies);
+      const freshReply = (await bloodSide.direct("setPassword.cookieReply", {
+        cookie: freshCookie,
+        newPassword: "Set-Fresh-Pass-2",
+      })) as { status: number; headers: Array<[string, string]> };
+      expect(freshReply.status).toBe(200);
+      const freshCookies = freshReply.headers
+        .filter(([name]) => name === "set-cookie")
+        .map(([, value]) => value);
+      expect(
+        freshCookies.some((value) => value.startsWith("better-auth.session_data=")),
+      ).toBe(true);
+      expect(
+        freshCookies.some((value) => value.startsWith("better-auth.session_token=")),
+      ).toBe(false);
+    }
+  }
     });
   });
 });

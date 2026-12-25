@@ -418,8 +418,32 @@ pub fn valid_model_configs(config: Config) -> bool {
                 } catch {
                     err => Result.Err(err),
                 }
-                if parsed.is_err() {
-                    return false
+                let default_value: std.json.Value = match parsed {
+                    .Ok(value) => value,
+                    .Err(_) => return false,
+                }
+                let default_field: ResolvedField = ResolvedField {
+                    canonical: additional.name.clone(),
+                    column: additional.column.clone(),
+                    field_type: additional.field_type,
+                    nullable: !additional.required,
+                    required: additional.required,
+                    input: additional.input,
+                    returned: additional.returned,
+                    has_default: additional.has_default,
+                    default_json: additional.default_json.clone(),
+                    default_now: false,
+                    unique: additional.unique,
+                    index: additional.index,
+                    is_id: false,
+                    references_id: false,
+                    core: false,
+                    validator: additional.validator,
+                    transform: additional.transform.clone(),
+                }
+                match validate_value_for_field(default_field, default_value, false) {
+                    .Ok(_) => (),
+                    .Err(_) => return false,
                 }
             }
             if (additional.validator is Option.Some { .. }
@@ -900,7 +924,11 @@ priv fn project_fields(
                             .Ok(value) => value,
                             .Err(err) => return Result.Err(err),
                         }
-                        first = push_json_field(mut out, first, out_key, default_value)
+                        let transformed_default: std.json.Value = apply_field_transform(
+                            field.transform.clone(),
+                            default_value,
+                        )
+                        first = push_json_field(mut out, first, out_key, transformed_default)
                     } else if json_truthy(raw) {
                         return Result.Err(field_not_allowed(field.canonical.clone()))
                     }
@@ -1104,6 +1132,179 @@ pub fn project_additional_input(
         .Ok(value) => value,
         .Err(err) => fail err,
     }
+}
+
+priv fn pg_array_literal(items: buf<std.json.Value>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let item: std.json.Value = items[idx].clone()
+        if !first {
+            out.push(",")
+        }
+        first = false
+        match item {
+            .Null => out.push("NULL"),
+            .List { items: inner } => out.push(pg_array_literal(inner)),
+            _ => {
+                let raw: str = match item.clone() {
+                    .Str { value } => value,
+                    .Bool { value } => if value { "true".clone() } else { "false".clone() },
+                    .Number { .. } => item.encode(),
+                    .Object { .. } => item.encode(),
+                    _ => item.encode(),
+                }
+                out.push("\"")
+                let i: u64 = 0u64
+                while i < raw.len {
+                    let b: u8 = raw.byte(i)
+                    if b == 92u8 || b == 34u8 {
+                        out.push("\\")
+                    }
+                    std.text.push_byte(mut out, b)
+                    i += 1u64
+                }
+                out.push("\"")
+            },
+        }
+        idx += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// PostgreSQL/node-postgres text representation used when a record-body
+/// update supplies a non-string value for a text column: numbers/booleans use
+/// JS `toString`, objects use JSON, and arrays use pg's quoted array literal.
+pub fn pg_coerce_text_value(value: std.json.Value) -> str {
+    match value.clone() {
+        .Str { value: text } => text.clone(),
+        .Null => "null".clone(),
+        .Bool { value: flag } => if flag { "true".clone() } else { "false".clone() },
+        .Number { .. } => value.encode(),
+        .Object { .. } => value.encode(),
+        .List { items } => pg_array_literal(items),
+    }
+}
+
+priv fn pg_coerce_bool_value(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Bool { .. } => Option.Some(value.clone()),
+        .Number { .. } => match value.as_i64() {
+            .Some(1i64) => Option.Some(std.json.Value.Bool { value: true }),
+            .Some(0i64) => Option.Some(std.json.Value.Bool { value: false }),
+            _ => Option.None,
+        },
+        .Str { value: text } => {
+            let lowered: str = text.trim().clone()
+            if lowered.eq_ignore_ascii_case("true".clone())
+                || lowered.eq_ignore_ascii_case("t".clone())
+                || lowered.eq_ignore_ascii_case("yes".clone())
+                || lowered.eq_ignore_ascii_case("y".clone())
+                || lowered.eq_ignore_ascii_case("on".clone())
+                || lowered == "1"
+            {
+                Option.Some(std.json.Value.Bool { value: true })
+            } else if lowered.eq_ignore_ascii_case("false".clone())
+                || lowered.eq_ignore_ascii_case("f".clone())
+                || lowered.eq_ignore_ascii_case("no".clone())
+                || lowered.eq_ignore_ascii_case("n".clone())
+                || lowered.eq_ignore_ascii_case("off".clone())
+                || lowered == "0"
+            {
+                Option.Some(std.json.Value.Bool { value: false })
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn pg_coerce_integer_value(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Number { .. } => Option.Some(value.clone()),
+        .Str { value: text } => {
+            let trimmed: str = text.trim().clone()
+            if trimmed.is_empty() {
+                return Option.None
+            }
+            let parsed_i: Option<i64> = try {
+                Option.Some(std.num.parse_i64(trimmed.clone())?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed_i {
+                .Some(number) => Option.Some(std.json.Value.from_i64(number)),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Coerce record-body update values toward the physical column representation
+/// like upstream `parseInputData` followed by the PostgreSQL adapter. Explicit
+/// validators still receive the raw value; `input: false` fields and nulls are
+/// left for the normal permission/nullability projection. Unknown/core fields
+/// are preserved when `only_additional` is false.
+pub fn coerce_record_update_row(
+    row_json: str,
+    model: str,
+    config: Config,
+    only_additional: bool,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return Result.Err(field_projection_error()),
+    };
+    let (keys, values) = match parse_object(row_json) {
+        .Ok(pair) => pair,
+        .Err(err) => return Result.Err(err),
+    };
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        let mut_value: std.json.Value = values[i].clone()
+        for field in resolved.fields.clone() {
+            if field.canonical != key {
+                continue
+            }
+            if only_additional && field.core {
+                break
+            }
+            if !field.input || field.validator is Option.Some { .. } {
+                break
+            }
+            if mut_value is .Null {
+                break
+            }
+            match field.field_type {
+                .String => {
+                    mut_value = std.json.Value.Str {
+                        value: pg_coerce_text_value(mut_value.clone()),
+                    }
+                },
+                .Boolean => match pg_coerce_bool_value(mut_value.clone()) {
+                    .Some(coerced) => mut_value = coerced,
+                    .None => (),
+                },
+                .Integer | .BigInt => match pg_coerce_integer_value(mut_value.clone()) {
+                    .Some(coerced) => mut_value = coerced,
+                    .None => (),
+                },
+                _ => (),
+            }
+            break
+        }
+        first = push_json_field(mut out, first, key, mut_value)
+        i += 1u64
+    }
+    out.push("}")
+    Result.Ok(out)
 }
 
 /// Validate additional fields from client input for update semantics

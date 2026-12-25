@@ -587,51 +587,61 @@ pub fn reset_password(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(_) => return Reply.empty(500u16),
     };
-    let tx_attempt: Result<Option<Verification>, AuthError> = try {
-        let claimed: Option<Verification> =
-            sql.tx(|mut tx: sql.Tx| -> Option<Verification> {
+    let tx_attempt: Result<(Option<Verification>, bool), AuthError> = try {
+        let claimed: (Option<Verification>, bool) =
+            sql.tx(|mut tx: sql.Tx| -> (Option<Verification>, bool) {
                 provide { sql.InTx(tx.id()) } {
-                    let consumed: Option<Verification> = claim_verification_with_config(
-                        config.clone(),
-                        identifier.clone(),
-                    )?
-                    match consumed {
-                        .None => Option.None,
+                    let claim: VerificationClaim =
+                        claim_verification_with_config_result(
+                            config.clone(),
+                            identifier.clone(),
+                        )?
+                    match claim.row {
+                        .None => (Option.None, false),
                         .Some(claimed_row) => {
-                            if config.email_password.revoke_sessions_on_password_reset {
-                                delete_sessions_by_user_with_config(
-                                    config.clone(),
-                                    user.id.clone(),
-                                )?
+                            if claim.expired {
+                                // The row was claimed (deleted) but fails the
+                                // strict expiry gate. Commit the deletion so the
+                                // post-commit delete.after hook fires, matching
+                                // upstream consumeOneWithHooks ordering, and do
+                                // not mutate credentials or sessions.
+                                (Option.Some(claimed_row), true)
+                            } else {
+                                if config.email_password.revoke_sessions_on_password_reset {
+                                    delete_sessions_by_user_with_config(
+                                        config.clone(),
+                                        user.id.clone(),
+                                    )?
+                                }
+                                let account_opt: Option<Account> =
+                                    find_credential_account_with_config(
+                                        config.clone(),
+                                        user.id.clone(),
+                                    )?
+                                match account_opt {
+                                    .Some(account) => {
+                                        let updated: Option<Account> =
+                                            update_credential_account_password_with_config(
+                                                config.clone(),
+                                                account.id.clone(),
+                                                encoded.clone(),
+                                            )?
+                                        match updated {
+                                            .Some(_) => (),
+                                            .None => fail reset_storage_error(),
+                                        }
+                                    },
+                                    .None => {
+                                        let _created: Account =
+                                            link_credential_account_with_config(
+                                                config.clone(),
+                                                user.id.clone(),
+                                                encoded.clone(),
+                                            )?
+                                    },
+                                }
+                                (Option.Some(claimed_row), false)
                             }
-                            let account_opt: Option<Account> =
-                                find_credential_account_with_config(
-                                    config.clone(),
-                                    user.id.clone(),
-                                )?
-                            match account_opt {
-                                .Some(account) => {
-                                    let updated: Option<Account> =
-                                        update_credential_account_password_with_config(
-                                            config.clone(),
-                                            account.id.clone(),
-                                            encoded.clone(),
-                                        )?
-                                    match updated {
-                                        .Some(_) => (),
-                                        .None => fail reset_storage_error(),
-                                    }
-                                },
-                                .None => {
-                                    let _created: Account =
-                                        link_credential_account_with_config(
-                                            config.clone(),
-                                            user.id.clone(),
-                                            encoded.clone(),
-                                        )?
-                                },
-                            }
-                            Option.Some(claimed_row)
                         },
                     }
                 }
@@ -646,7 +656,7 @@ pub fn reset_password(call: Call) -> Reply needs {
         }),
         _ => Result.Err(reset_storage_error()),
     };
-    let claimed_opt: Option<Verification> = match tx_attempt {
+    let (claimed_opt, claim_expired): (Option<Verification>, bool) = match tx_attempt {
         .Ok(value) => value,
         .Err(_) => return Reply.empty(500u16),
     };
@@ -654,8 +664,12 @@ pub fn reset_password(call: Call) -> Reply needs {
         .Some(value) => value,
         .None => return reset_invalid_token(),
     };
-    // Effects and hooks run only after the transaction commits.
+    // Effects and hooks run only after the transaction commits, including for
+    // an expired row that was claimed and deleted by this transaction.
     emit_verification_delete_after(claimed)
+    if claim_expired {
+        return reset_invalid_token()
+    }
     let hook_effects: Vec<str> = config.email_password.on_password_reset_effects.clone()
     for effect_name in hook_effects {
         let hook_result: Result<(), AuthError> = try {

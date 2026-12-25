@@ -467,6 +467,24 @@ priv fn append_email_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
     out
 }
 
+/// Prepend session-resolver Set-Cookie headers so route-specific cookie writes
+/// (for example change-email's updated user payload or auto-sign-in) win in
+/// order, matching upstream getSessionFromCtx appending before the handler.
+priv fn prepend_email_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
 priv fn email_session_headers(
     call: Call,
     config: Config,
@@ -670,6 +688,8 @@ pub fn send_verification_email(call: Call) -> Reply needs {
     sql.Db,
     EmailServices,
     std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
 } {
     let body: ParsedBody = match parse_credential_body(call.clone()) {
         .Ok(value) => value,
@@ -689,7 +709,33 @@ pub fn send_verification_email(call: Call) -> Reply needs {
             "Verification email isn't enabled".clone(),
         )
     }
-    let session: Option<Session> = optional_session(call.clone())
+    let (session_ctx, session_headers): (Option<SessionContext>, Vec<Header>) =
+        optional_session_context(call.clone())
+    let session: Option<Session> = match session_ctx {
+        .Some(context) => Option.Some(context.session),
+        .None => Option.None,
+    };
+    let reply: Reply = send_verification_email_with_session(
+        call.clone(),
+        config,
+        email,
+        callback_url,
+        session,
+    );
+    prepend_email_headers(reply, session_headers)
+}
+
+priv fn send_verification_email_with_session(
+    call: Call,
+    config: Config,
+    email: str,
+    callback_url: Option<str>,
+    session: Option<Session>,
+) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+} {
     match session {
         .None => {
             let start_ns: i64 = std.sys.Clock.wall().ns
@@ -819,7 +865,7 @@ priv fn email_redirect_on_error(
         .Some(value) => if !value.is_empty() {
             let params: str = "error=${url_search_params_encode(code)}"
             match append_query_params(value, params) {
-                .Some(location) => Reply.redirect(location, 302u16),
+                .Some(location) => ctx_redirect(location, 302u16),
                 .None => Reply.empty(500u16),
             }
         } else {
@@ -835,7 +881,7 @@ priv fn email_callback_redirect_or(
 ) -> Reply {
     match callback_url {
         .Some(value) => if !value.is_empty() {
-            Reply.redirect(value, 302u16)
+            ctx_redirect(value, 302u16)
         } else {
             fallback
         },
@@ -933,6 +979,38 @@ priv fn email_hook_all(
     Result.Ok(())
 }
 
+priv fn email_optional_headers_set(
+    store: std.sync.Shared<std.sync.Mutex<Vec<Header>>>,
+    headers: Vec<Header>,
+) {
+    std.sync.Shared.with_mutex<Vec<Header>, ()>(store, |mut xs: Vec<Header>| {
+        xs = Vec.new<Header>()
+        for header in headers {
+            xs.push(header.clone())
+        }
+    })
+}
+
+priv fn email_optional_headers_append(
+    store: std.sync.Shared<std.sync.Mutex<Vec<Header>>>,
+    headers: Vec<Header>,
+) {
+    std.sync.Shared.with_mutex<Vec<Header>, ()>(store, |mut xs: Vec<Header>| {
+        for header in headers {
+            xs.push(header.clone())
+        }
+    })
+}
+
+priv fn email_optional_headers_clone(
+    store: std.sync.Shared<std.sync.Mutex<Vec<Header>>>,
+) -> Vec<Header> {
+    std.sync.Shared.with_mutex<Vec<Header>, Vec<Header>>(
+        store,
+        |mut xs: Vec<Header>| -> Vec<Header> { xs.clone() },
+    )
+}
+
 /// `GET /verify-email`.
 pub fn verify_email(call: Call) -> Reply needs {
     sql.Db,
@@ -941,18 +1019,26 @@ pub fn verify_email(call: Call) -> Reply needs {
     std.sys.Random,
     CacheSigner,
 } {
+    let optional_headers: std.sync.Shared<std.sync.Mutex<Vec<Header>>> =
+        std.sync.Shared.new_mutex<Vec<Header>>(Vec.new<Header>())
     let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(verify_email_inner(call)?)
+        Result.Ok(verify_email_inner(call, optional_headers)?)
     } catch {
         err => Result.Err(err),
     }
-    match outcome {
-        .Ok(reply) => reply,
+    let headers: Vec<Header> = email_optional_headers_clone(optional_headers)
+    std.sync.Shared.release_mutex<Vec<Header>>(move optional_headers)
+    let reply: Reply = match outcome {
+        .Ok(value) => value,
         .Err(err) => error_reply(err),
-    }
+    };
+    prepend_email_headers(reply, headers)
 }
 
-priv fn verify_email_inner(call: Call) -> Reply needs {
+priv fn verify_email_inner(
+    call: Call,
+    optional_headers: std.sync.Shared<std.sync.Mutex<Vec<Header>>>,
+) -> Reply needs {
     sql.Db,
     EmailServices,
     std.sys.Clock,
@@ -1055,7 +1141,13 @@ priv fn verify_email_inner(call: Call) -> Reply needs {
                 "Invalid token".clone(),
             )
         }
-        let session_opt: Option<Session> = optional_session(call.clone())
+        let (session_ctx_opt, session_ctx_headers): (Option<SessionContext>, Vec<Header>) =
+            optional_session_context(call.clone())
+        email_optional_headers_set(optional_headers, session_ctx_headers)
+        let session_opt: Option<Session> = match session_ctx_opt {
+            .Some(context) => Option.Some(context.session),
+            .None => Option.None,
+        };
         match session_opt.clone() {
             .Some(session) => if session.user_id != bound.id {
                 return email_redirect_on_error(
@@ -1320,7 +1412,13 @@ priv fn verify_email_inner(call: Call) -> Reply needs {
     }
     let headers: Vec<Header> = Vec.new<Header>()
     if config.email_verification.auto_sign_in_after_verification {
-        let current_session: Option<Session> = optional_session(call.clone())
+        let (current_ctx_opt, current_ctx_headers): (Option<SessionContext>, Vec<Header>) =
+            optional_session_context(call.clone())
+        email_optional_headers_append(optional_headers, current_ctx_headers)
+        let current_session: Option<Session> = match current_ctx_opt {
+            .Some(context) => Option.Some(context.session),
+            .None => Option.None,
+        };
         let current_user: Option<User> = Option.None
         match current_session.clone() {
             .Some(session) => {
@@ -1426,24 +1524,6 @@ pub fn change_email(call: Call) -> Reply needs {
     std.sys.Random,
     CacheSigner,
 } {
-    let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(change_email_inner(call)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match outcome {
-        .Ok(reply) => reply,
-        .Err(err) => error_reply(err),
-    }
-}
-
-priv fn change_email_inner(call: Call) -> Reply needs {
-    sql.Db,
-    EmailServices,
-    std.sys.Clock,
-    std.sys.Random,
-    CacheSigner,
-} fails { AuthError } {
     let body: ParsedBody = match parse_credential_body(call.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
@@ -1454,20 +1534,45 @@ priv fn change_email_inner(call: Call) -> Reply needs {
     }
     let new_email_raw: str = field_text(body.field("newEmail".clone()))
     let callback_url: Option<str> = optional_field_text(body.field("callbackURL".clone()))
-    let config: Config = call.config.clone()
-    let session: Session = require_session(call.clone(), .Stored)?
-    let user_opt: Option<User> = find_user_by_id_with_config(
-        config.clone(),
-        session.user_id.clone(),
-    )?
-    let session_user: User = match user_opt {
-        .Some(value) => value,
-        .None => fail email_error(
-            401u16,
-            "UNAUTHORIZED".clone(),
-            "Unauthorized".clone(),
-        ),
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Stored)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(change_email_after_session(
+            call.clone(),
+            call.config.clone(),
+            new_email_raw,
+            callback_url,
+            context.session,
+            context.user,
+        )?)
+    } catch {
+        err => Result.Err(err),
     }
+    let reply: Reply = match outcome {
+        .Ok(value) => value,
+        .Err(err) => error_reply(err),
+    };
+    prepend_email_headers(reply, session_headers)
+}
+
+priv fn change_email_after_session(
+    call: Call,
+    config: Config,
+    new_email_raw: str,
+    callback_url: Option<str>,
+    session: Session,
+    session_user: User,
+) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} fails { AuthError } {
     if !config.change_email.enabled {
         return credential_error(
             400u16,

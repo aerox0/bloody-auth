@@ -647,7 +647,8 @@ test "verification_consume_transaction_hooks_and_expiry_gate" {
         assert events.contains("after_delete".clone())
         let sqls: Vec<str> = VerificationTestTrace.sqls()
         let sibling_sql: str = sqls[1].clone()
-        assert sibling_sql.contains("\"createdAt\" <= CAST(? AS timestamptz)")
+        assert sibling_sql.contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sibling_sql.contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" < ?")
         assert sibling_sql.contains("\"id\" <> ?")
         let claim_sql: str = sqls[2].clone()
         assert claim_sql.starts_with("DELETE FROM \"verification\"")
@@ -904,11 +905,202 @@ test "verification_find_expired_latest_purges_older_siblings" {
         assert events.contains("ver-newer".clone())
         let sqls: Vec<str> = VerificationTestTrace.sqls()
         assert sqls.len() == 3u64
-        assert sqls[1].contains("\"createdAt\" <= CAST(? AS timestamptz)")
+        assert sqls[1].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[1].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
         assert sqls[1].contains("ORDER BY \"createdAt\" ASC")
         assert !sqls[1].contains("LIMIT")
         assert sqls[2].starts_with("DELETE FROM \"verification\"")
-        assert sqls[2].contains("\"createdAt\" <= CAST(? AS timestamptz)")
+        assert sqls[2].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[2].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
         assert !sqls[2].contains("\"expiresAt\"")
+    }
+}
+
+priv layer VerificationSweepExpiredDb: sql.Db, VerificationHooks, VerificationTestTrace {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let statements: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record(name: str) {
+        verification_trace_push(events, name)
+    }
+
+    fn all() -> Vec<str> {
+        verification_trace_all(events)
+    }
+
+    fn sqls() -> Vec<str> {
+        verification_trace_all(statements)
+    }
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(
+        _tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        verification_trace_push(statements, s.clone())
+        for param in params {
+            match param {
+                .Text(value) => verification_trace_push(events, "param:${value}".clone()),
+                _ => (),
+            }
+        }
+        match kind {
+            sql.BatchKind.Exec => {
+                if s.starts_with("DELETE FROM") {
+                    if s.contains("\"expiresAt\"") {
+                        verification_trace_push(events, "sql:delete-expired".clone())
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    } else {
+                        verification_trace_push(events, "sql:delete-upto".clone())
+                        sql.BatchOut.Exec { changes: 1i64 }
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Query => {
+                if s.starts_with("SELECT") {
+                    if s.contains("ORDER BY \"createdAt\" DESC") {
+                        verification_trace_push(events, "sql:query-latest".clone())
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.123456Z".clone(),
+                        )
+                        verification_test_rows(newer)
+                    } else if s.contains("\"expiresAt\" < CAST(? AS timestamptz)") {
+                        verification_trace_push(events, "sql:query-expired".clone())
+                        let newer: Verification = verification_test_row(
+                            "ver-newer".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2025-12-31T23:59:59.999Z".clone(),
+                            "2025-12-31T23:59:00.123456Z".clone(),
+                        )
+                        verification_test_rows(newer)
+                    } else if s.contains("ORDER BY \"createdAt\" ASC") {
+                        verification_trace_push(events, "sql:query-upto".clone())
+                        // The expired newest row was already swept; only the
+                        // older valid sibling remains to be purged.
+                        let older: Verification = verification_test_row(
+                            "ver-older".clone(),
+                            "synthetic-identifier".clone(),
+                            "synthetic-value".clone(),
+                            "2026-01-01T00:05:00.000Z".clone(),
+                            "2025-12-31T23:58:00.000000Z".clone(),
+                        )
+                        verification_test_rows(older)
+                    } else {
+                        fail sql.Error.Internal
+                    }
+                } else {
+                    fail sql.Error.Internal
+                }
+            },
+            sql.BatchKind.Returning => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        verification_trace_push(events, "begin".clone())
+        1u64
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "commit".clone())
+        ()
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        verification_trace_push(events, "rollback".clone())
+        ()
+    }
+
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+
+    fn delete_before(_row: Verification) -> VerificationHookDecision {
+        verification_trace_push(events, "before_delete".clone())
+        .Continue
+    }
+
+    fn delete_after(effect: VerificationEffect) -> () {
+        verification_trace_push(events, "after_delete".clone())
+        verification_trace_push(events, effect.row.id.clone())
+    }
+}
+
+test "verification_sweep_tick_purges_older_valid_sibling_after_expired_latest" {
+    let config: Config = verification_test_base_config()
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationSweepExpiredDb,
+        VerificationCleanup.Default,
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let found_opt: Option<Verification> =
+            find_verification_with_config(config.clone(), "synthetic-identifier".clone())?
+        let found: Verification = match found_opt {
+            .Some(value) => value,
+            .None => fail verification_invalid_input(),
+        }
+        assert found.id == "ver-newer"
+        let events: Vec<str> = VerificationTestTrace.all()
+        assert events.contains("sql:query-expired".clone())
+        assert events.contains("sql:delete-expired".clone())
+        assert events.contains("sql:query-upto".clone())
+        assert events.contains("sql:delete-upto".clone())
+        let after_count: u64 = events.filter { e => e == "after_delete" }.len()
+        assert after_count == 2u64
+        assert events.contains("ver-newer".clone())
+        assert events.contains("ver-older".clone())
+        // Full-precision microsecond timestamps and id tie-breaks are bound
+        // without millisecond truncation.
+        assert events.contains("param:2025-12-31T23:59:00.123456Z".clone())
+        assert events.contains("param:ver-newer".clone())
+        let sqls: Vec<str> = VerificationTestTrace.sqls()
+        let upto_index: u64 = 3u64
+        assert sqls.len() == 5u64
+        assert sqls[upto_index].contains("\"createdAt\" < CAST(? AS timestamptz) OR")
+        assert sqls[upto_index].contains("\"createdAt\" = CAST(? AS timestamptz) AND \"id\" <= ?")
+    }
+}
+
+test "verification_claim_result_reports_expired_row_for_after_commit_hook" {
+    let config: Config = verification_test_base_config()
+    let row: Verification = verification_test_row(
+        "ver-row-expired".clone(),
+        "synthetic-identifier".clone(),
+        "synthetic-value".clone(),
+        "2025-12-31T23:59:59.000Z".clone(),
+        "2025-12-31T23:58:00.000Z".clone(),
+    )
+    provide {
+        bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
+        VerificationTestDb(.Some(row.clone()), false, false, 1i64, true),
+        VerificationTestClock(1_767_225_600_000i64),
+    } {
+        let claim: VerificationClaim = claim_verification_with_config_result(
+            config.clone(),
+            "synthetic-identifier".clone(),
+        )?
+        assert claim.expired
+        match claim.row {
+            .Some(claimed) => assert claimed.id == "ver-row-expired",
+            .None => assert false,
+        }
+        let live: Option<Verification> =
+            claim_verification_with_config(config, "synthetic-identifier".clone())?
+        assert live.is_none()
     }
 }

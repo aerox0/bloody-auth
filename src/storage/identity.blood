@@ -681,12 +681,13 @@ pub fn create_identity_with_session(
 
 /// Persist a user, credential account and initial session in one transaction
 /// with additional-field input.
-pub fn create_identity_with_session_fields_remembered(
+priv fn create_identity_with_session_core(
     user: User,
     encoded: str,
     fields_json: str,
     call: Call,
     remember: bool,
+    tag_session_errors: bool,
 ) -> (User, Session) needs {
     sql.Db,
     IdentityHooks,
@@ -704,11 +705,28 @@ pub fn create_identity_with_session_fields_remembered(
                     encoded.clone(),
                     fields_json.clone(),
                 )?
-                let session: Session = insert_session_in_tx(
-                    inserted.0.id.clone(),
-                    call.clone(),
-                    remember,
-                )?
+                let session_result: Result<Session, AuthError> = try {
+                    Result.Ok(insert_session_in_tx(
+                        inserted.0.id.clone(),
+                        call.clone(),
+                        remember,
+                    )?)
+                } catch {
+                    err => Result.Err(err)
+                };
+                let session: Session = match session_result {
+                    .Ok(value) => value,
+                    .Err(err) => if tag_session_errors && err.code != "session_not_created" {
+                        fail AuthError.new(
+                            .Internal,
+                            err.status,
+                            "session_create_failed".clone(),
+                            err.message.clone(),
+                        )
+                    } else {
+                        fail err
+                    },
+                }
                 (inserted.0, inserted.1, session)
             }
             match IdentityHooks.before_commit(outcome.0.clone()) {
@@ -740,6 +758,53 @@ pub fn create_identity_with_session_fields_remembered(
         IdentityHooks.after_create(effect)
     }
     created
+}
+
+pub fn create_identity_with_session_fields_remembered(
+    user: User,
+    encoded: str,
+    fields_json: str,
+    call: Call,
+    remember: bool,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    create_identity_with_session_core(
+        user,
+        encoded,
+        fields_json,
+        call,
+        remember,
+        false,
+    )?
+}
+
+/// Sign-up variant that distinguishes a session-insert failure
+/// (`session_not_created` for a null/vetoed session, `session_create_failed`
+/// for a thrown storage error) from user/account creation failures.
+pub fn create_signup_identity_with_session(
+    user: User,
+    encoded: str,
+    fields_json: str,
+    call: Call,
+    remember: bool,
+) -> (User, Session) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    create_identity_with_session_core(
+        user,
+        encoded,
+        fields_json,
+        call,
+        remember,
+        true,
+    )?
 }
 
 /// Persist a user, credential account and initial session in one transaction.
@@ -1307,38 +1372,6 @@ pub fn find_accounts_by_user_with_config(
     }
     match result {
         .Ok(value) => value,
-        .Err(err) => fail storage_error_for(err, .Identity),
-    }
-}
-
-/// Delete one account row by local primary key, mirroring upstream
-/// `internalAdapter.deleteAccount(id)`.
-pub fn delete_account_with_config(
-    config: Config,
-    account_id: str,
-) -> () needs { sql.Db } fails { AuthError } {
-    if account_id.trim().is_empty() {
-        fail invalid_identity()
-    }
-    let table: str = qualified_table(config.clone(), "account".clone())
-    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
-        .Some(value) => value,
-        .None => "id".clone(),
-    }
-    let id_bind: sql.Val = bind_field_text(
-        config.clone(),
-        "account".clone(),
-        "id".clone(),
-        account_id.clone(),
-    )?
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
-    let result: Result<i64, sql.Error> = try {
-        Result.Ok(sql.exec(statement, [id_bind])?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match result {
-        .Ok(_) => (),
         .Err(err) => fail storage_error_for(err, .Identity),
     }
 }

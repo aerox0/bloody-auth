@@ -2201,7 +2201,10 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
   return result;
 }
 
-function hostConfigToml(profile: Profile): string {
+function hostConfigToml(
+  profile: Profile,
+  includeProbeFixtures = true,
+): string {
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
   const cookieSettings = hostCookieSettings(profile, sessionOptions);
@@ -2340,6 +2343,34 @@ function hostConfigToml(profile: Profile): string {
       `Blood host delete verification template ${userDelete.template} is not configured`,
     );
   }
+  const standalone = !includeProbeFixtures;
+  const emailPasswordOut = standalone
+    ? {
+        ...emailPassword,
+        resetPasswordEffects: [] as string[],
+        onPasswordResetEffects: [] as string[],
+      }
+    : emailPassword;
+  const emailVerificationOut = standalone
+    ? {
+        ...emailVerification,
+        effects: [] as string[],
+        beforeEffects: [] as string[],
+        afterEffects: [] as string[],
+      }
+    : emailVerification;
+  const changeEmailOut = standalone
+    ? { ...changeEmail, effects: [] as string[] }
+    : changeEmail;
+  const userDeleteOut = standalone
+    ? {
+        ...userDelete,
+        effects: [] as string[],
+        beforeHooks: [] as Array<{ name: string; vetoValue?: string }>,
+        afterHooks: [] as Array<{ name: string; vetoValue?: string }>,
+      }
+    : userDelete;
+  const deliveryFixturesOut = standalone ? [] : deliveryFixtures;
   const onApiError = hostOnApiErrorOptions(profile);
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
@@ -2355,7 +2386,7 @@ function hostConfigToml(profile: Profile): string {
     if (hook === "verification.delete.after") return "delete_after";
     return null;
   };
-  for (const hook of hookFixtures) {
+  for (const hook of includeProbeFixtures ? hookFixtures : []) {
     const phase = verificationHookPhase(hook.hook);
     if (phase === null) continue;
     if (typeof hook.name !== "string" || hook.name.length === 0) {
@@ -2379,7 +2410,7 @@ function hostConfigToml(profile: Profile): string {
     }
   }
   const identityAfterCreateHooks: string[] = [];
-  for (const hook of hookFixtures) {
+  for (const hook of includeProbeFixtures ? hookFixtures : []) {
     if (hook.hook !== "user.create.after") continue;
     if (typeof hook.name !== "string" || hook.name.length === 0) {
       throw new Error("Blood host identity hook name must be non-empty");
@@ -2620,10 +2651,10 @@ function hostConfigToml(profile: Profile): string {
     `require_email_verification = ${emailPassword.requireEmailVerification ? "true" : "false"}`,
     `send_reset_password = ${emailPassword.sendResetPassword ? "true" : "false"}`,
     `reset_password_template = ${tomlString(emailPassword.resetPasswordTemplate)}`,
-    `reset_password_effects = ${JSON.stringify(emailPassword.resetPasswordEffects)}`,
+    `reset_password_effects = ${JSON.stringify(emailPasswordOut.resetPasswordEffects)}`,
     `reset_password_token_expires_in = ${emailPassword.resetPasswordTokenExpiresIn}`,
     `revoke_sessions_on_password_reset = ${emailPassword.revokeSessionsOnPasswordReset ? "true" : "false"}`,
-    `on_password_reset_effects = ${JSON.stringify(emailPassword.onPasswordResetEffects)}`,
+    `on_password_reset_effects = ${JSON.stringify(emailPasswordOut.onPasswordResetEffects)}`,
     "",
     "[auth.email_verification]",
     `enabled = ${emailVerification.enabled ? "true" : "false"}`,
@@ -2635,24 +2666,24 @@ function hostConfigToml(profile: Profile): string {
     `auto_sign_in_after_verification = ${emailVerification.autoSignInAfterVerification ? "true" : "false"}`,
     `send_verification_email = ${emailVerification.sendVerificationEmail ? "true" : "false"}`,
     `send_verification_template = ${tomlString(emailVerification.template)}`,
-    `verification_effects = ${JSON.stringify(emailVerification.effects)}`,
-    `before_hook_effects = ${JSON.stringify(emailVerification.beforeEffects)}`,
-    `after_hook_effects = ${JSON.stringify(emailVerification.afterEffects)}`,
+    `verification_effects = ${JSON.stringify(emailVerificationOut.effects)}`,
+    `before_hook_effects = ${JSON.stringify(emailVerificationOut.beforeEffects)}`,
+    `after_hook_effects = ${JSON.stringify(emailVerificationOut.afterEffects)}`,
     "",
     "[auth.change_email]",
     `enabled = ${changeEmail.enabled ? "true" : "false"}`,
     `update_email_without_verification = ${changeEmail.updateWithoutVerification ? "true" : "false"}`,
     `send_change_email_confirmation = ${changeEmail.sendConfirmation ? "true" : "false"}`,
     `confirmation_template = ${tomlString(changeEmail.template)}`,
-    `confirmation_effects = ${JSON.stringify(changeEmail.effects)}`,
+    `confirmation_effects = ${JSON.stringify(changeEmailOut.effects)}`,
     "",
     "[auth.user_delete]",
     `enabled = ${userDelete.enabled ? "true" : "false"}`,
     `delete_token_expires_in = ${userDelete.deleteTokenExpiresIn}`,
     `send_delete_account_verification = ${userDelete.sendVerification ? "true" : "false"}`,
     `template = ${tomlString(userDelete.template)}`,
-    `effects = ${JSON.stringify(userDelete.effects)}`,
-    ...userDelete.beforeHooks.flatMap((hook) => [
+    `effects = ${JSON.stringify(userDeleteOut.effects)}`,
+    ...userDeleteOut.beforeHooks.flatMap((hook) => [
       "",
       "[[auth.user_delete.before_hooks]]",
       `name = ${tomlString(hook.name)}`,
@@ -2660,7 +2691,7 @@ function hostConfigToml(profile: Profile): string {
         ? [`veto_value = ${tomlString(hook.vetoValue)}`]
         : []),
     ]),
-    ...userDelete.afterHooks.flatMap((hook) => [
+    ...userDeleteOut.afterHooks.flatMap((hook) => [
       "",
       "[[auth.user_delete.after_hooks]]",
       `name = ${tomlString(hook.name)}`,
@@ -2801,7 +2832,7 @@ function hostConfigToml(profile: Profile): string {
             `body = ${tomlString(template.body)}`,
             `link = ${tomlString(template.link)}`,
           ]),
-          ...deliveryFixtures.flatMap((fixture) => [
+          ...deliveryFixturesOut.flatMap((fixture) => [
             "",
             "[[auth.delivery.effects]]",
             `name = ${tomlString(fixture.name)}`,
@@ -2816,8 +2847,11 @@ function hostConfigToml(profile: Profile): string {
 
 /// Render the matched host TOML without spawning processes. Contains only
 /// environment variable references and non-secret policy settings.
-export function renderBloodHostConfig(profile: Profile): string {
-  return hostConfigToml(profile);
+export function renderBloodHostConfig(
+  profile: Profile,
+  options?: { includeProbeFixtures?: boolean },
+): string {
+  return hostConfigToml(profile, options?.includeProbeFixtures ?? true);
 }
 
 function spawnProcess(
@@ -3051,11 +3085,16 @@ export async function startBlood(
   await mkdir("/tmp/opencode", { recursive: true });
   const directory = await mkdtemp("/tmp/opencode/bloody-auth-host-");
   const configPath = join(directory, "config.toml");
+  const standaloneConfigPath = join(directory, "standalone.toml");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    NODE_ENV: profile.nodeEnv ?? "test",
     BETTER_AUTH_URL: profile.origin,
     DATABASE_URL: url,
   };
+  // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
+  // otherwise force the development/test IP fallback in production profiles.
+  delete env.TEST;
   const keys = parseSyntheticKeys(profile.keys, "Profile");
   if (keys.version !== undefined) {
     env.BETTER_AUTH_SECRETS = [
@@ -3188,6 +3227,14 @@ export async function startBlood(
       encoding: "utf8",
       mode: 0o600,
     });
+    if (mode === "standalone") {
+      // The shipped standalone binary rejects probe-only hook/effect fixtures;
+      // the probe sidecar still receives the full profile config.
+      await writeFile(standaloneConfigPath, hostConfigToml(profile, false), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    }
     if (mode === "embedded") {
       probe = spawnProcess(
         hosts.probe,
@@ -3205,7 +3252,7 @@ export async function startBlood(
     } else {
       publicHost = spawnProcess(
         hosts.server,
-        ["serve", configPath],
+        ["serve", standaloneConfigPath],
         env,
         false,
         redact,

@@ -1703,6 +1703,8 @@ scenario("user_lifecycle", async (s) => {
     );
     expect(relativeDelete.status).toBe(302);
     expect(relativeDelete.location).toBe("/done?x=1&y=2");
+    expect(relativeDelete.contentType).toBe("application/json");
+    expect(relativeDelete.text).toBe("");
     expectExpiredSessionCookies(relativeDelete.cookies);
     expect(await physicalUser(s, profile, relativeEmail)).toBeUndefined();
 
@@ -2503,6 +2505,80 @@ it("user lifecycle immediate deletion, freshness, hooks and rollback", { timeout
     );
     expect(finalDelete.status).toBe(200);
     expect(await physicalUser(s, profile, rollbackEmail)).toBeUndefined();
+
+  // -------------------------------------------------------------------------
+  // Record-body update coercion parity: wrong-typed scalar/text values on
+  // core name/image and additional user/session fields are forwarded to the
+  // PostgreSQL adapter like upstream parseInputData + pg coercion.
+  // -------------------------------------------------------------------------
+  {
+    const email = uniqueEmail("coerce");
+    const signup = await signUp(s, s.a, email, password, {
+      publicNote: "coerce-start",
+    });
+    let cookie = signup.cookie;
+    const p = physicalFor(profile);
+
+    const coreTypes = await jsonPost(
+      s.a,
+      origin,
+      "/update-user",
+      { name: 7, image: true, publicNote: { nested: 1 } },
+      { cookie },
+    );
+    expect(coreTypes.status, coreTypes.text).toBe(200);
+    cookie = mergeCookieHeader(cookie, coreTypes.cookies);
+    let row = await physicalUser(s, profile, email);
+    expect(row?.[p.user.name]).toBe("7");
+    expect(row?.[p.user.image]).toBe("true");
+    expect(row?.[p.user.publicNote!]).toBe("{\"nested\":1}");
+
+    const publicNoteCases: Array<[unknown, string]> = [
+      [7, "7"],
+      [true, "true"],
+      [{}, "{}"],
+      [[], "{}"],
+    ];
+    for (const [value, stored] of publicNoteCases) {
+      const updated = await jsonPost(
+        s.a,
+        origin,
+        "/update-user",
+        { publicNote: value },
+        { cookie },
+      );
+      expect(updated.status, JSON.stringify(value)).toBe(200);
+      cookie = mergeCookieHeader(cookie, updated.cookies);
+      row = await physicalUser(s, profile, email);
+      expect(row?.[p.user.publicNote!], JSON.stringify(value)).toBe(stored);
+    }
+
+    const sessionToken = cookieNamed(cookie, "session_token")
+      .split("=")[1]!
+      .split(".")[0]!;
+    const themeCases: Array<[unknown, string]> = [
+      [7, "7"],
+      [false, "false"],
+      [{}, "{}"],
+      [[], "{}"],
+    ];
+    for (const [value, stored] of themeCases) {
+      const updated = await jsonPost(
+        s.a,
+        origin,
+        "/update-session",
+        { theme: value },
+        { cookie },
+      );
+      expect(updated.status, JSON.stringify(value)).toBe(200);
+      expect(
+        (updated.body as { session?: { theme?: unknown } }).session?.theme,
+      ).toBe(stored);
+      cookie = mergeCookieHeader(cookie, updated.cookies);
+      const sessionRow = await physicalSession(s, profile, sessionToken);
+      expect(sessionRow?.[p.session.theme!], JSON.stringify(value)).toBe(stored);
+    }
+  }
   });
 });
 
@@ -2522,6 +2598,7 @@ it("user lifecycle delete disabled", { timeout: 600_000 }, async () => {
     expect(post.status).toBe(404);
     expect(post.text).toBe("");
     expect(post.body).toBeNull();
+    expect(post.contentType).toBe("application/json");
     const callback = await send(
       s.a,
       "/delete-user/callback?token=synthetic-token",
@@ -2529,6 +2606,7 @@ it("user lifecycle delete disabled", { timeout: 600_000 }, async () => {
       user.cookie,
     );
     expect(callback.status).toBe(404);
+    expect(callback.contentType).toBe("application/json");
     expect(callback.body).toEqual({ message: "Not found", code: "NOT_FOUND" });
     expect(await physicalUser(s, s.profile, email)).toBeDefined();
   });

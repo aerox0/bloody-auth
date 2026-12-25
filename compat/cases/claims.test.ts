@@ -16,6 +16,7 @@ import { ensureBloodHosts } from "../harness/probes.js";
 import { record } from "../harness/trace.js";
 import {
   CLAIMS_CUSTOM_SALT,
+  claimsProfile,
   claimsDisableCleanupProfile,
   claimsIdentifierProfile,
   VERIFICATION_CREATE_AFTER_HOOK,
@@ -1177,6 +1178,161 @@ it(
             `claims-disabled-valid-${suffix}`,
           ),
         ).toBe(1);
+      } finally {
+        await deleteVerificationRows(s.db, table);
+      }
+    });
+  },
+);
+
+it(
+  "purges older valid sibling when newest expired is found on a sweep tick",
+  { timeout: 480_000 },
+  async () => {
+    await runPair(claimsProfile, async (s) => {
+      // This hardening is intentionally stricter than upstream's sweep, which
+      // deletes only expired rows globally and would let an older valid
+      // sibling surface on the next lookup. Run on every pairing that has a
+      // Blood side (embedded and standalone, in either side position).
+      const peer: "a" | "b" | null =
+        s.pairing.a === "blood"
+          ? "a"
+          : s.pairing.b === "blood"
+            ? "b"
+            : null;
+      if (peer === null) return;
+      const side = peer === "a" ? s.a : s.b;
+      const table = verificationTable(s.profile);
+      const suffix = randomBytes(6).toString("hex");
+      const now = Date.now();
+      const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+      const idFor = (label: string) => `claims-sweep-${label}-${suffix}`;
+      const identifierFor = (label: string) => `claims-sweep-${label}-${suffix}`;
+      const save = async (
+        row: VerificationRowInput,
+      ): Promise<VerificationView | null> =>
+        (await side.direct("saveVerification", row)) as VerificationView | null;
+      try {
+        // Same millisecond, microsecond-precision siblings: the expired newest
+        // row must be swept and the older valid row purged on the sweep tick.
+        const microIdentifier = identifierFor("micro");
+        const olderMicroId = idFor("micro-older");
+        const newestExpiredId = idFor("micro-expired");
+        const baseMicro = iso(-120_000).replace(
+          /\.\d{3}Z$/,
+          ".123450Z",
+        );
+        const newestMicro = iso(-120_000).replace(
+          /\.\d{3}Z$/,
+          ".123999Z",
+        );
+        expect(
+          (
+            await save({
+              id: olderMicroId,
+              identifier: microIdentifier,
+              value: "synthetic-sweep-micro-older",
+              expiresAt: iso(120_000),
+              createdAt: baseMicro,
+              updatedAt: baseMicro,
+            })
+          )?.id,
+        ).toBe(olderMicroId);
+        expect(
+          (
+            await save({
+              id: newestExpiredId,
+              identifier: microIdentifier,
+              value: "synthetic-sweep-micro-expired",
+              expiresAt: iso(-10_000),
+              createdAt: newestMicro,
+              updatedAt: newestMicro,
+            })
+          )?.id,
+        ).toBe(newestExpiredId);
+        expect(await countVerificationRows(s.db, table, microIdentifier)).toBe(2);
+
+        // First find runs the throttled sweep branch and must purge the older
+        // valid sibling as well as the expired newest row.
+        const found = asView(
+          await side.direct("findVerification", { identifier: microIdentifier }),
+        );
+        expect(found.id).toBe(newestExpiredId);
+        expect(await countVerificationRows(s.db, table, microIdentifier)).toBe(0);
+        expect(
+          await side.direct("findVerification", { identifier: microIdentifier }),
+        ).toBeNull();
+
+        // Exact-equal createdAt siblings rely on the (createdAt, id) tie-break.
+        // Created after the sweep tick so this lookup exercises the non-sweep
+        // expired-lookup branch within the throttle window.
+        const tieIdentifier = identifierFor("tie");
+        const olderTieId = idFor("tie-a");
+        const newestTieId = idFor("tie-z");
+        const tieCreatedAt = iso(-120_000);
+        expect(
+          (
+            await save({
+              id: olderTieId,
+              identifier: tieIdentifier,
+              value: "synthetic-sweep-tie-older",
+              expiresAt: iso(120_000),
+              createdAt: tieCreatedAt,
+              updatedAt: tieCreatedAt,
+            })
+          )?.id,
+        ).toBe(olderTieId);
+        expect(
+          (
+            await save({
+              id: newestTieId,
+              identifier: tieIdentifier,
+              value: "synthetic-sweep-tie-expired",
+              expiresAt: iso(-10_000),
+              createdAt: tieCreatedAt,
+              updatedAt: tieCreatedAt,
+            })
+          )?.id,
+        ).toBe(newestTieId);
+        expect(await countVerificationRows(s.db, table, tieIdentifier)).toBe(2);
+
+        const foundTie = asView(
+          await side.direct("findVerification", { identifier: tieIdentifier }),
+        );
+        expect(foundTie.id).toBe(newestTieId);
+        expect(await countVerificationRows(s.db, table, tieIdentifier)).toBe(0);
+        expect(
+          await side.direct("findVerification", { identifier: tieIdentifier }),
+        ).toBeNull();
+
+        await waitForHookCount(
+          s,
+          peer,
+          VERIFICATION_DELETE_AFTER_HOOK,
+          olderMicroId,
+          1,
+        );
+        await waitForHookCount(
+          s,
+          peer,
+          VERIFICATION_DELETE_AFTER_HOOK,
+          newestExpiredId,
+          1,
+        );
+        await waitForHookCount(
+          s,
+          peer,
+          VERIFICATION_DELETE_AFTER_HOOK,
+          olderTieId,
+          1,
+        );
+        await waitForHookCount(
+          s,
+          peer,
+          VERIFICATION_DELETE_AFTER_HOOK,
+          newestTieId,
+          1,
+        );
       } finally {
         await deleteVerificationRows(s.db, table);
       }

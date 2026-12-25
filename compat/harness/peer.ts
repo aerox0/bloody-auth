@@ -130,6 +130,9 @@ export async function startReference(
   delete workerEnv.BETTER_AUTH_SECRET;
   delete workerEnv.BETTER_AUTH_SECRETS;
   delete workerEnv.AUTH_SECRET;
+  // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
+  // otherwise force upstream isTest() behavior in production profiles.
+  delete workerEnv.TEST;
   if (config.oauth?.trustRootsEnv) {
     const caPath = process.env[config.oauth.trustRootsEnv];
     if (caPath && caPath.length > 0) {
