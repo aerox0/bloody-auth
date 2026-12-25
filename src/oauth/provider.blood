@@ -1,0 +1,356 @@
+namespace bloody_auth
+
+/// One ordered string key/value pair for OAuth query/form records.
+@derive(Eq)
+pub struct KeyValue {
+    pub key: str,
+    pub value: str,
+}
+
+/// Mirrors Better Auth's `createAuthorizationURL` input fields.
+@derive(Eq)
+pub struct Authorization {
+    pub state: str,
+    pub code_verifier: str,
+    pub scopes: Vec<str>,
+    pub redirect_uri: str,
+    pub login_hint: Option<str>,
+    pub additional_params: Vec<KeyValue>,
+    pub id_token_nonce: Option<str>,
+    pub display: Option<str>,
+}
+
+/// Mirrors the provider `validateAuthorizationCode` input.
+@derive(Eq)
+pub struct Exchange {
+    pub code: str,
+    pub code_verifier: Option<str>,
+    pub redirect_uri: str,
+    pub device_id: Option<str>,
+}
+
+/// Mirrors Better Auth `OAuth2Tokens` with ISO-8601 timestamps at this
+/// boundary and the raw JSON response preserved.
+@derive(Eq)
+pub struct Tokens {
+    pub token_type: Option<str>,
+    pub access_token: Option<str>,
+    pub refresh_token: Option<str>,
+    pub access_token_expires_at: Option<str>,
+    pub refresh_token_expires_at: Option<str>,
+    pub scopes: Vec<str>,
+    pub id_token: Option<str>,
+    pub raw_json: str,
+}
+
+/// Normalized provider profile plus the raw provider record used for account
+/// identity, hooks and typed additional-field mappings.
+@derive(Eq)
+pub struct Profile {
+    pub name: str,
+    pub email: Option<str>,
+    pub image: Option<str>,
+    pub email_verified: bool,
+    pub data_json: str,
+    pub account_subject: str,
+    pub user_fields_json: str,
+    pub account_fields_json: str,
+}
+
+/// Mirrors the client-submitted `idToken` object for direct id-token sign-in.
+@derive(Eq)
+pub struct IdToken {
+    pub token: str,
+    pub nonce: Option<str>,
+    pub access_token: Option<str>,
+    pub refresh_token: Option<str>,
+    pub expires_at: Option<i64>,
+    pub user_json: Option<str>,
+}
+
+@derive(Copy, Eq)
+pub enum ProviderKind {
+    GitHub,
+    Custom,
+}
+
+/// Resolved provider options. Values come from validated host configuration;
+/// secrets are never rendered in diagnostics.
+@derive(Eq)
+pub struct ProviderOptions {
+    pub client_id: str,
+    pub client_secret: str,
+    pub scopes: Vec<str>,
+    pub disable_default_scope: bool,
+    pub redirect_uri: Option<str>,
+    pub authorization_endpoint: Option<str>,
+    pub token_endpoint: Option<str>,
+    pub user_endpoint: Option<str>,
+    pub emails_endpoint: Option<str>,
+    pub prompt: Option<str>,
+    pub disable_implicit_sign_up: bool,
+    pub disable_sign_up: bool,
+    pub require_email_verification: bool,
+    pub override_user_info_on_sign_in: bool,
+    pub issuer: Option<str>,
+    pub requires_id_token_nonce: bool,
+    pub allow_idp_initiated: bool,
+    pub supports_id_token: bool,
+    pub user_field_mappings: Vec<OAuthFieldMapping>,
+    pub account_field_mappings: Vec<OAuthFieldMapping>,
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+}
+
+pub fn ProviderOptions.default() -> ProviderOptions {
+    ProviderOptions {
+        client_id: "".clone(),
+        client_secret: "".clone(),
+        scopes: Vec.new<str>(),
+        disable_default_scope: false,
+        redirect_uri: Option.None,
+        authorization_endpoint: Option.None,
+        token_endpoint: Option.None,
+        user_endpoint: Option.None,
+        emails_endpoint: Option.None,
+        prompt: Option.None,
+        disable_implicit_sign_up: false,
+        disable_sign_up: false,
+        require_email_verification: false,
+        override_user_info_on_sign_in: false,
+        issuer: Option.None,
+        requires_id_token_nonce: false,
+        allow_idp_initiated: false,
+        supports_id_token: false,
+        user_field_mappings: Vec.new<OAuthFieldMapping>(),
+        account_field_mappings: Vec.new<OAuthFieldMapping>(),
+        timeout_ms: 5000u64,
+        max_response_bytes: 65_536u64,
+    }
+}
+
+/// Typed OAuth provider. Behavior dispatches to named provider functions
+/// through `OAuthProviderService`; no closures are stored in the provider.
+@derive(Eq)
+pub struct Provider {
+    pub id: str,
+    pub name: str,
+    pub kind: ProviderKind,
+    pub options: ProviderOptions,
+}
+
+/// Host runtime settings for outbound OAuth HTTP and protected server context.
+/// Trust roots are PEM bytes; production hosts load system roots.
+@derive(Eq)
+pub struct OAuthRuntime {
+    pub allow_private_ips: bool,
+    pub trust_roots_pem: Vec<u8>,
+    pub server_context_json: Option<str>,
+}
+
+pub fn OAuthRuntime.default() -> OAuthRuntime {
+    OAuthRuntime {
+        allow_private_ips: false,
+        trust_roots_pem: Vec.new<u8>(),
+        server_context_json: Option.None,
+    }
+}
+
+pub service OAuthProviderService {
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError };
+    fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError };
+    fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
+    fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError };
+    fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError };
+}
+
+priv fn provider_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "oauth_provider_unavailable",
+        "OAuth provider service is not configured",
+    )
+}
+
+priv fn unsupported_provider() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        400u16,
+        "unsupported_provider",
+        "unsupported OAuth provider",
+    )
+}
+
+/// Default layer: built-in GitHub dispatch; custom providers must supply a
+/// host layer implementing the service.
+pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client, std.sys.Clock } {
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_authorize(provider, input)?,
+            .Custom => fail unsupported_provider(),
+        }
+    }
+
+    fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_exchange(provider, input)?,
+            .Custom => fail unsupported_provider(),
+        }
+    }
+
+    fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_profile(provider, tokens)?,
+            .Custom => fail unsupported_provider(),
+        }
+    }
+
+    fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_refresh(provider, token)?,
+            .Custom => fail unsupported_provider(),
+        }
+    }
+
+    fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_verify_id(provider, input)?,
+            .Custom => fail unsupported_provider(),
+        }
+    }
+}
+
+/// Layer for library unit tests and hosts without OAuth HTTP configured.
+pub layer OAuthProviderService.None: OAuthProviderService {
+    fn authorize(_provider: Provider, _input: Authorization) -> str fails { AuthError } {
+        fail provider_unavailable()
+    }
+
+    fn exchange(_provider: Provider, _input: Exchange) -> Tokens fails { AuthError } {
+        fail provider_unavailable()
+    }
+
+    fn profile(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail provider_unavailable()
+    }
+
+    fn refresh(_provider: Provider, _token: str) -> Tokens fails { AuthError } {
+        fail provider_unavailable()
+    }
+
+    fn verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+        fail provider_unavailable()
+    }
+}
+
+pub fn Provider.authorize(
+    provider: Provider,
+    input: Authorization,
+) -> str needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.authorize(provider, input)?
+}
+
+pub fn Provider.exchange(
+    provider: Provider,
+    input: Exchange,
+) -> Tokens needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.exchange(provider, input)?
+}
+
+pub fn Provider.profile(
+    provider: Provider,
+    tokens: Tokens,
+) -> Profile needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.profile(provider, tokens)?
+}
+
+pub fn Provider.refresh(
+    provider: Provider,
+    token: str,
+) -> Tokens needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.refresh(provider, token)?
+}
+
+pub fn Provider.verify_id(
+    provider: Provider,
+    input: IdToken,
+) -> Profile needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.verify_id(provider, input)?
+}
+
+/// Build the configured provider list. Only `github` is supported; settings
+/// validation rejects unknown providers before this runs.
+pub fn configured_provider(config: Config, id: str) -> Option<Provider> {
+    if id == "github" {
+        match config.oauth.github.clone() {
+            .Some(github) => {
+                return Option.Some(Provider {
+                    id: "github".clone(),
+                    name: "GitHub".clone(),
+                    kind: .GitHub,
+                    options: ProviderOptions {
+                        client_id: github.client_id,
+                        client_secret: github.client_secret,
+                        scopes: github.scopes,
+                        disable_default_scope: github.disable_default_scope,
+                        redirect_uri: Option.None,
+                        authorization_endpoint: Option.Some(github.authorization_endpoint),
+                        token_endpoint: Option.Some(github.token_endpoint),
+                        user_endpoint: Option.Some(github.user_endpoint),
+                        emails_endpoint: Option.Some(github.emails_endpoint),
+                        prompt: github.prompt,
+                        disable_implicit_sign_up: github.disable_implicit_sign_up,
+                        disable_sign_up: github.disable_sign_up,
+                        require_email_verification: github.require_email_verification,
+                        override_user_info_on_sign_in: github.override_user_info_on_sign_in,
+                        issuer: github.issuer,
+                        requires_id_token_nonce: github.requires_id_token_nonce,
+                        allow_idp_initiated: github.allow_idp_initiated,
+                        supports_id_token: false,
+                        user_field_mappings: github.user_field_mappings,
+                        account_field_mappings: github.account_field_mappings,
+                        timeout_ms: github.timeout_ms,
+                        max_response_bytes: github.max_response_bytes,
+                    },
+                })
+            },
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+/// Parse a JSON object string into ordered key/value pairs. Returns None when
+/// the text is not a JSON object.
+pub fn json_object_pairs(text: str) -> Option<Vec<KeyValue>> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: Vec<KeyValue> = Vec.with_capacity<KeyValue>(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let rendered: str = match values[i].clone() {
+                    .Str { value } => value,
+                    _ => values[i].clone().encode(),
+                }
+                out.push(KeyValue {
+                    key: keys[i].clone(),
+                    value: rendered,
+                })
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+/// JSON string escaping helper shared by provider serializers.
+pub fn provider_json_str(value: str) -> str {
+    json_quote(value)
+}

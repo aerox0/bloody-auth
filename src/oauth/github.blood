@@ -1,0 +1,900 @@
+namespace bloody_auth
+
+/// GitHub OAuth endpoints and defaults matching
+/// `packages/core/src/social-providers/github.ts`.
+pub const GITHUB_AUTHORIZATION_ENDPOINT: str = "https://github.com/login/oauth/authorize"
+pub const GITHUB_TOKEN_ENDPOINT: str = "https://github.com/login/oauth/access_token"
+pub const GITHUB_USER_ENDPOINT: str = "https://api.github.com/user"
+pub const GITHUB_EMAILS_ENDPOINT: str = "https://api.github.com/user/emails"
+pub const GITHUB_USER_AGENT: str = "better-auth"
+
+pub fn github_default_scopes() -> Vec<str> {
+    let scopes: Vec<str> = Vec.new<str>()
+    scopes.push("read:user".clone())
+    scopes.push("user:email".clone())
+    scopes
+}
+
+priv fn github_error(code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, code, message)
+}
+
+priv fn github_redirect_refused() -> AuthError {
+    github_error(
+        "oauth_redirect_refused".clone(),
+        "OAuth provider redirect refused".clone(),
+    )
+}
+
+priv fn github_exchange_failed() -> AuthError {
+    github_error(
+        "oauth_exchange_failed".clone(),
+        "OAuth token exchange failed".clone(),
+    )
+}
+
+priv fn github_provider_error() -> AuthError {
+    github_error(
+        "oauth_provider_error".clone(),
+        "OAuth provider rejected the request".clone(),
+    )
+}
+
+priv fn github_user_info_failed() -> AuthError {
+    github_error(
+        "oauth_user_info_failed".clone(),
+        "OAuth user info request failed".clone(),
+    )
+}
+
+priv fn github_subject_invalid() -> AuthError {
+    github_error(
+        "oauth_subject_invalid".clone(),
+        "OAuth provider subject is invalid".clone(),
+    )
+}
+
+priv fn github_id_token_unsupported() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        404u16,
+        "oauth_id_token_unsupported".clone(),
+        "id_token not supported".clone(),
+    )
+}
+
+priv fn github_reserved_authorization_param(name: str) -> bool {
+    name == "state"
+        || name == "client_id"
+        || name == "redirect_uri"
+        || name == "response_type"
+        || name == "code_challenge"
+        || name == "code_challenge_method"
+        || name == "nonce"
+        || name == "scope"
+}
+
+/// JS `String(value)` for the JSON profile subject values GitHub can return.
+pub fn github_js_string(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "undefined".clone(),
+        .Some(inner) => {
+            let copied: std.json.Value = inner.clone()
+            match copied.clone() {
+                .Null => "null".clone(),
+                .Str { value } => value,
+                .Bool { value } => if value { "true".clone() } else { "false".clone() },
+                .Number { .. } => copied.encode(),
+                .List { items } => {
+                    let out: str = ""
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        if i > 0u64 {
+                            out.push(",")
+                        }
+                        out.push(github_js_string(Option.Some(items[i].clone())))
+                        i += 1u64
+                    }
+                    out
+                },
+                .Object { .. } => "[object Object]".clone(),
+            }
+        },
+    }
+}
+
+/// Validate the resolved account subject exactly like
+/// `resolveOAuthAccountKey` (rejects empty, `undefined`, `null`).
+pub fn github_valid_subject(subject: str) -> bool {
+    let trimmed: str = subject.trim().clone()
+    !trimmed.is_empty() && subject != "undefined" && subject != "null"
+}
+
+/// PKCE S256 challenge: unpadded base64url(SHA-256(verifier)).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(verifier)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+pub fn github_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    if options.client_id.is_empty() {
+        fail github_error(
+            "oauth_invalid_config".clone(),
+            "OAuth provider requires clientId".clone(),
+        )
+    }
+    let scopes: Vec<str> = Vec.new<str>()
+    if !options.disable_default_scope {
+        for scope in github_default_scopes() {
+            scopes.push(scope.clone())
+        }
+    }
+    for scope in options.scopes {
+        scopes.push(scope.clone())
+    }
+    for scope in input.scopes {
+        scopes.push(scope.clone())
+    }
+    let params: Vec<KeyValue> = Vec.new<KeyValue>()
+    params.push(KeyValue { key: "response_type".clone(), value: "code".clone() })
+    params.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+    params.push(KeyValue { key: "state".clone(), value: input.state.clone() })
+    if scopes.len() > 0u64 {
+        params.push(KeyValue {
+            key: "scope".clone(),
+            value: std.text.join(scopes, " ".clone()),
+        })
+    }
+    let redirect: str = match options.redirect_uri.clone() {
+        .Some(value) => value,
+        .None => input.redirect_uri.clone(),
+    }
+    params.push(KeyValue { key: "redirect_uri".clone(), value: redirect })
+    match input.display.clone() {
+        .Some(value) => if !value.is_empty() {
+            params.push(KeyValue { key: "display".clone(), value: value })
+        },
+        .None => (),
+    }
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() {
+            params.push(KeyValue { key: "login_hint".clone(), value: value })
+        },
+        .None => (),
+    }
+    match options.prompt.clone() {
+        .Some(value) => if !value.is_empty() {
+            params.push(KeyValue { key: "prompt".clone(), value: value })
+        },
+        .None => (),
+    }
+    if !input.code_verifier.is_empty() {
+        params.push(KeyValue {
+            key: "code_challenge_method".clone(),
+            value: "S256".clone(),
+        })
+        params.push(KeyValue {
+            key: "code_challenge".clone(),
+            value: pkce_s256_challenge(input.code_verifier.clone()),
+        })
+    }
+    for extra in input.additional_params {
+        if !github_reserved_authorization_param(extra.key.clone()) {
+            params.push(extra.clone())
+        }
+    }
+    let endpoint: str = match options.authorization_endpoint.clone() {
+        .Some(value) => value,
+        .None => GITHUB_AUTHORIZATION_ENDPOINT.clone(),
+    }
+    github_merge_query(endpoint, params)
+}
+
+/// Build a URL by keeping the endpoint's existing query pairs whose names are
+/// not replaced, then appending the new URLSearchParams-encoded pairs.
+priv fn github_merge_query(endpoint: str, params: Vec<KeyValue>) -> str {
+    let hash_at: Option<u64> = try {
+        Option.Some(endpoint.find("#")?)
+    } catch {
+        _ => Option.None,
+    };
+    let (before_hash, fragment): (str, str) = match hash_at {
+        .Some(at) => (endpoint[0u64..at].clone(), endpoint[at..endpoint.len].clone()),
+        .None => (endpoint.clone(), "".clone()),
+    };
+    let q_at: Option<u64> = try {
+        Option.Some(before_hash.find("?")?)
+    } catch {
+        _ => Option.None,
+    };
+    let (base, existing): (str, str) = match q_at {
+        .Some(at) => (
+            before_hash[0u64..at].clone(),
+            before_hash[at + 1u64..before_hash.len].clone(),
+        ),
+        .None => (before_hash, "".clone()),
+    };
+    let kept: Vec<str> = Vec.new<str>()
+    if !existing.is_empty() {
+        for pair in existing.split("&") {
+            if pair.is_empty() {
+                kept.push("".clone())
+                continue
+            }
+            let parts: Vec<str> = pair.splitn("=", 2u64)
+            let name: str = decode_form(parts[0u64].clone())
+            let replaced: bool = false
+            for param in params.clone() {
+                if param.key == name {
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                kept.push(pair.clone())
+            }
+        }
+    }
+    let added_parts: Vec<str> = Vec.new<str>()
+    for param in params {
+        added_parts.push(
+            "${url_search_params_encode(param.key.clone())}=${url_search_params_encode(param.value.clone())}",
+        )
+    }
+    let added: str = std.text.join(added_parts, "&".clone())
+    let search: str = if added.is_empty() {
+        std.text.join(kept, "&".clone())
+    } else if kept.len() == 0u64 {
+        added
+    } else {
+        "${std.text.join(kept, "&".clone())}&${added}"
+    }
+    if search.is_empty() {
+        "${base}${fragment}"
+    } else {
+        "${base}?${search}${fragment}"
+    }
+}
+
+priv fn github_form_encode(pairs: Vec<KeyValue>) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    for pair in pairs {
+        parts.push(
+            "${url_search_params_encode(pair.key.clone())}=${url_search_params_encode(pair.value.clone())}",
+        )
+    }
+    std.text.join(parts, "&".clone())
+}
+
+priv fn github_http_error_code(err: http.ClientError) -> AuthError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.TooManyRedirects { .. } => github_redirect_refused(),
+            http.RequestError.Downgrade { .. } => github_redirect_refused(),
+            _ => github_exchange_failed(),
+        },
+        http.ClientError.Response { .. } => github_exchange_failed(),
+    }
+}
+
+priv fn github_timeout(provider: Provider) -> http.ClientTimeout {
+    let timeout: u64 = provider.options.timeout_ms
+    http.ClientTimeout {
+        connect_ms: timeout,
+        headers_ms: timeout,
+        total_ms: timeout,
+        idle_ms: timeout,
+    }
+}
+
+priv fn github_execute(
+    provider: Provider,
+    request: http.ClientRequest,
+) -> Result<http.ClientResponse, AuthError> needs { http.Client } {
+    let prepared: http.ClientRequest = request.clone()
+        .with_timeout(github_timeout(provider.clone()))
+        .with_max_response_bytes(provider.options.max_response_bytes)
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(prepared)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(response) => Result.Ok(response),
+        .Err(err) => Result.Err(github_http_error_code(err)),
+    }
+}
+
+priv fn github_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn github_json_string(obj: std.json.Value, key: str) -> Option<str> {
+    match github_json_get(obj, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn github_json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match github_json_get(obj, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn github_json_number(obj: std.json.Value, key: str) -> Option<i64> {
+    match github_json_get(obj, key) {
+        .Some(value) => match value {
+            .Number { .. } => match value.as_i64() {
+                .Some(number) => Option.Some(number),
+                .None => match value.as_u64() {
+                    .Some(unsigned) => if unsigned <= std.i64.MAX.to_u64() {
+                        Option.Some(unsigned.to_i64())
+                    } else {
+                        Option.None
+                    },
+                    .None => Option.None,
+                },
+            },
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn github_split_scope_text(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let whitespace: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if whitespace {
+            if !current.is_empty() {
+                out.push(current.clone())
+                current = "".clone()
+            }
+        } else {
+            std.text.push_byte(mut current, b)
+        }
+        i += 1u64
+    }
+    if !current.is_empty() {
+        out.push(current)
+    }
+    out
+}
+
+priv fn github_parse_scope(value: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match value {
+        .Some(.Str { value }) => {
+            for part in github_split_scope_text(value) {
+                out.push(part.clone())
+            }
+        },
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => {
+                        let trimmed: str = value.trim().clone()
+                        if !trimmed.is_empty() {
+                            out.push(trimmed)
+                        }
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn github_form_pairs_to_json(text: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for part in text.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = decode_form(pair[0u64].clone())
+        let value: str = if pair.len() > 1u64 {
+            decode_form(pair[1u64].clone())
+        } else {
+            "".clone()
+        }
+        keys.push(key)
+        values.push(std.json.Value.Str { value: value })
+    }
+    std.json.Value.Object { keys: keys, values: values }
+}
+
+priv fn github_expiry_from_seconds(seconds: i64) -> Option<str> needs { std.sys.Clock } {
+    if seconds <= 0i64 {
+        return Option.None
+    }
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let expires: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds))?
+    } catch {
+        _ => return Option.None,
+    }
+    Option.Some(format_iso_millis(expires))
+}
+
+priv fn github_tokens_from_object(
+    obj: std.json.Value,
+    raw_json: str,
+) -> Result<Tokens, AuthError> needs { std.sys.Clock } {
+    if github_json_get(obj.clone(), "error".clone()) is .Some(_) {
+        return Result.Err(github_provider_error())
+    }
+    let expires_seconds: Option<i64> = match github_json_get(obj.clone(), "expires_in".clone()) {
+        .Some(.Number { .. }) => github_json_number(obj.clone(), "expires_in".clone()),
+        .Some(.Str { value }) => try {
+            Option.Some(std.num.parse_i64(value.trim().clone())?)
+        } catch {
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+    let refresh_expires_seconds: Option<i64> = match github_json_get(obj.clone(), "refresh_token_expires_in".clone()) {
+        .Some(.Number { .. }) => github_json_number(obj.clone(), "refresh_token_expires_in".clone()),
+        .Some(.Str { value }) => try {
+            Option.Some(std.num.parse_i64(value.trim().clone())?)
+        } catch {
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+    Result.Ok(Tokens {
+        token_type: github_json_string(obj.clone(), "token_type".clone()),
+        access_token: github_json_string(obj.clone(), "access_token".clone()),
+        refresh_token: github_json_string(obj.clone(), "refresh_token".clone()),
+        access_token_expires_at: match expires_seconds {
+            .Some(seconds) => github_expiry_from_seconds(seconds),
+            .None => Option.None,
+        },
+        refresh_token_expires_at: match refresh_expires_seconds {
+            .Some(seconds) => github_expiry_from_seconds(seconds),
+            .None => Option.None,
+        },
+        scopes: github_parse_scope(github_json_get(obj.clone(), "scope".clone())),
+        id_token: github_json_string(obj.clone(), "id_token".clone()),
+        raw_json: raw_json.clone(),
+    })
+}
+
+pub fn github_exchange(
+    provider: Provider,
+    input: Exchange,
+) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = match options.token_endpoint.clone() {
+        .Some(value) => value,
+        .None => GITHUB_TOKEN_ENDPOINT.clone(),
+    }
+    let redirect: str = match options.redirect_uri.clone() {
+        .Some(value) => value,
+        .None => input.redirect_uri.clone(),
+    }
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "authorization_code".clone() })
+    pairs.push(KeyValue { key: "code".clone(), value: input.code.clone() })
+    match input.code_verifier.clone() {
+        .Some(value) => if !value.is_empty() {
+            pairs.push(KeyValue { key: "code_verifier".clone(), value: value })
+        },
+        .None => (),
+    }
+    match input.device_id.clone() {
+        .Some(value) => if !value.is_empty() {
+            pairs.push(KeyValue { key: "device_id".clone(), value: value })
+        },
+        .None => (),
+    }
+    pairs.push(KeyValue { key: "redirect_uri".clone(), value: redirect })
+    if !options.client_id.is_empty() {
+        pairs.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+    }
+    if !options.client_secret.is_empty() {
+        pairs.push(KeyValue { key: "client_secret".clone(), value: options.client_secret.clone() })
+    }
+    let body: str = github_form_encode(pairs)
+    let base: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let with_headers: http.ClientRequest = try {
+        base
+            .with_header("content-type".clone(), "application/x-www-form-urlencoded".clone())?
+            .with_header("accept".clone(), "application/json".clone())?
+    } catch {
+        _ => fail github_exchange_failed(),
+    }
+    let response: http.ClientResponse = match github_execute(
+        provider.clone(),
+        with_headers.with_text_body(body),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail github_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail github_exchange_failed()
+    }
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => fail github_exchange_failed(),
+    }
+    let content_type: str = response.header("content-type".clone()) ?? ""
+    let media: str = media_type(content_type)
+    let parsed: Option<std.json.Value> = if media == "application/x-www-form-urlencoded" {
+        Option.Some(github_form_pairs_to_json(text.clone()))
+    } else {
+        try {
+            Option.Some(std.json.Value.parse(text.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+    }
+    let obj: std.json.Value = match parsed.clone() {
+        .Some(.Object { .. }) => parsed.unwrap_or(.Null),
+        _ => fail github_exchange_failed(),
+    }
+    match github_tokens_from_object(obj, text) {
+        .Ok(tokens) => tokens,
+        .Err(err) => fail err,
+    }
+}
+
+/// Refresh a GitHub access token using the pinned `refreshAccessToken` form.
+pub fn github_refresh(
+    provider: Provider,
+    refresh_token: str,
+) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = match options.token_endpoint.clone() {
+        .Some(value) => value,
+        .None => GITHUB_TOKEN_ENDPOINT.clone(),
+    }
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "refresh_token".clone() })
+    pairs.push(KeyValue { key: "refresh_token".clone(), value: refresh_token.clone() })
+    if !options.client_id.is_empty() {
+        pairs.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+    }
+    if !options.client_secret.is_empty() {
+        pairs.push(KeyValue { key: "client_secret".clone(), value: options.client_secret.clone() })
+    }
+    let body: str = github_form_encode(pairs)
+    let base: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let with_headers: http.ClientRequest = try {
+        base
+            .with_header("content-type".clone(), "application/x-www-form-urlencoded".clone())?
+            .with_header("accept".clone(), "application/json".clone())?
+    } catch {
+        _ => fail github_exchange_failed(),
+    }
+    let response: http.ClientResponse = match github_execute(
+        provider.clone(),
+        with_headers.with_text_body(body),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail github_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail github_exchange_failed()
+    }
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => fail github_exchange_failed(),
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let obj: std.json.Value = match parsed.clone() {
+        .Some(.Object { .. }) => parsed.unwrap_or(.Null),
+        _ => fail github_exchange_failed(),
+    }
+    let tokens: Tokens = match github_tokens_from_object(obj.clone(), text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail github_exchange_failed()
+        },
+        .None => fail github_exchange_failed(),
+    }
+    tokens
+}
+
+priv fn github_json_set_string(
+    obj: std.json.Value,
+    key: str,
+    text: str,
+) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                if keys[i] == key {
+                    out_values.push(std.json.Value.Str { value: text.clone() })
+                    found = true
+                } else {
+                    out_values.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            if !found {
+                out_keys.push(key.clone())
+                out_values.push(std.json.Value.Str { value: text.clone() })
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => .Null,
+    }
+}
+
+priv fn github_mapped_fields_json(
+    raw: std.json.Value,
+    mappings: Vec<OAuthFieldMapping>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    for mapping in mappings {
+        match github_json_get(raw.clone(), mapping.source.clone()) {
+            .Some(value) => {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    mapping.target.clone(),
+                    value.encode(),
+                )
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn github_emails_list(
+    provider: Provider,
+    access_token: str,
+) -> Option<std.json.Value> needs { http.Client } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = match options.emails_endpoint.clone() {
+        .Some(value) => value,
+        .None => GITHUB_EMAILS_ENDPOINT.clone(),
+    }
+    let base: http.ClientRequest = http.ClientRequest.get(endpoint)
+    let with_headers: http.ClientRequest = try {
+        base
+            .with_header("User-Agent".clone(), GITHUB_USER_AGENT.clone())?
+            .with_header("Authorization".clone(), "Bearer ${access_token}".clone())?
+    } catch {
+        _ => return Option.None,
+    }
+    let response: http.ClientResponse = match github_execute(provider.clone(), with_headers) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        return Option.None
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        return Option.None
+    }
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => return Option.None,
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.List { .. }) => parsed,
+        _ => Option.None,
+    }
+}
+
+priv fn github_email_verified(
+    emails: Option<std.json.Value>,
+    email: Option<str>,
+) -> bool {
+    let target: str = match email.clone() {
+        .Some(value) => value,
+        .None => return false,
+    }
+    match emails {
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item: std.json.Value = items[i].clone()
+                if github_json_string(item.clone(), "email".clone()) == Option.Some(target.clone()) {
+                    match github_json_get(item, "verified".clone()) {
+                        .Some(.Bool { value }) => return value,
+                        .Some(.Str { value }) => {
+                            return value == "true"
+                        },
+                        _ => return false,
+                    }
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn github_primary_email(emails: Option<std.json.Value>) -> Option<str> {
+    match emails {
+        .Some(.List { items }) => {
+            let first_email: Option<str> = Option.None
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item: std.json.Value = items[i].clone()
+                let current: Option<str> = github_json_string(item.clone(), "email".clone())
+                match current.clone() {
+                    .Some(value) => {
+                        if first_email is Option.None {
+                            first_email = Option.Some(value)
+                        }
+                    },
+                    .None => (),
+                }
+                if github_json_bool(item.clone(), "primary".clone()) == Option.Some(true) {
+                    return current
+                }
+                i += 1u64
+            }
+            first_email
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn github_profile(
+    provider: Provider,
+    tokens: Tokens,
+) -> Profile needs { http.Client } fails { AuthError } {
+    let access_token: str = match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail github_user_info_failed()
+        } else {
+            value
+        },
+        .None => fail github_user_info_failed(),
+    }
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = match options.user_endpoint.clone() {
+        .Some(value) => value,
+        .None => GITHUB_USER_ENDPOINT.clone(),
+    }
+    let base: http.ClientRequest = http.ClientRequest.get(endpoint)
+    let with_headers: http.ClientRequest = try {
+        base
+            .with_header("User-Agent".clone(), GITHUB_USER_AGENT.clone())?
+            .with_header("Authorization".clone(), "Bearer ${access_token}".clone())?
+    } catch {
+        _ => fail github_user_info_failed(),
+    }
+    let response: http.ClientResponse = match github_execute(provider.clone(), with_headers) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail github_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail github_user_info_failed()
+    }
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => fail github_user_info_failed(),
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let profile_value: std.json.Value = match parsed.clone() {
+        .Some(.Object { .. }) => parsed.unwrap_or(.Null),
+        _ => fail github_user_info_failed(),
+    }
+    let emails: Option<std.json.Value> = github_emails_list(provider.clone(), access_token)
+
+    let initial_email: Option<str> = match github_json_get(profile_value.clone(), "email".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        _ => Option.None,
+    }
+    let email: Option<str> = match initial_email {
+        .Some(value) => Option.Some(value.clone()),
+        .None => github_primary_email(emails.clone()),
+    }
+    let data_value: std.json.Value = match initial_email.clone() {
+        .Some(_) => profile_value.clone(),
+        .None => match email.clone() {
+            .Some(value) => {
+                github_json_set_string(profile_value.clone(), "email".clone(), value)
+            },
+            .None => profile_value.clone(),
+        },
+    }
+    let email_verified: bool = github_email_verified(emails.clone(), email.clone());
+    let name_value: Option<str> = match github_json_string(profile_value.clone(), "name".clone()) {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+    let login_value: Option<str> = match github_json_string(profile_value.clone(), "login".clone()) {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+    let name: str = match name_value {
+        .Some(value) => value,
+        .None => match login_value {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+    }
+    let image: Option<str> = github_json_string(profile_value.clone(), "avatar_url".clone())
+    let subject: str = github_js_string(github_json_get(profile_value.clone(), "id".clone()))
+    if !github_valid_subject(subject.clone()) {
+        fail github_subject_invalid()
+    }
+    let data_json: str = data_value.encode()
+    let user_fields_json: str =
+        github_mapped_fields_json(data_value.clone(), options.user_field_mappings.clone())
+    let account_fields_json: str =
+        github_mapped_fields_json(data_value.clone(), options.account_field_mappings.clone())
+    Profile {
+        name: name,
+        email: email,
+        image: image,
+        email_verified: email_verified,
+        data_json: data_json,
+        account_subject: subject,
+        user_fields_json: user_fields_json,
+        account_fields_json: account_fields_json,
+    }
+}
+
+pub fn github_verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+    fail github_id_token_unsupported()
+}

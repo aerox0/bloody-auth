@@ -130,6 +130,12 @@ export async function startReference(
   delete workerEnv.BETTER_AUTH_SECRET;
   delete workerEnv.BETTER_AUTH_SECRETS;
   delete workerEnv.AUTH_SECRET;
+  if (config.oauth?.trustRootsEnv) {
+    const caPath = process.env[config.oauth.trustRootsEnv];
+    if (caPath && caPath.length > 0) {
+      workerEnv.NODE_EXTRA_CA_CERTS = caPath;
+    }
+  }
   const child = spawn(
     process.execPath,
     [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"],
@@ -1502,6 +1508,204 @@ async function runReferenceSessionCacheDirect(
   throw new Error(`Unknown direct operation: ${operation}`);
 }
 
+function referenceHeaderPairs(headers: unknown): Array<[string, string]> {
+  if (!(headers instanceof Headers)) {
+    if (!isRecord(headers)) return [];
+    const pairs: Array<[string, string]> = [];
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value === "string") {
+        pairs.push([name.toLowerCase(), value]);
+      } else if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (typeof entry === "string") {
+            pairs.push([name.toLowerCase(), entry]);
+          }
+        }
+      }
+    }
+    return pairs;
+  }
+  const pairs: Array<[string, string]> = [];
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] })
+    .getSetCookie;
+  for (const [name, value] of headers.entries()) {
+    if (name.toLowerCase() === "set-cookie") continue;
+    pairs.push([name.toLowerCase(), value]);
+  }
+  if (typeof getSetCookie === "function") {
+    for (const cookie of getSetCookie.call(headers)) {
+      pairs.push(["set-cookie", cookie]);
+    }
+  } else {
+    const combined = headers.get("set-cookie");
+    if (combined) pairs.push(["set-cookie", combined]);
+  }
+  return pairs;
+}
+
+function referenceOAuthEnvelope(
+  raw: unknown,
+  includeHeaders: boolean,
+): unknown {
+  if (includeHeaders && isRecord(raw) && "response" in raw) {
+    return {
+      ok: true,
+      value: raw.response === undefined ? null : raw.response,
+      headers: referenceHeaderPairs(raw.headers),
+    };
+  }
+  return { ok: true, value: raw === undefined ? null : raw };
+}
+
+function referenceOAuthError(
+  error: unknown,
+  includeHeaders = false,
+): unknown {
+  if (!isRecord(error)) throw error;
+  const statusCode =
+    typeof error.statusCode === "number"
+      ? error.statusCode
+      : error.status === "FOUND"
+        ? 302
+        : undefined;
+  if (statusCode === undefined) throw error;
+  if (statusCode >= 300 && statusCode < 400) {
+    const location = referenceErrorLocation(error);
+    if (location !== undefined) {
+      if (includeHeaders) {
+        return {
+          ok: true,
+          redirect: true,
+          location,
+          headers: referenceHeaderPairs(error.headers),
+        };
+      }
+      return { ok: true, redirect: true, location };
+    }
+  }
+  const body = isRecord(error.body) ? error.body : {};
+  const code = typeof body.code === "string" ? body.code : "";
+  const message =
+    typeof body.message === "string"
+      ? body.message
+      : typeof error.message === "string"
+        ? error.message
+        : "";
+  return { ok: false, status: statusCode, code, message };
+}
+
+async function runReferenceOAuthDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  getState: () => unknown,
+): Promise<unknown> {
+  if (operation === "oauth.direct.state") {
+    return getState() ?? null;
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const includeHeaders = input.returnHeaders === true;
+  if (operation === "oauth.direct.begin") {
+    const body = isRecord(input.body) ? input.body : {};
+    const method = authApi.signInSocial;
+    if (typeof method !== "function") {
+      throw new Error("Reference signInSocial API is unavailable");
+    }
+    const args: Record<string, unknown> = { body, headers };
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      const mapped = referenceOAuthError(error, includeHeaders);
+      return mapped;
+    }
+  }
+  if (operation === "oauth.direct.linkBegin") {
+    const method = authApi.linkSocialAccount;
+    if (typeof method !== "function") {
+      throw new Error("Reference linkSocialAccount API is unavailable");
+    }
+    const body = {
+      provider: "github",
+      callbackURL:
+        typeof input.callbackURL === "string" ? input.callbackURL : "/done",
+    };
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, { body, headers, returnHeaders: true });
+      return referenceOAuthEnvelope(raw, true);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (operation === "oauth.direct.callback" || operation === "oauth.facade.callback") {
+    const method = authApi.callbackOAuth;
+    if (typeof method !== "function") {
+      throw new Error("Reference callbackOAuth API is unavailable");
+    }
+    const id = typeof input.id === "string" ? input.id : "github";
+    const requestedMethod =
+      typeof input.method === "string" ? input.method.toUpperCase() : "GET";
+    const args: Record<string, unknown> = {
+      params: { id },
+      headers,
+    };
+    const query: Record<string, unknown> = isRecord(input.query)
+      ? { ...input.query }
+      : {};
+    if (isRecord(input.query) === false && requestedMethod === "GET") {
+      for (const [key, value] of Object.entries(input)) {
+        if (
+          key === "id" ||
+          key === "method" ||
+          key === "returnHeaders" ||
+          key === "cookie" ||
+          key === "body" ||
+          key === "query"
+        ) {
+          continue;
+        }
+        query[key] = value;
+      }
+    }
+    if (Object.keys(query).length > 0) args.query = query;
+    if (isRecord(input.body)) args.body = input.body;
+    if (requestedMethod === "POST") args.method = "POST";
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (operation === "oauth.facade.begin") {
+    const body = isRecord(input.body) ? input.body : {};
+    const method = authApi.signInSocial;
+    if (typeof method !== "function") {
+      throw new Error("Reference signInSocial API is unavailable");
+    }
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, { body, headers });
+      return { ok: true, value: raw === undefined ? null : raw };
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  throw new Error(`Unknown OAuth direct operation: ${operation}`);
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -1518,6 +1722,7 @@ async function runReferenceWorker(): Promise<void> {
   let cookiesModule: ReferenceCookiesModule | null = null;
   let betterCallModule: ReferenceBetterCallModule | null = null;
   let credentialFixtureCookie: string | undefined;
+  let lastOAuthState: unknown = null;
   let shuttingDown = false;
 
   const shutdown = async (code: number): Promise<void> => {
@@ -1576,6 +1781,7 @@ async function runReferenceWorker(): Promise<void> {
               handler: unknown;
               $context?: Promise<{
                 internalAdapter?: ReferenceInternalAdapter;
+                socialProviders?: unknown[];
               }>;
             };
           };
@@ -2218,9 +2424,187 @@ async function runReferenceWorker(): Promise<void> {
             }
             options.emailAndPassword = emailAndPassword;
           }
+          const oauthConfig = workerConfig.profile.oauth;
+          if (oauthConfig) {
+            const envValue = (name: string, label: string): string => {
+              const value = process.env[name];
+              if (!value || value.length === 0) {
+                throw new Error(`Missing environment variable for ${label}`);
+              }
+              return value;
+            };
+            const githubConfig = oauthConfig.github;
+            if (githubConfig) {
+              const providerOptions: Record<string, unknown> = {
+                clientId: envValue(githubConfig.clientIdEnv, "oauth client id"),
+                clientSecret: envValue(
+                  githubConfig.clientSecretEnv,
+                  "oauth client secret",
+                ),
+                disableDefaultScope: githubConfig.disableDefaultScope ?? false,
+                scope: githubConfig.scope ?? [],
+                disableImplicitSignUp: githubConfig.disableImplicitSignUp ?? false,
+                disableSignUp: githubConfig.disableSignUp ?? false,
+                requireEmailVerification:
+                  githubConfig.requireEmailVerification ?? false,
+                overrideUserInfoOnSignIn:
+                  githubConfig.overrideUserInfoOnSignIn ?? false,
+              };
+              if (githubConfig.authorizationEndpointEnv) {
+                providerOptions.authorizationEndpoint = envValue(
+                  githubConfig.authorizationEndpointEnv,
+                  "oauth authorization endpoint",
+                );
+              }
+              if (githubConfig.prompt) providerOptions.prompt = githubConfig.prompt;
+              if (githubConfig.issuer) providerOptions.issuer = githubConfig.issuer;
+              if (githubConfig.requiresIdTokenNonce) {
+                providerOptions.requiresIdTokenNonce = true;
+              }
+              const userMappings = githubConfig.userFieldMappings ?? [];
+              const accountMappings = githubConfig.accountFieldMappings ?? [];
+              if (userMappings.length > 0 || accountMappings.length > 0) {
+                providerOptions.mapProfileToUser = (profile: unknown) => {
+                  const out: Record<string, unknown> = {};
+                  if (isRecord(profile)) {
+                    for (const mapping of userMappings) {
+                      if (profile[mapping.source] !== undefined) {
+                        out[mapping.target] = profile[mapping.source];
+                      }
+                    }
+                    for (const mapping of accountMappings) {
+                      if (
+                        profile[mapping.source] !== undefined &&
+                        out[mapping.source] === undefined
+                      ) {
+                        out[mapping.source] = profile[mapping.source];
+                      }
+                    }
+                  }
+                  return out;
+                };
+                providerOptions.getAccountFields = async (
+                  _tokens: unknown,
+                  userInfo: unknown,
+                ) => {
+                  const out: Record<string, unknown> = {};
+                  if (isRecord(userInfo)) {
+                    for (const mapping of accountMappings) {
+                      if (userInfo[mapping.source] !== undefined) {
+                        out[mapping.target] = userInfo[mapping.source];
+                      }
+                    }
+                  }
+                  return Object.keys(out).length > 0 ? out : undefined;
+                };
+              }
+              options.socialProviders = { github: providerOptions };
+              // Test-only fetch routing: keep pinned github.ts endpoints and
+              // behavior while directing requests to the controlled peer.
+              const originalFetch = globalThis.fetch.bind(globalThis);
+              const tokenEndpoint = githubConfig.tokenEndpointEnv
+                ? envValue(githubConfig.tokenEndpointEnv, "oauth token endpoint")
+                : undefined;
+              const userEndpoint = githubConfig.userEndpointEnv
+                ? envValue(githubConfig.userEndpointEnv, "oauth user endpoint")
+                : undefined;
+              const emailsEndpoint = githubConfig.emailsEndpointEnv
+                ? envValue(githubConfig.emailsEndpointEnv, "oauth emails endpoint")
+                : undefined;
+              const rewrites: Array<[string, string]> = [];
+              if (tokenEndpoint) {
+                rewrites.push([
+                  "https://github.com/login/oauth/access_token",
+                  tokenEndpoint,
+                ]);
+              }
+              if (emailsEndpoint) {
+                rewrites.push(["https://api.github.com/user/emails", emailsEndpoint]);
+              }
+              if (userEndpoint) {
+                rewrites.push(["https://api.github.com/user", userEndpoint]);
+              }
+              if (rewrites.length > 0) {
+                globalThis.fetch = ((
+                  input: string | URL | Request,
+                  init?: RequestInit,
+                ): Promise<Response> => {
+                  const rawUrl =
+                    typeof input === "string"
+                      ? input
+                      : input instanceof URL
+                        ? input.href
+                        : input.url;
+                  let target = rawUrl;
+                  for (const [from, to] of rewrites) {
+                    if (
+                      rawUrl === from ||
+                      rawUrl.startsWith(`${from}?`) ||
+                      rawUrl.startsWith(`${from}/`)
+                    ) {
+                      target = `${to}${rawUrl.slice(from.length)}`;
+                      break;
+                    }
+                  }
+                  if (target !== rawUrl) {
+                    return originalFetch(target, init);
+                  }
+                  return originalFetch(input, init);
+                }) as typeof fetch;
+              }
+            }
+            const apiEntry = resolve(
+              dirname(cloneRequire.resolve("better-auth")),
+              "api/index.mjs",
+            );
+            const apiModule = (await import(pathToFileURL(apiEntry).href)) as {
+              createAuthMiddleware: (fn: (ctx: any) => unknown) => unknown;
+              addOAuthServerContext?: (values: Record<string, unknown>) => Promise<void>;
+              getOAuthState?: () => Promise<unknown>;
+            };
+            const before = apiModule.createAuthMiddleware(async (ctx: any) => {
+              if (
+                ctx?.path === "/sign-in/social" &&
+                oauthConfig.serverContext &&
+                apiModule.addOAuthServerContext
+              ) {
+                await apiModule.addOAuthServerContext(oauthConfig.serverContext);
+              }
+            });
+            const after = apiModule.createAuthMiddleware(async (ctx: any) => {
+              if (
+                typeof ctx?.path === "string" &&
+                (ctx.path === "/callback/:id" || ctx.path.startsWith("/callback/")) &&
+                apiModule.getOAuthState
+              ) {
+                const state = await apiModule.getOAuthState();
+                if (state) lastOAuthState = state;
+              }
+            });
+            const existingHooks = isRecord(options.hooks) ? options.hooks : {};
+            options.hooks = { ...existingHooks, before, after };
+          }
           const auth = betterAuth(options);
           authApi = auth.api;
           const authContext = await auth.$context;
+          if (
+            oauthConfig?.github &&
+            authContext?.socialProviders &&
+            Array.isArray(authContext.socialProviders)
+          ) {
+            for (const provider of authContext.socialProviders as Array<
+              Record<string, unknown>
+            >) {
+              if (provider.id === "github") {
+                if (oauthConfig.github.issuer) {
+                  provider.issuer = oauthConfig.github.issuer;
+                }
+                if (oauthConfig.github.requiresIdTokenNonce) {
+                  provider.requiresIdTokenNonce = true;
+                }
+              }
+            }
+          }
           if (!authContext?.internalAdapter) {
             throw new Error("Reference internal adapter is unavailable");
           }
@@ -2468,6 +2852,20 @@ async function runReferenceWorker(): Promise<void> {
               authApi,
               message.operation,
               message.input,
+            );
+          } else if (
+            message.operation === "oauth.direct.state" ||
+            message.operation === "oauth.direct.begin" ||
+            message.operation === "oauth.direct.callback" ||
+            message.operation === "oauth.direct.linkBegin" ||
+            message.operation === "oauth.facade.begin" ||
+            message.operation === "oauth.facade.callback"
+          ) {
+            value = await runReferenceOAuthDirect(
+              authApi,
+              message.operation,
+              message.input,
+              () => lastOAuthState,
             );
           } else if (message.operation === "credentials.fixture") {
             credentialFixtureCookie =

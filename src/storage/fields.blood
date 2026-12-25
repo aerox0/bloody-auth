@@ -1397,6 +1397,96 @@ pub fn fetch_public_additional_row(
     }
 }
 
+/// Physical column list for all additional (non-core) columns, including
+/// hidden ones, for server-internal snapshots such as account cookies.
+pub fn physical_select_list_all_additional(config: Config, model: str) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    };
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < resolved.fields.len() {
+        let field: ResolvedField = resolved.fields[i].clone()
+        if !field.core {
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(quote_ident(field.column.clone()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Fetch all additional columns for one row, returning physical JSON.
+pub fn fetch_all_additional_row(
+    config: Config,
+    model: str,
+    where_field: str,
+    where_value: sql.Val,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let columns: str = physical_select_list_all_additional(config.clone(), model.clone())
+    if columns.is_empty() {
+        return .None
+    }
+    let where_column: str = match model_column(config.clone(), model.clone(), where_field) {
+        .Some(column) => column,
+        .None => fail field_projection_error(),
+    };
+    let table: str = qualified_table(config, model)
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let result: Result<Option<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(.Some(row)) => .Some(row.row_json.clone()),
+        .Ok(.None) => .None,
+        .Err(_) => fail AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable",
+            "database operation failed",
+        ),
+    }
+}
+
+/// Project all additional fields (including hidden ones) from a physical row
+/// to canonical names for internal snapshots.
+pub fn project_all_additional_output(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core {
+            continue
+        }
+        match object_index(keys.view_of(), field.column.clone()) {
+            .Some(index) => {
+                let rendered: std.json.Value =
+                    field_output_value(field.clone(), values[index].clone())
+                first = push_json_field(mut out, first, field.canonical.clone(), rendered)
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
 test "fields_project_defaults_permissions_and_renames" {
     let secret: str = "synthetic-fields-secret-0123456789"
     let config: Config = Config {

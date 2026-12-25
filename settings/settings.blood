@@ -55,6 +55,7 @@ pub struct Settings {
     pub pool: PoolSettings,
     pub database_url: str,
     pub delivery: bloody_auth.DeliveryRuntime,
+    pub oauth: bloody_auth.OAuthRuntime,
 }
 
 pub const HOST_MAX_HEADER_BYTES: u64 = 16384u64
@@ -1072,11 +1073,15 @@ priv fn parse_cookies(
                 "session_data_name".clone(),
                 "account_data_name".clone(),
                 "dont_remember_name".clone(),
+                "state_name".clone(),
+                "oauth_state_name".clone(),
                 "secure_prefix".clone(),
                 "session_token".clone(),
                 "session_data".clone(),
                 "account_data".clone(),
                 "dont_remember".clone(),
+                "state".clone(),
+                "oauth_state".clone(),
             ], "auth.cookies")?
             let session_attributes: bloody_auth.CookieAttributes =
                 defaults.session_attributes.clone()
@@ -1126,6 +1131,30 @@ priv fn parse_cookies(
                     )?
                 },
             }
+            let state_attributes: bloody_auth.CookieAttributes =
+                defaults.state_attributes.clone()
+            match table_field(table.clone(), "state")? {
+                .None => (),
+                .Some(sub) => {
+                    state_attributes = parse_cookie_attributes(
+                        sub,
+                        state_attributes,
+                        "auth.cookies.state",
+                    )?
+                },
+            }
+            let oauth_state_attributes: bloody_auth.CookieAttributes =
+                defaults.oauth_state_attributes.clone()
+            match table_field(table.clone(), "oauth_state")? {
+                .None => (),
+                .Some(sub) => {
+                    oauth_state_attributes = parse_cookie_attributes(
+                        sub,
+                        oauth_state_attributes,
+                        "auth.cookies.oauth_state",
+                    )?
+                },
+            }
             bloody_auth.CookieSettings {
                 name: opt_str(table.clone(), "session_token_name", defaults.name)?,
                 dont_remember_name: opt_str(
@@ -1143,24 +1172,452 @@ priv fn parse_cookies(
                     "account_data_name",
                     defaults.account_data_name,
                 )?,
+                state_name: opt_str(table.clone(), "state_name", defaults.state_name)?,
+                oauth_state_name: opt_str(
+                    table.clone(),
+                    "oauth_state_name",
+                    defaults.oauth_state_name,
+                )?,
                 secure_prefix: opt_str(table.clone(), "secure_prefix", defaults.secure_prefix)?,
                 secret: defaults.secret,
                 session_attributes: session_attributes,
                 dont_remember_attributes: dont_remember_attributes,
                 session_data_attributes: session_data_attributes,
                 account_data_attributes: account_data_attributes,
+                state_attributes: state_attributes,
+                oauth_state_attributes: oauth_state_attributes,
             }
         },
     }
 }
 
-priv fn parse_account_store_cookie(auth: toml.Value) -> bool fails { HostError } {
+@derive(Eq)
+priv struct ParsedAccount {
+    pub store_account_cookie: bool,
+    pub store_state_strategy: bloody_auth.StoreStateStrategy,
+    pub skip_state_cookie_check: bool,
+    pub update_account_on_sign_in: bool,
+    pub encrypt_oauth_tokens: bool,
+    pub account_linking: bloody_auth.AccountLinkingSettings,
+}
+
+priv fn parse_account_linking(
+    table: toml.Value,
+) -> bloody_auth.AccountLinkingSettings fails { HostError } {
+    check_keys(table.clone(), [
+        "enabled".clone(),
+        "disable_implicit_linking".clone(),
+        "require_local_email_verified".clone(),
+        "allow_different_emails".clone(),
+        "trusted_providers".clone(),
+        "allow_unlinking_all".clone(),
+        "update_user_info_on_link".clone(),
+    ], "auth.account.account_linking")?
+    let defaults: bloody_auth.AccountLinkingSettings =
+        bloody_auth.AccountLinkingSettings.default()
+    bloody_auth.AccountLinkingSettings {
+        enabled: opt_bool(table.clone(), "enabled", defaults.enabled)?,
+        disable_implicit_linking: opt_bool(
+            table.clone(),
+            "disable_implicit_linking",
+            defaults.disable_implicit_linking,
+        )?,
+        require_local_email_verified: opt_bool(
+            table.clone(),
+            "require_local_email_verified",
+            defaults.require_local_email_verified,
+        )?,
+        allow_different_emails: opt_bool(
+            table.clone(),
+            "allow_different_emails",
+            defaults.allow_different_emails,
+        )?,
+        trusted_providers: opt_str_array(
+            table.clone(),
+            "trusted_providers",
+            defaults.trusted_providers,
+        )?,
+        allow_unlinking_all: opt_bool(
+            table.clone(),
+            "allow_unlinking_all",
+            defaults.allow_unlinking_all,
+        )?,
+        update_user_info_on_link: opt_bool(
+            table,
+            "update_user_info_on_link",
+            defaults.update_user_info_on_link,
+        )?,
+    }
+}
+
+priv fn parse_account(auth: toml.Value) -> ParsedAccount fails { HostError } {
+    let defaults: bloody_auth.AccountLinkingSettings =
+        bloody_auth.AccountLinkingSettings.default()
+    let fallback: ParsedAccount = ParsedAccount {
+        store_account_cookie: false,
+        store_state_strategy: .Database,
+        skip_state_cookie_check: false,
+        update_account_on_sign_in: true,
+        encrypt_oauth_tokens: false,
+        account_linking: defaults,
+    }
     match table_field(auth, "account")? {
-        .None => false,
+        .None => fallback,
         .Some(table) => {
-            check_keys(table, ["store_account_cookie".clone()], "auth.account")?
-            opt_bool(table, "store_account_cookie", false)?
+            check_keys(table.clone(), [
+                "store_account_cookie".clone(),
+                "store_state_strategy".clone(),
+                "skip_state_cookie_check".clone(),
+                "update_account_on_sign_in".clone(),
+                "encrypt_oauth_tokens".clone(),
+                "account_linking".clone(),
+            ], "auth.account")?
+            let strategy_text: str = opt_str(
+                table.clone(),
+                "store_state_strategy",
+                "database".clone(),
+            )?
+            let strategy: bloody_auth.StoreStateStrategy =
+                if strategy_text == "database" {
+                    .Database
+                } else if strategy_text == "cookie" {
+                    .Cookie
+                } else {
+                    fail invalid_config("unknown account store_state_strategy")
+                }
+            let account_linking: bloody_auth.AccountLinkingSettings =
+                match table_field(table.clone(), "account_linking")? {
+                    .Some(sub) => parse_account_linking(sub)?,
+                    .None => fallback.account_linking.clone(),
+                }
+            ParsedAccount {
+                store_account_cookie: opt_bool(
+                    table.clone(),
+                    "store_account_cookie",
+                    fallback.store_account_cookie,
+                )?,
+                store_state_strategy: strategy,
+                skip_state_cookie_check: opt_bool(
+                    table.clone(),
+                    "skip_state_cookie_check",
+                    fallback.skip_state_cookie_check,
+                )?,
+                update_account_on_sign_in: opt_bool(
+                    table.clone(),
+                    "update_account_on_sign_in",
+                    fallback.update_account_on_sign_in,
+                )?,
+                encrypt_oauth_tokens: opt_bool(
+                    table.clone(),
+                    "encrypt_oauth_tokens",
+                    fallback.encrypt_oauth_tokens,
+                )?,
+                account_linking: account_linking,
+            }
         },
+    }
+}
+
+@derive(Eq)
+priv struct ParsedOAuth {
+    pub settings: bloody_auth.OAuthSettings,
+    pub allow_private_ips: bool,
+    pub trust_roots_env: str,
+    pub server_context_json: Option<str>,
+}
+
+priv fn parse_oauth_mappings(
+    value: toml.Value,
+    label: str,
+) -> Vec<bloody_auth.OAuthFieldMapping> fails { HostError } {
+    let out: Vec<bloody_auth.OAuthFieldMapping> =
+        Vec.new<bloody_auth.OAuthFieldMapping>()
+    match value {
+        .Array { items } => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), [
+                            "source".clone(),
+                            "target".clone(),
+                        ], label)?
+                        out.push(bloody_auth.OAuthFieldMapping {
+                            source: required_str(item.clone(), "source")?,
+                            target: required_str(item, "target")?,
+                        })
+                    },
+                    _ => fail invalid_config("${label} entries must be tables"),
+                }
+            }
+        },
+        _ => fail invalid_config("${label} must be an array of tables"),
+    }
+    out
+}
+
+priv fn valid_https_endpoint(text: str) -> bool {
+    if text.len <= 8u64 || text.len > 2048u64 || !text.starts_with("https://") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_endpoint_env(
+    table: toml.Value,
+    key: str,
+    fallback: str,
+) -> str needs { std.sys.Env } fails { HostError } {
+    let name: str = opt_str(table, key.clone(), "".clone())?
+    if name.is_empty() {
+        return fallback.clone()
+    }
+    let value: str = resolve_env_required(name, "missing_oauth_config")?
+    if !valid_https_endpoint(value.clone()) {
+        fail HostError.new(
+            "invalid_oauth_config",
+            "invalid OAuth provider configuration",
+        )
+    }
+    value
+}
+
+priv fn parse_github_provider(
+    table: toml.Value,
+) -> bloody_auth.GitHubProviderConfig needs { std.sys.Env } fails { HostError } {
+    check_keys(table.clone(), [
+        "client_id_env".clone(),
+        "client_secret_env".clone(),
+        "authorization_endpoint_env".clone(),
+        "token_endpoint_env".clone(),
+        "user_endpoint_env".clone(),
+        "emails_endpoint_env".clone(),
+        "disable_default_scope".clone(),
+        "scope".clone(),
+        "prompt".clone(),
+        "disable_implicit_sign_up".clone(),
+        "disable_sign_up".clone(),
+        "require_email_verification".clone(),
+        "override_user_info_on_sign_in".clone(),
+        "issuer".clone(),
+        "requires_id_token_nonce".clone(),
+        "allow_idp_initiated".clone(),
+        "timeout_ms".clone(),
+        "max_response_bytes".clone(),
+        "user_field_mappings".clone(),
+        "account_field_mappings".clone(),
+    ], "auth.oauth.github")?
+    let defaults: bloody_auth.GitHubProviderConfig =
+        bloody_auth.GitHubProviderConfig.default()
+    let client_id_env: str = required_str(table.clone(), "client_id_env")?
+    let client_secret_env: str = required_str(table.clone(), "client_secret_env")?
+    let client_id: str = resolve_env_required(client_id_env, "missing_oauth_config")?
+    let client_secret: str =
+        resolve_env_required(client_secret_env, "missing_oauth_config")?
+    let authorization_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "authorization_endpoint_env".clone(),
+        defaults.authorization_endpoint.clone(),
+    )?
+    let token_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "token_endpoint_env".clone(),
+        defaults.token_endpoint.clone(),
+    )?
+    let user_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "user_endpoint_env".clone(),
+        defaults.user_endpoint.clone(),
+    )?
+    let emails_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "emails_endpoint_env".clone(),
+        defaults.emails_endpoint.clone(),
+    )?
+    let prompt_text: str = opt_str(table.clone(), "prompt", "".clone())?
+    let prompt: Option<str> = if prompt_text.is_empty() {
+        Option.None
+    } else {
+        Option.Some(prompt_text)
+    }
+    let issuer_text: str = opt_str(table.clone(), "issuer", "".clone())?
+    let issuer: Option<str> = if issuer_text.is_empty() {
+        Option.None
+    } else {
+        Option.Some(issuer_text)
+    }
+    let user_mappings: Vec<bloody_auth.OAuthFieldMapping> =
+        match table.get("user_field_mappings") {
+            .None => Vec.new<bloody_auth.OAuthFieldMapping>(),
+            .Some(value) => parse_oauth_mappings(
+                value.clone(),
+                "auth.oauth.github.user_field_mappings",
+            )?,
+        }
+    let account_mappings: Vec<bloody_auth.OAuthFieldMapping> =
+        match table.get("account_field_mappings") {
+            .None => Vec.new<bloody_auth.OAuthFieldMapping>(),
+            .Some(value) => parse_oauth_mappings(
+                value.clone(),
+                "auth.oauth.github.account_field_mappings",
+            )?,
+        }
+    bloody_auth.GitHubProviderConfig {
+        client_id: client_id,
+        client_secret: client_secret,
+        authorization_endpoint: authorization_endpoint,
+        token_endpoint: token_endpoint,
+        user_endpoint: user_endpoint,
+        emails_endpoint: emails_endpoint,
+        scopes: opt_str_array(table.clone(), "scope".clone(), defaults.scopes)?,
+        disable_default_scope: opt_bool(
+            table.clone(),
+            "disable_default_scope",
+            defaults.disable_default_scope,
+        )?,
+        prompt: prompt,
+        disable_implicit_sign_up: opt_bool(
+            table.clone(),
+            "disable_implicit_sign_up",
+            defaults.disable_implicit_sign_up,
+        )?,
+        disable_sign_up: opt_bool(
+            table.clone(),
+            "disable_sign_up",
+            defaults.disable_sign_up,
+        )?,
+        require_email_verification: opt_bool(
+            table.clone(),
+            "require_email_verification",
+            defaults.require_email_verification,
+        )?,
+        override_user_info_on_sign_in: opt_bool(
+            table.clone(),
+            "override_user_info_on_sign_in",
+            defaults.override_user_info_on_sign_in,
+        )?,
+        issuer: issuer,
+        requires_id_token_nonce: opt_bool(
+            table.clone(),
+            "requires_id_token_nonce",
+            defaults.requires_id_token_nonce,
+        )?,
+        allow_idp_initiated: opt_bool(
+            table.clone(),
+            "allow_idp_initiated",
+            defaults.allow_idp_initiated,
+        )?,
+        user_field_mappings: user_mappings,
+        account_field_mappings: account_mappings,
+        timeout_ms: opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?,
+        max_response_bytes: opt_u64(
+            table,
+            "max_response_bytes",
+            defaults.max_response_bytes,
+        )?,
+    }
+}
+
+priv fn parse_oauth(auth: toml.Value) -> ParsedOAuth needs { std.sys.Env } fails { HostError } {
+    let defaults: ParsedOAuth = ParsedOAuth {
+        settings: bloody_auth.OAuthSettings.default(),
+        allow_private_ips: false,
+        trust_roots_env: "".clone(),
+        server_context_json: Option.None,
+    }
+    match table_field(auth, "oauth")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "github".clone(),
+                "allow_private_ips".clone(),
+                "trust_roots_env".clone(),
+                "server_context_json".clone(),
+            ], "auth.oauth")?
+            let github: Option<bloody_auth.GitHubProviderConfig> =
+                match table_field(table.clone(), "github")? {
+                    .Some(sub) => Option.Some(parse_github_provider(sub)?),
+                    .None => Option.None,
+                }
+            let server_context_text: str = opt_str(
+                table.clone(),
+                "server_context_json",
+                "".clone(),
+            )?
+            let server_context_json: Option<str> = if server_context_text.is_empty() {
+                Option.None
+            } else {
+                if server_context_text.len > 65_536u64 {
+                    fail invalid_config("server_context_json is too large")
+                }
+                let parsed: Result<std.json.Value, std.json.Bad> = try {
+                    Result.Ok(std.json.Value.parse(server_context_text.clone())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match parsed {
+                    .Ok(.Object { .. }) => Option.Some(server_context_text),
+                    _ => fail invalid_config("server_context_json must be a JSON object"),
+                }
+            }
+            ParsedOAuth {
+                settings: bloody_auth.OAuthSettings { github: github },
+                allow_private_ips: opt_bool(
+                    table.clone(),
+                    "allow_private_ips",
+                    defaults.allow_private_ips,
+                )?,
+                trust_roots_env: opt_str(
+                    table,
+                    "trust_roots_env",
+                    defaults.trust_roots_env,
+                )?,
+                server_context_json: server_context_json,
+            }
+        },
+    }
+}
+
+priv fn resolve_oauth_runtime(
+    parsed: ParsedOAuth,
+) -> bloody_auth.OAuthRuntime needs { std.sys.Env, std.sys.Fs } fails { HostError } {
+    let trust_roots_pem: Vec<u8> = Vec.new<u8>()
+    if !parsed.trust_roots_env.is_empty() {
+        let path: str = resolve_env_required(
+            parsed.trust_roots_env.clone(),
+            "missing_oauth_config",
+        )?
+        let loaded: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.read_regular_bounded(path, 1_048_576u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let bytes: Vec<u8> = match loaded {
+            .Ok(value) => value.into_vec(),
+            .Err(_) => fail HostError.new(
+                "oauth_trust_roots_unreadable",
+                "OAuth trust roots unavailable",
+            ),
+        }
+        if bytes.len() == 0u64 || bytes.len() > 1_048_576u64 {
+            fail HostError.new(
+                "invalid_oauth_config",
+                "invalid OAuth provider configuration",
+            )
+        }
+        trust_roots_pem = bytes
+    }
+    bloody_auth.OAuthRuntime {
+        allow_private_ips: parsed.allow_private_ips,
+        trust_roots_pem: trust_roots_pem,
+        server_context_json: parsed.clone().server_context_json,
     }
 }
 
@@ -1517,6 +1974,28 @@ priv fn parse_verification_hooks(
     }
 }
 
+priv fn parse_identity_hooks(
+    auth: toml.Value,
+) -> bloody_auth.IdentityHookSettings fails { HostError } {
+    let defaults: bloody_auth.IdentityHookSettings =
+        bloody_auth.IdentityHookSettings.default()
+    match table_field(auth, "identity_hooks")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "after_create".clone(),
+            ], "auth.identity_hooks")?
+            bloody_auth.IdentityHookSettings {
+                after_create: opt_str_array(
+                    table,
+                    "after_create",
+                    defaults.after_create,
+                )?,
+            }
+        },
+    }
+}
+
 priv fn parse_user_delete(
     auth: toml.Value,
 ) -> bloody_auth.UserDeleteSettings fails { HostError } {
@@ -1860,6 +2339,7 @@ pub fn load_settings(
         "session_cache".clone(),
         "cookies".clone(),
         "account".clone(),
+        "oauth".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -1885,6 +2365,7 @@ pub fn load_settings(
         "on_api_error".clone(),
         "verification".clone(),
         "verification_hooks".clone(),
+        "identity_hooks".clone(),
         "delivery".clone(),
     ], "auth")?
 
@@ -1894,7 +2375,8 @@ pub fn load_settings(
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
-    let store_account_cookie: bool = parse_account_store_cookie(auth.clone())?
+    let parsed_account: ParsedAccount = parse_account(auth.clone())?
+    let parsed_oauth: ParsedOAuth = parse_oauth(auth.clone())?
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth.clone())?
     let email_verification: bloody_auth.EmailVerificationSettings =
         parse_email_verification(auth.clone())?
@@ -1908,6 +2390,8 @@ pub fn load_settings(
         parse_verification(auth.clone())?
     let verification_hooks: bloody_auth.VerificationHookSettings =
         parse_verification_hooks(auth.clone())?
+    let identity_hooks: bloody_auth.IdentityHookSettings =
+        parse_identity_hooks(auth.clone())?
     let delivery_settings: bloody_auth.DeliverySettings =
         parse_delivery(auth.clone())?
 
@@ -2050,6 +2534,7 @@ pub fn load_settings(
         on_api_error: on_api_error,
         verification: verification,
         verification_hooks: verification_hooks,
+        identity_hooks: identity_hooks,
         delivery: delivery_settings.clone(),
         trusted_origins: trusted_origins,
         trusted_proxies: trusted_proxies,
@@ -2064,7 +2549,13 @@ pub fn load_settings(
         defer_session_refresh: defer_session_refresh,
         disable_session_refresh: disable_session_refresh,
         session_cache: session_cache,
-        store_account_cookie: store_account_cookie,
+        store_account_cookie: parsed_account.store_account_cookie,
+        store_state_strategy: parsed_account.store_state_strategy,
+        skip_state_cookie_check: parsed_account.skip_state_cookie_check,
+        update_account_on_sign_in: parsed_account.update_account_on_sign_in,
+        encrypt_oauth_tokens: parsed_account.encrypt_oauth_tokens,
+        account_linking: parsed_account.account_linking,
+        oauth: parsed_oauth.settings.clone(),
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)
@@ -2075,6 +2566,8 @@ pub fn load_settings(
     }
     let delivery_runtime: bloody_auth.DeliveryRuntime =
         resolve_delivery_runtime(delivery_settings)?
+    let oauth_runtime: bloody_auth.OAuthRuntime =
+        resolve_oauth_runtime(parsed_oauth)?
 
     Settings {
         config: config,
@@ -2085,5 +2578,6 @@ pub fn load_settings(
         pool: pool,
         database_url: database_url,
         delivery: delivery_runtime,
+        oauth: oauth_runtime,
     }
 }

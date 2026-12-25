@@ -9,6 +9,48 @@ pub struct Identity {
     pub account: Account,
 }
 
+/// One created OAuth account row together with its canonical JSON snapshot
+/// (core fields + additional fields) used for account cookies.
+@derive(Eq)
+pub struct StoredAccount {
+    pub account: Account,
+    pub canonical_json: str,
+}
+
+/// Ownership resolution for an OAuth account key, mirroring upstream
+/// `findAccountOwnerByKey` (`owned`, `orphaned` or absent).
+@derive(Eq)
+pub enum AccountOwner {
+    None,
+    Owned { account: Account, user: User },
+    Orphaned { account: Account },
+}
+
+/// Emit one `user.create.after` hook effect line in the host trace format.
+pub fn identity_hook_effect_line(name: str, user: User) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(json_quote(name))
+    out.push(",\"data\":{\"user\":{\"id\":")
+    out.push(json_quote(user.id.clone()))
+    out.push(",\"name\":")
+    out.push(json_quote(user.name.clone()))
+    out.push(",\"email\":")
+    out.push(json_quote(user.email.clone()))
+    out.push(",\"emailVerified\":")
+    out.push(if user.email_verified { "true" } else { "false" })
+    out.push(",\"image\":")
+    match user.image.clone() {
+        .Some(value) => out.push(json_quote(value)),
+        .None => out.push("null"),
+    }
+    out.push(",\"createdAt\":")
+    out.push(json_quote(normalize_iso_millis(user.created_at.clone())))
+    out.push(",\"updatedAt\":")
+    out.push(json_quote(normalize_iso_millis(user.updated_at.clone())))
+    out.push("}}}}")
+    out
+}
+
 /// Decision returned by the pre-commit identity hook. A veto aborts the
 /// transaction and rolls back every staged identity and session row.
 @derive(Copy, Eq)
@@ -1159,6 +1201,297 @@ pub fn link_credential_account(
     std.sys.Random,
 } fails { AuthError } {
     link_credential_account_with_config(Config.default(), user_id, encoded)?
+}
+
+/// Exact lookup of an OAuth/provider account by `(providerId, accountId)`.
+/// Deterministic ordering mirrors the credential lookup.
+pub fn find_account_by_key_with_config(
+    config: Config,
+    provider_id: str,
+    account_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let provider_col: str = match model_column(config.clone(), "account".clone(), "providerId".clone()) {
+        .Some(value) => value,
+        .None => "providerId".clone(),
+    }
+    let account_id_col: str = match model_column(config.clone(), "account".clone(), "accountId".clone()) {
+        .Some(value) => value,
+        .None => "accountId".clone(),
+    }
+    let created_col: str = match model_column(config.clone(), "account".clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => "createdAt".clone(),
+    }
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 1"
+    let result: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Account>(
+            statement,
+            [sql.text(provider_id.clone()), sql.text(account_id.clone())],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+pub fn find_account_by_id_with_config(
+    config: Config,
+    account_id: str,
+) -> Option<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<Account>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Account>(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Resolve an OAuth account key's owner, distinguishing an orphaned account
+/// row (missing user) from an owned row and an absent key.
+pub fn find_account_owner_by_key_with_config(
+    config: Config,
+    provider_id: str,
+    account_id: str,
+) -> AccountOwner needs { sql.Db } fails { AuthError } {
+    let account: Account = match find_account_by_key_with_config(
+        config.clone(),
+        provider_id,
+        account_id,
+    )? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match find_user_by_id_with_config(config, account.user_id.clone())? {
+        .Some(user) => .Owned {
+            account: account,
+            user: user,
+        },
+        .None => .Orphaned { account: account },
+    }
+}
+
+/// Build the canonical JSON snapshot (all core fields plus all additional
+/// fields, including hidden ones) for one stored account row.
+pub fn account_canonical_json_with_config(
+    config: Config,
+    account: Account,
+) -> str needs { sql.Db } fails { AuthError } {
+    let core: str = account_core_json(account.clone(), true)
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account.id.clone(),
+    )?
+    let extra: str = match fetch_all_additional_row(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => project_all_additional_output(row, "account".clone(), config)?,
+        .None => "{}".clone(),
+    }
+    merge_json_objects(core, extra)?
+}
+
+/// Insert one account row from canonical core + additional fields inside the
+/// current transaction scope. Returns the stored row and canonical snapshot.
+pub fn insert_account_with_config(
+    config: Config,
+    account_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let base: str = "{\"createdAt\":${json_quote(now_text.clone())},\"updatedAt\":${json_quote(now_text)}}"
+    let merged: str = merge_json_objects(base, account_json)?
+    let explicit_account_id: Option<str> = explicit_insert_id(config.clone(), "account".clone())?
+    let with_id: str = match explicit_account_id.clone() {
+        .Some(value) => merge_json_objects(
+            merged,
+            "{\"id\":${json_quote(value)}}",
+        )?,
+        .None => merged,
+    }
+    let create_json: str = project_create_row(with_id, "account".clone(), config.clone())?
+    let account_id: str = execute_insert_id(
+        config.clone(),
+        "account".clone(),
+        create_json.clone(),
+        explicit_account_id,
+        .Identity,
+        false,
+    )?
+    let account: Account = match find_account_by_id_with_config(config.clone(), account_id.clone())? {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let canonical: str = account_canonical_json_with_config(config, account.clone())?
+    Option.Some(StoredAccount {
+        account: account,
+        canonical_json: canonical,
+    })
+}
+
+pub fn create_account_with_config(
+    config: Config,
+    account_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    insert_account_with_config(config, account_json)?
+}
+
+/// Link one OAuth/provider account row for an existing user.
+pub fn link_account_with_config(
+    config: Config,
+    user_id: str,
+    account_fields_json: str,
+) -> Option<StoredAccount> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let user_json: str = "{\"userId\":${json_quote(user_id)}}"
+    let merged: str = merge_json_objects(user_json, account_fields_json)?
+    insert_account_with_config(config, merged)?
+}
+
+/// Persist a new OAuth user and provider account atomically in one
+/// transaction. A `user.create.before` veto (or any insert failure) rolls back
+/// both rows; `user.create.after` runs only after commit.
+pub fn create_oauth_identity_with_config(
+    config: Config,
+    user: User,
+    user_fields_json: str,
+    account_fields_json: str,
+) -> (User, Account) needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    if user.email.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let created_at: str = if user.created_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.created_at.clone()
+    };
+    let updated_at: str = if user.updated_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.updated_at.clone()
+    };
+    let attempt: Result<(User, Account), AuthError> = try {
+        let created: (User, Account) = sql.tx(|mut tx: sql.Tx| -> (User, Account) {
+            let outcome: (User, Account) = provide { sql.InTx(tx.id()) } {
+                let explicit_user_id: Option<str> = match config.id_generation {
+                    .Text => if user.id.trim().is_empty() {
+                        Option.Some(new_text_id()?)
+                    } else {
+                        Option.Some(user.id.clone())
+                    },
+                    .Uuid | .Serial => Option.None,
+                    .Configured => if user.id.trim().is_empty() {
+                        Option.Some(configured_id(config.clone(), "user".clone())?)
+                    } else {
+                        Option.Some(user.id.clone())
+                    },
+                }
+                let user_for_insert: User = User {
+                    id: match explicit_user_id.clone() {
+                        .Some(value) => value,
+                        .None => "".clone(),
+                    },
+                    name: user.name.clone(),
+                    email: credential_ascii_lower(user.email.clone()),
+                    email_verified: user.email_verified,
+                    image: user.image.clone(),
+                    created_at: created_at.clone(),
+                    updated_at: updated_at.clone(),
+                }
+                let user_core: str = user_core_json(user_for_insert.clone())
+                let user_merged: str = merge_json_objects(user_core, user_fields_json.clone())?
+                let user_create: str = project_create_row(user_merged, "user".clone(), config.clone())?
+                let user_id: str = execute_insert_id(
+                    config.clone(),
+                    "user".clone(),
+                    user_create,
+                    explicit_user_id,
+                    .Identity,
+                    false,
+                )?
+                let created_user: User = User {
+                    id: user_id.clone(),
+                    ..user_for_insert.clone()
+                }
+                let account_user_json: str = "{\"userId\":${json_quote(user_id.clone())}}"
+                let account_merged: str = merge_json_objects(
+                    account_user_json,
+                    account_fields_json.clone(),
+                )?
+                let stored: StoredAccount = match insert_account_with_config(
+                    config.clone(),
+                    account_merged,
+                )? {
+                    .Some(value) => value,
+                    .None => fail storage_error(),
+                }
+                (created_user, stored.account)
+            }
+            match IdentityHooks.before_commit(outcome.0.clone()) {
+                .Veto => fail identity_vetoed(),
+                .Continue => (),
+            }
+            outcome
+        })?
+        Result.Ok(created)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        err => map_caught_storage_error<(User, Account)>(err, .Identity),
+    }
+    let created: (User, Account) = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
+    queued.push(IdentityEffect {
+        hook: "user.create.after".clone(),
+        user: created.0.clone(),
+    })
+    for effect in queued {
+        IdentityHooks.after_create(effect)
+    }
+    created
 }
 
 priv fn delete_rows_for_user(

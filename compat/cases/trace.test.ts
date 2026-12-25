@@ -3,9 +3,15 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { runSdk } from "../harness/browser.js";
 import { closeDatabaseFixture } from "../harness/database.js";
+import {
+  generateDeliveryCertificates,
+  startDeliverySink,
+  type DeliveryCertificates,
+  type DeliverySink,
+} from "../harness/delivery-sink.js";
 import type { Inventory } from "../harness/inventory.js";
 import { runPair, type Pair } from "../harness/pair.js";
 import type { Profile } from "../harness/profile.js";
@@ -14,8 +20,45 @@ import { pin, validatePin } from "../harness/reference.js";
 import { compare, record, type Trace } from "../harness/trace.js";
 import { defaultProfile } from "../profiles/default.js";
 
+const TRACE_ENV = {
+  emailUrl: "BLOOD_TEST_TRACE_EMAIL_URL",
+  emailToken: "BLOOD_TEST_TRACE_EMAIL_TOKEN",
+  trustRoots: "BLOOD_TEST_TRACE_CA_FILE",
+} as const;
+
+let traceCerts: DeliveryCertificates | null = null;
+let traceSink: DeliverySink | null = null;
+
+beforeAll(async () => {
+  traceCerts = await generateDeliveryCertificates();
+  const token = randomBytes(24).toString("hex");
+  traceSink = await startDeliverySink({
+    certPem: traceCerts.serverCertPem,
+    keyPem: traceCerts.serverKeyPem,
+    tokens: { email: token },
+  });
+  process.env[TRACE_ENV.emailUrl] = `${traceSink.url}/email`;
+  process.env[TRACE_ENV.emailToken] = token;
+  process.env[TRACE_ENV.trustRoots] = traceCerts.caPath;
+});
+
 afterAll(async () => {
-  await closeDatabaseFixture();
+  for (const key of Object.values(TRACE_ENV)) {
+    delete process.env[key];
+  }
+  const errors: unknown[] = [];
+  for (const close of [
+    () => traceSink?.close(),
+    () => traceCerts?.close(),
+    () => closeDatabaseFixture(),
+  ]) {
+    try {
+      await close();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length > 0) throw errors[0];
 });
 
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -256,6 +299,24 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ...defaultProfile.options,
       emailVerification: { sendOnSignUp: true },
     },
+    delivery: {
+      allowPrivateIps: true,
+      trustRootsEnv: TRACE_ENV.trustRoots,
+      email: {
+        urlEnv: TRACE_ENV.emailUrl,
+        tokenEnv: TRACE_ENV.emailToken,
+        timeoutMs: 1000,
+        maxResponseBytes: 4096,
+      },
+      templates: [
+        {
+          name: "email.verification",
+          channel: "email",
+          body: "Verify {{name}} at {{url:link}} ({{url:token}})",
+          link: "https://example.test/verify?token={{url:token}}",
+        },
+      ],
+    },
     effects: {
       hooks: [{ hook: "user.create.after", name: "user.afterCreate" }],
       deliveries: [
@@ -267,16 +328,28 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ],
     },
   };
-  // This baseline trace fixture declares email-verification delivery without a
-  // host delivery configuration, so it stays on the reference pair; the
-  // email_links scenario covers matched email verification effects across all
-  // pairings and both Blood host modes.
+  // Standalone Blood keeps probe-only hook/effect observation inert (the
+  // production public host never mounts private probe ops), so effect
+  // assertions follow the sides that actually emit trace events.
   await runPair(profile, async (s: Pair) => {
+    const emitsEffects = (side: "a" | "b"): boolean => {
+      const kind = side === "a" ? s.pairing.a : s.pairing.b;
+      return !(kind === "blood" && s.pairing.bloodMode === "standalone");
+    };
+    const effectsA = emitsEffects("a");
+    const effectsB = emitsEffects("b");
     const fixture = s.profile.fixture();
-    const signUp = await s.a.post("/sign-up/email", {
-      name: fixture.user.name,
-      email: fixture.user.email,
-      password: fixture.user.password,
+    const signUp = await s.a.request("/sign-up/email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: s.profile.origin,
+      },
+      body: JSON.stringify({
+        name: fixture.user.name,
+        email: fixture.user.email,
+        password: fixture.user.password,
+      }),
     });
     expect(signUp.status).toBe(200);
     const signUpBody = (await signUp.json()) as {
@@ -385,16 +458,49 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     expect(
       base.final.database.tables.find((table) => table.table === "session")?.rows,
     ).toHaveLength(2);
+    const expectedHooks: Array<{
+      name: string;
+      peer: string;
+      actionIndex: number;
+    }> = [];
+    if (effectsA) {
+      expectedHooks.push({ name: "user.afterCreate", peer: "a", actionIndex: 0 });
+    }
+    if (effectsB) {
+      expectedHooks.push({ name: "user.afterCreate", peer: "b", actionIndex: 2 });
+    }
     expect(
       base.effects.hooks.map((hook) => ({
         name: hook.name,
         peer: hook.peer,
         actionIndex: hook.actionIndex,
       })),
-    ).toEqual([
-      { name: "user.afterCreate", peer: "a", actionIndex: 0 },
-      { name: "user.afterCreate", peer: "b", actionIndex: 2 },
-    ]);
+    ).toEqual(expectedHooks);
+    const expectedDeliveries: Array<{
+      name: string;
+      channel: string;
+      peer: string;
+      actionIndex: number;
+      target: string;
+    }> = [];
+    if (effectsA) {
+      expectedDeliveries.push({
+        name: "email.verification",
+        channel: "email",
+        peer: "a",
+        actionIndex: 0,
+        target: fixture.user.email,
+      });
+    }
+    if (effectsB) {
+      expectedDeliveries.push({
+        name: "email.verification",
+        channel: "email",
+        peer: "b",
+        actionIndex: 2,
+        target: browserFixture.user.email,
+      });
+    }
     expect(
       base.effects.deliveries.map((delivery) => ({
         name: delivery.name,
@@ -403,69 +509,80 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
         actionIndex: delivery.actionIndex,
         target: delivery.target,
       })),
-    ).toEqual([
-      {
-        name: "email.verification",
-        channel: "email",
-        peer: "a",
-        actionIndex: 0,
-        target: fixture.user.email,
-      },
-      {
-        name: "email.verification",
-        channel: "email",
-        peer: "b",
-        actionIndex: 2,
-        target: browserFixture.user.email,
-      },
-    ]);
-    expect(base.effects.hooks[0]!.data).toMatchObject({
-      user: {
-        id: userId,
-        email: fixture.user.email,
-        name: fixture.user.name,
-        emailVerified: false,
-      },
-    });
-    expect(base.effects.hooks[1]!.data).toMatchObject({
-      user: {
-        email: browserFixture.user.email,
-        name: browserFixture.user.name,
-        emailVerified: false,
-      },
-    });
-    const firstDelivery = base.effects.deliveries[0]!;
-    expect(
-      firstDelivery.url.startsWith(
-        `${s.profile.origin}${s.profile.basePath}/verify-email?`,
-      ),
-    ).toBe(true);
-    const firstDeliveryToken = new URL(firstDelivery.url).searchParams.get(
-      "token",
+    ).toEqual(expectedDeliveries);
+    const hookA = base.effects.hooks.find((hook) => hook.peer === "a");
+    const hookB = base.effects.hooks.find((hook) => hook.peer === "b");
+    const deliveryA = base.effects.deliveries.find(
+      (delivery) => delivery.peer === "a",
     );
-    expect(typeof firstDeliveryToken).toBe("string");
-    expect(firstDelivery.data).toMatchObject({
-      token: firstDeliveryToken,
-      user: { id: userId, email: fixture.user.email },
-    });
-    expect(base.effects.hooks[0]!.sequence).toBeLessThan(
-      base.effects.deliveries[0]!.sequence,
+    const deliveryB = base.effects.deliveries.find(
+      (delivery) => delivery.peer === "b",
     );
-    expect(base.effects.deliveries[0]!.sequence).toBeLessThan(
-      base.effects.hooks[1]!.sequence,
-    );
-    expect(base.effects.hooks[1]!.sequence).toBeLessThan(
-      base.effects.deliveries[1]!.sequence,
-    );
+    if (effectsA) {
+      expect(hookA!.data).toMatchObject({
+        user: {
+          id: userId,
+          email: fixture.user.email,
+          name: fixture.user.name,
+          emailVerified: false,
+        },
+      });
+      expect(
+        deliveryA!.url.startsWith(
+          `${s.profile.origin}${s.profile.basePath}/verify-email?`,
+        ),
+      ).toBe(true);
+      const firstDeliveryToken = new URL(deliveryA!.url).searchParams.get(
+        "token",
+      );
+      expect(typeof firstDeliveryToken).toBe("string");
+      expect(deliveryA!.data).toMatchObject({
+        token: firstDeliveryToken,
+        user: { id: userId, email: fixture.user.email },
+      });
+      expect(hookA!.sequence).toBeLessThan(deliveryA!.sequence);
+    }
+    if (effectsB) {
+      expect(hookB!.data).toMatchObject({
+        user: {
+          email: browserFixture.user.email,
+          name: browserFixture.user.name,
+          emailVerified: false,
+        },
+      });
+      expect(
+        deliveryB!.url.startsWith(
+          `${s.profile.origin}${s.profile.basePath}/verify-email?`,
+        ),
+      ).toBe(true);
+      const secondDeliveryToken = new URL(deliveryB!.url).searchParams.get(
+        "token",
+      );
+      expect(typeof secondDeliveryToken).toBe("string");
+      expect(deliveryB!.data).toMatchObject({
+        token: secondDeliveryToken,
+        user: { email: browserFixture.user.email },
+      });
+      expect(hookB!.sequence).toBeLessThan(deliveryB!.sequence);
+    }
+    if (effectsA && effectsB) {
+      expect(deliveryA!.sequence).toBeLessThan(hookB!.sequence);
+    }
 
     const same = shiftIsoDates(remapSyntheticIds(base), 60_000);
-    expect(same.effects.hooks[0]!.data).not.toEqual(base.effects.hooks[0]!.data);
-    expect(same.effects.deliveries[0]!.url).not.toBe(
-      base.effects.deliveries[0]!.url,
-    );
-    expect(same.effects.deliveries[0]!.data).not.toEqual(
-      base.effects.deliveries[0]!.data,
-    );
+    if (base.effects.hooks.length > 0) {
+      expect(same.effects.hooks[0]!.data).not.toEqual(
+        base.effects.hooks[0]!.data,
+      );
+    }
+    if (base.effects.deliveries.length > 0) {
+      expect(same.effects.deliveries[0]!.url).not.toBe(
+        base.effects.deliveries[0]!.url,
+      );
+      expect(same.effects.deliveries[0]!.data).not.toEqual(
+        base.effects.deliveries[0]!.data,
+      );
+    }
     expect(compare(base, same)).toEqual([]);
 
     const broken = shiftIsoDates(remapSyntheticIds(base), 60_000);
@@ -556,31 +673,35 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ),
     ).toBe(true);
 
-    const deliveryBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
-    deliveryBroken.effects.deliveries[0]!.url =
-      "https://delivery.example.test/wrong?token=different";
-    const deliveryDifferences = compare(base, deliveryBroken);
-    expect(
-      deliveryDifferences.some(
-        (difference) =>
-          difference.path === "effects/deliveries/0/url" &&
-          difference.kind === "url",
-      ),
-    ).toBe(true);
+    if (base.effects.deliveries.length > 0) {
+      const deliveryBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+      deliveryBroken.effects.deliveries[0]!.url =
+        "https://delivery.example.test/wrong?token=different";
+      const deliveryDifferences = compare(base, deliveryBroken);
+      expect(
+        deliveryDifferences.some(
+          (difference) =>
+            difference.path === "effects/deliveries/0/url" &&
+            difference.kind === "url",
+        ),
+      ).toBe(true);
+    }
 
-    const hookBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
-    hookBroken.effects.hooks[0]!.data = {
-      user: {
-        id: "synthetic-unknown-owner",
-        email: fixture.user.email,
-      },
-    };
-    const hookDifferences = compare(base, hookBroken);
-    expect(
-      hookDifferences.some((difference) =>
-        difference.path.includes("effects/hooks/0/data/user/id"),
-      ),
-    ).toBe(true);
+    if (base.effects.hooks.length > 0) {
+      const hookBroken = shiftIsoDates(remapSyntheticIds(base), 60_000);
+      hookBroken.effects.hooks[0]!.data = {
+        user: {
+          id: "synthetic-unknown-owner",
+          email: fixture.user.email,
+        },
+      };
+      const hookDifferences = compare(base, hookBroken);
+      expect(
+        hookDifferences.some((difference) =>
+          difference.path.includes("effects/hooks/0/data/user/id"),
+        ),
+      ).toBe(true);
+    }
 
     const contract = JSON.parse(
       await readFile(resolve(compatRoot, "contracts/1.7.31.json"), "utf8"),
@@ -640,10 +761,13 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     expect(typeof actualCookie).toBe("string");
     const actualDatabaseUrl = base.environment.databaseUrl;
     const actualDatabasePassword = new URL(actualDatabaseUrl).password;
-    const actualDeliveryToken = new URL(
-      base.effects.deliveries[0]!.url,
-    ).searchParams.get("token");
-    expect(typeof actualDeliveryToken).toBe("string");
+    const actualDeliveryToken =
+      base.effects.deliveries.length > 0
+        ? new URL(base.effects.deliveries[0]!.url).searchParams.get("token")
+        : null;
+    if (base.effects.deliveries.length > 0) {
+      expect(typeof actualDeliveryToken).toBe("string");
+    }
 
     const rawTrace = structuredClone(base);
     rawTrace.final.cookies["synthetic_marker_cookie"] = {
@@ -701,6 +825,8 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       ],
     };
     const rawSerialized = JSON.stringify(run);
+    const actualDeliverySecrets =
+      actualDeliveryToken === null ? [] : [actualDeliveryToken];
     for (const secret of [
       marker,
       bodyCanary,
@@ -708,7 +834,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       errorCanary,
       actualBodyToken!,
       actualPasswordHash!,
-      actualDeliveryToken!,
+      ...actualDeliverySecrets,
     ]) {
       if (!rawSerialized.includes(secret)) {
         throw new Error("Synthetic secret missing from raw fixture");
@@ -728,7 +854,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       actualDatabasePassword,
       actualBodyToken!,
       actualPasswordHash!,
-      actualDeliveryToken!,
+      ...actualDeliverySecrets,
     ]) {
       assertSecretAbsent(serialized, secret, "public report");
     }
@@ -898,7 +1024,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
         actualDatabasePassword,
         actualBodyToken!,
         actualPasswordHash!,
-        actualDeliveryToken!,
+        ...actualDeliverySecrets,
       ]) {
         assertSecretAbsent(onDisk, secret, "report on disk");
       }
@@ -915,5 +1041,5 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
-  }, { mode: "control" });
+  });
 });

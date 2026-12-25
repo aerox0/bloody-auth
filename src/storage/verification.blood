@@ -991,3 +991,121 @@ pub fn consume_verification(identifier: str) -> Option<Verification> needs {
 } fails { AuthError } {
     consume_verification_with_config(Config.default(), identifier)?
 }
+
+priv fn select_verification_rows_for_update(
+    config: Config,
+    stored_identifier: str,
+) -> Vec<Verification> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "verification".clone())
+    let table: str = qualified_table(config.clone(), "verification".clone())
+    let identifier_col: str =
+        verification_col(config.clone(), "identifier".clone(), "identifier".clone())
+    let created_col: str =
+        verification_col(config.clone(), "createdAt".clone(), "createdAt".clone())
+    let id_col: str = verification_col(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "identifier".clone(),
+        stored_identifier.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC FOR UPDATE"
+    let result: Result<Vec<Verification>, sql.Error> = try {
+        Result.Ok(sql.query_as<Verification>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(rows) => rows,
+        .Err(err) => fail storage_error_for(err, .Verification),
+    }
+}
+
+/// Atomically delete every verification row for one processed identifier
+/// (upstream `deleteVerificationByIdentifier` with hooks), returning true only
+/// for the caller that removed at least one row. Used for single-use OAuth
+/// state consumption where the flow needs the parsed state before deletion.
+pub fn consume_state_verification_with_config(
+    config: Config,
+    identifier: str,
+) -> bool needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+} fails { AuthError } {
+    let stored_identifier: str =
+        process_verification_identifier(config.clone(), identifier.clone())
+    let attempt: Result<(bool, Vec<Verification>), AuthError> = try {
+        let outcome: (bool, Vec<Verification>) =
+            sql.tx(|mut tx: sql.Tx| -> (bool, Vec<Verification>) {
+                let rows: Vec<Verification> = provide { sql.InTx(tx.id()) } {
+                    select_verification_rows_for_update(
+                        config.clone(),
+                        stored_identifier.clone(),
+                    )?
+                }
+                if rows.len() == 0u64 {
+                    (false, rows)
+                } else {
+                    let vetoed: bool = false
+                    for row in rows.clone() {
+                        match VerificationHooks.delete_before(row.clone()) {
+                            .Veto => {
+                                vetoed = true
+                                break
+                            },
+                            .Continue => (),
+                        }
+                    }
+                    if vetoed {
+                        (false, Vec.new<Verification>())
+                    } else {
+                        let table: str = qualified_table(config.clone(), "verification".clone())
+                        let identifier_col: str = verification_col(
+                            config.clone(),
+                            "identifier".clone(),
+                            "identifier".clone(),
+                        )
+                        let bind: sql.Val = bind_field_text(
+                            config.clone(),
+                            "verification".clone(),
+                            "identifier".clone(),
+                            stored_identifier.clone(),
+                        )?
+                        let statement: str =
+                            "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ?"
+                        let deleted: i64 = provide { sql.InTx(tx.id()) } {
+                            sql.exec(statement, [bind])?
+                        }
+                        if deleted <= 0i64 {
+                            (false, Vec.new<Verification>())
+                        } else {
+                            (true, rows)
+                        }
+                    }
+                }
+            })?
+        Result.Ok(outcome)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        err => map_caught_storage_error<(bool, Vec<Verification>)>(err, .Verification),
+    }
+    let outcome: (bool, Vec<Verification>) = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    if outcome.0 {
+        for row in outcome.1 {
+            VerificationHooks.delete_after(VerificationEffect {
+                hook: "verification.delete.after".clone(),
+                row: row.clone(),
+            })
+        }
+    }
+    outcome.0
+}

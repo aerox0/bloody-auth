@@ -214,6 +214,114 @@ pub fn SessionCacheSettings.effective_refresh_enabled(settings: SessionCacheSett
     false
 }
 
+/// OAuth state storage strategy matching `account.storeStateStrategy`.
+/// PostgreSQL is always configured in this deployment, so the upstream default
+/// is `database`; `cookie` stores purpose-encrypted state in a cookie only.
+@derive(Copy, Eq)
+pub enum StoreStateStrategy {
+    Database,
+    Cookie,
+}
+
+/// Matched `account.accountLinking` options. `trustedProviders` is a static
+/// host-configured list (no request-time callbacks).
+@derive(Eq)
+pub struct AccountLinkingSettings {
+    pub enabled: bool,
+    pub disable_implicit_linking: bool,
+    pub require_local_email_verified: bool,
+    pub allow_different_emails: bool,
+    pub trusted_providers: Vec<str>,
+    pub allow_unlinking_all: bool,
+    pub update_user_info_on_link: bool,
+}
+
+pub fn AccountLinkingSettings.default() -> AccountLinkingSettings {
+    AccountLinkingSettings {
+        enabled: true,
+        disable_implicit_linking: false,
+        require_local_email_verified: true,
+        allow_different_emails: false,
+        trusted_providers: Vec.new<str>(),
+        allow_unlinking_all: false,
+        update_user_info_on_link: false,
+    }
+}
+
+/// One explicit provider-profile field mapping (raw profile key -> declared
+/// additional field name). Replaces JavaScript `mapProfileToUser` /
+/// `getAccountFields` callbacks with serializable typed fixtures.
+@derive(Eq)
+pub struct OAuthFieldMapping {
+    pub source: str,
+    pub target: str,
+}
+
+/// Resolved GitHub OAuth provider settings. Secrets are resolved from host
+/// environment references by the settings loader and never rendered in TOML.
+@derive(Eq)
+pub struct GitHubProviderConfig {
+    pub client_id: str,
+    pub client_secret: str,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub user_endpoint: str,
+    pub emails_endpoint: str,
+    pub scopes: Vec<str>,
+    pub disable_default_scope: bool,
+    pub prompt: Option<str>,
+    pub disable_implicit_sign_up: bool,
+    pub disable_sign_up: bool,
+    pub require_email_verification: bool,
+    pub override_user_info_on_sign_in: bool,
+    pub issuer: Option<str>,
+    pub requires_id_token_nonce: bool,
+    pub allow_idp_initiated: bool,
+    pub user_field_mappings: Vec<OAuthFieldMapping>,
+    pub account_field_mappings: Vec<OAuthFieldMapping>,
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+}
+
+pub fn GitHubProviderConfig.default() -> GitHubProviderConfig {
+    GitHubProviderConfig {
+        client_id: "".clone(),
+        client_secret: "".clone(),
+        authorization_endpoint: "https://github.com/login/oauth/authorize".clone(),
+        token_endpoint: "https://github.com/login/oauth/access_token".clone(),
+        user_endpoint: "https://api.github.com/user".clone(),
+        emails_endpoint: "https://api.github.com/user/emails".clone(),
+        scopes: Vec.new<str>(),
+        disable_default_scope: false,
+        prompt: Option.None,
+        disable_implicit_sign_up: false,
+        disable_sign_up: false,
+        require_email_verification: false,
+        override_user_info_on_sign_in: false,
+        issuer: Option.None,
+        requires_id_token_nonce: false,
+        allow_idp_initiated: false,
+        user_field_mappings: Vec.new<OAuthFieldMapping>(),
+        account_field_mappings: Vec.new<OAuthFieldMapping>(),
+        timeout_ms: 5000u64,
+        max_response_bytes: 65_536u64,
+    }
+}
+
+@derive(Eq)
+pub struct OAuthSettings {
+    pub github: Option<GitHubProviderConfig>,
+}
+
+pub fn OAuthSettings.default() -> OAuthSettings {
+    OAuthSettings {
+        github: Option.None,
+    }
+}
+
+pub const OAUTH_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const OAUTH_MAX_RESPONSE_BYTES: u64 = 65_536u64
+
 /// Enabled first-party features. Unsupported modes are rejected at startup.
 @derive(Copy, Eq)
 pub struct Features {
@@ -496,6 +604,19 @@ pub fn VerificationHookSettings.default() -> VerificationHookSettings {
     }
 }
 
+/// Configured `databaseHooks.user.create.after` effect names. Production hosts
+/// use `IdentityHooks.None`; probe hosts map names to real effect lines.
+@derive(Eq)
+pub struct IdentityHookSettings {
+    pub after_create: Vec<str>,
+}
+
+pub fn IdentityHookSettings.default() -> IdentityHookSettings {
+    IdentityHookSettings {
+        after_create: Vec.new<str>(),
+    }
+}
+
 /// Environment references and bounds for one delivery channel. Raw URLs and
 /// bearer tokens are never stored in TOML or configuration.
 @derive(Eq)
@@ -741,6 +862,7 @@ pub struct Config {
     pub on_api_error: OnApiErrorSettings,
     pub verification: VerificationSettings,
     pub verification_hooks: VerificationHookSettings,
+    pub identity_hooks: IdentityHookSettings,
     pub delivery: DeliverySettings,
     pub trusted_origins: Vec<str>,
     pub trusted_proxies: Vec<str>,
@@ -756,6 +878,12 @@ pub struct Config {
     pub disable_session_refresh: bool,
     pub session_cache: SessionCacheSettings,
     pub store_account_cookie: bool,
+    pub store_state_strategy: StoreStateStrategy,
+    pub skip_state_cookie_check: bool,
+    pub update_account_on_sign_in: bool,
+    pub encrypt_oauth_tokens: bool,
+    pub account_linking: AccountLinkingSettings,
+    pub oauth: OAuthSettings,
 }
 
 pub fn Limits.default() -> Limits {
@@ -806,6 +934,7 @@ pub fn Config.default() -> Config {
         on_api_error: OnApiErrorSettings.default(),
         verification: VerificationSettings.default(),
         verification_hooks: VerificationHookSettings.default(),
+        identity_hooks: IdentityHookSettings.default(),
         delivery: DeliverySettings.default(),
         trusted_origins: Vec.new<str>(),
         trusted_proxies: Vec.new<str>(),
@@ -821,6 +950,12 @@ pub fn Config.default() -> Config {
         disable_session_refresh: false,
         session_cache: SessionCacheSettings.default(),
         store_account_cookie: false,
+        store_state_strategy: .Database,
+        skip_state_cookie_check: false,
+        update_account_on_sign_in: true,
+        encrypt_oauth_tokens: false,
+        account_linking: AccountLinkingSettings.default(),
+        oauth: OAuthSettings.default(),
     }
 }
 
@@ -1321,6 +1456,144 @@ priv fn validate_session_cache(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_oauth_endpoint(url: str) -> bool {
+    if url.is_empty() || url.len > 2048u64 || has_space_or_control(url.clone()) {
+        return false
+    }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let href: str = value.href()
+            href.starts_with("https://") && value.origin() != "null"
+        },
+        .None => false,
+    }
+}
+
+priv fn valid_oauth_issuer(url: str) -> bool {
+    if url.is_empty() || url.len > 2048u64 || has_space_or_control(url.clone()) {
+        return false
+    }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let href: str = value.href()
+            (href.starts_with("https://") || href.starts_with("http://"))
+                && value.origin() != "null"
+        },
+        .None => false,
+    }
+}
+
+priv fn valid_oauth_scope(scope: str) -> bool {
+    if scope.is_empty() || scope.len > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < scope.len {
+        let b: u8 = scope.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_oauth_mapping(mapping: OAuthFieldMapping) -> bool {
+    !mapping.source.is_empty()
+        && mapping.source.len <= 128u64
+        && !has_space_or_control(mapping.source.clone())
+        && is_identifier(mapping.target.clone())
+}
+
+priv fn valid_oauth_prompt(prompt: str) -> bool {
+    prompt == "select_account"
+        || prompt == "consent"
+        || prompt == "login"
+        || prompt == "none"
+        || prompt == "select_account consent"
+}
+
+priv fn validate_account(config: Config) -> () fails { AuthError } {
+    let linking: AccountLinkingSettings = config.account_linking
+    for provider in linking.trusted_providers {
+        if provider.is_empty() || provider.len > 128u64 || has_space_or_control(provider.clone()) {
+            fail invalid_config()
+        }
+    }
+    match config.store_state_strategy {
+        .Database | .Cookie => (),
+    }
+}
+
+priv fn validate_oauth(config: Config) -> () fails { AuthError } {
+    match config.oauth.github.clone() {
+        .None => (),
+        .Some(github) => {
+            if github.client_id.is_empty()
+                || github.client_id.len > 512u64
+                || has_space_or_control(github.client_id.clone())
+                || github.client_secret.is_empty()
+                || github.client_secret.len > 2048u64
+                || has_space_or_control(github.client_secret.clone())
+            {
+                fail invalid_config()
+            }
+            if !valid_oauth_endpoint(github.authorization_endpoint.clone())
+                || !valid_oauth_endpoint(github.token_endpoint.clone())
+                || !valid_oauth_endpoint(github.user_endpoint.clone())
+                || !valid_oauth_endpoint(github.emails_endpoint.clone())
+            {
+                fail invalid_config()
+            }
+            for scope in github.scopes {
+                if !valid_oauth_scope(scope) {
+                    fail invalid_config()
+                }
+            }
+            match github.prompt {
+                .Some(prompt) => if !valid_oauth_prompt(prompt) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match github.issuer {
+                .Some(issuer) => if !valid_oauth_issuer(issuer) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            for mapping in github.user_field_mappings {
+                if !valid_oauth_mapping(mapping) {
+                    fail invalid_config()
+                }
+            }
+            for mapping in github.account_field_mappings {
+                if !valid_oauth_mapping(mapping) {
+                    fail invalid_config()
+                }
+            }
+            if github.timeout_ms == 0u64 || github.timeout_ms > OAUTH_MAX_TIMEOUT_MS {
+                fail invalid_config()
+            }
+            if github.max_response_bytes == 0u64
+                || github.max_response_bytes > OAUTH_MAX_RESPONSE_BYTES
+            {
+                fail invalid_config()
+            }
+        },
+    }
+}
+
 priv fn validate_durations(config: Config) -> () fails { AuthError } {
     let durations: Durations = config.durations
     if durations.session_expires_in_seconds == 0u64 {
@@ -1603,6 +1876,14 @@ priv fn validate_verification_hook_effects(
     }
 }
 
+priv fn validate_identity_hooks(
+    settings: IdentityHookSettings,
+) -> () fails { AuthError } {
+    if !valid_effect_names(settings.after_create) {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_verification_hooks(
     settings: VerificationHookSettings,
 ) -> () fails { AuthError } {
@@ -1672,9 +1953,12 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_request_policy(config.clone())?
     validate_verification(config.clone())?
     validate_verification_hooks(config.verification_hooks.clone())?
+    validate_identity_hooks(config.identity_hooks.clone())?
     validate_delivery_settings(config.delivery.clone())?
     validate_durations(config)?
     validate_session_cache(config.clone())?
+    validate_account(config.clone())?
+    validate_oauth(config.clone())?
     validate_email_verification(config.clone())?
     validate_email_password(config.clone())?
     validate_change_email(config.clone())?

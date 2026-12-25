@@ -41,6 +41,7 @@ pub service ProbeDirect {
         effect_name: str,
         veto_value: Option<str>,
     ) -> Result<(), bloody_auth.AuthError>;
+    fn oauth_state(state_json: str) -> ();
 }
 
 pub layer ProbeDirect.None: ProbeDirect {
@@ -73,14 +74,23 @@ pub layer ProbeDirect.None: ProbeDirect {
     ) -> Result<(), bloody_auth.AuthError> {
         Result.Ok(())
     }
+    fn oauth_state(_state_json: str) -> () {}
 }
 
-priv layer IdentityHooksBridge: bloody_auth.IdentityHooks needs { ProbeDirect } {
+priv layer IdentityHooksBridge(
+    after_create_hooks: Vec<str>,
+): bloody_auth.IdentityHooks needs { ProbeDirect } {
     fn before_commit(_user: bloody_auth.User) -> bloody_auth.IdentityHookDecision {
         .Continue
     }
 
-    fn after_create(_effect: bloody_auth.IdentityEffect) -> () {}
+    fn after_create(effect: bloody_auth.IdentityEffect) -> () {
+        for name in after_create_hooks.clone() {
+            ProbeDirect.email_event(
+                bloody_auth.identity_hook_effect_line(name.clone(), effect.user.clone()),
+            )
+        }
+    }
 
     fn before_delete(
         user: bloody_auth.User,
@@ -178,6 +188,20 @@ priv layer VerificationHooksBridge(
     }
 }
 
+/// Bridges protected OAuth server context and probe state observation to the
+/// host `ProbeDirect` service. Production `ProbeDirect.None` records nothing.
+pub layer OAuthContextBridge(
+    server_context: Option<str>,
+): bloody_auth.OAuthContext needs { ProbeDirect } {
+    fn server_context() -> Option<str> {
+        server_context.clone()
+    }
+
+    fn record_state(state_json: str) -> () {
+        ProbeDirect.oauth_state(state_json)
+    }
+}
+
 @derive(std.Json)
 priv struct IpcResult {
     pub kind: str,
@@ -215,6 +239,8 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
     bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -527,6 +553,8 @@ priv fn execute_direct(
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
     bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
 } {
     if operation.starts_with("identity.")
         || operation.starts_with("mapping.")
@@ -566,6 +594,12 @@ priv fn execute_direct(
         || operation == "user.facade.update"
         || operation == "user.facade.updateSession"
         || operation == "user.facade.deleteCallback"
+        || operation == "oauth.direct.state"
+        || operation == "oauth.direct.begin"
+        || operation == "oauth.direct.callback"
+        || operation == "oauth.direct.linkBegin"
+        || operation == "oauth.facade.begin"
+        || operation == "oauth.facade.callback"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
@@ -662,6 +696,8 @@ priv fn ipc_handle_line(
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
     bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
 } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
@@ -737,6 +773,8 @@ priv fn ipc_loop(
     std.sys.Random,
     bloody_auth.PasswordKdfBudget,
     bloody_auth.CacheSigner,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
     bloody_auth.EmailServices,
 } {
     let poll: std.sys.Poller = try {
@@ -886,7 +924,7 @@ priv fn run_ipc_context(
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
             bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None,
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
         } {
             let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
             Result.Ok(ok)
@@ -971,7 +1009,7 @@ pub fn run_sidecar(path: str) -> u8 needs {
                 bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
             ),
             bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None,
+            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
         } {
             check_schema_host(ctx.settings.config.clone())?
             print_ready(0u16, 0u16, false)?
@@ -995,6 +1033,33 @@ pub fn run_sidecar(path: str) -> u8 needs {
             1u8
         },
     }
+}
+
+/// Combine delivery and OAuth trust-root PEM bundles for one host process.
+pub fn host_root_source(
+    delivery: bloody_auth.DeliveryRuntime,
+    oauth: bloody_auth.OAuthRuntime,
+) -> Option<std.sys.RootSource> {
+    let combined: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < delivery.trust_roots_pem.len() {
+        combined.push(delivery.trust_roots_pem[i].clone())
+        i += 1u64
+    }
+    if combined.len() > 0u64 && oauth.trust_roots_pem.len() > 0u64 {
+        combined.push(10u8)
+    }
+    let j: u64 = 0u64
+    while j < oauth.trust_roots_pem.len() {
+        combined.push(oauth.trust_roots_pem[j].clone())
+        j += 1u64
+    }
+    if combined.len() == 0u64 {
+        return Option.None
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(combined.len())
+    bytes.push_bytes(combined.view_of())
+    Option.Some(std.sys.RootSource.Pem { bytes: bytes })
 }
 
 priv fn serve_bound(
@@ -1139,24 +1204,27 @@ priv fn serve_bound(
             }
         }
         let delivery_runtime: bloody_auth.DeliveryRuntime = settings.delivery.clone()
+        let oauth_runtime: bloody_auth.OAuthRuntime = settings.oauth.clone()
         let delivery_roots: Option<std.sys.RootSource> =
-            bloody_auth.delivery_root_source(delivery_runtime.clone())
+            host_root_source(delivery_runtime.clone(), oauth_runtime.clone())
         let run_error: Result<(), bloody_auth_settings.HostError> = try {
             provide { bloody_auth.DeliveryTlsRoots(delivery_roots) } {
                 provide {
                     AuthExchange(auth),
                     bloody_auth.DispatchHooks.None,
                     bloody_auth.CustomOperations.None,
-                    IdentityHooksBridge,
+                    IdentityHooksBridge(auth.config.identity_hooks.after_create.clone()),
                     VerificationHooksBridge(ipc, auth.config.verification_hooks.clone()),
                     bloody_auth.VerificationCleanup.Default,
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     EmailEventsBridge,
                     bloody_auth.EmailServices.Configured,
+                    bloody_auth.OAuthProviderService.Default,
+                    OAuthContextBridge(oauth_runtime.server_context_json.clone()),
                     http.DnsLookup,
                     http.ClientFetch(http.ClientFetchConfig {
                         allow_http: false,
-                        allow_private_ips: delivery_runtime.allow_private_ips,
+                        allow_private_ips: delivery_runtime.allow_private_ips || settings.oauth.allow_private_ips,
                     }),
                     bloody_auth.PasswordKdfBudget.Limited(
                         bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,

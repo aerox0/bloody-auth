@@ -118,6 +118,40 @@ export type ProfileEffects = {
   deliveries?: readonly ProfileDeliveryFixture[];
 };
 
+export type ProfileOAuthFieldMapping = {
+  source: string;
+  target: string;
+};
+
+export type ProfileOAuthProvider = {
+  clientIdEnv: string;
+  clientSecretEnv: string;
+  authorizationEndpointEnv?: string;
+  tokenEndpointEnv?: string;
+  userEndpointEnv?: string;
+  emailsEndpointEnv?: string;
+  disableDefaultScope?: boolean;
+  scope?: string[];
+  prompt?: "select_account" | "consent" | "login" | "none" | "select_account consent";
+  disableImplicitSignUp?: boolean;
+  disableSignUp?: boolean;
+  requireEmailVerification?: boolean;
+  overrideUserInfoOnSignIn?: boolean;
+  issuer?: string;
+  requiresIdTokenNonce?: boolean;
+  userFieldMappings?: ProfileOAuthFieldMapping[];
+  accountFieldMappings?: ProfileOAuthFieldMapping[];
+};
+
+export type ProfileOAuthConfig = {
+  github?: ProfileOAuthProvider;
+  serverContext?: Record<string, unknown>;
+  allowPrivateIps?: boolean;
+  trustRootsEnv?: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -126,6 +160,7 @@ export type Profile = {
   keys: SyntheticKeys;
   options: ProfileOptions;
   delivery?: ProfileDeliveryConfig;
+  oauth?: ProfileOAuthConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -157,6 +192,7 @@ const PROFILE_KEYS = new Set([
   "keys",
   "options",
   "delivery",
+  "oauth",
   "effects",
   "nodeEnv",
   "fixture",
@@ -170,6 +206,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "keys",
   "options",
   "delivery",
+  "oauth",
   "effects",
   "nodeEnv",
 ]);
@@ -288,8 +325,114 @@ function cloneOptions(options: unknown): ProfileOptions {
   validateEmailPasswordOptions(cloned);
   validateEmailVerificationOptions(cloned);
   validateChangeEmailOptions(cloned);
+  validateAccountOptions(cloned);
   validateOnAPIErrorOptions(cloned);
   return cloned as ProfileOptions;
+}
+
+function validateAccountOptions(options: Record<string, unknown>): void {
+  if (options.account === undefined) return;
+  if (!isPlainRecord(options.account)) {
+    throw new TypeError("Profile options.account must be a plain object");
+  }
+  const account = options.account;
+  const allowed = new Set([
+    "storeAccountCookie",
+    "storeStateStrategy",
+    "skipStateCookieCheck",
+    "updateAccountOnSignIn",
+    "encryptOAuthTokens",
+    "accountLinking",
+    "modelName",
+    "fields",
+    "additionalFields",
+  ]);
+  for (const key of Object.keys(account)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`Unsupported field options.account.${key}`);
+    }
+  }
+  for (const key of [
+    "storeAccountCookie",
+    "skipStateCookieCheck",
+    "updateAccountOnSignIn",
+    "encryptOAuthTokens",
+  ] as const) {
+    if (account[key] !== undefined && typeof account[key] !== "boolean") {
+      throw new TypeError(`options.account.${key} must be a boolean`);
+    }
+  }
+  if (account.storeStateStrategy !== undefined) {
+    if (
+      account.storeStateStrategy !== "database" &&
+      account.storeStateStrategy !== "cookie"
+    ) {
+      throw new TypeError(
+        "options.account.storeStateStrategy must be database or cookie",
+      );
+    }
+  }
+  const accountLinking = account.accountLinking;
+  if (accountLinking !== undefined) {
+    if (!isPlainRecord(accountLinking)) {
+      throw new TypeError(
+        "Profile options.account.accountLinking must be a plain object",
+      );
+    }
+    const allowedLinking = new Set([
+      "enabled",
+      "disableImplicitLinking",
+      "requireLocalEmailVerified",
+      "allowDifferentEmails",
+      "allowUnlinkingAll",
+      "updateUserInfoOnLink",
+      "trustedProviders",
+    ]);
+    for (const key of Object.keys(accountLinking)) {
+      if (!allowedLinking.has(key)) {
+        throw new TypeError(
+          `Unsupported field options.account.accountLinking.${key}`,
+        );
+      }
+    }
+    for (const key of [
+      "enabled",
+      "disableImplicitLinking",
+      "requireLocalEmailVerified",
+      "allowDifferentEmails",
+      "allowUnlinkingAll",
+      "updateUserInfoOnLink",
+    ] as const) {
+      if (
+        accountLinking[key] !== undefined &&
+        typeof accountLinking[key] !== "boolean"
+      ) {
+        throw new TypeError(
+          `options.account.accountLinking.${key} must be a boolean`,
+        );
+      }
+    }
+    const trustedProviders = accountLinking.trustedProviders;
+    if (trustedProviders !== undefined) {
+      if (typeof trustedProviders === "function") {
+        throw new TypeError(
+          "Unsupported callback options.account.accountLinking.trustedProviders; use a static provider array",
+        );
+      }
+      if (!Array.isArray(trustedProviders)) {
+        throw new TypeError(
+          "options.account.accountLinking.trustedProviders must be a string array",
+        );
+      }
+      trustedProviders.forEach((provider, index) => {
+        if (typeof provider !== "string" || provider.length === 0) {
+          throw new TypeError(
+            `options.account.accountLinking.trustedProviders[${index}] must be a non-empty string`,
+          );
+        }
+      });
+    }
+  }
 }
 
 function validateEmailPasswordOptions(options: Record<string, unknown>): void {
@@ -1403,6 +1546,250 @@ export function validateProfileDeliveryConsistency(profile: {
   }
 }
 
+function parseOAuthFieldMappings(
+  value: unknown,
+  label: string,
+): ProfileOAuthFieldMapping[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array`);
+  }
+  return value.map((entry, index) => {
+    const entryLabel = `${label}[${index}]`;
+    if (!isPlainRecord(entry)) {
+      throw new TypeError(`${entryLabel} must be a plain object`);
+    }
+    assertKnownKeys(entry, new Set(["source", "target"]), entryLabel);
+    for (const key of ["source", "target"] as const) {
+      const text = entry[key];
+      if (
+        typeof text !== "string" ||
+        text.length === 0 ||
+        text.length > 128 ||
+        hasControlCharacter(text)
+      ) {
+        throw new TypeError(
+          `${entryLabel}.${key} must be a bounded non-empty string`,
+        );
+      }
+    }
+    return { source: entry.source as string, target: entry.target as string };
+  });
+}
+
+function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oauth must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "github",
+      "serverContext",
+      "allowPrivateIps",
+      "trustRootsEnv",
+      "timeoutMs",
+      "maxResponseBytes",
+    ]),
+    "oauth",
+  );
+  const config: ProfileOAuthConfig = {};
+  if (value.allowPrivateIps !== undefined) {
+    if (typeof value.allowPrivateIps !== "boolean") {
+      throw new TypeError("oauth.allowPrivateIps must be a boolean");
+    }
+    config.allowPrivateIps = value.allowPrivateIps;
+  }
+  if (value.trustRootsEnv !== undefined) {
+    if (
+      typeof value.trustRootsEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.trustRootsEnv)
+    ) {
+      throw new TypeError("oauth.trustRootsEnv must be an environment variable name");
+    }
+    config.trustRootsEnv = value.trustRootsEnv;
+  }
+  if (value.timeoutMs !== undefined) {
+    if (
+      typeof value.timeoutMs !== "number" ||
+      !Number.isInteger(value.timeoutMs) ||
+      value.timeoutMs <= 0 ||
+      value.timeoutMs > 60000
+    ) {
+      throw new TypeError("oauth.timeoutMs must be between 1 and 60000");
+    }
+    config.timeoutMs = value.timeoutMs;
+  }
+  if (value.maxResponseBytes !== undefined) {
+    if (
+      typeof value.maxResponseBytes !== "number" ||
+      !Number.isInteger(value.maxResponseBytes) ||
+      value.maxResponseBytes <= 0 ||
+      value.maxResponseBytes > 65536
+    ) {
+      throw new TypeError("oauth.maxResponseBytes must be between 1 and 65536");
+    }
+    config.maxResponseBytes = value.maxResponseBytes;
+  }
+  if (value.serverContext !== undefined) {
+    const cloned = cloneSerializable(value.serverContext, "oauth.serverContext", new Set());
+    if (!isPlainRecord(cloned)) {
+      throw new TypeError("oauth.serverContext must be a plain object");
+    }
+    config.serverContext = cloned;
+  }
+  if (value.github !== undefined) {
+    if (!isPlainRecord(value.github)) {
+      throw new TypeError("oauth.github must be a plain object");
+    }
+    const github = value.github;
+    assertKnownKeys(
+      github,
+      new Set([
+        "clientIdEnv",
+        "clientSecretEnv",
+        "authorizationEndpointEnv",
+        "tokenEndpointEnv",
+        "userEndpointEnv",
+        "emailsEndpointEnv",
+        "disableDefaultScope",
+        "scope",
+        "prompt",
+        "disableImplicitSignUp",
+        "disableSignUp",
+        "requireEmailVerification",
+        "overrideUserInfoOnSignIn",
+        "issuer",
+        "requiresIdTokenNonce",
+        "userFieldMappings",
+        "accountFieldMappings",
+        "mapProfileToUser",
+        "getUserInfo",
+        "getAccountFields",
+        "refreshAccessToken",
+        "verifyIdToken",
+      ]),
+      "oauth.github",
+    );
+    for (const callback of [
+      "mapProfileToUser",
+      "getUserInfo",
+      "getAccountFields",
+      "refreshAccessToken",
+      "verifyIdToken",
+    ]) {
+      if (github[callback] !== undefined) {
+        throw new TypeError(
+          `Unsupported callback oauth.github.${callback}; use typed mappings and host services`,
+        );
+      }
+    }
+    const envField = (key: string, required: boolean): string | undefined => {
+      const entry = github[key];
+      if (entry === undefined) {
+        if (required) {
+          throw new TypeError(`oauth.github.${key} is required`);
+        }
+        return undefined;
+      }
+      if (typeof entry !== "string" || !DELIVERY_ENV_NAME.test(entry)) {
+        throw new TypeError(`oauth.github.${key} must be an environment variable name`);
+      }
+      return entry;
+    };
+    const provider: ProfileOAuthProvider = {
+      clientIdEnv: envField("clientIdEnv", true)!,
+      clientSecretEnv: envField("clientSecretEnv", true)!,
+    };
+    for (const key of [
+      "authorizationEndpointEnv",
+      "tokenEndpointEnv",
+      "userEndpointEnv",
+      "emailsEndpointEnv",
+    ] as const) {
+      const parsed = envField(key, false);
+      if (parsed !== undefined) provider[key] = parsed;
+    }
+    for (const key of [
+      "disableDefaultScope",
+      "disableImplicitSignUp",
+      "disableSignUp",
+      "requireEmailVerification",
+      "overrideUserInfoOnSignIn",
+      "requiresIdTokenNonce",
+    ] as const) {
+      if (github[key] !== undefined) {
+        if (typeof github[key] !== "boolean") {
+          throw new TypeError(`oauth.github.${key} must be a boolean`);
+        }
+        provider[key] = github[key] as boolean;
+      }
+    }
+    if (github.scope !== undefined) {
+      if (!Array.isArray(github.scope)) {
+        throw new TypeError("oauth.github.scope must be a string array");
+      }
+      provider.scope = github.scope.map((entry, index) => {
+        if (
+          typeof entry !== "string" ||
+          entry.length === 0 ||
+          entry.length > 256 ||
+          /[\s\u0000-\u001f\u007f]/.test(entry)
+        ) {
+          throw new TypeError(
+            `oauth.github.scope[${index}] must be a non-empty scope token`,
+          );
+        }
+        return entry;
+      });
+    }
+    if (github.prompt !== undefined) {
+      const allowedPrompts = new Set([
+        "select_account",
+        "consent",
+        "login",
+        "none",
+        "select_account consent",
+      ]);
+      if (
+        typeof github.prompt !== "string" ||
+        !allowedPrompts.has(github.prompt)
+      ) {
+        throw new TypeError("oauth.github.prompt is not supported");
+      }
+      provider.prompt = github.prompt as Exclude<ProfileOAuthProvider["prompt"], undefined>;
+    }
+    if (github.issuer !== undefined) {
+      if (typeof github.issuer !== "string" || github.issuer.length === 0) {
+        throw new TypeError("oauth.github.issuer must be a non-empty string");
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(github.issuer);
+      } catch {
+        throw new TypeError("oauth.github.issuer must be a valid URL");
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new TypeError("oauth.github.issuer must be an http(s) URL");
+      }
+      provider.issuer = github.issuer;
+    }
+    if (github.userFieldMappings !== undefined) {
+      provider.userFieldMappings = parseOAuthFieldMappings(
+        github.userFieldMappings,
+        "oauth.github.userFieldMappings",
+      );
+    }
+    if (github.accountFieldMappings !== undefined) {
+      provider.accountFieldMappings = parseOAuthFieldMappings(
+        github.accountFieldMappings,
+        "oauth.github.accountFieldMappings",
+      );
+    }
+    config.github = provider;
+  }
+  return config;
+}
+
 export function referenceProfile(profile: Profile): ReferenceProfile {
   if (!isPlainRecord(profile)) {
     throw new TypeError("Profile must be a plain object");
@@ -1431,6 +1818,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.delivery !== undefined) {
     reference.delivery = parseDeliveryConfig(profile.delivery);
   }
+  if (profile.oauth !== undefined) {
+    reference.oauth = parseOAuthConfig(profile.oauth);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -1449,6 +1839,7 @@ export function validateReferenceProfile(
   cloneOptions(value.options);
   const delivery =
     value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
+  if (value.oauth !== undefined) parseOAuthConfig(value.oauth);
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

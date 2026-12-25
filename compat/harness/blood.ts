@@ -906,7 +906,17 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     } else if (model === "account") {
       rejectUnknownKeys(
         record,
-        ["modelName", "fields", "additionalFields", "storeAccountCookie"],
+        [
+          "modelName",
+          "fields",
+          "additionalFields",
+          "storeAccountCookie",
+          "storeStateStrategy",
+          "skipStateCookieCheck",
+          "updateAccountOnSignIn",
+          "encryptOAuthTokens",
+          "accountLinking",
+        ],
         `options.${model}`,
       );
     } else if (model === "user") {
@@ -1013,10 +1023,14 @@ type HostCookieSettings = {
   sessionDataName: string;
   accountDataName: string;
   dontRememberName: string;
+  stateName: string;
+  oauthStateName: string;
   sessionToken: HostCookieAttributes;
   sessionData: HostCookieAttributes;
   accountData: HostCookieAttributes;
   dontRemember: HostCookieAttributes;
+  state: HostCookieAttributes;
+  oauthState: HostCookieAttributes;
 };
 
 function defaultHostCookieAttributes(): HostCookieAttributes {
@@ -1166,12 +1180,26 @@ function hostCookieSettings(
       : requireRecord(advanced.cookies, "options.advanced.cookies");
   rejectUnknownKeys(
     cookiesRecord,
-    ["session_token", "session_data", "account_data", "dont_remember"],
+    [
+      "session_token",
+      "session_data",
+      "account_data",
+      "dont_remember",
+      "state",
+      "oauth_state",
+    ],
     "options.advanced.cookies",
   );
   type CookieEntry = { name?: string | undefined; attributes: Partial<HostCookieAttributes> };
   const entries: Record<string, CookieEntry> = {};
-  for (const key of ["session_token", "session_data", "account_data", "dont_remember"]) {
+  for (const key of [
+    "session_token",
+    "session_data",
+    "account_data",
+    "dont_remember",
+    "state",
+    "oauth_state",
+  ]) {
     const raw = cookiesRecord[key];
     if (raw === undefined) {
       entries[key] = { attributes: {} };
@@ -1229,6 +1257,8 @@ function hostCookieSettings(
   const sessionData = apply(sessionOptions.cookieCacheMaxAge, "session_data");
   const accountData = apply(sessionOptions.cookieCacheMaxAge, "account_data");
   const dontRemember = apply(null, "dont_remember");
+  const state = apply(null, "state");
+  const oauthState = apply(null, "oauth_state");
   const rawName = (key: string, fallbackLeaf: string): string =>
     entries[key]!.name ?? `${prefix}.${fallbackLeaf}`;
   return {
@@ -1237,10 +1267,14 @@ function hostCookieSettings(
     sessionDataName: rawName("session_data", "session_data"),
     accountDataName: rawName("account_data", "account_data"),
     dontRememberName: rawName("dont_remember", "dont_remember"),
+    stateName: rawName("state", "state"),
+    oauthStateName: rawName("oauth_state", "oauth_state"),
     sessionToken,
     sessionData,
     accountData,
     dontRemember,
+    state,
+    oauthState,
   };
 }
 
@@ -1741,21 +1775,368 @@ function hostOnApiErrorOptions(profile: Profile): HostOnApiErrorOptions {
   };
 }
 
+type HostAccountOptions = {
+  storeAccountCookie: boolean;
+  storeStateStrategy: "database" | "cookie";
+  skipStateCookieCheck: boolean;
+  updateAccountOnSignIn: boolean;
+  encryptOAuthTokens: boolean;
+  accountLinking: {
+    enabled: boolean;
+    disableImplicitLinking: boolean;
+    requireLocalEmailVerified: boolean;
+    allowDifferentEmails: boolean;
+    trustedProviders: string[];
+    allowUnlinkingAll: boolean;
+    updateUserInfoOnLink: boolean;
+  };
+};
+
+function hostAccountOptions(profile: Profile): HostAccountOptions {
+  const result: HostAccountOptions = {
+    storeAccountCookie: false,
+    storeStateStrategy: "database",
+    skipStateCookieCheck: false,
+    updateAccountOnSignIn: true,
+    encryptOAuthTokens: false,
+    accountLinking: {
+      enabled: true,
+      disableImplicitLinking: false,
+      requireLocalEmailVerified: true,
+      allowDifferentEmails: false,
+      trustedProviders: [],
+      allowUnlinkingAll: false,
+      updateUserInfoOnLink: false,
+    },
+  };
+  const rawAccount = (profile.options as Record<string, unknown>).account;
+  if (rawAccount === undefined) return result;
+  const account = requireRecord(rawAccount, "options.account");
+  for (const key of [
+    "storeAccountCookie",
+    "skipStateCookieCheck",
+    "updateAccountOnSignIn",
+    "encryptOAuthTokens",
+  ] as const) {
+    if (account[key] !== undefined) {
+      if (typeof account[key] !== "boolean") {
+        throw new Error(`options.account.${key} must be a boolean`);
+      }
+      result[key] = account[key] as boolean;
+    }
+  }
+  if (account.storeStateStrategy !== undefined) {
+    if (
+      account.storeStateStrategy !== "database" &&
+      account.storeStateStrategy !== "cookie"
+    ) {
+      throw new Error(
+        "options.account.storeStateStrategy must be database or cookie",
+      );
+    }
+    result.storeStateStrategy = account.storeStateStrategy;
+  }
+  if (account.accountLinking !== undefined) {
+    const linking = requireRecord(
+      account.accountLinking,
+      "options.account.accountLinking",
+    );
+    rejectUnknownKeys(
+      linking,
+      [
+        "enabled",
+        "disableImplicitLinking",
+        "requireLocalEmailVerified",
+        "allowDifferentEmails",
+        "trustedProviders",
+        "allowUnlinkingAll",
+        "updateUserInfoOnLink",
+      ],
+      "options.account.accountLinking",
+    );
+    for (const key of [
+      "enabled",
+      "disableImplicitLinking",
+      "requireLocalEmailVerified",
+      "allowDifferentEmails",
+      "allowUnlinkingAll",
+      "updateUserInfoOnLink",
+    ] as const) {
+      if (linking[key] !== undefined) {
+        if (typeof linking[key] !== "boolean") {
+          throw new Error(
+            `options.account.accountLinking.${key} must be a boolean`,
+          );
+        }
+        result.accountLinking[key] = linking[key] as boolean;
+      }
+    }
+    if (linking.trustedProviders !== undefined) {
+      result.accountLinking.trustedProviders = stringArray(
+        linking.trustedProviders,
+        "options.account.accountLinking.trustedProviders",
+      );
+    }
+  }
+  return result;
+}
+
+type HostOAuthOptions = {
+  allowPrivateIps: boolean;
+  trustRootsEnv?: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  serverContextJson?: string;
+  github?: {
+    clientIdEnv: string;
+    clientSecretEnv: string;
+    authorizationEndpointEnv?: string;
+    tokenEndpointEnv?: string;
+    userEndpointEnv?: string;
+    emailsEndpointEnv?: string;
+    disableDefaultScope: boolean;
+    scope: string[];
+    prompt?: string;
+    disableImplicitSignUp: boolean;
+    disableSignUp: boolean;
+    requireEmailVerification: boolean;
+    overrideUserInfoOnSignIn: boolean;
+    issuer?: string;
+    requiresIdTokenNonce: boolean;
+    timeoutMs: number;
+    maxResponseBytes: number;
+    userFieldMappings: Array<{ source: string; target: string }>;
+    accountFieldMappings: Array<{ source: string; target: string }>;
+  };
+};
+
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function hostOAuthFieldMappings(
+  value: unknown,
+  label: string,
+): Array<{ source: string; target: string }> {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+  return value.map((entry, index) => {
+    const mapping = requireRecord(entry, `${label}[${index}]`);
+    rejectUnknownKeys(
+      mapping,
+      ["source", "target"],
+      `${label}[${index}]`,
+    );
+    for (const key of ["source", "target"] as const) {
+      if (
+        typeof mapping[key] !== "string" ||
+        mapping[key].length === 0 ||
+        mapping[key].length > 128
+      ) {
+        throw new Error(`${label}[${index}].${key} must be a bounded string`);
+      }
+    }
+    return {
+      source: mapping.source as string,
+      target: mapping.target as string,
+    };
+  });
+}
+
+function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
+  const raw = (profile as { oauth?: unknown }).oauth;
+  if (raw === undefined) return null;
+  const oauth = requireRecord(raw, "oauth");
+  rejectUnknownKeys(
+    oauth,
+    [
+      "github",
+      "serverContext",
+      "allowPrivateIps",
+      "trustRootsEnv",
+      "timeoutMs",
+      "maxResponseBytes",
+    ],
+    "oauth",
+  );
+  const result: HostOAuthOptions = { allowPrivateIps: false };
+  if (oauth.allowPrivateIps !== undefined) {
+    if (typeof oauth.allowPrivateIps !== "boolean") {
+      throw new Error("oauth.allowPrivateIps must be a boolean");
+    }
+    result.allowPrivateIps = oauth.allowPrivateIps;
+  }
+  if (oauth.trustRootsEnv !== undefined) {
+    if (
+      typeof oauth.trustRootsEnv !== "string" ||
+      !ENV_NAME_PATTERN.test(oauth.trustRootsEnv)
+    ) {
+      throw new Error("oauth.trustRootsEnv must be an environment variable name");
+    }
+    result.trustRootsEnv = oauth.trustRootsEnv;
+  }
+  if (oauth.timeoutMs !== undefined) {
+    result.timeoutMs = positiveInteger(oauth.timeoutMs, "oauth.timeoutMs");
+  }
+  if (oauth.maxResponseBytes !== undefined) {
+    result.maxResponseBytes = positiveInteger(
+      oauth.maxResponseBytes,
+      "oauth.maxResponseBytes",
+    );
+  }
+  if (oauth.serverContext !== undefined) {
+    const context = requireRecord(oauth.serverContext, "oauth.serverContext");
+    result.serverContextJson = JSON.stringify(context);
+  }
+  if (oauth.github !== undefined) {
+    const github = requireRecord(oauth.github, "oauth.github");
+    for (const callback of [
+      "mapProfileToUser",
+      "getUserInfo",
+      "getAccountFields",
+      "refreshAccessToken",
+      "verifyIdToken",
+    ]) {
+      if (github[callback] !== undefined) {
+        throw new Error(
+          `Blood host does not support oauth.github.${callback} callback`,
+        );
+      }
+    }
+    rejectUnknownKeys(
+      github,
+      [
+        "clientIdEnv",
+        "clientSecretEnv",
+        "authorizationEndpointEnv",
+        "tokenEndpointEnv",
+        "userEndpointEnv",
+        "emailsEndpointEnv",
+        "disableDefaultScope",
+        "scope",
+        "prompt",
+        "disableImplicitSignUp",
+        "disableSignUp",
+        "requireEmailVerification",
+        "overrideUserInfoOnSignIn",
+        "issuer",
+        "requiresIdTokenNonce",
+        "userFieldMappings",
+        "accountFieldMappings",
+      ],
+      "oauth.github",
+    );
+    const envField = (key: string, required: boolean): string | undefined => {
+      const value = github[key];
+      if (value === undefined) {
+        if (required) throw new Error(`oauth.github.${key} is required`);
+        return undefined;
+      }
+      if (typeof value !== "string" || !ENV_NAME_PATTERN.test(value)) {
+        throw new Error(
+          `oauth.github.${key} must be an environment variable name`,
+        );
+      }
+      return value;
+    };
+    const provider: NonNullable<HostOAuthOptions["github"]> = {
+      clientIdEnv: envField("clientIdEnv", true)!,
+      clientSecretEnv: envField("clientSecretEnv", true)!,
+      disableDefaultScope: false,
+      scope: [],
+      disableImplicitSignUp: false,
+      disableSignUp: false,
+      requireEmailVerification: false,
+      overrideUserInfoOnSignIn: false,
+      requiresIdTokenNonce: false,
+      timeoutMs: result.timeoutMs ?? 5000,
+      maxResponseBytes: result.maxResponseBytes ?? 65536,
+      userFieldMappings: [],
+      accountFieldMappings: [],
+    };
+    for (const key of [
+      "authorizationEndpointEnv",
+      "tokenEndpointEnv",
+      "userEndpointEnv",
+      "emailsEndpointEnv",
+    ] as const) {
+      const parsed = envField(key, false);
+      if (parsed !== undefined) provider[key] = parsed;
+    }
+    for (const key of [
+      "disableDefaultScope",
+      "disableImplicitSignUp",
+      "disableSignUp",
+      "requireEmailVerification",
+      "overrideUserInfoOnSignIn",
+      "requiresIdTokenNonce",
+    ] as const) {
+      if (github[key] !== undefined) {
+        if (typeof github[key] !== "boolean") {
+          throw new Error(`oauth.github.${key} must be a boolean`);
+        }
+        provider[key] = github[key] as boolean;
+      }
+    }
+    if (github.scope !== undefined) {
+      provider.scope = stringArray(github.scope, "oauth.github.scope");
+    }
+    if (github.prompt !== undefined) {
+      if (
+        typeof github.prompt !== "string" ||
+        ![
+          "select_account",
+          "consent",
+          "login",
+          "none",
+          "select_account consent",
+        ].includes(github.prompt)
+      ) {
+        throw new Error("oauth.github.prompt is not supported");
+      }
+      provider.prompt = github.prompt;
+    }
+    if (github.issuer !== undefined) {
+      if (typeof github.issuer !== "string" || github.issuer.length === 0) {
+        throw new Error("oauth.github.issuer must be a non-empty string");
+      }
+      provider.issuer = github.issuer;
+    }
+    if (github.userFieldMappings !== undefined) {
+      provider.userFieldMappings = hostOAuthFieldMappings(
+        github.userFieldMappings,
+        "oauth.github.userFieldMappings",
+      );
+    }
+    if (github.accountFieldMappings !== undefined) {
+      provider.accountFieldMappings = hostOAuthFieldMappings(
+        github.accountFieldMappings,
+        "oauth.github.accountFieldMappings",
+      );
+    }
+    if (github.timeoutMs !== undefined) {
+      provider.timeoutMs = positiveInteger(
+        github.timeoutMs,
+        "oauth.github.timeoutMs",
+      );
+    }
+    if (github.maxResponseBytes !== undefined) {
+      provider.maxResponseBytes = positiveInteger(
+        github.maxResponseBytes,
+        "oauth.github.maxResponseBytes",
+      );
+    }
+    result.github = provider;
+  }
+  return result;
+}
+
 function hostConfigToml(profile: Profile): string {
   const sessionOptions = hostSessionOptions(profile);
   const sessionCache = sessionOptions.cookieCacheEnabled;
   const cookieSettings = hostCookieSettings(profile, sessionOptions);
-  const rawAccount = (profile.options as Record<string, unknown>).account;
-  let storeAccountCookie = false;
-  if (rawAccount !== undefined) {
-    const accountRecord = requireRecord(rawAccount, "options.account");
-    if (accountRecord.storeAccountCookie !== undefined) {
-      if (typeof accountRecord.storeAccountCookie !== "boolean") {
-        throw new Error("options.account.storeAccountCookie must be a boolean");
-      }
-      storeAccountCookie = accountRecord.storeAccountCookie;
-    }
-  }
+  const accountOptions = hostAccountOptions(profile);
+  const storeAccountCookie = accountOptions.storeAccountCookie;
+  const oauthOptions = hostOAuthOptions(profile);
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -1770,6 +2151,7 @@ function hostConfigToml(profile: Profile): string {
     "emailVerification.before",
     "emailVerification.after",
     "onPasswordReset",
+    "user.create.after",
     "user.delete.before",
     "user.delete.after",
   ]);
@@ -1925,6 +2307,14 @@ function hostConfigToml(profile: Profile): string {
       verificationHookLines.push(`veto_value = ${tomlString(hook.vetoValue)}`);
     }
   }
+  const identityAfterCreateHooks: string[] = [];
+  for (const hook of hookFixtures) {
+    if (hook.hook !== "user.create.after") continue;
+    if (typeof hook.name !== "string" || hook.name.length === 0) {
+      throw new Error("Blood host identity hook name must be non-empty");
+    }
+    identityAfterCreateHooks.push(hook.name);
+  }
   const ruleLines: string[] = [];
   for (const rule of policy.rateLimitRules) {
     ruleLines.push(
@@ -2034,17 +2424,102 @@ function hostConfigToml(profile: Profile): string {
     "",
     "[auth.account]",
     `store_account_cookie = ${storeAccountCookie ? "true" : "false"}`,
+    `store_state_strategy = ${JSON.stringify(accountOptions.storeStateStrategy)}`,
+    `skip_state_cookie_check = ${accountOptions.skipStateCookieCheck ? "true" : "false"}`,
+    `update_account_on_sign_in = ${accountOptions.updateAccountOnSignIn ? "true" : "false"}`,
+    `encrypt_oauth_tokens = ${accountOptions.encryptOAuthTokens ? "true" : "false"}`,
+    "",
+    "[auth.account.account_linking]",
+    `enabled = ${accountOptions.accountLinking.enabled ? "true" : "false"}`,
+    `disable_implicit_linking = ${accountOptions.accountLinking.disableImplicitLinking ? "true" : "false"}`,
+    `require_local_email_verified = ${accountOptions.accountLinking.requireLocalEmailVerified ? "true" : "false"}`,
+    `allow_different_emails = ${accountOptions.accountLinking.allowDifferentEmails ? "true" : "false"}`,
+    `trusted_providers = ${JSON.stringify(accountOptions.accountLinking.trustedProviders)}`,
+    `allow_unlinking_all = ${accountOptions.accountLinking.allowUnlinkingAll ? "true" : "false"}`,
+    `update_user_info_on_link = ${accountOptions.accountLinking.updateUserInfoOnLink ? "true" : "false"}`,
+    ...(oauthOptions !== null
+      ? [
+          "",
+          "[auth.oauth]",
+          `allow_private_ips = ${oauthOptions.allowPrivateIps ? "true" : "false"}`,
+          ...(oauthOptions.trustRootsEnv !== undefined
+            ? [`trust_roots_env = ${tomlString(oauthOptions.trustRootsEnv)}`]
+            : []),
+          ...(oauthOptions.serverContextJson !== undefined
+            ? [`server_context_json = ${tomlString(oauthOptions.serverContextJson)}`]
+            : []),
+          ...(oauthOptions.github !== undefined
+            ? [
+                "",
+                "[auth.oauth.github]",
+                `client_id_env = ${tomlString(oauthOptions.github.clientIdEnv)}`,
+                `client_secret_env = ${tomlString(oauthOptions.github.clientSecretEnv)}`,
+                ...(oauthOptions.github.authorizationEndpointEnv !== undefined
+                  ? [
+                      `authorization_endpoint_env = ${tomlString(oauthOptions.github.authorizationEndpointEnv)}`,
+                    ]
+                  : []),
+                ...(oauthOptions.github.tokenEndpointEnv !== undefined
+                  ? [
+                      `token_endpoint_env = ${tomlString(oauthOptions.github.tokenEndpointEnv)}`,
+                    ]
+                  : []),
+                ...(oauthOptions.github.userEndpointEnv !== undefined
+                  ? [
+                      `user_endpoint_env = ${tomlString(oauthOptions.github.userEndpointEnv)}`,
+                    ]
+                  : []),
+                ...(oauthOptions.github.emailsEndpointEnv !== undefined
+                  ? [
+                      `emails_endpoint_env = ${tomlString(oauthOptions.github.emailsEndpointEnv)}`,
+                    ]
+                  : []),
+                `disable_default_scope = ${oauthOptions.github.disableDefaultScope ? "true" : "false"}`,
+                `scope = ${JSON.stringify(oauthOptions.github.scope)}`,
+                ...(oauthOptions.github.prompt !== undefined
+                  ? [`prompt = ${tomlString(oauthOptions.github.prompt)}`]
+                  : []),
+                `disable_implicit_sign_up = ${oauthOptions.github.disableImplicitSignUp ? "true" : "false"}`,
+                `disable_sign_up = ${oauthOptions.github.disableSignUp ? "true" : "false"}`,
+                `require_email_verification = ${oauthOptions.github.requireEmailVerification ? "true" : "false"}`,
+                `override_user_info_on_sign_in = ${oauthOptions.github.overrideUserInfoOnSignIn ? "true" : "false"}`,
+                ...(oauthOptions.github.issuer !== undefined
+                  ? [`issuer = ${tomlString(oauthOptions.github.issuer)}`]
+                  : []),
+                `requires_id_token_nonce = ${oauthOptions.github.requiresIdTokenNonce ? "true" : "false"}`,
+                `timeout_ms = ${oauthOptions.github.timeoutMs}`,
+                `max_response_bytes = ${oauthOptions.github.maxResponseBytes}`,
+                ...oauthOptions.github.userFieldMappings.flatMap((mapping) => [
+                  "",
+                  "[[auth.oauth.github.user_field_mappings]]",
+                  `source = ${tomlString(mapping.source)}`,
+                  `target = ${tomlString(mapping.target)}`,
+                ]),
+                ...oauthOptions.github.accountFieldMappings.flatMap((mapping) => [
+                  "",
+                  "[[auth.oauth.github.account_field_mappings]]",
+                  `source = ${tomlString(mapping.source)}`,
+                  `target = ${tomlString(mapping.target)}`,
+                ]),
+              ]
+            : []),
+        ]
+      : []),
     "",
     "[auth.cookies]",
     `session_token_name = ${JSON.stringify(cookieSettings.sessionTokenName)}`,
     `session_data_name = ${JSON.stringify(cookieSettings.sessionDataName)}`,
     `account_data_name = ${JSON.stringify(cookieSettings.accountDataName)}`,
     `dont_remember_name = ${JSON.stringify(cookieSettings.dontRememberName)}`,
+    `state_name = ${JSON.stringify(cookieSettings.stateName)}`,
+    `oauth_state_name = ${JSON.stringify(cookieSettings.oauthStateName)}`,
     `secure_prefix = ${JSON.stringify(cookieSettings.securePrefix)}`,
     ...cookieAttributeLines(cookieSettings.sessionToken, "session_token"),
     ...cookieAttributeLines(cookieSettings.sessionData, "session_data"),
     ...cookieAttributeLines(cookieSettings.accountData, "account_data"),
     ...cookieAttributeLines(cookieSettings.dontRemember, "dont_remember"),
+    ...cookieAttributeLines(cookieSettings.state, "state"),
+    ...cookieAttributeLines(cookieSettings.oauthState, "oauth_state"),
     "",
     "[auth.email_password]",
     `auto_sign_in = ${emailPassword.autoSignIn ? "true" : "false"}`,
@@ -2170,6 +2645,13 @@ function hostConfigToml(profile: Profile): string {
     "",
     ...(verificationHookLines.length > 0
       ? ["", "[auth.verification_hooks]", ...verificationHookLines]
+      : []),
+    ...(identityAfterCreateHooks.length > 0
+      ? [
+          "",
+          "[auth.identity_hooks]",
+          `after_create = ${JSON.stringify(identityAfterCreateHooks)}`,
+        ]
       : []),
     "",
     "[auth.verification]",

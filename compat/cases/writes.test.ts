@@ -550,7 +550,7 @@ it("refuses unsupported profile hook effects instead of ignoring them", () => {
     renderBloodHostConfig({
       ...defaultProfile,
       effects: {
-        hooks: [{ hook: "user.create.after", name: "created" }],
+        hooks: [{ hook: "user.update.after", name: "updated" }] as never,
       },
     }),
   ).toThrow("Blood host does not support profile effects");
