@@ -18,6 +18,7 @@ import {
   parseDeliveryConfig,
   parseOAuthConfig,
   parseOneTapConfig,
+  parseTwoFactorConfig,
   type ProfileDeliveryFixture,
   type ProfileOAuthProvider,
   type ProfileOneTapConfig,
@@ -2224,6 +2225,10 @@ function hostConfigToml(
   const oauthOptions = hostOAuthOptions(profile);
   const oneTapConfig =
     profile.oneTap !== undefined ? parseOneTapConfig(profile.oneTap) : undefined;
+  const twoFactorConfig =
+    profile.twoFactor !== undefined
+      ? parseTwoFactorConfig(profile.twoFactor)
+      : undefined;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2254,6 +2259,27 @@ function hostConfigToml(
     delivery,
     effects: profile.effects,
   });
+  if (twoFactorConfig?.otp?.sendOTP) {
+    const send = twoFactorConfig.otp.sendOTP;
+    if (delivery === undefined) {
+      throw new Error(
+        "Blood host requires a delivery configuration for two-factor OTP delivery",
+      );
+    }
+    const template = delivery.templates.find(
+      (entry) => entry.name === send.template,
+    );
+    if (!template) {
+      throw new Error(
+        `Blood host two-factor OTP template ${send.template} is not configured`,
+      );
+    }
+    if (template.channel !== send.channel) {
+      throw new Error(
+        `Blood host two-factor OTP channel does not match template ${send.template}`,
+      );
+    }
+  }
   const deliveryFixtures: HostDeliveryFixture[] = [];
   const verificationFixtures: ProfileDeliveryFixture[] = [];
   const confirmationFixtures: ProfileDeliveryFixture[] = [];
@@ -2534,6 +2560,7 @@ function hostConfigToml(
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,
     `email_verification = ${emailVerification.enabled ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
+    `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -2786,6 +2813,113 @@ function hostConfigToml(
             ? [`client_id = ${tomlString(oneTapConfig.clientId)}`]
             : []),
           `disable_sign_up = ${oneTapConfig.disableSignUp ? "true" : "false"}`,
+        ]
+      : []),
+    ...(twoFactorConfig !== undefined
+      ? [
+          "",
+          "[auth.two_factor]",
+          "enabled = true",
+          ...(twoFactorConfig.issuer !== undefined
+            ? [`issuer = ${tomlString(twoFactorConfig.issuer)}`]
+            : []),
+          ...(twoFactorConfig.twoFactorTable !== undefined
+            ? [`table = ${tomlString(twoFactorConfig.twoFactorTable)}`]
+            : []),
+          `skip_verification_on_enable = ${twoFactorConfig.skipVerificationOnEnable ? "true" : "false"}`,
+          `allow_passwordless = ${twoFactorConfig.allowPasswordless ? "true" : "false"}`,
+          ...(twoFactorConfig.twoFactorCookieMaxAge !== undefined
+            ? [`two_factor_cookie_max_age = ${twoFactorConfig.twoFactorCookieMaxAge}`]
+            : []),
+          ...(twoFactorConfig.trustDeviceMaxAge !== undefined
+            ? [`trust_device_max_age = ${twoFactorConfig.trustDeviceMaxAge}`]
+            : []),
+          ...(twoFactorConfig.totp !== undefined
+            ? [
+                ...(twoFactorConfig.totp.digits !== undefined
+                  ? [`totp_digits = ${twoFactorConfig.totp.digits}`]
+                  : []),
+                ...(twoFactorConfig.totp.period !== undefined
+                  ? [`totp_period = ${twoFactorConfig.totp.period}`]
+                  : []),
+                ...(twoFactorConfig.totp.disable !== undefined
+                  ? [`totp_disable = ${twoFactorConfig.totp.disable ? "true" : "false"}`]
+                  : []),
+                ...(twoFactorConfig.totp.allowPasswordless !== undefined
+                  ? [
+                      `totp_allow_passwordless = ${twoFactorConfig.totp.allowPasswordless ? "true" : "false"}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.otp !== undefined
+            ? [
+                `otp_configured = ${twoFactorConfig.otp.sendOTP !== undefined ? "true" : "false"}`,
+                ...(twoFactorConfig.otp.period !== undefined
+                  ? [`otp_period = ${twoFactorConfig.otp.period}`]
+                  : []),
+                ...(twoFactorConfig.otp.digits !== undefined
+                  ? [`otp_digits = ${twoFactorConfig.otp.digits}`]
+                  : []),
+                ...(twoFactorConfig.otp.allowedAttempts !== undefined
+                  ? [`otp_allowed_attempts = ${twoFactorConfig.otp.allowedAttempts}`]
+                  : []),
+                ...(twoFactorConfig.otp.storeOTP !== undefined
+                  ? [`otp_store = ${tomlString(twoFactorConfig.otp.storeOTP)}`]
+                  : []),
+                ...(twoFactorConfig.otp.sendOTP !== undefined
+                  ? [
+                      `otp_delivery_channel = ${tomlString(twoFactorConfig.otp.sendOTP.channel)}`,
+                      `otp_delivery_template = ${tomlString(twoFactorConfig.otp.sendOTP.template)}`,
+                      `otp_delivery_effects = ${JSON.stringify(
+                        includeProbeFixtures &&
+                          twoFactorConfig.otp.sendOTP.effect !== undefined
+                          ? [twoFactorConfig.otp.sendOTP.effect]
+                          : [],
+                      )}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.backupCodes !== undefined
+            ? [
+                ...(twoFactorConfig.backupCodes.storeBackupCodes !== undefined
+                  ? [
+                      `backup_store = ${tomlString(twoFactorConfig.backupCodes.storeBackupCodes)}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.backupCodes.amount !== undefined
+                  ? [`backup_amount = ${twoFactorConfig.backupCodes.amount}`]
+                  : []),
+                ...(twoFactorConfig.backupCodes.length !== undefined
+                  ? [`backup_length = ${twoFactorConfig.backupCodes.length}`]
+                  : []),
+                ...(twoFactorConfig.backupCodes.allowPasswordless !== undefined
+                  ? [
+                      `backup_allow_passwordless = ${twoFactorConfig.backupCodes.allowPasswordless ? "true" : "false"}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.accountLockout !== undefined
+            ? [
+                ...(twoFactorConfig.accountLockout.enabled !== undefined
+                  ? [
+                      `account_lockout_enabled = ${twoFactorConfig.accountLockout.enabled ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.accountLockout.maxFailedAttempts !== undefined
+                  ? [
+                      `account_lockout_max_failed_attempts = ${twoFactorConfig.accountLockout.maxFailedAttempts}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.accountLockout.durationSeconds !== undefined
+                  ? [
+                      `account_lockout_duration_seconds = ${twoFactorConfig.accountLockout.durationSeconds}`,
+                    ]
+                  : []),
+              ]
+            : []),
         ]
       : []),
     ...(accountOptions.validateUserInfo !== null

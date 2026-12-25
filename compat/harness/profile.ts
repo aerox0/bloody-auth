@@ -201,6 +201,53 @@ export type ProfileOneTapConfig = {
   disableSignUp?: boolean;
 };
 
+export type ProfileTwoFactorTotpConfig = {
+  digits?: 6 | 8;
+  period?: number;
+  disable?: boolean;
+  allowPasswordless?: boolean;
+};
+
+export type ProfileTwoFactorOtpSendConfig = {
+  channel: "email" | "sms";
+  template: string;
+  effect?: string;
+};
+
+export type ProfileTwoFactorOtpConfig = {
+  period?: number;
+  digits?: number;
+  allowedAttempts?: number;
+  storeOTP?: "plain" | "hashed" | "encrypted";
+  sendOTP?: ProfileTwoFactorOtpSendConfig;
+};
+
+export type ProfileTwoFactorBackupCodesConfig = {
+  storeBackupCodes?: "plain" | "encrypted";
+  amount?: number;
+  length?: number;
+  allowPasswordless?: boolean;
+};
+
+export type ProfileTwoFactorAccountLockoutConfig = {
+  enabled?: boolean;
+  maxFailedAttempts?: number;
+  durationSeconds?: number;
+};
+
+export type ProfileTwoFactorConfig = {
+  issuer?: string;
+  twoFactorTable?: string;
+  skipVerificationOnEnable?: boolean;
+  allowPasswordless?: boolean;
+  twoFactorCookieMaxAge?: number;
+  trustDeviceMaxAge?: number;
+  accountLockout?: ProfileTwoFactorAccountLockoutConfig;
+  totp?: ProfileTwoFactorTotpConfig;
+  otp?: ProfileTwoFactorOtpConfig;
+  backupCodes?: ProfileTwoFactorBackupCodesConfig;
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -211,6 +258,7 @@ export type Profile = {
   delivery?: ProfileDeliveryConfig;
   oauth?: ProfileOAuthConfig;
   oneTap?: ProfileOneTapConfig;
+  twoFactor?: ProfileTwoFactorConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -244,6 +292,7 @@ const PROFILE_KEYS = new Set([
   "delivery",
   "oauth",
   "oneTap",
+  "twoFactor",
   "effects",
   "nodeEnv",
   "fixture",
@@ -259,6 +308,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "delivery",
   "oauth",
   "oneTap",
+  "twoFactor",
   "effects",
   "nodeEnv",
 ]);
@@ -1696,6 +1746,307 @@ export function parseOneTapConfig(value: unknown): ProfileOneTapConfig {
   return config;
 }
 
+function rejectCallbackValue(value: unknown, label: string): void {
+  if (typeof value === "function") {
+    throw new TypeError(
+      `Unsupported callback ${label}; use typed profile fixtures and host services`,
+    );
+  }
+  if (isPlainRecord(value)) {
+    for (const [key, entry] of Object.entries(value)) {
+      rejectCallbackValue(entry, `${label}.${key}`);
+    }
+  }
+}
+
+function twoFactorPositiveInteger(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value <= 0
+  ) {
+    throw new TypeError(`${label} must be a positive integer`);
+  }
+  return value;
+}
+
+export function parseTwoFactorConfig(value: unknown): ProfileTwoFactorConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile twoFactor must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "issuer",
+      "twoFactorTable",
+      "skipVerificationOnEnable",
+      "allowPasswordless",
+      "twoFactorCookieMaxAge",
+      "trustDeviceMaxAge",
+      "accountLockout",
+      "totp",
+      "otp",
+      "backupCodes",
+    ]),
+    "twoFactor",
+  );
+  rejectCallbackValue(value, "twoFactor");
+  const config: ProfileTwoFactorConfig = {};
+  if (value.issuer !== undefined) {
+    if (
+      typeof value.issuer !== "string" ||
+      value.issuer.length > 512 ||
+      hasControlCharacter(value.issuer)
+    ) {
+      throw new TypeError("twoFactor.issuer must be a bounded string");
+    }
+    config.issuer = value.issuer;
+  }
+  if (value.twoFactorTable !== undefined) {
+    if (
+      typeof value.twoFactorTable !== "string" ||
+      !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value.twoFactorTable)
+    ) {
+      throw new TypeError("twoFactor.twoFactorTable must be a valid table name");
+    }
+    config.twoFactorTable = value.twoFactorTable;
+  }
+  for (const key of [
+    "skipVerificationOnEnable",
+    "allowPasswordless",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`twoFactor.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  for (const key of ["twoFactorCookieMaxAge", "trustDeviceMaxAge"] as const) {
+    if (value[key] !== undefined) {
+      const parsed = twoFactorPositiveInteger(value[key], `twoFactor.${key}`);
+      if (parsed > 34560000) {
+        throw new TypeError(`twoFactor.${key} exceeds the cookie max-age ceiling`);
+      }
+      config[key] = parsed;
+    }
+  }
+  if (value.accountLockout !== undefined) {
+    if (!isPlainRecord(value.accountLockout)) {
+      throw new TypeError("twoFactor.accountLockout must be a plain object");
+    }
+    assertKnownKeys(
+      value.accountLockout,
+      new Set(["enabled", "maxFailedAttempts", "durationSeconds"]),
+      "twoFactor.accountLockout",
+    );
+    const lockout: ProfileTwoFactorAccountLockoutConfig = {};
+    if (value.accountLockout.enabled !== undefined) {
+      if (typeof value.accountLockout.enabled !== "boolean") {
+        throw new TypeError(
+          "twoFactor.accountLockout.enabled must be a boolean",
+        );
+      }
+      lockout.enabled = value.accountLockout.enabled;
+    }
+    if (value.accountLockout.maxFailedAttempts !== undefined) {
+      lockout.maxFailedAttempts = twoFactorPositiveInteger(
+        value.accountLockout.maxFailedAttempts,
+        "twoFactor.accountLockout.maxFailedAttempts",
+      );
+    }
+    if (value.accountLockout.durationSeconds !== undefined) {
+      lockout.durationSeconds = twoFactorPositiveInteger(
+        value.accountLockout.durationSeconds,
+        "twoFactor.accountLockout.durationSeconds",
+      );
+    }
+    config.accountLockout = lockout;
+  }
+  if (value.totp !== undefined) {
+    if (!isPlainRecord(value.totp)) {
+      throw new TypeError("twoFactor.totp must be a plain object");
+    }
+    assertKnownKeys(
+      value.totp,
+      new Set(["digits", "period", "disable", "allowPasswordless"]),
+      "twoFactor.totp",
+    );
+    const totp: ProfileTwoFactorTotpConfig = {};
+    if (value.totp.digits !== undefined) {
+      if (value.totp.digits !== 6 && value.totp.digits !== 8) {
+        throw new TypeError("twoFactor.totp.digits must be 6 or 8");
+      }
+      totp.digits = value.totp.digits;
+    }
+    if (value.totp.period !== undefined) {
+      totp.period = twoFactorPositiveInteger(value.totp.period, "twoFactor.totp.period");
+    }
+    for (const key of ["disable", "allowPasswordless"] as const) {
+      if (value.totp[key] !== undefined) {
+        if (typeof value.totp[key] !== "boolean") {
+          throw new TypeError(`twoFactor.totp.${key} must be a boolean`);
+        }
+        totp[key] = value.totp[key] as boolean;
+      }
+    }
+    config.totp = totp;
+  }
+  if (value.otp !== undefined) {
+    if (!isPlainRecord(value.otp)) {
+      throw new TypeError("twoFactor.otp must be a plain object");
+    }
+    assertKnownKeys(
+      value.otp,
+      new Set(["period", "digits", "allowedAttempts", "storeOTP", "sendOTP"]),
+      "twoFactor.otp",
+    );
+    const otp: ProfileTwoFactorOtpConfig = {};
+    if (value.otp.period !== undefined) {
+      otp.period = twoFactorPositiveInteger(value.otp.period, "twoFactor.otp.period");
+    }
+    if (value.otp.digits !== undefined) {
+      const digits = twoFactorPositiveInteger(value.otp.digits, "twoFactor.otp.digits");
+      if (digits > 8) throw new TypeError("twoFactor.otp.digits must be <= 8");
+      otp.digits = digits;
+    }
+    if (value.otp.allowedAttempts !== undefined) {
+      otp.allowedAttempts = twoFactorPositiveInteger(
+        value.otp.allowedAttempts,
+        "twoFactor.otp.allowedAttempts",
+      );
+    }
+    if (value.otp.storeOTP !== undefined) {
+      if (
+        value.otp.storeOTP !== "plain" &&
+        value.otp.storeOTP !== "hashed" &&
+        value.otp.storeOTP !== "encrypted"
+      ) {
+        throw new TypeError(
+          "twoFactor.otp.storeOTP must be plain, hashed or encrypted (callbacks are unsupported)",
+        );
+      }
+      otp.storeOTP = value.otp.storeOTP;
+    }
+    if (value.otp.sendOTP !== undefined) {
+      if (!isPlainRecord(value.otp.sendOTP)) {
+        throw new TypeError(
+          "twoFactor.otp.sendOTP must be a typed delivery fixture object",
+        );
+      }
+      assertKnownKeys(
+        value.otp.sendOTP,
+        new Set(["channel", "template", "effect"]),
+        "twoFactor.otp.sendOTP",
+      );
+      const send = value.otp.sendOTP;
+      if (send.channel !== "email" && send.channel !== "sms") {
+        throw new TypeError("twoFactor.otp.sendOTP.channel must be email or sms");
+      }
+      if (
+        typeof send.template !== "string" ||
+        !DELIVERY_NAME.test(send.template)
+      ) {
+        throw new TypeError(
+          "twoFactor.otp.sendOTP.template must be a delivery template name",
+        );
+      }
+      const parsedSend: ProfileTwoFactorOtpSendConfig = {
+        channel: send.channel,
+        template: send.template,
+      };
+      if (send.effect !== undefined) {
+        if (
+          typeof send.effect !== "string" ||
+          !DELIVERY_NAME.test(send.effect)
+        ) {
+          throw new TypeError(
+            "twoFactor.otp.sendOTP.effect must be a delivery effect name",
+          );
+        }
+        parsedSend.effect = send.effect;
+      }
+      otp.sendOTP = parsedSend;
+    }
+    config.otp = otp;
+  }
+  if (value.backupCodes !== undefined) {
+    if (!isPlainRecord(value.backupCodes)) {
+      throw new TypeError("twoFactor.backupCodes must be a plain object");
+    }
+    assertKnownKeys(
+      value.backupCodes,
+      new Set(["storeBackupCodes", "amount", "length", "allowPasswordless"]),
+      "twoFactor.backupCodes",
+    );
+    const backup: ProfileTwoFactorBackupCodesConfig = {};
+    if (value.backupCodes.storeBackupCodes !== undefined) {
+      if (
+        value.backupCodes.storeBackupCodes !== "plain" &&
+        value.backupCodes.storeBackupCodes !== "encrypted"
+      ) {
+        throw new TypeError(
+          "twoFactor.backupCodes.storeBackupCodes must be plain or encrypted",
+        );
+      }
+      backup.storeBackupCodes = value.backupCodes.storeBackupCodes;
+    }
+    if (value.backupCodes.amount !== undefined) {
+      backup.amount = twoFactorPositiveInteger(
+        value.backupCodes.amount,
+        "twoFactor.backupCodes.amount",
+      );
+    }
+    if (value.backupCodes.length !== undefined) {
+      const length = twoFactorPositiveInteger(
+        value.backupCodes.length,
+        "twoFactor.backupCodes.length",
+      );
+      if (length < 1) {
+        throw new TypeError("twoFactor.backupCodes.length must be at least 1");
+      }
+      backup.length = length;
+    }
+    if (value.backupCodes.allowPasswordless !== undefined) {
+      if (typeof value.backupCodes.allowPasswordless !== "boolean") {
+        throw new TypeError(
+          "twoFactor.backupCodes.allowPasswordless must be a boolean",
+        );
+      }
+      backup.allowPasswordless = value.backupCodes.allowPasswordless;
+    }
+    config.backupCodes = backup;
+  }
+  return config;
+}
+
+function validateTwoFactorDeliveryConsistency(profile: {
+  twoFactor?: ProfileTwoFactorConfig | undefined;
+  delivery?: ProfileDeliveryConfig | undefined;
+}): void {
+  const send = profile.twoFactor?.otp?.sendOTP;
+  if (!send) return;
+  if (profile.delivery === undefined) {
+    throw new TypeError(
+      "Profile twoFactor.otp.sendOTP requires a delivery configuration",
+    );
+  }
+  const template = profile.delivery.templates.find(
+    (entry) => entry.name === send.template,
+  );
+  if (!template) {
+    throw new TypeError(
+      `Profile twoFactor.otp.sendOTP template ${send.template} is not configured`,
+    );
+  }
+  if (template.channel !== send.channel) {
+    throw new TypeError(
+      `Profile twoFactor.otp.sendOTP channel does not match template ${send.template}`,
+    );
+  }
+}
+
 export function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
   if (!isPlainRecord(value)) {
     throw new TypeError("Profile oauth must be a plain object");
@@ -2249,10 +2600,14 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oneTap !== undefined) {
     reference.oneTap = parseOneTapConfig(profile.oneTap);
   }
+  if (profile.twoFactor !== undefined) {
+    reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
   validateProfileDeliveryConsistency(reference);
+  validateTwoFactorDeliveryConsistency(reference);
   return reference;
 }
 
@@ -2269,6 +2624,10 @@ export function validateReferenceProfile(
     value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
   if (value.oauth !== undefined) parseOAuthConfig(value.oauth);
   if (value.oneTap !== undefined) parseOneTapConfig(value.oneTap);
+  const twoFactor =
+    value.twoFactor !== undefined
+      ? parseTwoFactorConfig(value.twoFactor)
+      : undefined;
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (
@@ -2279,6 +2638,7 @@ export function validateReferenceProfile(
     throw new TypeError("Reference profile nodeEnv must be test or production");
   }
   validateProfileDeliveryConsistency({ delivery, effects });
+  validateTwoFactorDeliveryConsistency({ twoFactor, delivery });
 }
 
 export function withOrigin(profile: Profile, origin: string): Profile {

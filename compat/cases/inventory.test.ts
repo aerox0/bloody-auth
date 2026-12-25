@@ -107,12 +107,26 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(37);
+    expect(coveredNonCore).toHaveLength(47);
+    const twoFactorCoveredOperations = new Set([
+      "disableTwoFactor",
+      "enableTwoFactor",
+      "generateBackupCodes",
+      "generateTOTP",
+      "getTOTPURI",
+      "send2FaOTP",
+      "verifyBackupCode",
+      "verifyOTP",
+      "verifyTOTP",
+      "viewBackupCodes",
+    ]);
     expect(
       coveredNonCore.every(
         (row) =>
           row.feature === "social" ||
-          (row.feature === "one-tap" && row.operation === "oneTapCallback"),
+          (row.feature === "one-tap" && row.operation === "oneTapCallback") ||
+          (row.feature === "two-factor" &&
+            twoFactorCoveredOperations.has(row.operation)),
       ),
     ).toBe(true);
     expect(
@@ -124,7 +138,11 @@ describe("versioned contract inventory", () => {
               (row.mode === "http" || row.mode === "library")
             ) &&
             !(row.feature === "social") &&
-            !(row.feature === "one-tap" && row.operation === "oneTapCallback"),
+            !(row.feature === "one-tap" && row.operation === "oneTapCallback") &&
+            !(
+              row.feature === "two-factor" &&
+              twoFactorCoveredOperations.has(row.operation)
+            ),
         )
         .every((row) => row.status === "uncovered"),
     ).toBe(true);
@@ -201,8 +219,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(70);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 70);
+    expect(matrix.summary.coveredRows).toBe(80);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 80);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -275,6 +293,39 @@ describe("versioned contract inventory", () => {
       (row) => row.feature === "one-tap" && row.operation === "oneTap",
     );
     expect(oneTapPlugin?.status).toBe("uncovered");
+    const twoFactorRows = matrix.rows.filter(
+      (row) => row.feature === "two-factor",
+    );
+    expect(twoFactorRows).toHaveLength(15);
+    const twoFactorOperations = new Set([
+      "disableTwoFactor",
+      "enableTwoFactor",
+      "generateBackupCodes",
+      "generateTOTP",
+      "getTOTPURI",
+      "send2FaOTP",
+      "verifyBackupCode",
+      "verifyOTP",
+      "verifyTOTP",
+      "viewBackupCodes",
+    ]);
+    for (const row of twoFactorRows) {
+      if (twoFactorOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("two_factor");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/two_factor.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.2/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
   });
 
   it("inventories companion package subpath and client exports", async () => {

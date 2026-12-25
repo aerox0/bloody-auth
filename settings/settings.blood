@@ -161,6 +161,19 @@ priv fn opt_bool(
     }
 }
 
+priv fn opt_bool_option(
+    table: toml.Value,
+    key: str,
+) -> Option<bool> fails { HostError } {
+    match table.get(key) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Bool { v } => Option.Some(v),
+            _ => fail invalid_config("${key} must be a boolean"),
+        },
+    }
+}
+
 priv fn table_field(
     table: toml.Value,
     key: str,
@@ -380,10 +393,14 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
     out
 }
 
-priv fn parse_models(auth: toml.Value) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
+priv fn parse_models(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+    two_factor_table: str,
+) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
-    match auth.get("models") {
-        .None => return models,
+    let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
+        .None => models,
         .Some(value) => match value {
             .Array { items } => {
                 let seen: Vec<str> = Vec.new<str>()
@@ -441,7 +458,49 @@ priv fn parse_models(auth: toml.Value) -> Vec<bloody_auth.ModelConfig> fails { H
             },
             _ => fail invalid_config("auth.models must be an array of tables"),
         },
+    };
+    if !features.two_factor {
+        return parsed
     }
+    let out: Vec<bloody_auth.ModelConfig> = Vec.new<bloody_auth.ModelConfig>()
+    let mut_user: bool = false
+    let mut_two_factor: bool = false
+    for entry in parsed {
+        if entry.model == "user" {
+            mut_user = true
+            let fields: Vec<bloody_auth.AdditionalField> =
+                Vec.new<bloody_auth.AdditionalField>()
+            let mut_have: bool = false
+            for field in entry.additional_fields {
+                if field.name == "twoFactorEnabled" {
+                    mut_have = true
+                }
+                fields.push(field.clone())
+            }
+            if !mut_have {
+                fields.push(bloody_auth.two_factor_enabled_field())
+            }
+            out.push(bloody_auth.ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else if entry.model == "twoFactor" {
+            mut_two_factor = true
+            out.push(entry.clone())
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !mut_user {
+        let user_entry: bloody_auth.ModelConfig =
+            bloody_auth.default_model_config("user", "user")
+        user_entry.additional_fields.push(bloody_auth.two_factor_enabled_field())
+        out.push(user_entry)
+    }
+    if !mut_two_factor {
+        out.push(bloody_auth.two_factor_model_config(two_factor_table))
+    }
+    out
 }
 
 priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fails { HostError } {
@@ -2218,11 +2277,181 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "email_and_password".clone(),
                 "email_verification".clone(),
                 "session_cache".clone(),
+                "two_factor".clone(),
             ], "auth.features")?
             bloody_auth.Features {
-                email_and_password: opt_bool(table, "email_and_password", defaults.email_and_password)?,
-                email_verification: opt_bool(table, "email_verification", defaults.email_verification)?,
-                session_cache: opt_bool(table, "session_cache", defaults.session_cache)?,
+                email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
+                email_verification: opt_bool(table.clone(), "email_verification", defaults.email_verification)?,
+                session_cache: opt_bool(table.clone(), "session_cache", defaults.session_cache)?,
+                two_factor: opt_bool(table, "two_factor", defaults.two_factor)?,
+            }
+        },
+    }
+}
+
+priv fn parse_otp_store_mode(text: str) -> bloody_auth.OtpStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "hashed" {
+        .Hashed
+    } else if text == "encrypted" {
+        .Encrypted
+    } else {
+        fail invalid_config("unknown otp_store mode")
+    }
+}
+
+priv fn parse_backup_store_mode(text: str) -> bloody_auth.BackupCodeStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "encrypted" {
+        .Encrypted
+    } else {
+        fail invalid_config("unknown backup_store mode")
+    }
+}
+
+priv fn parse_two_factor(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.TwoFactorSettings fails { HostError } {
+    let defaults: bloody_auth.TwoFactorSettings =
+        bloody_auth.TwoFactorSettings.default()
+    match table_field(auth, "two_factor")? {
+        .None => bloody_auth.TwoFactorSettings {
+            enabled: features.two_factor,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "issuer".clone(),
+                "table".clone(),
+                "skip_verification_on_enable".clone(),
+                "allow_passwordless".clone(),
+                "two_factor_cookie_max_age".clone(),
+                "trust_device_max_age".clone(),
+                "totp_digits".clone(),
+                "totp_period".clone(),
+                "totp_disable".clone(),
+                "totp_allow_passwordless".clone(),
+                "otp_configured".clone(),
+                "otp_period".clone(),
+                "otp_digits".clone(),
+                "otp_allowed_attempts".clone(),
+                "otp_store".clone(),
+                "otp_delivery_channel".clone(),
+                "otp_delivery_template".clone(),
+                "otp_delivery_effects".clone(),
+                "backup_store".clone(),
+                "backup_amount".clone(),
+                "backup_length".clone(),
+                "backup_allow_passwordless".clone(),
+                "account_lockout_enabled".clone(),
+                "account_lockout_max_failed_attempts".clone(),
+                "account_lockout_duration_seconds".clone(),
+            ], "auth.two_factor")?
+            bloody_auth.TwoFactorSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.two_factor)?,
+                issuer: opt_str(table.clone(), "issuer", defaults.issuer)?,
+                table: opt_str(table.clone(), "table", defaults.table)?,
+                skip_verification_on_enable: opt_bool(
+                    table.clone(),
+                    "skip_verification_on_enable",
+                    defaults.skip_verification_on_enable,
+                )?,
+                allow_passwordless: opt_bool(
+                    table.clone(),
+                    "allow_passwordless",
+                    defaults.allow_passwordless,
+                )?,
+                two_factor_cookie_max_age: opt_u64(
+                    table.clone(),
+                    "two_factor_cookie_max_age",
+                    defaults.two_factor_cookie_max_age,
+                )?,
+                trust_device_max_age: opt_u64(
+                    table.clone(),
+                    "trust_device_max_age",
+                    defaults.trust_device_max_age,
+                )?,
+                totp_digits: opt_u64(table.clone(), "totp_digits", defaults.totp_digits)?,
+                totp_period: opt_u64(table.clone(), "totp_period", defaults.totp_period)?,
+                totp_disable: opt_bool(table.clone(), "totp_disable", defaults.totp_disable)?,
+                totp_allow_passwordless: opt_bool_option(
+                    table.clone(),
+                    "totp_allow_passwordless",
+                )?,
+                otp_configured: opt_bool(
+                    table.clone(),
+                    "otp_configured",
+                    defaults.otp_configured,
+                )?,
+                otp_period_minutes: opt_u64(
+                    table.clone(),
+                    "otp_period",
+                    defaults.otp_period_minutes,
+                )?,
+                otp_digits: opt_u64(table.clone(), "otp_digits", defaults.otp_digits)?,
+                otp_allowed_attempts: opt_u64(
+                    table.clone(),
+                    "otp_allowed_attempts",
+                    defaults.otp_allowed_attempts,
+                )?,
+                otp_store_mode: parse_otp_store_mode(opt_str(
+                    table.clone(),
+                    "otp_store",
+                    "plain".clone(),
+                )?)?,
+                otp_delivery_channel: opt_str(
+                    table.clone(),
+                    "otp_delivery_channel",
+                    defaults.otp_delivery_channel,
+                )?,
+                otp_delivery_template: opt_str(
+                    table.clone(),
+                    "otp_delivery_template",
+                    defaults.otp_delivery_template,
+                )?,
+                otp_delivery_effects: opt_str_array(
+                    table.clone(),
+                    "otp_delivery_effects",
+                    Vec.new<str>(),
+                )?,
+                backup_store_mode: parse_backup_store_mode(opt_str(
+                    table.clone(),
+                    "backup_store",
+                    "encrypted".clone(),
+                )?)?,
+                backup_amount: opt_u64(
+                    table.clone(),
+                    "backup_amount",
+                    defaults.backup_amount,
+                )?,
+                backup_length: opt_u64(
+                    table.clone(),
+                    "backup_length",
+                    defaults.backup_length,
+                )?,
+                backup_allow_passwordless: opt_bool_option(
+                    table.clone(),
+                    "backup_allow_passwordless",
+                )?,
+                account_lockout_enabled: opt_bool(
+                    table.clone(),
+                    "account_lockout_enabled",
+                    defaults.account_lockout_enabled,
+                )?,
+                account_lockout_max_failed_attempts: opt_u64(
+                    table.clone(),
+                    "account_lockout_max_failed_attempts",
+                    defaults.account_lockout_max_failed_attempts,
+                )?,
+                account_lockout_duration_seconds: opt_u64(
+                    table,
+                    "account_lockout_duration_seconds",
+                    defaults.account_lockout_duration_seconds,
+                )?,
             }
         },
     }
@@ -2871,6 +3100,7 @@ pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError 
         || config.verification_hooks.delete_after.len() > 0u64
         || config.identity_hooks.after_create.len() > 0u64
         || config.delivery.effects.len() > 0u64
+        || config.two_factor.otp_delivery_effects.len() > 0u64
     if has_fixture {
         fail HostError.new(
             "probe_only_config",
@@ -2959,6 +3189,7 @@ pub fn load_settings(
         "user".clone(),
         "oauth".clone(),
         "one_tap".clone(),
+        "two_factor".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -2991,6 +3222,8 @@ pub fn load_settings(
     let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
     reject_plugins(auth)?
     let features: bloody_auth.Features = parse_features(auth)?
+    let two_factor: bloody_auth.TwoFactorSettings =
+        parse_two_factor(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -3030,7 +3263,8 @@ pub fn load_settings(
         parse_id_generation(opt_str(auth, "id_generation", "text".clone())?)?
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
-    let models: Vec<bloody_auth.ModelConfig> = parse_models(auth.clone())?
+    let models: Vec<bloody_auth.ModelConfig> =
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -3180,6 +3414,7 @@ pub fn load_settings(
         oauth: parsed_oauth.settings.clone(),
         one_tap: one_tap,
         validate_user_info: validate_user_info,
+        two_factor: two_factor,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

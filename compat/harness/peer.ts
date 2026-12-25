@@ -12,6 +12,7 @@ import {
   validateReferenceProfile,
   type Profile,
   type ProfileDeliveryFixture,
+  type ProfileTwoFactorConfig,
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
@@ -76,6 +77,131 @@ function databaseOption(
   };
 }
 
+type ReferenceTwoFactorFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceTwoFactorFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceTwoFactorFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/two-factor");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    twoFactor?: ReferenceTwoFactorFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.twoFactor ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.twoFactor === "function"
+      ? (loaded.default.twoFactor as ReferenceTwoFactorFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference two-factor plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceTwoFactorPluginOptions(
+  config: ProfileTwoFactorConfig,
+  profile?: ReferenceProfile,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.issuer !== undefined) options.issuer = config.issuer;
+  if (config.twoFactorTable !== undefined) {
+    options.twoFactorTable = config.twoFactorTable;
+  }
+  if (config.skipVerificationOnEnable !== undefined) {
+    options.skipVerificationOnEnable = config.skipVerificationOnEnable;
+  }
+  if (config.allowPasswordless !== undefined) {
+    options.allowPasswordless = config.allowPasswordless;
+  }
+  if (config.twoFactorCookieMaxAge !== undefined) {
+    options.twoFactorCookieMaxAge = config.twoFactorCookieMaxAge;
+  }
+  if (config.trustDeviceMaxAge !== undefined) {
+    options.trustDeviceMaxAge = config.trustDeviceMaxAge;
+  }
+  if (config.accountLockout !== undefined) {
+    options.accountLockout = { ...config.accountLockout };
+  }
+  if (config.totp !== undefined) {
+    const totp: Record<string, unknown> = {};
+    if (config.totp.digits !== undefined) totp.digits = config.totp.digits;
+    if (config.totp.period !== undefined) totp.period = config.totp.period;
+    if (config.totp.disable !== undefined) totp.disable = config.totp.disable;
+    if (config.totp.allowPasswordless !== undefined) {
+      totp.allowPasswordless = config.totp.allowPasswordless;
+    }
+    options.totpOptions = totp;
+  }
+  if (config.otp !== undefined) {
+    const otp: Record<string, unknown> = {};
+    if (config.otp.period !== undefined) otp.period = config.otp.period;
+    if (config.otp.digits !== undefined) otp.digits = config.otp.digits;
+    if (config.otp.allowedAttempts !== undefined) {
+      otp.allowedAttempts = config.otp.allowedAttempts;
+    }
+    if (config.otp.storeOTP !== undefined) {
+      otp.storeOTP = config.otp.storeOTP;
+    }
+    const send = config.otp.sendOTP;
+    if (send !== undefined && profile !== undefined && emitEffect !== undefined) {
+      otp.sendOTP = async (data: unknown): Promise<void> => {
+        const payload = isRecord(data) ? data : {};
+        const user = isRecord(payload.user) ? payload.user : {};
+        const otpValue = typeof payload.otp === "string" ? payload.otp : "";
+        const target = typeof user.email === "string" ? user.email : "";
+        const name = typeof user.name === "string" ? user.name : "";
+        if (profile.delivery !== undefined) {
+          await deliverProfileMessage(
+            profile,
+            {
+              channel: send.channel,
+              recipient: target,
+              template: send.template,
+              variables: { name, email: target, otp: otpValue },
+            },
+            process.env,
+          );
+        }
+        if (send.effect !== undefined) {
+          emitEffect({
+            kind: "effect",
+            effect: {
+              kind: "delivery",
+              name: send.effect,
+              channel: send.channel,
+              target,
+              url: "",
+              data: { template: send.template },
+            },
+          });
+        }
+      };
+    }
+    options.otpOptions = otp;
+  }
+  if (config.backupCodes !== undefined) {
+    const backup: Record<string, unknown> = {};
+    if (config.backupCodes.storeBackupCodes !== undefined) {
+      backup.storeBackupCodes = config.backupCodes.storeBackupCodes;
+    }
+    if (config.backupCodes.amount !== undefined) {
+      backup.amount = config.backupCodes.amount;
+    }
+    if (config.backupCodes.length !== undefined) {
+      backup.length = config.backupCodes.length;
+    }
+    if (config.backupCodes.allowPasswordless !== undefined) {
+      backup.allowPasswordless = config.backupCodes.allowPasswordless;
+    }
+    options.backupCodeOptions = backup;
+  }
+  return options;
+}
+
 export async function migrateReference(
   profile: Profile,
   url: string,
@@ -104,6 +230,16 @@ export async function migrateReference(
         config,
         databaseOption(pool, config.schema, cloneRequire),
       );
+      if (config.twoFactor !== undefined) {
+        const factory = await loadReferenceTwoFactorFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceTwoFactorPluginOptions(config.twoFactor)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2524,6 +2660,72 @@ async function runReferenceLinkedDirect(
   }
 }
 
+async function runReferenceTwoFactorDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("twoFactor.facade.");
+  const suffix = operation.startsWith("twoFactor.facade.")
+    ? operation.slice("twoFactor.facade.".length)
+    : operation.startsWith("twoFactor.direct.")
+      ? operation.slice("twoFactor.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    enable: "enableTwoFactor",
+    disable: "disableTwoFactor",
+    getTOTPURI: "getTOTPURI",
+    verifyTOTP: "verifyTOTP",
+    generateTOTP: "generateTOTP",
+    sendOTP: "sendTwoFactorOTP",
+    verifyOTP: "verifyTwoFactorOTP",
+    verifyBackupCode: "verifyBackupCode",
+    generateBackupCodes: "generateBackupCodes",
+    viewBackupCodes: "viewBackupCodes",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown two-factor direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  try {
+    const value = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, { body, headers });
+    const rendered = value === undefined ? null : value;
+    return isFacade
+      ? { ok: true, status: 200, value: rendered }
+      : { ok: true, status: 200, value: rendered, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -3387,6 +3589,24 @@ async function runReferenceWorker(): Promise<void> {
               oneTapFactory(pluginOptions),
             ];
           }
+          const twoFactorConfig = workerConfig.profile.twoFactor;
+          if (twoFactorConfig) {
+            const twoFactorFactory =
+              await loadReferenceTwoFactorFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              twoFactorFactory(
+                referenceTwoFactorPluginOptions(
+                  twoFactorConfig,
+                  workerConfig.profile,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
           const auth = betterAuth(options);
           authApi = auth.api;
           const authContext = await auth.$context;
@@ -3487,9 +3707,16 @@ async function runReferenceWorker(): Promise<void> {
           }
           let value: unknown;
           if (message.operation === "fixture.tables") {
+            const tableNames = new Set<string>(CORE_TABLES);
+            if (activeProfile?.twoFactor !== undefined) {
+              tableNames.add("twoFactor");
+              if (activeProfile.twoFactor.twoFactorTable) {
+                tableNames.add(activeProfile.twoFactor.twoFactorTable);
+              }
+            }
             const result = await pool.query(
               "SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name = ANY($2::text[]) ORDER BY table_name",
-              [schema, [...CORE_TABLES]],
+              [schema, [...tableNames]],
             );
             value = result.rows.map(
               (row: { table_name: string }) => row.table_name,
@@ -3701,6 +3928,19 @@ async function runReferenceWorker(): Promise<void> {
               referenceFixtureConfig,
             );
             value = { ok: true };
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("twoFactor.facade.") ||
+              message.operation.startsWith("twoFactor.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceTwoFactorDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
           } else if (
             message.operation === "linked.direct.linkSocial" ||
             message.operation === "linked.direct.signInSocial" ||

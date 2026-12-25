@@ -1,0 +1,424 @@
+namespace bloody_auth
+
+/// Pure Blood TOTP/HOTP/Base32/OTP and backup-code helpers for the two-factor
+/// feature. Built on std.crypto SHA-1/HMAC-SHA-1/SHA-256 and RFC 4648 Base32;
+/// functional interoperability only, not an audited production crypto claim.
+pub const TWO_FACTOR_COOKIE_NAME: str = "two_factor"
+pub const TRUST_DEVICE_COOKIE_NAME: str = "trust_device"
+pub const TWO_FACTOR_DEFAULT_ALLOWED_ATTEMPTS: u64 = 5u64
+pub const TWO_FACTOR_CHALLENGE_IDENTIFIER_PREFIX: str = "2fa-"
+pub const TWO_FACTOR_ATTEMPTS_IDENTIFIER_PREFIX: str = "2fa-attempts-"
+pub const TWO_FACTOR_OTP_IDENTIFIER_PREFIX: str = "2fa-otp-"
+pub const TWO_FACTOR_TRUST_IDENTIFIER_PREFIX: str = "trust-device-"
+pub const TWO_FACTOR_BASE32_PREFIX: str = "base32:"
+
+@derive(Copy, Eq)
+pub enum TwoFactorRandomAlphabet {
+    Alnum64,
+    Alnum62,
+    Digits,
+}
+
+priv fn tf_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "random_unavailable",
+        "secure randomness is unavailable",
+    )
+}
+
+priv fn tf_alphabet(alphabet: TwoFactorRandomAlphabet) -> str {
+    match alphabet {
+        .Alnum64 => "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_".clone(),
+        .Alnum62 => "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".clone(),
+        .Digits => "0123456789".clone(),
+    }
+}
+
+/// Uniform random string over the selected alphabet using rejection sampling
+/// matching Better Auth's `generateRandomString`.
+pub fn two_factor_random_string(
+    length: u64,
+    alphabet: TwoFactorRandomAlphabet,
+) -> str needs { std.sys.Random } fails { AuthError } {
+    if length == 0u64 {
+        return "".clone()
+    }
+    let chars: str = tf_alphabet(alphabet)
+    let set_len: u64 = chars.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < length {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => fail tf_random_unavailable(),
+        }
+        if chunk.len() == 0u64 {
+            fail tf_random_unavailable()
+        }
+        for b in chunk {
+            if out.len >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(mut out, chars.byte(value % set_len))
+            }
+        }
+    }
+    out
+}
+
+pub fn two_factor_generate_secret() -> str needs { std.sys.Random } fails { AuthError } {
+    two_factor_random_string(32u64, .Alnum64)?
+}
+
+pub fn two_factor_generate_otp(digits: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    two_factor_random_string(digits, .Digits)?
+}
+
+pub fn two_factor_generate_backup_code(length: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    let raw: str = two_factor_random_string(length, .Alnum62)?
+    let split: u64 = if length > 5u64 { 5u64 } else { length }
+    let head: str = raw[0u64..split].clone()
+    let tail: str = raw[split..raw.len].clone()
+    "${head}-${tail}"
+}
+
+pub fn two_factor_generate_backup_codes(
+    amount: u64,
+    length: u64,
+) -> Vec<str> needs { std.sys.Random } fails { AuthError } {
+    let codes: Vec<str> = Vec.with_capacity<str>(amount)
+    let i: u64 = 0u64
+    while i < amount {
+        codes.push(two_factor_generate_backup_code(length)?)
+        i += 1u64
+    }
+    codes
+}
+
+/// Base32 encode without padding (RFC 4648 uppercase).
+pub fn two_factor_base32_encode(bytes: [u8]) -> str {
+    std.enc.base32_str(bytes, .StandardNoPad)
+}
+
+/// Strict Base32 decode after uppercasing, mirroring upstream
+/// `base32.decode(value.toUpperCase())`.
+pub fn two_factor_base32_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Option.None
+    }
+    let upper: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let out: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        std.text.push_byte(mut upper, out)
+        i += 1u64
+    }
+    let raw: Vec<u8> = std.bytes.of_str(upper)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base32_decode_vec(raw.view_of(), .StandardNoPad)?)
+    } catch {
+        _ => Option.None,
+    }
+    decoded
+}
+
+/// Resolve sealed TOTP secret text into the raw HMAC key bytes. Generated
+/// secrets are used as UTF-8 text; imported secrets carry `base32:<value>`.
+pub fn two_factor_totp_key_bytes(secret: str) -> Option<Vec<u8>> {
+    if secret.starts_with(TWO_FACTOR_BASE32_PREFIX.clone()) {
+        let encoded: str = secret[TWO_FACTOR_BASE32_PREFIX.len..secret.len].clone()
+        return two_factor_base32_decode(encoded)
+    }
+    Option.Some(std.bytes.of_str(secret))
+}
+
+pub fn two_factor_hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] {
+    std.crypto.hmac_sha1(key, data)
+}
+
+/// RFC 4226 HOTP code for a counter and digit count.
+pub fn two_factor_hotp(key: [u8], counter: u64, digits: u64) -> str {
+    let msg: [u8; 8] = [
+        ((counter >> 56u64) & 255u64).to_u8(),
+        ((counter >> 48u64) & 255u64).to_u8(),
+        ((counter >> 40u64) & 255u64).to_u8(),
+        ((counter >> 32u64) & 255u64).to_u8(),
+        ((counter >> 24u64) & 255u64).to_u8(),
+        ((counter >> 16u64) & 255u64).to_u8(),
+        ((counter >> 8u64) & 255u64).to_u8(),
+        (counter & 255u64).to_u8(),
+    ]
+    let mac: [u8; 20] = two_factor_hmac_sha1(key, msg)
+    let offset: u64 = (mac[19u64].to_u64()) & 15u64
+    let b0: u64 = mac[offset].to_u64() & 127u64
+    let b1: u64 = mac[offset + 1u64].to_u64()
+    let b2: u64 = mac[offset + 2u64].to_u64()
+    let b3: u64 = mac[offset + 3u64].to_u64()
+    let binary: u64 = (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+    let mut_modulus: u64 = 1u64
+    let i: u64 = 0u64
+    while i < digits {
+        mut_modulus = mut_modulus * 10u64
+        i += 1u64
+    }
+    let value: u64 = binary % mut_modulus
+    let raw: str = std.text.show(value)
+    if raw.len >= digits {
+        return raw
+    }
+    let out: str = ""
+    let pad: u64 = digits - raw.len
+    let p: u64 = 0u64
+    while p < pad {
+        out.push("0")
+        p += 1u64
+    }
+    out.push(raw)
+    out
+}
+
+pub fn two_factor_totp_at(
+    key: [u8],
+    unix_seconds: i64,
+    period: u64,
+    digits: u64,
+) -> str {
+    if period == 0u64 {
+        return two_factor_hotp(key, 0u64, digits)
+    }
+    let seconds: u64 = if unix_seconds < 0i64 { 0u64 } else { unix_seconds.to_u64() }
+    let counter: u64 = seconds / period
+    two_factor_hotp(key, counter, digits)
+}
+
+pub fn two_factor_now_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+pub fn two_factor_totp_now(
+    key: [u8],
+    period: u64,
+    digits: u64,
+) -> str needs { std.sys.Clock } {
+    two_factor_totp_at(key, two_factor_now_seconds(), period, digits)
+}
+
+priv fn tf_constant_time_text_equal(a: str, b: str) -> bool {
+    let ab: Vec<u8> = std.bytes.of_str(a)
+    let bb: Vec<u8> = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+/// Verify a TOTP code with the upstream default +/-1 step window.
+pub fn two_factor_verify_totp(
+    key: [u8],
+    code: str,
+    unix_seconds: i64,
+    period: u64,
+    digits: u64,
+) -> bool {
+    let step: u64 = if period == 0u64 { 30u64 } else { period }
+    let seconds: u64 = if unix_seconds < 0i64 { 0u64 } else { unix_seconds.to_u64() }
+    let counter: i64 = (seconds / step).to_i64()
+    let matched: bool = false
+    let offset: i64 = -1i64
+    while offset <= 1i64 {
+        let candidate_counter: i64 = counter + offset
+        if candidate_counter >= 0i64 {
+            let candidate: str = two_factor_hotp(key, candidate_counter.to_u64(), digits)
+            if tf_constant_time_text_equal(code.clone(), candidate) {
+                matched = true
+            }
+        }
+        offset += 1i64
+    }
+    matched
+}
+
+/// Minimal JSON string-array encode/decode for backup codes.
+pub fn two_factor_backup_codes_json(codes: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < codes.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(json_quote(codes[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn two_factor_parse_backup_codes_json(text: str) -> Option<Vec<str>> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.List { items }) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            let idx: u64 = 0u64
+            while idx < items.len() {
+                let item: std.json.Value = items[idx].clone()
+                match item {
+                    .Str { value } => out.push(value.clone()),
+                    _ => return Option.None,
+                }
+                idx += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn two_factor_encode_backup_codes(
+    codes: Vec<str>,
+    keys: KeyRing,
+    mode: BackupCodeStoreMode,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    let json: str = two_factor_backup_codes_json(codes)
+    match mode {
+        .Plain => Result.Ok(json),
+        .Encrypted => {
+            let sealed: Result<str, AuthError> = try {
+                Result.Ok(seal(json, keys)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            sealed
+        },
+    }
+}
+
+pub fn two_factor_decode_backup_codes(
+    raw: str,
+    keys: KeyRing,
+    mode: BackupCodeStoreMode,
+) -> Result<Option<Vec<str>>, AuthError> {
+    match mode {
+        .Plain => Result.Ok(two_factor_parse_backup_codes_json(raw)),
+        .Encrypted => {
+            let opened_result: Result<str, AuthError> = try {
+                Result.Ok(open_sealed(raw, keys)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match opened_result {
+                .Ok(opened) => Result.Ok(two_factor_parse_backup_codes_json(opened)),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+pub fn two_factor_otp_hash(code: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(code)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+pub fn two_factor_encode_otp(
+    code: str,
+    keys: KeyRing,
+    mode: OtpStoreMode,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match mode {
+        .Plain => Result.Ok(code.clone()),
+        .Hashed => Result.Ok(two_factor_otp_hash(code)),
+        .Encrypted => {
+            let sealed: Result<str, AuthError> = try {
+                Result.Ok(seal(code, keys)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            sealed
+        },
+    }
+}
+
+pub fn two_factor_otp_matches(
+    stored: str,
+    input: str,
+    keys: KeyRing,
+    mode: OtpStoreMode,
+) -> Result<bool, AuthError> {
+    match mode {
+        .Plain => Result.Ok(tf_constant_time_text_equal(stored, input)),
+        .Hashed => Result.Ok(tf_constant_time_text_equal(stored, two_factor_otp_hash(input))),
+        .Encrypted => {
+            let opened_result: Result<str, AuthError> = try {
+                Result.Ok(open_sealed(stored, keys)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match opened_result {
+                .Ok(opened) => Result.Ok(tf_constant_time_text_equal(opened, input)),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+pub fn two_factor_trust_token(secret: str, user_id: str, identifier: str) -> str {
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    let message: Vec<u8> = std.bytes.of_str("${user_id}!${identifier}")
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+pub fn two_factor_trust_token_matches(
+    secret: str,
+    user_id: str,
+    identifier: str,
+    token: str,
+) -> bool {
+    let expected: str = two_factor_trust_token(secret, user_id, identifier)
+    tf_constant_time_text_equal(token, expected)
+}
+
+/// `application/x-www-form-urlencoded` encoding used by URLSearchParams.
+pub fn two_factor_form_encode(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alnum: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+        if alnum || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8 {
+            std.text.push_byte(mut out, b)
+        } else if b == 32u8 {
+            out.push("+")
+        } else {
+            let value: u64 = b.to_u64()
+            out.push("%")
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(value >> 4u64) & 127u8)
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(value & 15u64) & 127u8)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn two_factor_totp_uri(
+    issuer: str,
+    account: str,
+    key_bytes: [u8],
+    digits: u64,
+    period: u64,
+) -> str {
+    let issuer_path: str = encode_cookie_value(issuer.clone())
+    let account_path: str = encode_cookie_value(account.clone())
+    let secret_b32: str = two_factor_base32_encode(key_bytes)
+    let issuer_query: str = two_factor_form_encode(issuer.clone())
+    "otpauth://totp/${issuer_path}:${account_path}?secret=${secret_b32}&issuer=${issuer_query}&digits=${digits}&period=${period}"
+}

@@ -444,6 +444,8 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "linked.facade.accountInfo"
         || operation == "linked.facade.getAccessToken"
         || operation == "linked.facade.refreshToken"
+        || operation.starts_with("twoFactor.facade.")
+        || operation.starts_with("twoFactor.direct.")
 }
 
 @derive(std.Json)
@@ -3185,6 +3187,11 @@ pub fn core_probe_execute(
     if operation == "registry.inventory" {
         return registry_inventory_view(auth)
     }
+    if operation.starts_with("twoFactor.facade.")
+        || operation.starts_with("twoFactor.direct.")
+    {
+        return two_factor_direct_probe(auth, operation, input)
+    }
     if operation == "oauth.fixture.configure"
         || operation == "oauth.fixture.last"
         || operation == "linked.facade.listAccounts"
@@ -3414,4 +3421,339 @@ pub fn core_probe_execute(
         }
     }
     Result.Err(identity_input_error("unknown direct operation"))
+}
+
+priv fn two_factor_probe_body(input: std.json.Value) -> std.json.Value {
+    match identity_field_value(input.clone(), "body".clone()) {
+        .Some(value) => value,
+        .None => input,
+    }
+}
+
+priv fn two_factor_probe_field_str(
+    body: std.json.Value,
+    key: str,
+) -> Option<str> {
+    match identity_field_value(body, key.clone()) {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn two_factor_probe_field_bool(
+    body: std.json.Value,
+    key: str,
+) -> Option<bool> {
+    match identity_field_value(body, key.clone()) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn two_factor_probe_missing(
+    field_name: str,
+    coerce: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let expected: str = if coerce {
+        "nonoptional".clone()
+    } else {
+        "string".clone()
+    };
+    linked_probe_error_envelope(
+        400u16,
+        "VALIDATION_ERROR".clone(),
+        "[body.${field_name}] Invalid input: expected ${expected}, received undefined".clone(),
+        Vec.new<bloody_auth.Header>(),
+    )
+}
+
+priv fn two_factor_probe_js_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { .. } => value.encode(),
+        .Null => "null".clone(),
+        .List { items } => {
+            let out: str = ""
+            let idx: u64 = 0u64
+            while idx < items.len() {
+                if idx > 0u64 {
+                    out.push(",")
+                }
+                let item: std.json.Value = items[idx].clone()
+                match item {
+                    .Null => (),
+                    _ => out.push(two_factor_probe_js_string(item)),
+                }
+                idx += 1u64
+            }
+            out
+        },
+        .Object { .. } => "[object Object]".clone(),
+    }
+}
+
+priv fn two_factor_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let body: std.json.Value = two_factor_probe_body(input.clone())
+    if operation.starts_with("twoFactor.facade.".clone()) {
+        let suffix: str = operation["twoFactor.facade.".len..operation.len].clone()
+        if suffix == "viewBackupCodes" {
+            let user_id: str = match identity_field_value(body.clone(), "userId".clone()) {
+                .Some(value) => two_factor_probe_js_string(value),
+                .None => return two_factor_probe_missing("userId".clone(), true),
+            };
+            let outcome: Result<bloody_auth.TwoFactorBackupCodesOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_view_backup_codes(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorViewBackupCodesInput { user_id: user_id },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "generateTOTP" {
+            let secret: str = match two_factor_probe_field_str(body.clone(), "secret".clone()) {
+                .Some(value) => value,
+                .None => return two_factor_probe_missing("secret".clone(), false),
+            };
+            let outcome: Result<bloody_auth.TwoFactorGenerateTOTPOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_generate_totp(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorGenerateTOTPInput { secret: secret },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "enable" {
+            let outcome: Result<bloody_auth.TwoFactorEnableOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_enable(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorEnableInput {
+                        password: two_factor_probe_field_str(body.clone(), "password".clone()),
+                        method: two_factor_probe_field_str(body.clone(), "method".clone()),
+                        issuer: two_factor_probe_field_str(body.clone(), "issuer".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "disable" {
+            let outcome: Result<bloody_auth.TwoFactorStatusOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_disable(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorDisableInput {
+                        password: two_factor_probe_field_str(body.clone(), "password".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "getTOTPURI" {
+            let outcome: Result<bloody_auth.TwoFactorTOTPURIOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_get_totp_uri(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorGetTOTPURIInput {
+                        password: two_factor_probe_field_str(body.clone(), "password".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "verifyTOTP" {
+            let code: str = match two_factor_probe_field_str(body.clone(), "code".clone()) {
+                .Some(value) => value,
+                .None => return two_factor_probe_missing("code".clone(), false),
+            };
+            let outcome: Result<bloody_auth.TwoFactorVerifyOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_verify_totp(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorVerifyTOTPInput {
+                        code: code,
+                        trust_device: two_factor_probe_field_bool(body.clone(), "trustDevice".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "sendOTP" {
+            let outcome: Result<bloody_auth.TwoFactorStatusOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_send_otp(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorSendOTPInput {
+                        trust_device: two_factor_probe_field_bool(body.clone(), "trustDevice".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "verifyOTP" {
+            let code: str = match two_factor_probe_field_str(body.clone(), "code".clone()) {
+                .Some(value) => value,
+                .None => return two_factor_probe_missing("code".clone(), false),
+            };
+            let outcome: Result<bloody_auth.TwoFactorVerifyOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_verify_otp(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorVerifyOTPInput {
+                        code: code,
+                        trust_device: two_factor_probe_field_bool(body.clone(), "trustDevice".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "verifyBackupCode" {
+            let code: str = match two_factor_probe_field_str(body.clone(), "code".clone()) {
+                .Some(value) => value,
+                .None => return two_factor_probe_missing("code".clone(), false),
+            };
+            let outcome: Result<bloody_auth.TwoFactorVerifyOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_verify_backup_code(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorVerifyBackupCodeInput {
+                        code: code,
+                        disable_session: two_factor_probe_field_bool(body.clone(), "disableSession".clone()),
+                        trust_device: two_factor_probe_field_bool(body.clone(), "trustDevice".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if suffix == "generateBackupCodes" {
+            let outcome: Result<bloody_auth.TwoFactorBackupCodesOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_two_factor_generate_backup_codes(
+                    auth,
+                    ctx,
+                    bloody_auth.TwoFactorGenerateBackupCodesInput {
+                        password: two_factor_probe_field_str(body.clone(), "password".clone()),
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        return Result.Err(identity_input_error("unknown two-factor facade operation"))
+    }
+    let suffix: str = operation["twoFactor.direct.".len..operation.len].clone()
+    let op_id: str = if suffix == "enable" {
+        "enableTwoFactor".clone()
+    } else if suffix == "disable" {
+        "disableTwoFactor".clone()
+    } else if suffix == "getTOTPURI" {
+        "getTOTPURI".clone()
+    } else if suffix == "verifyTOTP" {
+        "verifyTOTP".clone()
+    } else if suffix == "generateTOTP" {
+        "generateTOTP".clone()
+    } else if suffix == "sendOTP" {
+        "sendTwoFactorOTP".clone()
+    } else if suffix == "verifyOTP" {
+        "verifyTwoFactorOTP".clone()
+    } else if suffix == "verifyBackupCode" {
+        "verifyBackupCode".clone()
+    } else if suffix == "generateBackupCodes" {
+        "generateBackupCodes".clone()
+    } else if suffix == "viewBackupCodes" {
+        "viewBackupCodes".clone()
+    } else {
+        return Result.Err(identity_input_error("unknown two-factor direct operation"))
+    };
+    let payload: str = body.encode()
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
 }

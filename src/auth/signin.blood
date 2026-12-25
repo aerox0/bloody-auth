@@ -111,6 +111,8 @@ pub fn sign_in_email(call: Call) -> Reply needs {
     PasswordKdfBudget,
     CacheSigner,
     EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
 } {
     let fields: SignInFields = match parse_credential_body(call.clone()) {
         .Ok(body) => signin_fields(body),
@@ -227,6 +229,31 @@ pub fn sign_in_email(call: Call) -> Reply needs {
         return credential_error(403u16, "EMAIL_NOT_VERIFIED", "Email not verified")
     }
 
+    let mut_gate_headers: Vec<Header> = Vec.new<Header>()
+    if config.features.two_factor && config.two_factor.enabled {
+        let gate_result: Result<TwoFactorSignInOutcome, AuthError> = try {
+            Result.Ok(two_factor_sign_in_gate(
+                call.clone(),
+                config.clone(),
+                identity.user.clone(),
+                remember,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match gate_result {
+            .Ok(TwoFactorSignInOutcome.Continue { headers }) => {
+                let gi: u64 = 0u64
+                while gi < headers.len() {
+                    mut_gate_headers.push(headers[gi].clone())
+                    gi += 1u64
+                }
+            },
+            .Ok(TwoFactorSignInOutcome.Challenge { reply }) => return reply,
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+
     let session: Session = match try_issue_session_with_remember(
         identity.user.id.clone(),
         call.clone(),
@@ -280,6 +307,11 @@ pub fn sign_in_email(call: Call) -> Reply needs {
             }
         },
         .Err(_) => return Reply.empty(500u16),
+    }
+    let ghi: u64 = 0u64
+    while ghi < mut_gate_headers.len() {
+        headers.push(mut_gate_headers[ghi].clone())
+        ghi += 1u64
     }
     let redirect: bool = match callback_url.clone() {
         .Some(value) => !value.is_empty(),

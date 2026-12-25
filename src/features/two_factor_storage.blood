@@ -1,0 +1,546 @@
+namespace bloody_auth
+
+/// Storage helpers for the config-mapped `twoFactor` model. All queries use
+/// the resolved model table/column mappings and bound parameters.
+@derive(sql.Row)
+priv struct TwoFactorIdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct TwoFactorBoolRow {
+    pub flag: Option<bool>,
+}
+
+@derive(sql.Row)
+priv struct TwoFactorCountRow {
+    pub failed_count: Option<i64>,
+}
+
+pub fn two_factor_auth_error(
+    status: u16,
+    code: str,
+    message: str,
+) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    }
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn tf_storage_error() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "storage_unavailable",
+        "database operation failed",
+    )
+}
+
+priv fn tf_col(config: Config, canonical: str, fallback: str) -> str {
+    match model_column(config.clone(), "twoFactor".clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn tf_user_col(config: Config, canonical: str, fallback: str) -> str {
+    match model_column(config.clone(), "user".clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn two_factor_find_by_user(
+    config: Config,
+    user_id: str,
+) -> Option<TwoFactor> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "twoFactor".clone())
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let user_col: str = tf_col(config.clone(), "userId".clone(), "userId".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str =
+        "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_col)} = ? LIMIT 1"
+    let result: Result<Option<TwoFactor>, sql.Error> = try {
+        Result.Ok(sql.query_opt<TwoFactor>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_find_by_id(
+    config: Config,
+    id: str,
+) -> Option<TwoFactor> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "twoFactor".clone())
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str =
+        "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<TwoFactor>, sql.Error> = try {
+        Result.Ok(sql.query_opt<TwoFactor>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+priv fn tf_insert_core_json(
+    row: TwoFactor,
+    include_id: bool,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    if include_id {
+        first = json_object_entry(mut out, first, "id".clone(), json_quote(row.id.clone()))
+    }
+    first = json_object_entry(mut out, first, "userId".clone(), json_quote(row.user_id.clone()))
+    first = json_object_entry(mut out, first, "secret".clone(), json_quote(row.secret.clone()))
+    first = json_object_entry(mut out, first, "backupCodes".clone(), json_quote(row.backup_codes.clone()))
+    let verified_json: str = match row.verified {
+        .Some(value) => if value { "true".clone() } else { "false".clone() },
+        .None => "null".clone(),
+    }
+    first = json_object_entry(mut out, first, "verified".clone(), verified_json)
+    let failed_json: str = match row.failed_verification_count {
+        .Some(value) => std.text.show(value),
+        .None => "0".clone(),
+    }
+    first = json_object_entry(mut out, first, "failedVerificationCount".clone(), failed_json)
+    match row.locked_until {
+        .Some(value) => {
+            first = json_object_entry(mut out, first, "lockedUntil".clone(), json_quote(value.clone()))
+        },
+        .None => {
+            first = json_object_entry(mut out, first, "lockedUntil".clone(), "null".clone())
+        },
+    }
+    out.push("}")
+    let _ = first
+    out
+}
+
+pub fn two_factor_insert(
+    config: Config,
+    row: TwoFactor,
+) -> TwoFactor needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "twoFactor".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let row_for_insert: TwoFactor = TwoFactor {
+        id: match explicit_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+        ..row.clone()
+    }
+    let core_json: str = tf_insert_core_json(row_for_insert.clone(), include_id)
+    let create_json: str =
+        project_create_row(core_json, "twoFactor".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "twoFactor".clone(),
+        create_json,
+        include_id,
+    )?
+    match explicit_id {
+        .Some(id) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    fail tf_storage_error()
+                } else {
+                    TwoFactor { id: id, ..row_for_insert.clone() }
+                },
+                .Err(_) => fail tf_storage_error(),
+            }
+        },
+        .None => {
+            let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+            let returning_sql: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<TwoFactorIdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<TwoFactorIdRow>(returning_sql, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(.Some(inserted)) => TwoFactor {
+                    id: inserted.id.clone(),
+                    ..row_for_insert.clone()
+                },
+                _ => fail tf_storage_error(),
+            }
+        },
+    }
+}
+
+pub fn two_factor_update_fields(
+    config: Config,
+    id: str,
+    update_json: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let (statement, params) = build_update(
+        config.clone(),
+        "twoFactor".clone(),
+        update_json,
+        "id".clone(),
+        id_bind,
+    )?
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes == 1i64,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_delete_by_user(
+    config: Config,
+    user_id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let user_col: str = tf_col(config.clone(), "userId".clone(), "userId".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str =
+        "DELETE FROM ${table} WHERE ${quote_ident(user_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+/// Atomically increment the consecutive failure counter and return the new
+/// value (null/absent counts as zero).
+pub fn two_factor_increment_failure(
+    config: Config,
+    id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let count_col: str = tf_col(
+        config.clone(),
+        "failedVerificationCount".clone(),
+        "failedVerificationCount".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(count_col)} = COALESCE(${quote_ident(count_col)}, 0) + 1 WHERE ${quote_ident(id_col)} = ? RETURNING ${quote_ident(count_col)} AS failed_count"
+    let result: Result<Option<TwoFactorCountRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<TwoFactorCountRow>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(.Some(row)) => match row.failed_count {
+            .Some(value) => value,
+            .None => 0i64,
+        },
+        .Ok(.None) => 0i64,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_lock_if_reached(
+    config: Config,
+    id: str,
+    max_attempts: u64,
+    locked_until: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let count_col: str = tf_col(
+        config.clone(),
+        "failedVerificationCount".clone(),
+        "failedVerificationCount".clone(),
+    )
+    let lock_col: str = tf_col(
+        config.clone(),
+        "lockedUntil".clone(),
+        "lockedUntil".clone(),
+    )
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(lock_col)} = ? WHERE ${quote_ident(id_col)} = ? AND COALESCE(${quote_ident(count_col)}, 0) >= ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(
+            statement,
+            [
+                sql.text(locked_until),
+                id_bind,
+                sql.int(max_attempts.to_i64()),
+            ],
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes > 0i64,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_clear_expired_lock(
+    config: Config,
+    id: str,
+    now_iso: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let count_col: str = tf_col(
+        config.clone(),
+        "failedVerificationCount".clone(),
+        "failedVerificationCount".clone(),
+    )
+    let lock_col: str = tf_col(
+        config.clone(),
+        "lockedUntil".clone(),
+        "lockedUntil".clone(),
+    )
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(count_col)} = 0, ${quote_ident(lock_col)} = NULL WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(lock_col)} IS NOT NULL AND ${quote_ident(lock_col)} <= ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind, sql.text(now_iso)])?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match result {
+        .Ok(changes) => changes > 0i64,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_reset_failures(
+    config: Config,
+    id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let count_col: str = tf_col(
+        config.clone(),
+        "failedVerificationCount".clone(),
+        "failedVerificationCount".clone(),
+    )
+    let lock_col: str = tf_col(
+        config.clone(),
+        "lockedUntil".clone(),
+        "lockedUntil".clone(),
+    )
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(count_col)} = 0, ${quote_ident(lock_col)} = NULL WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match result {
+        .Ok(_) => true,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+/// Conditional replacement of spent backup codes: succeeds only when the
+/// stored value still equals the snapshot read before verification.
+pub fn two_factor_replace_backup_codes_if_unchanged(
+    config: Config,
+    id: str,
+    expected: str,
+    replacement: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "twoFactor".clone())
+    let id_col: str = tf_col(config.clone(), "id".clone(), "id".clone())
+    let codes_col: str = tf_col(
+        config.clone(),
+        "backupCodes".clone(),
+        "backupCodes".clone(),
+    )
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "twoFactor".clone(),
+        "id".clone(),
+        id.clone(),
+    )?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(codes_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(codes_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(
+            statement,
+            [sql.text(replacement), id_bind, sql.text(expected)],
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match result {
+        .Ok(changes) => changes == 1i64,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_user_enabled(
+    config: Config,
+    user_id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let col: Option<str> = model_column(
+        config.clone(),
+        "user".clone(),
+        "twoFactorEnabled".clone(),
+    )
+    let flag_col: str = match col {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let id_col: str = tf_user_col(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "SELECT ${quote_ident(flag_col)} AS flag FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<TwoFactorBoolRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<TwoFactorBoolRow>(statement, [bind])?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match result {
+        .Ok(.Some(row)) => match row.flag {
+            .Some(value) => value,
+            .None => false,
+        },
+        .Ok(.None) => false,
+        .Err(_) => fail tf_storage_error(),
+    }
+}
+
+pub fn two_factor_set_user_enabled(
+    config: Config,
+    user_id: str,
+    enabled: bool,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let json: str = if enabled {
+        "{\"twoFactorEnabled\":true}".clone()
+    } else {
+        "{\"twoFactorEnabled\":false}".clone()
+    }
+    update_user_with_config(config, user_id, json)?
+}
+
+/// Upstream `shouldRequirePassword`: when `allowPasswordless` is enabled a
+/// credential account with a stored password still requires it.
+pub fn two_factor_should_require_password(
+    config: Config,
+    user_id: str,
+    allow_passwordless: bool,
+) -> bool needs { sql.Db } fails { AuthError } {
+    if !allow_passwordless {
+        return true
+    }
+    match find_credential_account_with_config(config, user_id)? {
+        .Some(account) => match account.password {
+            .Some(password) => !password.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Validate a supplied password, enforcing the configured maximum length
+/// before hashing/verification. Missing credential accounts and wrong
+/// passwords both report false so callers emit INVALID_PASSWORD.
+pub fn two_factor_validate_password(
+    config: Config,
+    user_id: str,
+    password: str,
+) -> bool needs {
+    sql.Db,
+    PasswordKdfBudget,
+} fails { AuthError } {
+    if utf16_length(password.clone()) > effective_max_password(config.email_password) {
+        fail two_factor_auth_error(
+            400u16,
+            "PASSWORD_TOO_LONG".clone(),
+            "Password too long".clone(),
+        )
+    }
+    let account: Option<Account> =
+        find_credential_account_with_config(config, user_id)?
+    let encoded: str = match account {
+        .Some(value) => match value.password {
+            .Some(password_hash) => password_hash.clone(),
+            .None => return false,
+        },
+        .None => return false,
+    }
+    if encoded.is_empty() {
+        return false
+    }
+    let verified: Result<bool, AuthError> = try {
+        Result.Ok(verify_password(password, encoded)?)
+    } catch {
+        _ => Result.Ok(false),
+    };
+    match verified {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}

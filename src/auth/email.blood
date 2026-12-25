@@ -13,8 +13,13 @@ priv struct EmailMessageOnly {
     pub message: str,
 }
 
+pub fn email_default_channel() -> str {
+    "email".clone()
+}
+
 /// One typed email-send request. `effect_names` are probe-only fixtures; the
-/// production host never emits them.
+/// production host never emits them. `kind == "two_factor_otp"` reuses the
+/// typed delivery pipeline for second-factor OTP delivery (email or SMS).
 @derive(Eq)
 pub struct EmailSendRequest {
     pub kind: str,
@@ -28,6 +33,7 @@ pub struct EmailSendRequest {
     /// Optional prebuilt public user JSON (including returned additional
     /// fields) used for effect lines and hook payloads.
     pub user_json: str,
+    pub channel: str = email_default_channel(),
 }
 
 /// Probe-only effect sink. Production hosts provide `EmailEvents.None`; the
@@ -104,6 +110,24 @@ pub fn email_delivery_effect_line(
     out
 }
 
+pub fn two_factor_otp_delivery_effect_line(
+    effect_name: str,
+    channel: str,
+    target: str,
+    template: str,
+) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"delivery\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"channel\":")
+    out.push(json_quote(channel))
+    out.push(",\"target\":")
+    out.push(json_quote(target))
+    out.push(",\"url\":\"\",\"data\":{\"template\":")
+    out.push(json_quote(template))
+    out.push("}}}")
+    out
+}
+
 priv fn email_push_variable(
     mut variables: Vec<MessageVariable>,
     name: str,
@@ -123,6 +147,42 @@ pub layer EmailServices.Configured: EmailServices needs {
     EmailEvents,
 } {
     fn send(request: EmailSendRequest) -> () fails { AuthError } {
+        if request.kind == "two_factor_otp" {
+            let otp_variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+            email_push_variable(
+                mut otp_variables,
+                "name".clone(),
+                request.user.name.clone(),
+            )
+            email_push_variable(
+                mut otp_variables,
+                "email".clone(),
+                request.user.email.clone(),
+            )
+            email_push_variable(
+                mut otp_variables,
+                "otp".clone(),
+                request.token.clone(),
+            )
+            let otp_message: Message = Message.new(
+                request.channel.clone(),
+                request.recipient.clone(),
+                request.template.clone(),
+                otp_variables,
+            )
+            deliver(otp_message)?
+            let oi: u64 = 0u64
+            while oi < request.effect_names.len() {
+                EmailEvents.emit(two_factor_otp_delivery_effect_line(
+                    request.effect_names[oi].clone(),
+                    request.channel.clone(),
+                    request.recipient.clone(),
+                    request.template.clone(),
+                ))
+                oi += 1u64
+            }
+            return
+        }
         let variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
         email_push_variable(
             mut variables,
