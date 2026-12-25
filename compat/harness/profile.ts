@@ -664,10 +664,41 @@ function validateChangeEmailOptions(options: Record<string, unknown>): void {
     "additionalFields",
     "changeEmail",
     "deleteUser",
+    "validateUserInfo",
   ]);
   for (const key of Object.keys(user)) {
     if (!allowedUserKeys.has(key)) {
       throw new TypeError(`Unsupported field options.user.${key}`);
+    }
+  }
+  const validateUserInfo = user.validateUserInfo;
+  if (validateUserInfo !== undefined) {
+    if (typeof validateUserInfo === "function") {
+      throw new TypeError(
+        "Unsupported callback options.user.validateUserInfo; use a typed fixture",
+      );
+    }
+    if (!isPlainRecord(validateUserInfo)) {
+      throw new TypeError("options.user.validateUserInfo must be a plain object");
+    }
+    const allowedValidate = new Set([
+      "action",
+      "providerId",
+      "errorCode",
+      "errorDescription",
+      "throwMessage",
+    ]);
+    for (const key of Object.keys(validateUserInfo)) {
+      if (!allowedValidate.has(key)) {
+        throw new TypeError(
+          `Unsupported field options.user.validateUserInfo.${key}`,
+        );
+      }
+      if (typeof validateUserInfo[key] !== "string") {
+        throw new TypeError(
+          `options.user.validateUserInfo.${key} must be a string`,
+        );
+      }
     }
   }
   const changeEmail = user.changeEmail;

@@ -308,6 +308,9 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                             "index".clone(),
                             "bigint".clone(),
                             "default_json".clone(),
+                            "validator".clone(),
+                            "transform".clone(),
+                            "transform_prefix".clone(),
                         ], "auth.models.additional_fields")?
                         let name: str = required_str(item.clone(), "name")?
                         let column: str = opt_str(item.clone(), "column", name.clone())?
@@ -322,6 +325,34 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                             }
                         let default_json: str = opt_str(item.clone(), "default_json", "".clone())?
                         let has_default: bool = !default_json.is_empty()
+                        let validator_text: str = opt_str(item.clone(), "validator", "".clone())?
+                        let validator: Option<bloody_auth.FieldValidator> =
+                            if validator_text.is_empty() {
+                                Option.None
+                            } else if validator_text == "email" {
+                                Option.Some(.Email)
+                            } else {
+                                fail invalid_config("unknown additional field validator")
+                            }
+                        let transform_text: str = opt_str(item.clone(), "transform", "".clone())?
+                        let transform_prefix: str = opt_str(item.clone(), "transform_prefix", "".clone())?
+                        let transform: Option<bloody_auth.FieldTransform> =
+                            if transform_text.is_empty() {
+                                Option.None
+                            } else if transform_text == "lowercase" {
+                                Option.Some(.Lowercase)
+                            } else if transform_text == "uppercase" {
+                                Option.Some(.Uppercase)
+                            } else if transform_text == "trim" {
+                                Option.Some(.Trim)
+                            } else if transform_text == "prefix" {
+                                if transform_prefix.is_empty() {
+                                    fail invalid_config("additional field prefix transform requires transform_prefix")
+                                }
+                                Option.Some(.Prefix { prefix: transform_prefix.clone() })
+                            } else {
+                                fail invalid_config("unknown additional field transform")
+                            }
                         out.push(bloody_auth.AdditionalField {
                             name: name,
                             column: column,
@@ -333,6 +364,8 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                             returned: opt_bool(item.clone(), "returned", true)?,
                             unique: opt_bool(item.clone(), "unique", false)?,
                             index: opt_bool(item.clone(), "index", false)?,
+                            validator: validator,
+                            transform: transform,
                         })
                     },
                     _ => fail invalid_config("auth.models.additional_fields entries must be tables"),
@@ -1313,6 +1346,38 @@ priv fn parse_account(auth: toml.Value) -> ParsedAccount fails { HostError } {
                     fallback.encrypt_oauth_tokens,
                 )?,
                 account_linking: account_linking,
+            }
+        },
+    }
+}
+
+priv fn parse_validate_user_info(
+    table: toml.Value,
+) -> bloody_auth.ValidateUserInfoRule fails { HostError } {
+    check_keys(table.clone(), [
+        "action".clone(),
+        "provider_id".clone(),
+        "error_code".clone(),
+        "error_description".clone(),
+        "throw_message".clone(),
+    ], "auth.user.validate_user_info")?
+    bloody_auth.ValidateUserInfoRule {
+        action: opt_str(table.clone(), "action", "".clone())?,
+        provider_id: opt_str(table.clone(), "provider_id", "".clone())?,
+        error_code: opt_str(table.clone(), "error_code", "".clone())?,
+        error_description: opt_str(table.clone(), "error_description", "".clone())?,
+        throw_message: opt_str(table, "throw_message", "".clone())?,
+    }
+}
+
+priv fn parse_user(auth: toml.Value) -> Option<bloody_auth.ValidateUserInfoRule> fails { HostError } {
+    match table_field(auth, "user")? {
+        .None => Option.None,
+        .Some(table) => {
+            check_keys(table.clone(), ["validate_user_info".clone()], "auth.user")?
+            match table_field(table, "validate_user_info")? {
+                .None => Option.None,
+                .Some(sub) => Option.Some(parse_validate_user_info(sub)?),
             }
         },
     }
@@ -2333,6 +2398,7 @@ pub fn load_settings(
         "session_cache".clone(),
         "cookies".clone(),
         "account".clone(),
+        "user".clone(),
         "oauth".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
@@ -2371,6 +2437,7 @@ pub fn load_settings(
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
     let parsed_account: ParsedAccount = parse_account(auth.clone())?
     let parsed_oauth: ParsedOAuth = parse_oauth(auth.clone())?
+    let validate_user_info: Option<bloody_auth.ValidateUserInfoRule> = parse_user(auth.clone())?
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth.clone())?
     let email_verification: bloody_auth.EmailVerificationSettings =
         parse_email_verification(auth.clone())?
@@ -2550,6 +2617,7 @@ pub fn load_settings(
         encrypt_oauth_tokens: parsed_account.encrypt_oauth_tokens,
         account_linking: parsed_account.account_linking,
         oauth: parsed_oauth.settings.clone(),
+        validate_user_info: validate_user_info,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

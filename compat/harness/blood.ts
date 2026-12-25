@@ -736,6 +736,9 @@ type HostAdditionalField = {
   index: boolean;
   bigint: boolean;
   defaultJson?: string;
+  validatorKind?: string;
+  transformKind?: string;
+  transformPrefix?: string;
 };
 type HostModelMapping = {
   model: string;
@@ -787,6 +790,8 @@ function parseHostAdditionalFields(
         "index",
         "unique",
         "bigint",
+        "validator",
+        "transform",
       ],
       `${label}.${name}`,
     );
@@ -832,6 +837,30 @@ function parseHostAdditionalFields(
       index: boolValue("index", false),
       bigint,
     };
+    if (spec.validator !== undefined) {
+      const validator = requireRecord(spec.validator, `${label}.${name}.validator`);
+      rejectUnknownKeys(validator, ["kind"], `${label}.${name}.validator`);
+      if (validator.kind !== "email") {
+        throw new Error(`${label}.${name}.validator.kind is not supported`);
+      }
+      field.validatorKind = "email";
+    }
+    if (spec.transform !== undefined) {
+      const transform = requireRecord(spec.transform, `${label}.${name}.transform`);
+      if (transform.kind === "lowercase" || transform.kind === "uppercase" || transform.kind === "trim") {
+        rejectUnknownKeys(transform, ["kind"], `${label}.${name}.transform`);
+        field.transformKind = transform.kind;
+      } else if (transform.kind === "prefix") {
+        rejectUnknownKeys(transform, ["kind", "prefix"], `${label}.${name}.transform`);
+        if (typeof transform.prefix !== "string" || transform.prefix.length === 0) {
+          throw new Error(`${label}.${name}.transform.prefix must be a non-empty string`);
+        }
+        field.transformKind = "prefix";
+        field.transformPrefix = transform.prefix;
+      } else {
+        throw new Error(`${label}.${name}.transform.kind is not supported`);
+      }
+    }
     if (Object.prototype.hasOwnProperty.call(spec, "defaultValue")) {
       const defaultValue = spec.defaultValue;
       const serialized = JSON.stringify(defaultValue);
@@ -928,6 +957,7 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
           "additionalFields",
           "changeEmail",
           "deleteUser",
+          "validateUserInfo",
         ],
         `options.${model}`,
       );
@@ -1790,6 +1820,13 @@ type HostAccountOptions = {
     allowUnlinkingAll: boolean;
     updateUserInfoOnLink: boolean;
   };
+  validateUserInfo: {
+    action: string;
+    providerId: string;
+    errorCode: string;
+    errorDescription: string;
+    throwMessage: string;
+  } | null;
 };
 
 function hostAccountOptions(profile: Profile): HostAccountOptions {
@@ -1808,8 +1845,10 @@ function hostAccountOptions(profile: Profile): HostAccountOptions {
       allowUnlinkingAll: false,
       updateUserInfoOnLink: false,
     },
+    validateUserInfo: null,
   };
   const rawAccount = (profile.options as Record<string, unknown>).account;
+  result.validateUserInfo = hostValidateUserInfo(profile);
   if (rawAccount === undefined) return result;
   const account = requireRecord(rawAccount, "options.account");
   for (const key of [
@@ -1879,6 +1918,38 @@ function hostAccountOptions(profile: Profile): HostAccountOptions {
     }
   }
   return result;
+}
+
+function hostValidateUserInfo(profile: Profile): HostAccountOptions["validateUserInfo"] {
+  const rawUser = (profile.options as Record<string, unknown>).user;
+  if (rawUser === undefined) return null;
+  const user = requireRecord(rawUser, "options.user");
+  const raw = user.validateUserInfo;
+  if (raw === undefined) return null;
+  if (typeof raw === "function") {
+    throw new Error("Blood host does not support options.user.validateUserInfo callback; use a typed fixture");
+  }
+  const fixture = requireRecord(raw, "options.user.validateUserInfo");
+  rejectUnknownKeys(
+    fixture,
+    ["action", "providerId", "errorCode", "errorDescription", "throwMessage"],
+    "options.user.validateUserInfo",
+  );
+  const str = (key: string): string => {
+    const value = fixture[key];
+    if (value === undefined) return "";
+    if (typeof value !== "string") {
+      throw new Error(`options.user.validateUserInfo.${key} must be a string`);
+    }
+    return value;
+  };
+  return {
+    action: str("action"),
+    providerId: str("providerId"),
+    errorCode: str("errorCode"),
+    errorDescription: str("errorDescription"),
+    throwMessage: str("throwMessage"),
+  };
 }
 
 type HostOAuthOptions = {
@@ -2403,6 +2474,15 @@ function hostConfigToml(profile: Profile): string {
         ...(field.defaultJson !== undefined
           ? [`default_json = ${tomlString(field.defaultJson)}`]
           : []),
+        ...(field.validatorKind !== undefined
+          ? [`validator = ${tomlString(field.validatorKind)}`]
+          : []),
+        ...(field.transformKind !== undefined
+          ? [`transform = ${tomlString(field.transformKind)}`]
+          : []),
+        ...(field.transformPrefix !== undefined
+          ? [`transform_prefix = ${tomlString(field.transformPrefix)}`]
+          : []),
       ]),
     ]),
     "",
@@ -2503,6 +2583,17 @@ function hostConfigToml(profile: Profile): string {
                 ]),
               ]
             : []),
+        ]
+      : []),
+    ...(accountOptions.validateUserInfo !== null
+      ? [
+          "",
+          "[auth.user.validate_user_info]",
+          `action = ${tomlString(accountOptions.validateUserInfo.action)}`,
+          `provider_id = ${tomlString(accountOptions.validateUserInfo.providerId)}`,
+          `error_code = ${tomlString(accountOptions.validateUserInfo.errorCode)}`,
+          `error_description = ${tomlString(accountOptions.validateUserInfo.errorDescription)}`,
+          `throw_message = ${tomlString(accountOptions.validateUserInfo.throwMessage)}`,
         ]
       : []),
     "",

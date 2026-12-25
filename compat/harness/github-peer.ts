@@ -33,6 +33,15 @@ export type GithubPeerBehavior = {
   userBehavior: "success" | "status500" | "status404" | "redirect" | "invalid_json";
   emailsBehavior: "success" | "status500" | "status404" | "redirect";
   tokenExpiresIn: number;
+  refreshTokenBehavior:
+    | "success"
+    | "no_rotate"
+    | "error_200"
+    | "status400"
+    | "missing_access";
+  refreshExpiresIn: number;
+  refreshScope: string;
+  refreshIdToken: string;
   includeRefreshToken: boolean;
   scope: string;
   expectedClientId: string;
@@ -164,6 +173,10 @@ function defaultBehavior(): GithubPeerBehavior {
     userBehavior: "success",
     emailsBehavior: "success",
     tokenExpiresIn: 28800,
+    refreshTokenBehavior: "success",
+    refreshExpiresIn: 3600,
+    refreshScope: "",
+    refreshIdToken: "",
     includeRefreshToken: true,
     scope: "read:user,user:email",
     expectedClientId: "",
@@ -242,6 +255,7 @@ export async function startGithubPeer(
   let redirectTargetRequests = 0;
   let origin = "";
   const validAccessTokens = new Set<string>();
+  const validRefreshTokens = new Set<string>();
   const sockets = new Set<Socket>();
   const pendingResponses = new Set<ServerResponse>();
 
@@ -346,6 +360,60 @@ export async function startGithubPeer(
         body,
         rawBody,
       });
+      if (body.grant_type === "refresh_token") {
+        const mode = behavior.refreshTokenBehavior;
+        if (mode === "error_200") {
+          sendJson(response, 200, {
+            error: "bad_refresh_token",
+            error_description:
+              "The refresh token passed is incorrect or expired.",
+          });
+          return;
+        }
+        if (mode === "status400") {
+          sendJson(response, 400, {
+            error: "bad_refresh_token",
+            error_description:
+              "The refresh token passed is incorrect or expired.",
+          });
+          return;
+        }
+        if (mode === "missing_access") {
+          sendJson(response, 200, {
+            token_type: "bearer",
+            scope: behavior.refreshScope || behavior.scope,
+          });
+          return;
+        }
+        const presented = body.refresh_token ?? "";
+        if (!validRefreshTokens.has(presented)) {
+          sendJson(response, 200, {
+            error: "invalid_grant",
+            error_description: "synthetic invalid refresh token",
+          });
+          return;
+        }
+        const accessToken = `gho_refreshed_${randomBytes(16).toString("hex")}`;
+        accessTokens.push(accessToken);
+        validAccessTokens.add(accessToken);
+        const tokenPayload: Record<string, unknown> = {
+          token_type: "bearer",
+          access_token: accessToken,
+          expires_in: behavior.refreshExpiresIn,
+          scope: behavior.refreshScope || behavior.scope,
+        };
+        if (mode !== "no_rotate") {
+          const refreshToken = `ghr_refreshed_${randomBytes(16).toString("hex")}`;
+          refreshTokens.push(refreshToken);
+          validRefreshTokens.add(refreshToken);
+          tokenPayload.refresh_token = refreshToken;
+        }
+        if (behavior.refreshIdToken.length > 0) {
+          tokenPayload.id_token = behavior.refreshIdToken;
+        }
+        sendJson(response, 200, tokenPayload);
+        return;
+      }
       if (behavior.tokenBehavior === "timeout") {
         pendingResponses.add(response);
         response.on("close", () => pendingResponses.delete(response));
@@ -403,6 +471,7 @@ export async function startGithubPeer(
       const refreshToken = `ghr_synthetic_${randomBytes(16).toString("hex")}`;
       accessTokens.push(accessToken);
       refreshTokens.push(refreshToken);
+      validRefreshTokens.add(refreshToken);
       validAccessTokens.add(accessToken);
       const tokenPayload: Record<string, unknown> = {
         token_type: "bearer",
@@ -575,6 +644,7 @@ export async function startGithubPeer(
       accessTokens.length = 0;
       refreshTokens.length = 0;
       validAccessTokens.clear();
+      validRefreshTokens.clear();
       redirectTargetRequests = 0;
     },
     clearRequests() {

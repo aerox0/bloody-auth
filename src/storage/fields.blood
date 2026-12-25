@@ -28,6 +28,8 @@ pub struct ResolvedField {
     pub is_id: bool,
     pub references_id: bool,
     pub core: bool,
+    pub validator: Option<FieldValidator> = Option.None,
+    pub transform: Option<FieldTransform> = Option.None,
 }
 
 @derive(Eq)
@@ -333,6 +335,8 @@ pub fn resolved_model(config: Config, model: str) -> Option<ResolvedModel> {
             is_id: false,
             references_id: false,
             core: false,
+            validator: additional.validator,
+            transform: additional.transform.clone(),
         })
     }
     Option.Some(ResolvedModel {
@@ -417,6 +421,12 @@ pub fn valid_model_configs(config: Config) -> bool {
                 if parsed.is_err() {
                     return false
                 }
+            }
+            match additional.transform.clone() {
+                .Some(.Prefix { prefix }) => if prefix.is_empty() {
+                    return false
+                },
+                _ => (),
             }
             seen_canonical.push(additional.name.clone())
             columns.push(additional.column.clone())
@@ -535,6 +545,113 @@ priv fn validate_integer_value(value: std.json.Value) -> bool {
         .None => match value.as_u64() {
             .Some(unsigned) => unsigned <= std.i64.MAX.to_u64(),
             .None => false,
+        },
+    }
+}
+
+priv fn validator_failed(message: str) -> AuthError {
+    AuthError.new(.InvalidInput, 400u16, "VALIDATION_ERROR".clone(), message)
+}
+
+priv fn valid_email_text(text: str) -> bool {
+    if text.is_empty() || text.len > 320u64 {
+        return false
+    }
+    let at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 64u8 {
+            if at is Option.Some { .. } {
+                return false
+            }
+            at = .Some(i)
+        } else if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    match at {
+        .None => false,
+        .Some(pos) => {
+            if pos == 0u64 || pos + 1u64 >= text.len {
+                return false
+            }
+            let domain: str = text[pos + 1u64..text.len].clone()
+            if !domain.contains(".".clone()) {
+                return false
+            }
+            let dot: u64 = 0u64
+            let dot_found: bool = false
+            let j: u64 = 0u64
+            while j < domain.len {
+                if domain.byte(j) == 46u8 {
+                    dot = j
+                    dot_found = true
+                    break
+                }
+                j += 1u64
+            }
+            dot_found && dot > 0u64 && dot + 1u64 < domain.len
+        },
+    }
+}
+
+priv fn apply_field_validator(
+    field: ResolvedField,
+    value: std.json.Value,
+) -> Result<std.json.Value, AuthError> {
+    match field.validator {
+        .None => Result.Ok(value.clone()),
+        .Some(.Email) => match value {
+            .Str { value: text } => if valid_email_text(text.clone()) {
+                Result.Ok(value.clone())
+            } else {
+                Result.Err(validator_failed("Invalid email address".clone()))
+            },
+            _ => Result.Err(validator_failed("Invalid email address".clone())),
+        },
+    }
+}
+
+priv fn field_text_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { .. } => value.encode(),
+        _ => value.encode(),
+    }
+}
+
+priv fn apply_field_transform(
+    transform: Option<FieldTransform>,
+    value: std.json.Value,
+) -> std.json.Value {
+    match transform {
+        .None => value,
+        .Some(kind) => {
+            let text: str = field_text_value(value.clone())
+            let out: str = match kind {
+                .Lowercase => credential_unicode_lower(text),
+                .Uppercase => {
+                    let upper: str = ""
+                    let i: u64 = 0u64
+                    while i < text.len {
+                        let b: u8 = text.byte(i)
+                        if b >= 97u8 && b <= 122u8 {
+                            std.text.push_byte(mut upper, b - 32u8)
+                        } else {
+                            std.text.push_byte(mut upper, b)
+                        }
+                        i += 1u64
+                    }
+                    upper
+                },
+                .Trim => text.trim().clone(),
+                .Prefix { prefix } => "${prefix}${text}",
+            }
+            std.json.Value.Str { value: out }
         },
     }
 }
@@ -766,15 +883,27 @@ priv fn project_fields(
                     }
                     continue
                 }
-                let validated: std.json.Value = match validate_value_for_field(
+                let validated: std.json.Value = match apply_field_validator(
                     field.clone(),
                     raw,
+                ) {
+                    .Ok(value) => value,
+                    .Err(err) => return Result.Err(err),
+                }
+                let typed: std.json.Value = match validate_value_for_field(
+                    field.clone(),
+                    validated,
                     allow_numeric_text,
                 ) {
                     .Ok(value) => value,
                     .Err(err) => return Result.Err(err),
                 }
-                first = push_json_field(mut out, first, out_key, validated)
+                let transformed: std.json.Value = if mode is Projection.Input {
+                    apply_field_transform(field.transform.clone(), typed)
+                } else {
+                    typed
+                }
+                first = push_json_field(mut out, first, out_key, transformed)
             },
             .None => {
                 if mode is Projection.Input && apply_defaults {
@@ -942,6 +1071,53 @@ pub fn project_additional_update(
         .Ok(value) => value,
         .Err(err) => fail err,
     }
+}
+
+/// Resolve provider-returned account fields like upstream
+/// `resolveOAuthAccountFields`: ignore reserved core columns, undeclared keys
+/// and `input: false` fields, validate declared values with their input
+/// validator, and leave transforms for the persistence write.
+pub fn project_provider_fields(
+    row_json: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => fail field_projection_error(),
+    };
+    let (keys, values) = match parse_object(row_json) {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    };
+    let out: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.input {
+            continue
+        }
+        match object_index(keys.view_of(), field.canonical.clone()) {
+            .None => (),
+            .Some(index) => {
+                let raw: std.json.Value = values[index].clone()
+                let validated: std.json.Value = match apply_field_validator(
+                    field.clone(),
+                    raw,
+                ) {
+                    .Ok(value) => value,
+                    .Err(err) => fail err,
+                }
+                first = push_json_field(
+                    mut out,
+                    first,
+                    field.canonical.clone(),
+                    validated,
+                )
+            },
+        }
+    }
+    out.push("}")
+    out
 }
 
 /// Build a canonical row for persistence: validates supplied fields, applies

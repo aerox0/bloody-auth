@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { hkdfSync } from "node:crypto";
+import { createHash, hkdfSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -1748,6 +1748,532 @@ async function runReferenceOAuthDirect(
   throw new Error(`Unknown OAuth direct operation: ${operation}`);
 }
 
+
+function fixtureEmailValidator(): Record<string, unknown> {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "bloody-fixture",
+      validate(value: unknown): unknown {
+        if (
+          typeof value !== "string" ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+        ) {
+          return { issues: [{ message: "Invalid email address" }] };
+        }
+        return { value };
+      },
+    },
+  };
+}
+
+function translateAdditionalFieldFixtures(
+  raw: unknown,
+): unknown {
+  if (!isRecord(raw)) return raw;
+  const out: Record<string, unknown> = { ...raw };
+  for (const [name, value] of Object.entries(raw)) {
+    if (!isRecord(value)) continue;
+    const next: Record<string, unknown> = { ...value };
+    if (isRecord(value.validator)) {
+      if (value.validator.kind !== "email") {
+        throw new Error(`Unsupported validator fixture for ${name}`);
+      }
+      next.validator = { input: fixtureEmailValidator() };
+    }
+    if (isRecord(value.transform)) {
+      const kind = value.transform.kind;
+      if (kind === "lowercase") {
+        next.transform = { input: (v: unknown) => String(v).toLowerCase() };
+      } else if (kind === "uppercase") {
+        next.transform = { input: (v: unknown) => String(v).toUpperCase() };
+      } else if (kind === "trim") {
+        next.transform = { input: (v: unknown) => String(v).trim() };
+      } else if (kind === "prefix") {
+        const prefix =
+          typeof value.transform.prefix === "string"
+            ? value.transform.prefix
+            : "";
+        if (prefix.length === 0) {
+          throw new Error(`Missing prefix for ${name} transform fixture`);
+        }
+        next.transform = { input: (v: unknown) => `${prefix}${String(v)}` };
+      } else {
+        throw new Error(`Unsupported transform fixture for ${name}`);
+      }
+    }
+    out[name] = next;
+  }
+  return out;
+}
+
+function applyReferenceOptionFixtures(
+  options: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...options };
+  if (isRecord(options.user)) {
+    const user: Record<string, unknown> = { ...options.user };
+    if (isRecord(user.validateUserInfo)) {
+      const fixture = user.validateUserInfo;
+      const action =
+        typeof fixture.action === "string" ? fixture.action : "";
+      const providerId =
+        typeof fixture.providerId === "string" ? fixture.providerId : "";
+      const errorCode =
+        typeof fixture.errorCode === "string" ? fixture.errorCode : "";
+      const errorDescription =
+        typeof fixture.errorDescription === "string"
+          ? fixture.errorDescription
+          : "";
+      const throwMessage =
+        typeof fixture.throwMessage === "string" ? fixture.throwMessage : "";
+      user.validateUserInfo = async (data: unknown): Promise<unknown> => {
+        const source = isRecord(data) && isRecord(data.source)
+          ? data.source
+          : {};
+        const sourceAction =
+          typeof source.action === "string" ? source.action : "";
+        const oauth = isRecord(source.oauth) ? source.oauth : {};
+        const sourceProvider =
+          typeof oauth.providerId === "string" ? oauth.providerId : "";
+        if (action.length > 0 && sourceAction !== action) return undefined;
+        if (providerId.length > 0 && sourceProvider !== providerId) {
+          return undefined;
+        }
+        if (throwMessage.length > 0) {
+          throw new Error(throwMessage);
+        }
+        if (errorCode.length > 0) {
+          return {
+            error: errorCode,
+            errorDescription:
+              errorDescription.length > 0 ? errorDescription : undefined,
+          };
+        }
+        return undefined;
+      };
+    }
+    if (user.additionalFields !== undefined) {
+      user.additionalFields = translateAdditionalFieldFixtures(
+        user.additionalFields,
+      );
+    }
+    out.user = user;
+  }
+  if (isRecord(options.account)) {
+    const account: Record<string, unknown> = { ...options.account };
+    if (account.additionalFields !== undefined) {
+      account.additionalFields = translateAdditionalFieldFixtures(
+        account.additionalFields,
+      );
+    }
+    out.account = account;
+  }
+  return out;
+}
+
+
+type ReferenceFixtureConfig = {
+  id: string;
+  supportsIdToken: boolean;
+  requiresIdTokenNonce: boolean;
+  supportsRefresh: boolean;
+  supportsUserInfo: boolean;
+  verifyMode: string;
+  validTokens: string[];
+  expectedNonce: string;
+  profile: {
+    name: string;
+    email: string;
+    image: string;
+    emailVerified: boolean;
+    subject: string;
+    data: Record<string, unknown>;
+  };
+  userFields: Record<string, unknown>;
+  accountFields: Record<string, unknown> | undefined;
+  accountFieldsError: string;
+  userInfoNull: boolean;
+  refreshMode: string;
+  refreshAccessToken: string;
+  refreshRefreshToken: string;
+  refreshIdToken: string;
+  refreshExpiresIn: number;
+  exchangeAccessToken: string;
+  exchangeRefreshToken: string;
+  exchangeIdToken: string;
+  exchangeExpiresIn: number;
+  lastTokens?: unknown;
+  lastProfile?: unknown;
+};
+
+function parseReferenceFixtureConfig(input: Record<string, unknown>): ReferenceFixtureConfig {
+  const profileRaw = isRecord(input.profile) ? input.profile : {};
+  const subject =
+    typeof profileRaw.subject === "string" ? profileRaw.subject : "fixture-subject";
+  const data = isRecord(profileRaw.data)
+    ? { ...profileRaw.data, sub: subject }
+    : { sub: subject };
+  const str = (key: string, fallback: string): string =>
+    typeof input[key] === "string" ? (input[key] as string) : fallback;
+  const bool = (key: string, fallback: boolean): boolean =>
+    typeof input[key] === "boolean" ? (input[key] as boolean) : fallback;
+  const num = (key: string, fallback: number): number =>
+    typeof input[key] === "number" ? (input[key] as number) : fallback;
+  let accountFields: Record<string, unknown> | undefined;
+  if (isRecord(input.accountFields)) {
+    accountFields = { ...input.accountFields };
+  } else if (typeof input.accountFieldsJson === "string") {
+    try {
+      const parsed = JSON.parse(input.accountFieldsJson);
+      if (isRecord(parsed)) accountFields = parsed;
+    } catch {
+      accountFields = undefined;
+    }
+  }
+  const userFields = isRecord(input.userFields) ? { ...input.userFields } : {};
+  return {
+    id: str("id", "fixture"),
+    supportsIdToken: bool("supportsIdToken", true),
+    requiresIdTokenNonce: bool("requiresIdTokenNonce", false),
+    supportsRefresh: bool("supportsRefresh", true),
+    supportsUserInfo: bool("supportsUserInfo", true),
+    verifyMode: str("verifyMode", "accept"),
+    validTokens: Array.isArray(input.validTokens)
+      ? input.validTokens.filter((v): v is string => typeof v === "string")
+      : [],
+    expectedNonce: str("expectedNonce", ""),
+    profile: {
+      name: typeof profileRaw.name === "string" ? profileRaw.name : "Fixture User",
+      email: typeof profileRaw.email === "string" ? profileRaw.email : "",
+      image: typeof profileRaw.image === "string" ? profileRaw.image : "",
+      emailVerified:
+        typeof profileRaw.emailVerified === "boolean"
+          ? profileRaw.emailVerified
+          : true,
+      subject,
+      data,
+    },
+    userFields,
+    accountFields,
+    accountFieldsError: str("accountFieldsError", ""),
+    userInfoNull: bool("userInfoNull", false),
+    refreshMode: str("refreshMode", "rotate"),
+    refreshAccessToken: str("refreshAccessToken", "fixture-refreshed-access-token"),
+    refreshRefreshToken: str("refreshRefreshToken", "fixture-refreshed-refresh-token"),
+    refreshIdToken: str("refreshIdToken", "fixture-refreshed-id-token"),
+    refreshExpiresIn: num("refreshExpiresIn", 3600),
+    exchangeAccessToken: str("exchangeAccessToken", "fixture-access-token"),
+    exchangeRefreshToken: str("exchangeRefreshToken", "fixture-refresh-token"),
+    exchangeIdToken: str("exchangeIdToken", "fixture-id-token"),
+    exchangeExpiresIn: num("exchangeExpiresIn", 3600),
+  };
+}
+
+function referenceFixtureTokens(
+  config: ReferenceFixtureConfig,
+  mode: "exchange" | "refresh",
+): Record<string, unknown> {
+  const expiresIn =
+    mode === "exchange" ? config.exchangeExpiresIn : config.refreshExpiresIn;
+  const accessToken =
+    mode === "exchange"
+      ? config.exchangeAccessToken
+      : config.refreshAccessToken;
+  const refreshRaw =
+    mode === "exchange"
+      ? config.exchangeRefreshToken
+      : config.refreshMode === "no_rotate"
+        ? ""
+        : config.refreshRefreshToken;
+  const idTokenRaw =
+    mode === "exchange"
+      ? config.supportsIdToken
+        ? config.exchangeIdToken
+        : ""
+      : config.refreshIdToken;
+  return {
+    tokenType: "bearer",
+    accessToken,
+    refreshToken: refreshRaw.length > 0 ? refreshRaw : undefined,
+    accessTokenExpiresAt:
+      expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000) : undefined,
+    refreshTokenExpiresAt: undefined,
+    scopes: [],
+    idToken: idTokenRaw.length > 0 ? idTokenRaw : undefined,
+  };
+}
+
+function referenceFixtureUserInfo(config: ReferenceFixtureConfig): Record<string, unknown> {
+  return {
+    user: {
+      name: config.profile.name,
+      email: config.profile.email.length > 0 ? config.profile.email : undefined,
+      image: config.profile.image.length > 0 ? config.profile.image : undefined,
+      emailVerified: config.profile.emailVerified,
+      ...config.userFields,
+    },
+    data: config.profile.data,
+  };
+}
+
+function buildReferenceFixtureProvider(config: ReferenceFixtureConfig): Record<string, unknown> {
+  const provider: Record<string, unknown> = {
+    id: config.id,
+    name: "Fixture",
+    accountSubject: ({ profile }: { profile?: Record<string, unknown> }) =>
+      profile && typeof profile.sub === "string"
+        ? profile.sub
+        : config.profile.subject,
+    requiresIdTokenNonce: config.requiresIdTokenNonce,
+    createAuthorizationURL(data: {
+      state: string;
+      codeVerifier?: string;
+      redirectURI: string;
+      scopes?: string[];
+      loginHint?: string;
+      idTokenNonce?: string;
+      additionalParams?: Record<string, string>;
+    }): URL {
+      const url = new URL("https://fixture.example.test/authorize");
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("client_id", `${config.id}-client`);
+      url.searchParams.set("redirect_uri", data.redirectURI);
+      url.searchParams.set("state", data.state);
+      url.searchParams.set(
+        "code_challenge",
+        createHash("sha256").update(data.codeVerifier ?? "").digest("base64url"),
+      );
+      url.searchParams.set("code_challenge_method", "S256");
+      if (data.scopes && data.scopes.length > 0) {
+        url.searchParams.set("scope", data.scopes.join(" "));
+      }
+      if (data.loginHint) url.searchParams.set("login_hint", data.loginHint);
+      if (data.idTokenNonce) url.searchParams.set("nonce", data.idTokenNonce);
+      for (const [key, value] of Object.entries(data.additionalParams ?? {})) {
+        url.searchParams.set(key, value);
+      }
+      return url;
+    },
+    async validateAuthorizationCode() {
+      return referenceFixtureTokens(config, "exchange");
+    },
+    ...(config.supportsRefresh
+      ? {
+          async refreshAccessToken() {
+            if (config.refreshMode === "fail" || config.refreshMode === "error_200") {
+              throw new Error("provider refresh failed");
+            }
+            return referenceFixtureTokens(config, "refresh");
+          },
+        }
+      : {}),
+    async getUserInfo(tokens: unknown) {
+      config.lastTokens = tokens ?? null;
+      if (config.userInfoNull) return null;
+      const info = referenceFixtureUserInfo(config);
+      config.lastProfile = isRecord(info) ? info.user ?? null : null;
+      return info;
+    },
+    async getUserInfoFromIdToken(idToken: string) {
+      config.lastTokens = { idToken };
+      if (config.userInfoNull) return null;
+      const info = referenceFixtureUserInfo(config);
+      config.lastProfile = isRecord(info) ? info.user ?? null : null;
+      return info;
+    },
+    disableImplicitSignUp: false,
+    disableSignUp: false,
+    options: {
+      clientId: `${config.id}-client`,
+      clientSecret: "fixture-secret",
+      verifyIdToken: async (token: string, nonce?: string) => {
+        if (config.verifyMode === "reject") return false;
+        if (config.validTokens.length > 0 && !config.validTokens.includes(token)) {
+          return false;
+        }
+        if (config.expectedNonce.length > 0 && nonce !== config.expectedNonce) {
+          return false;
+        }
+        return true;
+      },
+      getAccountFields: async (tokens: unknown, userInfo: unknown) => {
+        config.lastTokens = tokens ?? null;
+        config.lastProfile = userInfo ?? null;
+        if (config.accountFieldsError.length > 0) {
+          throw new Error(config.accountFieldsError);
+        }
+        return config.accountFields;
+      },
+    },
+  };
+  return provider;
+}
+
+async function installReferenceFixtureProvider(
+  authContext: Record<string, unknown>,
+  config: ReferenceFixtureConfig,
+): Promise<void> {
+  const list = authContext.socialProviders;
+  if (!Array.isArray(list)) {
+    throw new Error("Reference socialProviders is unavailable");
+  }
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i];
+    if (isRecord(entry) && entry.id === config.id) list.splice(i, 1);
+  }
+  list.push(buildReferenceFixtureProvider(config));
+}
+
+
+function referenceRegistryInventory(
+  authApi: Record<string, unknown>,
+): Record<string, unknown> {
+  const operations: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(authApi)) {
+    if (typeof value !== "function") continue;
+    const fn = value as unknown as {
+      path?: unknown;
+      options?: { method?: unknown };
+    };
+    if (typeof fn.path !== "string" || fn.path.length === 0) continue;
+    const method =
+      typeof fn.options?.method === "string"
+        ? fn.options.method.toUpperCase()
+        : "POST";
+    const pair = `${method} ${fn.path}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    const visibility = key === "setPassword" ? "private" : "public";
+    operations.push({
+      id: key,
+      method,
+      path: fn.path,
+      visibility,
+      policy: "public",
+      errors: [],
+      input_type: "",
+      output_type: "",
+    });
+  }
+  return {
+    operations,
+    public_types: [],
+    features: [],
+  };
+}
+
+async function runReferenceLinkedDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  operation = operation.replace("linked.facade.", "linked.direct.");
+  const headers = new Headers();
+  const hasCookie =
+    typeof input.cookie === "string" && input.cookie.length > 0;
+  if (hasCookie) {
+    headers.set("cookie", input.cookie as string);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  let query: Record<string, unknown> = isRecord(input.query) ? { ...input.query } : {};
+  if (operation === "linked.direct.callback" && !isRecord(input.query)) {
+    for (const key of ["code", "error", "error_description", "state", "user", "iss", "device_id"]) {
+      if (typeof input[key] === "string") query[key] = input[key];
+    }
+  }
+  const withHeaders = (args: Record<string, unknown>): Record<string, unknown> =>
+    hasCookie ? { ...args, headers } : args;
+  let methodName: string;
+  let args: Record<string, unknown>;
+  if (operation === "linked.direct.linkSocial") {
+    methodName = "linkSocialAccount";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.signInSocial") {
+    methodName = "signInSocial";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.getAccessToken") {
+    methodName = "getAccessToken";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.refreshToken") {
+    methodName = "refreshToken";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.unlinkAccount") {
+    methodName = "unlinkAccount";
+    args = withHeaders({ body });
+  } else if (operation === "linked.direct.listAccounts") {
+    methodName = "listUserAccounts";
+    args = withHeaders({});
+  } else if (operation === "linked.direct.accountInfo") {
+    methodName = "accountInfo";
+    args = withHeaders({ query });
+  } else if (operation === "linked.direct.callback") {
+    methodName = "callbackOAuth";
+    const id = typeof input.id === "string" ? input.id : "fixture";
+    args = withHeaders({ params: { id }, query });
+  } else {
+    throw new Error(`Unknown linked direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  args.returnHeaders = true;
+  try {
+    const raw = await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    if (isRecord(raw) && "response" in raw) {
+      const value = raw.response === undefined ? null : raw.response;
+      return {
+        ok: true,
+        status: 200,
+        value,
+        headers: referenceHeaderPairs(raw.headers),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      value: raw === undefined ? null : raw,
+      headers: [],
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : 500;
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error) ?? "";
+      return {
+        ok: true,
+        redirect: true,
+        status: statusCode,
+        location,
+        headers: errorHeaders,
+      };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    return {
+      ok: false,
+      status: statusCode,
+      code: typeof errorBody.code === "string" ? errorBody.code : "",
+      message:
+        typeof errorBody.message === "string"
+          ? errorBody.message
+          : typeof error.message === "string"
+            ? error.message
+            : "",
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceWorker(): Promise<void> {
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
@@ -1764,6 +2290,8 @@ async function runReferenceWorker(): Promise<void> {
   let cookiesModule: ReferenceCookiesModule | null = null;
   let betterCallModule: ReferenceBetterCallModule | null = null;
   let credentialFixtureCookie: string | undefined;
+  let authContextRef: Record<string, unknown> | null = null;
+  let referenceFixtureConfig: ReferenceFixtureConfig | null = null;
   let lastOAuthState: unknown = null;
   let shuttingDown = false;
 
@@ -1869,9 +2397,8 @@ async function runReferenceWorker(): Promise<void> {
             workerConfig.profile.schema,
             cloneRequire,
           );
-          const options = referenceAuthOptions(
-            workerConfig.profile,
-            database,
+          const options = applyReferenceOptionFixtures(
+            referenceAuthOptions(workerConfig.profile, database),
           );
           const effects = workerConfig.profile.effects;
           const hookFixtures: ProfileHookFixture[] = Array.isArray(
@@ -2650,6 +3177,7 @@ async function runReferenceWorker(): Promise<void> {
           if (!authContext?.internalAdapter) {
             throw new Error("Reference internal adapter is unavailable");
           }
+          authContextRef = authContext as unknown as Record<string, unknown>;
           internalAdapter = authContext.internalAdapter;
           const handler = toNodeHandler(auth);
           server = createServer((request, response) => {
@@ -2891,6 +3419,52 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "user.facade.deleteCallback"
           ) {
             value = await runReferenceUserDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (message.operation === "oauth.fixture.last") {
+            value = {
+              tokens:
+                referenceFixtureConfig?.lastTokens ?? null,
+              profile:
+                referenceFixtureConfig?.lastProfile ?? null,
+            };
+          } else if (message.operation === "registry.inventory") {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = referenceRegistryInventory(authApi);
+          } else if (message.operation === "oauth.fixture.configure") {
+            if (!authContextRef) {
+              throw new Error("Reference auth context is unavailable");
+            }
+            referenceFixtureConfig = parseReferenceFixtureConfig(message.input);
+            await installReferenceFixtureProvider(
+              authContextRef,
+              referenceFixtureConfig,
+            );
+            value = { ok: true };
+          } else if (
+            message.operation === "linked.direct.linkSocial" ||
+            message.operation === "linked.direct.signInSocial" ||
+            message.operation === "linked.direct.callback" ||
+            message.operation === "linked.direct.getAccessToken" ||
+            message.operation === "linked.direct.refreshToken" ||
+            message.operation === "linked.direct.accountInfo" ||
+            message.operation === "linked.direct.listAccounts" ||
+            message.operation === "linked.direct.unlinkAccount" ||
+            message.operation === "linked.facade.listAccounts" ||
+            message.operation === "linked.facade.linkSocial" ||
+            message.operation === "linked.facade.unlinkAccount" ||
+            message.operation === "linked.facade.accountInfo" ||
+            message.operation === "linked.facade.getAccessToken" ||
+            message.operation === "linked.facade.refreshToken"
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceLinkedDirect(
               authApi,
               message.operation,
               message.input,

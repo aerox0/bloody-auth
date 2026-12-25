@@ -1047,7 +1047,10 @@ priv fn update_account_matching(
     update_json: str,
 ) -> Option<Account> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let now_text: str = format_iso_millis(std.sys.Clock.wall())
-    let prepared: str = match prepared_account_update_json(update_json, now_text) {
+    let projected_additional: str =
+        project_additional_update(update_json.clone(), "account".clone(), config.clone())?
+    let merged_update: str = merge_json_objects(update_json, projected_additional)?
+    let prepared: str = match prepared_account_update_json(merged_update, now_text) {
         .Ok(value) => value,
         .Err(err) => fail err,
     }
@@ -1269,6 +1272,182 @@ pub fn find_account_by_id_with_config(
         .Ok(value) => value,
         .Err(err) => fail storage_error_for(err, .Identity),
     }
+}
+
+/// List every account row owned by one user in deterministic creation order.
+pub fn find_accounts_by_user_with_config(
+    config: Config,
+    user_id: str,
+) -> Vec<Account> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "account".clone())
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let user_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let created_col: str = match model_column(config.clone(), "account".clone(), "createdAt".clone()) {
+        .Some(value) => value,
+        .None => "createdAt".clone(),
+    }
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+    let result: Result<Vec<Account>, sql.Error> = try {
+        Result.Ok(sql.query_as<Account>(statement, [user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Delete one account row by local primary key, mirroring upstream
+/// `internalAdapter.deleteAccount(id)`.
+pub fn delete_account_with_config(
+    config: Config,
+    account_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    if account_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Delete one account row only when it belongs to `user_id`; returns whether a
+/// row was removed.
+pub fn delete_user_account_with_config(
+    config: Config,
+    user_id: str,
+    account_id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    if account_id.trim().is_empty() || user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let table: str = qualified_table(config.clone(), "account".clone())
+    let id_col: str = match model_column(config.clone(), "account".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let user_col: str = match model_column(config.clone(), "account".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "id".clone(),
+        account_id.clone(),
+    )?
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "account".clone(),
+        "userId".clone(),
+        user_id.clone(),
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(user_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [id_bind, user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(changes) => changes == 1i64,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// Public account projection (`parseAccountOutput` minus `scope`): core public
+/// fields in upstream order plus returned additional fields. Tokens, password,
+/// token expiry and hidden additional fields are never included.
+pub fn account_public_json_with_config(
+    config: Config,
+    account: Account,
+) -> str needs { sql.Db } fails { AuthError } {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(mut out, first, "id".clone(), json_quote(account.id.clone()))
+    first = json_object_entry(
+        mut out,
+        first,
+        "accountId".clone(),
+        json_quote(account.account_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "providerId".clone(),
+        json_quote(account.provider_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "userId".clone(),
+        json_quote(account.user_id.clone()),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "createdAt".clone(),
+        json_quote(normalize_iso_millis(account.created_at.clone())),
+    )
+    first = json_object_entry(
+        mut out,
+        first,
+        "updatedAt".clone(),
+        json_quote(normalize_iso_millis(account.updated_at.clone())),
+    )
+    out.push("}")
+    let _ = first
+    let extra: str = if has_returned_additional(config.clone(), "account".clone()) {
+        let id_bind: sql.Val = bind_field_text(
+            config.clone(),
+            "account".clone(),
+            "id".clone(),
+            account.id.clone(),
+        )?
+        match fetch_all_additional_row(
+            config.clone(),
+            "account".clone(),
+            "id".clone(),
+            id_bind,
+        )? {
+            .Some(row) => project_additional_output(row, "account".clone(), config)?,
+            .None => "{}".clone(),
+        }
+    } else {
+        "{}".clone()
+    };
+    merge_json_objects(out, extra)?
 }
 
 /// Resolve an OAuth account key's owner, distinguishing an orphaned account

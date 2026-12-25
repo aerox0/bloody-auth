@@ -255,6 +255,89 @@ priv fn verification_encode_view(
     })
 }
 
+@derive(std.Json)
+priv struct RegistryOperationView {
+    pub id: str,
+    pub method: str,
+    pub path: str,
+    pub visibility: str,
+    pub policy: str,
+    pub errors: Vec<str>,
+    pub input_type: str,
+    pub output_type: str,
+}
+
+@derive(std.Json)
+priv struct RegistryInventoryView {
+    pub operations: Vec<RegistryOperationView>,
+    pub public_types: Vec<str>,
+    pub features: Vec<str>,
+}
+
+priv fn registry_method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET".clone(),
+        .Post => "POST".clone(),
+        .Head => "HEAD".clone(),
+        .Put => "PUT".clone(),
+        .Delete => "DELETE".clone(),
+        .Patch => "PATCH".clone(),
+        .Options => "OPTIONS".clone(),
+        _ => "OTHER".clone(),
+    }
+}
+
+priv fn registry_policy_name(policy: bloody_auth.Policy) -> str {
+    match policy {
+        .Public => "public".clone(),
+        .Session => "session".clone(),
+        .Fresh => "fresh".clone(),
+        .Stored => "stored".clone(),
+        .Trusted => "trusted".clone(),
+    }
+}
+
+priv fn registry_inventory_view(
+    auth: bloody_auth.Auth,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let ops: Vec<RegistryOperationView> = Vec.new<RegistryOperationView>()
+    for op in auth.registry.operations.clone() {
+        let codes: Vec<str> = Vec.new<str>()
+        for spec in op.errors.clone() {
+            codes.push(spec.code.clone())
+        }
+        let visibility: str = match op.visibility {
+            .Public => "public".clone(),
+            .Private => "private".clone(),
+        };
+        ops.push(RegistryOperationView {
+            id: op.id.clone(),
+            method: registry_method_name(op.method),
+            path: op.path.clone(),
+            visibility: visibility,
+            policy: registry_policy_name(op.policy),
+            errors: codes,
+            input_type: op.input_type.clone(),
+            output_type: op.output_type.clone(),
+        })
+    }
+    let type_names: Vec<str> = Vec.new<str>()
+    for t in auth.registry.public_types.clone() {
+        type_names.push(t.name.clone())
+    }
+    let feature_names: Vec<str> = Vec.new<str>()
+    for f in auth.registry.features.clone() {
+        feature_names.push(f.name.clone())
+    }
+    let view: RegistryInventoryView = RegistryInventoryView {
+        operations: ops,
+        public_types: type_names,
+        features: feature_names,
+    }
+    let encoded: str = std.json.encode(view)
+    email_probe_parse_json(encoded)
+}
+
 /// Probe-only private operations for core field mapping and claims tests.
 /// Called through the probe host's ProbeDirect implementation; never mounted
 /// publicly.
@@ -305,6 +388,23 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "oauth.facade.callback"
         || operation == "oauth.facade.callbackPost"
         || operation == "oauth.facade.finish"
+        || operation == "oauth.fixture.configure"
+        || operation == "linked.direct.linkSocial"
+        || operation == "linked.direct.signInSocial"
+        || operation == "linked.direct.callback"
+        || operation == "linked.direct.getAccessToken"
+        || operation == "linked.direct.refreshToken"
+        || operation == "linked.direct.accountInfo"
+        || operation == "linked.direct.listAccounts"
+        || operation == "linked.direct.unlinkAccount"
+        || operation == "registry.inventory"
+        || operation == "oauth.fixture.last"
+        || operation == "linked.facade.listAccounts"
+        || operation == "linked.facade.linkSocial"
+        || operation == "linked.facade.unlinkAccount"
+        || operation == "linked.facade.accountInfo"
+        || operation == "linked.facade.getAccessToken"
+        || operation == "linked.facade.refreshToken"
 }
 
 @derive(std.Json)
@@ -2146,6 +2246,412 @@ priv fn oauth_probe_reply_envelope(
     user_probe_ok_value_with_headers(trimmed, reply.headers.clone(), include_headers)
 }
 
+priv fn linked_probe_error_envelope(
+    status: u16,
+    code: str,
+    message: str,
+    headers: Vec<bloody_auth.Header>,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = "{\"ok\":false,\"status\":${status},\"code\":${bloody_auth.json_quote(code)},\"message\":${bloody_auth.json_quote(message)},\"headers\":${oauth_probe_headers_json(headers)}}"
+    email_probe_parse_json(text)
+}
+
+priv fn linked_probe_reply_envelope(
+    reply: bloody_auth.Reply,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    if reply.status >= 300u16 && reply.status < 400u16 {
+        let location: str = reply.header("Location".clone()) ?? "".clone()
+        let text: str = "{\"ok\":true,\"redirect\":true,\"status\":${reply.status},\"location\":${bloody_auth.json_quote(location)},\"headers\":${oauth_probe_headers_json(reply.headers.clone())}}"
+        return email_probe_parse_json(text)
+    }
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? "".clone()
+    if reply.status >= 400u16 {
+        let trimmed: str = body_text.trim().clone()
+        let code: str = "".clone()
+        let message: str = "".clone()
+        if !trimmed.is_empty() {
+            let parsed: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(trimmed)?)
+            } catch {
+                _ => Option.None,
+            };
+            match parsed {
+                .Some(.Object { keys, values }) => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        if keys[i] == "code" {
+                            match values[i].clone() {
+                                .Str { value } => code = value,
+                                _ => (),
+                            }
+                        } else if keys[i] == "message" {
+                            match values[i].clone() {
+                                .Str { value } => message = value,
+                                _ => (),
+                            }
+                        }
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        }
+        return linked_probe_error_envelope(
+            reply.status,
+            code,
+            message,
+            reply.headers.clone(),
+        )
+    }
+    let trimmed: str = body_text.trim().clone()
+    let value_text: str = if trimmed.is_empty() { "null".clone() } else { trimmed }
+    let text: str = "{\"ok\":true,\"status\":${reply.status},\"value\":${value_text},\"headers\":${oauth_probe_headers_json(reply.headers.clone())}}"
+    email_probe_parse_json(text)
+}
+
+priv fn linked_probe_facade_value(
+    value_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = "{\"ok\":true,\"status\":200,\"value\":${value_json}}"
+    email_probe_parse_json(text)
+}
+
+priv fn linked_probe_facade_error(
+    err: bloody_auth.AuthError,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    linked_probe_error_envelope(
+        err.status,
+        err.code.clone(),
+        err.message.clone(),
+        Vec.new<bloody_auth.Header>(),
+    )
+}
+
+priv fn linked_selection_from_value(
+    value: std.json.Value,
+) -> bloody_auth.AccountSelectionInput {
+    let account_id: Option<str> = match identity_field_value(value.clone(), "accountId".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    };
+    let use_cookie: Option<bool> = match identity_field_value(value.clone(), "useAccountCookie".clone()) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    };
+    let user_id: Option<str> = match identity_field_value(value, "userId".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    };
+    bloody_auth.AccountSelectionInput {
+        account_id: account_id,
+        use_account_cookie: use_cookie,
+        user_id: user_id,
+    }
+}
+
+priv fn linked_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    OAuthFixtureStore,
+} {
+    if operation == "oauth.fixture.configure" {
+        return oauth_fixture_configure(input)
+    }
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let fixture_cfg: OAuthFixtureConfig = oauth_fixture_current()
+    let provider_cfg: bloody_auth.OAuthFixtureProviderConfig =
+        bloody_auth.OAuthFixtureProviderConfig {
+            id: fixture_cfg.id.clone(),
+            supports_id_token: fixture_cfg.supports_id_token,
+            requires_id_token_nonce: fixture_cfg.requires_id_token_nonce,
+            supports_refresh: fixture_cfg.supports_refresh,
+            supports_user_info: fixture_cfg.supports_user_info,
+        }
+    let fixture_auth: bloody_auth.Auth = bloody_auth.Auth {
+        config: bloody_auth.Config {
+            oauth: bloody_auth.OAuthSettings {
+                github: auth.config.oauth.github.clone(),
+                fixture: Option.Some(provider_cfg),
+            },
+            ..auth.config.clone()
+        },
+        ..auth.clone()
+    }
+    if operation == "oauth.fixture.last" {
+        let cfg: OAuthFixtureConfig = oauth_fixture_current()
+        let text: str = "{\"tokens\":${if cfg.last_tokens_json.is_empty() { "null".clone() } else { cfg.last_tokens_json.clone() }},\"profile\":${if cfg.last_profile_json.is_empty() { "null".clone() } else { cfg.last_profile_json.clone() }}}"
+        return email_probe_parse_json(text)
+    }
+    if operation.starts_with("linked.facade.".clone()) {
+        let body_value: std.json.Value = match identity_field_value(input.clone(), "body".clone()) {
+            .Some(value) => value,
+            .None => input.clone(),
+        };
+        let query_value: std.json.Value = match identity_field_value(input.clone(), "query".clone()) {
+            .Some(value) => value,
+            .None => body_value.clone(),
+        };
+        if operation == "linked.facade.listAccounts" {
+            let outcome: Result<Vec<bloody_auth.AccountSummaryOutput>, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_list_accounts(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    bloody_auth.ListUserAccountsInput {},
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if operation == "linked.facade.unlinkAccount" {
+            let account_id: str = match identity_field_value(body_value.clone(), "accountId".clone()) {
+                .Some(.Str { value }) => value,
+                _ => "".clone(),
+            };
+            let outcome: Result<bloody_auth.UnlinkAccountOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_unlink_account(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    bloody_auth.UnlinkAccountInput { account_id: account_id },
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if operation == "linked.facade.accountInfo" {
+            let selection: bloody_auth.AccountSelectionInput = linked_selection_from_value(query_value.clone());
+            let outcome: Result<bloody_auth.AccountInfoOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_account_info(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    selection,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if operation == "linked.facade.getAccessToken" {
+            let selection: bloody_auth.AccountSelectionInput = linked_selection_from_value(body_value.clone());
+            let outcome: Result<bloody_auth.GetAccessTokenOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_get_access_token(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    selection,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if operation == "linked.facade.refreshToken" {
+            let selection: bloody_auth.AccountSelectionInput = linked_selection_from_value(body_value.clone());
+            let outcome: Result<bloody_auth.RefreshTokenOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_refresh_token(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    selection,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+        if operation == "linked.facade.linkSocial" {
+            let provider_id: str = match identity_field_value(body_value.clone(), "provider".clone()) {
+                .Some(.Str { value }) => value,
+                _ => "fixture".clone(),
+            };
+            let callback_url: Option<str> = match identity_field_value(body_value.clone(), "callbackURL".clone()) {
+                .Some(.Str { value }) => Option.Some(value),
+                _ => Option.None,
+            };
+            let error_callback_url: Option<str> = match identity_field_value(body_value.clone(), "errorCallbackURL".clone()) {
+                .Some(.Str { value }) => Option.Some(value),
+                _ => Option.None,
+            };
+            let disable_redirect: Option<bool> = match identity_field_value(body_value.clone(), "disableRedirect".clone()) {
+                .Some(.Bool { value }) => Option.Some(value),
+                _ => Option.None,
+            };
+            let request_sign_up: Option<bool> = match identity_field_value(body_value.clone(), "requestSignUp".clone()) {
+                .Some(.Bool { value }) => Option.Some(value),
+                _ => Option.None,
+            };
+            let scopes: Option<Vec<str>> = match identity_field_value(body_value.clone(), "scopes".clone()) {
+                .Some(.List { items }) => {
+                    let out: Vec<str> = Vec.new<str>()
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match items[i].clone() {
+                            .Str { value } => out.push(value),
+                            _ => (),
+                        }
+                        i += 1u64
+                    }
+                    Option.Some(out)
+                },
+                _ => Option.None,
+            };
+            let login_hint: Option<str> = match identity_field_value(body_value.clone(), "loginHint".clone()) {
+                .Some(.Str { value }) => Option.Some(value),
+                _ => Option.None,
+            };
+            let id_token_json: Option<str> = match identity_field_value(body_value.clone(), "idToken".clone()) {
+                .Some(.Object { .. }) => Option.Some(std.json.encode(identity_field_value(body_value.clone(), "idToken".clone()) ?? .Null)),
+                _ => Option.None,
+            };
+            let additional_params_json: Option<str> = match identity_field_value(body_value.clone(), "additionalParams".clone()) {
+                .Some(.Object { .. }) => Option.Some(std.json.encode(identity_field_value(body_value.clone(), "additionalParams".clone()) ?? .Null)),
+                _ => Option.None,
+            };
+            let additional_data_json: Option<str> = match identity_field_value(body_value.clone(), "additionalData".clone()) {
+                .Some(.Object { .. }) => Option.Some(std.json.encode(identity_field_value(body_value.clone(), "additionalData".clone()) ?? .Null)),
+                _ => Option.None,
+            };
+            let outcome: Result<bloody_auth.LinkSocialOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_link_social(
+                    fixture_auth.clone(),
+                    ctx.clone(),
+                    bloody_auth.LinkSocialInput {
+                        provider: provider_id,
+                        callback_url: callback_url,
+                        error_callback_url: error_callback_url,
+                        disable_redirect: disable_redirect,
+                        request_sign_up: request_sign_up,
+                        scopes: scopes,
+                        login_hint: login_hint,
+                        id_token_json: id_token_json,
+                        additional_params_json: additional_params_json,
+                        additional_data_json: additional_data_json,
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+                .Err(err) => linked_probe_facade_error(err),
+            };
+        }
+    }
+    let body_value: std.json.Value = match identity_field_value(input.clone(), "body".clone()) {
+        .Some(value) => value,
+        .None => input.clone(),
+    }
+    let op_id: str = if operation == "linked.direct.linkSocial" {
+        "linkSocialAccount".clone()
+    } else if operation == "linked.direct.signInSocial" {
+        "signInSocial".clone()
+    } else if operation == "linked.direct.getAccessToken" {
+        "getAccessToken".clone()
+    } else if operation == "linked.direct.refreshToken" {
+        "refreshToken".clone()
+    } else if operation == "linked.direct.unlinkAccount" {
+        "unlinkAccount".clone()
+    } else if operation == "linked.direct.listAccounts" {
+        "listUserAccounts".clone()
+    } else if operation == "linked.direct.accountInfo" {
+        "accountInfo".clone()
+    } else if operation == "linked.direct.callback" {
+        "callbackOAuth".clone()
+    } else {
+        return Result.Err(identity_input_error("unknown linked direct operation"))
+    };
+    let payload: str = if operation == "linked.direct.accountInfo" {
+        let query: std.json.Value = match identity_field_value(input.clone(), "query".clone()) {
+            .Some(value) => value,
+            .None => input.clone(),
+        };
+        "{\"query\":${query.encode()}}"
+    } else if operation == "linked.direct.callback" {
+        let id: str = identity_optional_str(input.clone(), "id".clone())? ?? "fixture".clone()
+        let query: std.json.Value = match identity_field_value(input.clone(), "query".clone()) {
+            .Some(value) => value,
+            .None => {
+                let out: str = "{"
+                let first: bool = true
+                let code_opt: Option<str> = identity_optional_str(input.clone(), "code".clone())?
+                let state_opt: Option<str> = identity_optional_str(input.clone(), "state".clone())?
+                let mut_first: bool = first
+                match code_opt {
+                    .Some(value) => mut_first = bloody_auth.json_object_entry(mut out, mut_first, "code".clone(), bloody_auth.json_quote(value)),
+                    .None => (),
+                }
+                match state_opt {
+                    .Some(value) => mut_first = bloody_auth.json_object_entry(mut out, mut_first, "state".clone(), bloody_auth.json_quote(value)),
+                    .None => (),
+                }
+                out.push("}")
+                let _ = mut_first
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(out)?)
+                } catch {
+                    _ => Option.None,
+                };
+                parsed ?? .Null
+            },
+        };
+        "{\"id\":${bloody_auth.json_quote(id)},\"query\":${query.encode()}}"
+    } else if operation == "linked.direct.listAccounts" {
+        "{}".clone()
+    } else {
+        body_value.encode()
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(fixture_auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
+}
+
 priv fn oauth_direct_probe(
     auth: bloody_auth.Auth,
     operation: str,
@@ -2512,7 +3018,30 @@ pub fn core_probe_execute(
     bloody_auth.CacheSigner,
     CredentialFixture,
     OAuthStateFixture,
+    OAuthFixtureStore,
 } {
+    if operation == "registry.inventory" {
+        return registry_inventory_view(auth)
+    }
+    if operation == "oauth.fixture.configure"
+        || operation == "oauth.fixture.last"
+        || operation == "linked.facade.listAccounts"
+        || operation == "linked.facade.linkSocial"
+        || operation == "linked.facade.unlinkAccount"
+        || operation == "linked.facade.accountInfo"
+        || operation == "linked.facade.getAccessToken"
+        || operation == "linked.facade.refreshToken"
+        || operation == "linked.direct.linkSocial"
+        || operation == "linked.direct.signInSocial"
+        || operation == "linked.direct.callback"
+        || operation == "linked.direct.getAccessToken"
+        || operation == "linked.direct.refreshToken"
+        || operation == "linked.direct.accountInfo"
+        || operation == "linked.direct.listAccounts"
+        || operation == "linked.direct.unlinkAccount"
+    {
+        return linked_direct_probe(auth, operation, input)
+    }
     if operation == "oauth.direct.state"
         || operation == "oauth.direct.begin"
         || operation == "oauth.direct.callback"

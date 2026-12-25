@@ -1180,7 +1180,7 @@ priv fn oauth_begin_id_token(root: std.json.Value) -> Option<IdToken> {
     })
 }
 
-priv fn oauth_maybe_encrypt_token(
+pub fn oauth_maybe_encrypt_token(
     config: Config,
     token: Option<str>,
 ) -> Result<Option<str>, AuthError> needs { std.sys.Random } {
@@ -1202,6 +1202,43 @@ priv fn oauth_maybe_encrypt_token(
         },
         .None => Result.Ok(Option.None),
     }
+}
+
+priv fn oauth_hex_text(text: str) -> bool {
+    if text.is_empty() || text.len % 2u64 != 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let lower: bool = b >= 97u8 && b <= 102u8
+        let upper: bool = b >= 65u8 && b <= 70u8
+        if !digit && !lower && !upper {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Decrypt an OAuth token when `encryptOAuthTokens` is enabled and the stored
+/// value looks encrypted, matching upstream `decryptOAuthToken`.
+pub fn oauth_decrypt_token(config: Config, token: str) -> Result<str, AuthError> {
+    if token.is_empty() || !config.encrypt_oauth_tokens {
+        return Result.Ok(token.clone())
+    }
+    let likely: bool = token.starts_with(ENVELOPE_PREFIX)
+        || oauth_hex_text(token.clone())
+    if !likely {
+        return Result.Ok(token.clone())
+    }
+    let opened: Result<str, AuthError> = try {
+        Result.Ok(open_sealed(token, config.keys.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    opened
 }
 
 priv fn oauth_try_merge(base: str, extra: str) -> str {
@@ -1275,12 +1312,27 @@ priv fn oauth_encrypt_account_tokens(
     Result.Ok((access, refresh))
 }
 
-priv fn oauth_project_account_fields(
+pub fn oauth_project_account_fields(
     config: Config,
     profile: Profile,
 ) -> Result<Option<str>, AuthError> {
+    match profile.account_fields_error.clone() {
+        .Some(message) => {
+            let text: str = if message.is_empty() {
+                "Failed to get user info".clone()
+            } else {
+                message
+            };
+            return Result.Err(oauth_auth_error(
+                400u16,
+                "unable_to_get_user_info".clone(),
+                text,
+            ))
+        },
+        .None => (),
+    }
     let projected_result: Result<str, AuthError> = try {
-        Result.Ok(project_additional_update(
+        Result.Ok(project_provider_fields(
             profile.account_fields_json.clone(),
             "account".clone(),
             config.clone(),
@@ -1298,6 +1350,41 @@ priv fn oauth_project_account_fields(
     } else {
         Result.Ok(Option.Some(projected))
     }
+}
+
+/// Evaluate the typed `user.validateUserInfo` policy fixture, mirroring
+/// upstream `assertValidUserInfo` status/code/message behavior.
+pub fn oauth_assert_valid_user_info(
+    config: Config,
+    action: str,
+    provider_id: str,
+) -> Result<(), AuthError> {
+    let rule: ValidateUserInfoRule = match config.validate_user_info.clone() {
+        .Some(value) => value,
+        .None => return Result.Ok(()),
+    };
+    if !rule.action.is_empty() && rule.action != action {
+        return Result.Ok(())
+    }
+    if !rule.provider_id.is_empty() && rule.provider_id != provider_id {
+        return Result.Ok(())
+    }
+    if !rule.throw_message.is_empty() {
+        return Result.Err(oauth_auth_error(
+            403u16,
+            "validation_failed".clone(),
+            "User validation failed".clone(),
+        ))
+    }
+    if !rule.error_code.is_empty() {
+        let message: str = if rule.error_description.is_empty() {
+            rule.error_code.clone()
+        } else {
+            rule.error_description.clone()
+        };
+        return Result.Err(oauth_auth_error(403u16, rule.error_code.clone(), message))
+    }
+    Result.Ok(())
 }
 
 priv fn oauth_project_user_fields(
@@ -1330,7 +1417,7 @@ priv fn oauth_project_user_fields(
     }
 }
 
-priv fn oauth_account_cookie_headers(
+pub fn oauth_account_cookie_headers(
     call: Call,
     config: Config,
     account_json: str,
@@ -1456,7 +1543,7 @@ priv fn oauth_session_headers(
     result
 }
 
-priv fn oauth_merge_scopes(stored: Option<str>, incoming: Vec<str>) -> str {
+pub fn oauth_merge_scopes(stored: Option<str>, incoming: Vec<str>) -> str {
     let out: Vec<str> = Vec.new<str>()
     match stored {
         .Some(text) => {
@@ -1535,7 +1622,7 @@ priv fn oauth_link_session_live(
     }
 }
 
-priv fn oauth_apply_update_user_info_on_link(
+pub fn oauth_apply_update_user_info_on_link(
     config: Config,
     user_id: str,
     profile: Profile,
@@ -1560,7 +1647,7 @@ priv fn oauth_apply_update_user_info_on_link(
             update_user_with_config(config.clone(), user_id, merged)?
         Result.Ok(updated)
     } catch {
-        err => Result.Err(err),
+        _ => Result.Ok(Option.None),
     };
     result
 }
@@ -1590,6 +1677,23 @@ priv fn oauth_link_account_inner(
             },
             account_headers.clone(),
         )
+    }
+    match oauth_assert_valid_user_info(
+        config.clone(),
+        "link-account".clone(),
+        provider.id.clone(),
+    ) {
+        .Ok(()) => (),
+        .Err(err) => {
+            return (
+                LinkOutcome {
+                    linked: false,
+                    code: err.code.clone(),
+                    message: Option.Some(err.message.clone()),
+                },
+                account_headers.clone(),
+            )
+        },
     }
     let trusted: bool = config.account_linking.trusted_providers.contains(provider.id.clone())
     if (!trusted && !profile.email_verified) || !config.account_linking.enabled {
@@ -1922,6 +2026,23 @@ priv fn oauth_handle_user_info(
             .None => Option.None,
         }
         if linked is Option.None {
+            match oauth_assert_valid_user_info(
+                config.clone(),
+                "link-account".clone(),
+                provider.id.clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    return OAuthUserResult {
+                        error_code: Option.Some(err.code.clone()),
+                        error_description: Option.Some(err.message.clone()),
+                        session: Option.None,
+                        user: Option.None,
+                        is_register: false,
+                        account_headers: mut_account_headers,
+                    }
+                },
+            }
             let trusted: bool = config.account_linking.trusted_providers.contains(provider.id.clone())
             let require_local: bool = config.account_linking.require_local_email_verified
             if (!trusted && !email_verified)
@@ -2055,6 +2176,23 @@ priv fn oauth_handle_user_info(
                 .None => Option.Some(db_user.clone()),
             }
         } else {
+            match oauth_assert_valid_user_info(
+                config.clone(),
+                "sign-in".clone(),
+                provider.id.clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    return OAuthUserResult {
+                        error_code: Option.Some(err.code.clone()),
+                        error_description: Option.Some(err.message.clone()),
+                        session: Option.None,
+                        user: Option.None,
+                        is_register: false,
+                        account_headers: mut_account_headers,
+                    }
+                },
+            }
             let linked_account: Account = linked.clone() ?? db_user_account_placeholder()
             let update_on_sign_in: bool = config.update_account_on_sign_in
             let access_token: Option<str> = Option.None
@@ -2816,6 +2954,86 @@ pub fn oauth_link_state_begin(
     result
 }
 
+
+/// `POST /link-social` OAuth branch: mint link state with the encrypted
+/// initiating session token, then build the provider authorization URL with
+/// linkSocial's scopes/loginHint/additionalParams/redirect controls.
+pub fn oauth_link_state_begin_with_params(
+    call: Call,
+    config: Config,
+    provider: Provider,
+    session: Session,
+    user: User,
+    callback_url: str,
+    error_url: Option<str>,
+    new_user_url: Option<str>,
+    additional_data_json: Option<str>,
+    request_sign_up: Option<bool>,
+    scopes: Vec<str>,
+    login_hint: Option<str>,
+    additional_params: Vec<KeyValue>,
+    disable_redirect: bool,
+) -> Result<(OAuthUrlResponse, Vec<Header>), AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+    OAuthContext,
+} {
+    let result: Result<(OAuthUrlResponse, Vec<Header>), AuthError> = try {
+        let purpose: KeyRing = purpose_keys(
+            config.keys.clone(),
+            PURPOSE_LINK_SESSION_TOKEN.clone(),
+        )?
+        let encrypted: str = seal(session.token.clone(), purpose)?
+        let link: LinkState = LinkState {
+            email: user.email.clone(),
+            user_id: user.id.clone(),
+            encrypted_session_token: Option.Some(encrypted),
+        }
+        let id_token_nonce: Option<str> = if provider.options.requires_id_token_nonce {
+            Option.Some(oauth_random_string(32u64)?)
+        } else {
+            Option.None
+        }
+        let generated: StateGenerated = oauth_generate_state(
+            config.clone(),
+            StateGenerateOptions {
+                callback_url: callback_url.clone(),
+                code_verifier: Option.None,
+                additional_data_json: additional_data_json.clone(),
+                error_url: error_url.clone(),
+                new_user_url: new_user_url.clone(),
+                link: Option.Some(link),
+                request_sign_up: request_sign_up.clone(),
+                id_token_nonce: id_token_nonce.clone(),
+            },
+        )?
+        let authorization: Authorization = Authorization {
+            state: generated.state.clone(),
+            code_verifier: generated.code_verifier.clone(),
+            scopes: scopes.clone(),
+            redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+            login_hint: login_hint.clone(),
+            additional_params: additional_params.clone(),
+            id_token_nonce: id_token_nonce,
+            display: Option.None,
+        }
+        let url: str = provider.authorize(authorization)?
+        Result.Ok((
+            OAuthUrlResponse {
+                url: url.clone(),
+                redirect: !disable_redirect,
+            },
+            generated.headers,
+        ))
+    } catch {
+        err => Result.Err(err),
+    };
+    result
+}
 
 /// Parse a raw query/form string into ordered key/value pairs. Duplicate
 /// keys are preserved; callers apply route-specific duplicate semantics.

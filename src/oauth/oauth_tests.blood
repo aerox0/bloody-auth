@@ -515,6 +515,19 @@ priv layer OAuthCustomProviderService: OAuthProviderService {
         }
     }
 
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        Profile {
+            name: "Custom".clone(),
+            email: Option.Some("custom@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: "custom-userinfo".clone(),
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+
     fn verify_id(_provider: Provider, input: IdToken) -> Profile fails { AuthError } {
         Profile {
             name: "ID Token".clone(),
@@ -589,7 +602,7 @@ test "oauth_provider_service_dispatch_custom_and_config_selection" {
         }
     }
     assert unavailable
-    let unsupported: bool = provide { http.Client.Stub(http.ClientStubConfig.empty()), OAuthProviderService.Default, std.sys.Clock.Fixed } {
+    let unsupported: bool = provide { http.Client.Stub(http.ClientStubConfig.empty()), OAuthProviderService.Default, OAuthCustomProvider.None, std.sys.Clock.Fixed } {
         try {
             let _ = custom.authorize(Authorization {
                 state: "s".clone(),
@@ -868,4 +881,146 @@ test "oauth_begin_storage_failure_maps_to_state_generation_error_shape" {
     let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
     assert text == "{\"message\":\"Unable to create verification\"}"
     assert !text.contains("cause")
+}
+
+test "oauth_validate_user_info_and_account_field_projection" {
+    let base: Config = Config.default()
+    let rule: ValidateUserInfoRule = ValidateUserInfoRule {
+        action: "link-account".clone(),
+        provider_id: "github".clone(),
+        error_code: "domain_blocked".clone(),
+        error_description: "This email domain is not allowed".clone(),
+        throw_message: "".clone(),
+    }
+    let config: Config = Config {
+        validate_user_info: Option.Some(rule.clone()),
+        ..base.clone()
+    }
+    assert oauth_assert_valid_user_info(config.clone(), "sign-in".clone(), "github".clone()) is .Ok(())
+    assert oauth_assert_valid_user_info(config.clone(), "link-account".clone(), "other".clone()) is .Ok(())
+    let blocked: bool = try {
+        let _ = oauth_assert_valid_user_info(config.clone(), "link-account".clone(), "github".clone())?
+        false
+    } catch {
+        e => e.status == 403u16 && e.code == "domain_blocked" && e.message == "This email domain is not allowed"
+    }
+    assert blocked
+    let thrown_config: Config = Config {
+        validate_user_info: Option.Some(ValidateUserInfoRule {
+            throw_message: "validator crashed".clone(),
+            ..rule.clone()
+        }),
+        ..base.clone()
+    }
+    let thrown: bool = try {
+        let _ = oauth_assert_valid_user_info(thrown_config, "link-account".clone(), "github".clone())?
+        false
+    } catch {
+        e => e.status == 403u16 && e.code == "validation_failed" && e.message == "User validation failed"
+    }
+    assert thrown
+
+    let account_config: Config = Config {
+        models: [
+            default_model_config("user", "user"),
+            default_model_config("session", "session"),
+            ModelConfig {
+                model: "account".clone(),
+                table: "account".clone(),
+                fields: Vec.new<FieldMapping>(),
+                additional_fields: [
+                    AdditionalField {
+                        name: "someAccountField".clone(),
+                        column: "some_account_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "serverOwnedField".clone(),
+                        column: "server_owned_field".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: false,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+            },
+            default_model_config("verification", "verification"),
+        ],
+        ..base.clone()
+    }
+    let profile: Profile = Profile {
+        name: "Fixture".clone(),
+        email: Option.Some("fixture@example.test".clone()),
+        image: Option.None,
+        email_verified: true,
+        data_json: "{}".clone(),
+        account_subject: "fixture-subject".clone(),
+        user_fields_json: "{}".clone(),
+        account_fields_json: "{\"providerId\":\"attacker\",\"accountId\":\"attacker\",\"unknown\":\"x\",\"serverOwnedField\":\"ignored\",\"someAccountField\":\"kept\"}".clone(),
+    }
+    let projected: Option<str> = oauth_project_account_fields(account_config.clone(), profile.clone())?
+    assert projected is Option.Some
+    let text: str = projected ?? ""
+    assert text.contains("\"someAccountField\":\"kept\"")
+    assert !text.contains("providerId")
+    assert !text.contains("accountId")
+    assert !text.contains("unknown")
+    assert !text.contains("serverOwnedField")
+    let error_profile: Profile = Profile {
+        account_fields_error: Option.Some("Failed to get user info".clone()),
+        ..profile
+    }
+    let failed: bool = try {
+        let _ = oauth_project_account_fields(account_config, error_profile)?
+        false
+    } catch {
+        e => e.code == "unable_to_get_user_info"
+    }
+    assert failed
+}
+
+test "oauth_decrypt_token_handles_plain_and_encrypted_rotation" {
+    let plain_config: Config = Config {
+        encrypt_oauth_tokens: false,
+        ..Config.default()
+    }
+    assert oauth_decrypt_token(plain_config, "raw-token".clone())? == "raw-token"
+    let secret_old: str = "synthetic-old-oauth-token-secret-0123456789"
+    let secret_new: str = "synthetic-new-oauth-token-secret-0123456789"
+    let old_config: Config = Config {
+        encrypt_oauth_tokens: true,
+        keys: KeyRing {
+            current: KeyEntry { version: 1u64, secret: secret_old.clone() },
+            previous: Vec.new<KeyEntry>(),
+            legacy_secret: Option.None,
+            versioned: true,
+        },
+        ..Config.default()
+    }
+    let sealed: str = provide { std.sys.Random.Fixed } {
+        seal("raw-token".clone(), old_config.keys.clone())?
+    }
+    let rotated_config: Config = Config {
+        encrypt_oauth_tokens: true,
+        keys: KeyRing {
+            current: KeyEntry { version: 2u64, secret: secret_new.clone() },
+            previous: [KeyEntry { version: 1u64, secret: secret_old.clone() }],
+            legacy_secret: Option.None,
+            versioned: true,
+        },
+        ..Config.default()
+    }
+    assert oauth_decrypt_token(old_config, sealed.clone())? == "raw-token"
+    assert oauth_decrypt_token(rotated_config, sealed)? == "raw-token"
 }

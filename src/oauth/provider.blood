@@ -58,6 +58,7 @@ pub struct Profile {
     pub account_subject: str,
     pub user_fields_json: str,
     pub account_fields_json: str,
+    pub account_fields_error: Option<str> = Option.None,
 }
 
 /// Mirrors the client-submitted `idToken` object for direct id-token sign-in.
@@ -98,6 +99,8 @@ pub struct ProviderOptions {
     pub issuer: Option<str>,
     pub requires_id_token_nonce: bool,
     pub supports_id_token: bool,
+    pub supports_refresh: bool = true,
+    pub supports_user_info: bool = true,
     pub user_field_mappings: Vec<OAuthFieldMapping>,
     pub account_field_mappings: Vec<OAuthFieldMapping>,
     pub timeout_ms: u64,
@@ -123,6 +126,8 @@ pub fn ProviderOptions.default() -> ProviderOptions {
         issuer: Option.None,
         requires_id_token_nonce: false,
         supports_id_token: false,
+        supports_refresh: true,
+        supports_user_info: true,
         user_field_mappings: Vec.new<OAuthFieldMapping>(),
         account_field_mappings: Vec.new<OAuthFieldMapping>(),
         timeout_ms: 5000u64,
@@ -163,6 +168,19 @@ pub service OAuthProviderService {
     fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
     fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError };
     fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError };
+    fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
+}
+
+/// Host-supplied custom provider behavior. Production hosts provide
+/// `OAuthCustomProvider.None`, which fails closed for `.Custom` providers;
+/// only the probe host provides a typed fixture implementation.
+pub service OAuthCustomProvider {
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError };
+    fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError };
+    fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
+    fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError };
+    fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError };
+    fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
 }
 
 priv fn provider_unavailable() -> AuthError {
@@ -183,41 +201,48 @@ priv fn unsupported_provider() -> AuthError {
     )
 }
 
-/// Default layer: built-in GitHub dispatch; custom providers must supply a
-/// host layer implementing the service.
-pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client, std.sys.Clock } {
+/// Default layer: built-in GitHub dispatch; custom providers dispatch to the
+/// host-supplied `OAuthCustomProvider` service.
+pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client, std.sys.Clock, OAuthCustomProvider } {
     fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
         match provider.kind {
             .GitHub => github_authorize(provider, input)?,
-            .Custom => fail unsupported_provider(),
+            .Custom => OAuthCustomProvider.authorize(provider, input)?,
         }
     }
 
     fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError } {
         match provider.kind {
             .GitHub => github_exchange(provider, input)?,
-            .Custom => fail unsupported_provider(),
+            .Custom => OAuthCustomProvider.exchange(provider, input)?,
         }
     }
 
     fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
         match provider.kind {
             .GitHub => github_profile(provider, tokens)?,
-            .Custom => fail unsupported_provider(),
+            .Custom => OAuthCustomProvider.profile(provider, tokens)?,
         }
     }
 
     fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError } {
         match provider.kind {
             .GitHub => github_refresh(provider, token)?,
-            .Custom => fail unsupported_provider(),
+            .Custom => OAuthCustomProvider.refresh(provider, token)?,
         }
     }
 
     fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError } {
         match provider.kind {
             .GitHub => github_verify_id(provider, input)?,
-            .Custom => fail unsupported_provider(),
+            .Custom => OAuthCustomProvider.verify_id(provider, input)?,
+        }
+    }
+
+    fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_user_info(provider, tokens)?,
+            .Custom => OAuthCustomProvider.user_info(provider, tokens)?,
         }
     }
 }
@@ -242,6 +267,37 @@ pub layer OAuthProviderService.None: OAuthProviderService {
 
     fn verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
         fail provider_unavailable()
+    }
+
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail provider_unavailable()
+    }
+}
+
+/// Production default: no custom providers are configured.
+pub layer OAuthCustomProvider.None: OAuthCustomProvider {
+    fn authorize(_provider: Provider, _input: Authorization) -> str fails { AuthError } {
+        fail unsupported_provider()
+    }
+
+    fn exchange(_provider: Provider, _input: Exchange) -> Tokens fails { AuthError } {
+        fail unsupported_provider()
+    }
+
+    fn profile(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail unsupported_provider()
+    }
+
+    fn refresh(_provider: Provider, _token: str) -> Tokens fails { AuthError } {
+        fail unsupported_provider()
+    }
+
+    fn verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+        fail unsupported_provider()
+    }
+
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail unsupported_provider()
     }
 }
 
@@ -280,13 +336,57 @@ pub fn Provider.verify_id(
     OAuthProviderService.verify_id(provider, input)?
 }
 
-/// Build the configured provider list. Only `github` is supported; settings
-/// validation rejects unsupported provider tables before this runs.
+pub fn Provider.user_info(
+    provider: Provider,
+    tokens: Tokens,
+) -> Profile needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.user_info(provider, tokens)?
+}
+
+/// Build the configured provider list. Production configuration only ever
+/// resolves `github`; probe direct operations may install a typed fixture
+/// provider on a local config copy.
 pub fn configured_provider(config: Config, id: str) -> Option<Provider> {
     if id == "github" && config.oauth.github is Option.Some { .. } {
         return Option.Some(github(config))
     }
-    Option.None
+    match config.oauth.fixture.clone() {
+        .Some(fixture) => if fixture.id == id {
+            Option.Some(Provider {
+                id: fixture.id.clone(),
+                name: "Fixture".clone(),
+                kind: .Custom,
+                options: ProviderOptions {
+                    client_id: "fixture-client".clone(),
+                    client_secret: "fixture-secret".clone(),
+                    scopes: Vec.new<str>(),
+                    disable_default_scope: true,
+                    redirect_uri: Option.None,
+                    authorization_endpoint: Option.Some("https://fixture.example.test/authorize".clone()),
+                    token_endpoint: Option.Some("https://fixture.example.test/token".clone()),
+                    user_endpoint: Option.Some("https://fixture.example.test/userinfo".clone()),
+                    emails_endpoint: Option.None,
+                    prompt: Option.None,
+                    disable_implicit_sign_up: false,
+                    disable_sign_up: false,
+                    require_email_verification: false,
+                    override_user_info_on_sign_in: false,
+                    issuer: Option.None,
+                    requires_id_token_nonce: fixture.requires_id_token_nonce,
+                    supports_id_token: fixture.supports_id_token,
+                    supports_refresh: fixture.supports_refresh,
+                    supports_user_info: fixture.supports_user_info,
+                    user_field_mappings: Vec.new<OAuthFieldMapping>(),
+                    account_field_mappings: Vec.new<OAuthFieldMapping>(),
+                    timeout_ms: 5000u64,
+                    max_response_bytes: 65_536u64,
+                },
+            })
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
 }
 
 /// Parse a JSON object string into ordered key/value pairs. Returns None when
