@@ -390,6 +390,8 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "openPurpose"
         || operation == "jwtSign"
         || operation == "jwtVerify"
+        || operation == "jose.rs256Verify"
+        || operation == "oneTap.facade.callback"
         || operation == "jweEncode"
         || operation == "jweDecode"
         || operation == "sessionCache.decode"
@@ -958,6 +960,90 @@ priv fn jose_probe_salt(
             Result.Ok(salt)
         },
         .None => Result.Ok("better-auth-session"),
+    }
+}
+
+
+
+priv fn one_tap_probe_facade(
+    auth: bloody_auth.Auth,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let body_value: std.json.Value = match identity_field_value(input.clone(), "body".clone()) {
+        .Some(value) => value,
+        .None => input.clone(),
+    };
+    let id_token: str = match identity_field_value(body_value.clone(), "idToken".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return Result.Err(identity_input_error("oneTap requires idToken")),
+    };
+    let callback_url: Option<str> = match identity_field_value(body_value, "callbackURL".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        _ => Option.None,
+    };
+    let outcome: Result<bloody_auth.OneTapCallbackOutput, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_one_tap_callback(
+            auth,
+            bloody_auth.TrustedContext.library(),
+            bloody_auth.OneTapCallbackInput {
+                id_token: id_token,
+                callback_url: callback_url,
+            },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(value) => linked_probe_facade_value(std.json.encode(value)),
+        .Err(err) => linked_probe_facade_error(err),
+    }
+}
+
+priv fn jose_probe_rs256_verify(
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let token: str = jose_probe_required_str(input.clone(), "token")?
+    let keys: str = jose_probe_required_str(input, "keys")?
+    let outcome: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.rs256_verify_signature(token, keys)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(claims_text) => {
+            let claims: std.json.Value = email_probe_parse_json(claims_text)?
+            let ok_keys: buf<str> = std.buf.new<str>()
+            let ok_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            ok_keys.push("ok".clone())
+            ok_values.push(std.json.Value.Bool { value: true })
+            ok_keys.push("claims".clone())
+            ok_values.push(claims)
+            let encoded: str = std.json.Value.Object { keys: ok_keys, values: ok_values }.encode()
+            email_probe_parse_json(encoded)
+        },
+        .Err(err) => {
+            let err_keys: buf<str> = std.buf.new<str>()
+            let err_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            err_keys.push("ok".clone())
+            err_values.push(std.json.Value.Bool { value: false })
+            err_keys.push("code".clone())
+            err_values.push(std.json.Value.Str { value: err.code.clone() })
+            let encoded: str = std.json.Value.Object { keys: err_keys, values: err_values }.encode()
+            email_probe_parse_json(encoded)
+        },
     }
 }
 
@@ -3158,6 +3244,12 @@ pub fn core_probe_execute(
     }
     if operation == "jwtVerify" {
         return jose_probe_verify(auth, input)
+    }
+    if operation == "jose.rs256Verify" {
+        return jose_probe_rs256_verify(input)
+    }
+    if operation == "oneTap.facade.callback" {
+        return one_tap_probe_facade(auth, input)
     }
     if operation == "jweEncode" {
         return jose_probe_encode(auth, input)

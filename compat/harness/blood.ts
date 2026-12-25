@@ -16,7 +16,11 @@ import {
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
   parseDeliveryConfig,
+  parseOAuthConfig,
+  parseOneTapConfig,
   type ProfileDeliveryFixture,
+  type ProfileOAuthProvider,
+  type ProfileOneTapConfig,
   type ProfileHookFixture,
   parseSyntheticKeys,
   parseVerificationStoreIdentifier,
@@ -1958,6 +1962,8 @@ type HostOAuthOptions = {
   timeoutMs?: number;
   maxResponseBytes?: number;
   serverContextJson?: string;
+  providers?: Record<string, ProfileOAuthProvider>;
+  oneTap?: ProfileOneTapConfig;
   github?: {
     clientIdEnv: string;
     clientSecretEnv: string;
@@ -2021,6 +2027,7 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
     oauth,
     [
       "github",
+      "providers",
       "serverContext",
       "allowPrivateIps",
       "trustRootsEnv",
@@ -2198,6 +2205,10 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
     }
     result.github = provider;
   }
+  if (oauth.providers !== undefined) {
+    const parsed = parseOAuthConfig({ providers: oauth.providers });
+    if (parsed.providers !== undefined) result.providers = parsed.providers;
+  }
   return result;
 }
 
@@ -2211,6 +2222,8 @@ function hostConfigToml(
   const accountOptions = hostAccountOptions(profile);
   const storeAccountCookie = accountOptions.storeAccountCookie;
   const oauthOptions = hostOAuthOptions(profile);
+  const oneTapConfig =
+    profile.oneTap !== undefined ? parseOneTapConfig(profile.oneTap) : undefined;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2614,6 +2627,163 @@ function hostConfigToml(
                 ]),
               ]
             : []),
+          ...(oauthOptions.providers !== undefined
+            ? Object.entries(oauthOptions.providers).flatMap(([id, provider]) => {
+                const lines: string[] = [
+                  "",
+                  `[auth.oauth.${id}]`,
+                  ...(id === "tiktok"
+                    ? []
+                    : [`client_id_env = ${tomlString(provider.clientIdEnv!)}`]),
+                  `client_secret_env = ${tomlString(provider.clientSecretEnv)}`,
+                  ...(provider.clientKeyEnv !== undefined
+                    ? [`client_key_env = ${tomlString(provider.clientKeyEnv)}`]
+                    : []),
+                  ...(
+                    [
+                      ["authorizationEndpointEnv", "authorization_endpoint_env"],
+                      ["tokenEndpointEnv", "token_endpoint_env"],
+                      ["userEndpointEnv", "user_endpoint_env"],
+                      ["emailsEndpointEnv", "emails_endpoint_env"],
+                      ["jwksEndpointEnv", "jwks_endpoint_env"],
+                      ["verifyEndpointEnv", "verify_endpoint_env"],
+                      ["photoEndpointEnv", "photo_endpoint_env"],
+                      ["debugTokenEndpointEnv", "debug_token_endpoint_env"],
+                      ["refreshEndpointEnv", "refresh_endpoint_env"],
+                    ] as const
+                  ).flatMap(([key, tomlKey]) => {
+                    const value = provider[key];
+                    return value !== undefined
+                      ? [`${tomlKey} = ${tomlString(value)}`]
+                      : [];
+                  }),
+                  `disable_default_scope = ${provider.disableDefaultScope ? "true" : "false"}`,
+                  `scope = ${JSON.stringify(provider.scope ?? [])}`,
+                  ...(provider.prompt !== undefined
+                    ? [`prompt = ${tomlString(provider.prompt)}`]
+                    : []),
+                  `disable_implicit_sign_up = ${provider.disableImplicitSignUp ? "true" : "false"}`,
+                  `disable_sign_up = ${provider.disableSignUp ? "true" : "false"}`,
+                  `require_email_verification = ${provider.requireEmailVerification ? "true" : "false"}`,
+                  `override_user_info_on_sign_in = ${provider.overrideUserInfoOnSignIn ? "true" : "false"}`,
+                  ...(provider.issuer !== undefined
+                    ? [`issuer = ${tomlString(provider.issuer)}`]
+                    : []),
+                  ...(provider.endpointIssuer !== undefined
+                    ? [`endpoint_issuer = ${tomlString(provider.endpointIssuer)}`]
+                    : []),
+                  `requires_id_token_nonce = ${provider.requiresIdTokenNonce ? "true" : "false"}`,
+                  `disable_id_token_sign_in = ${provider.disableIdTokenSignIn ? "true" : "false"}`,
+                  `timeout_ms = ${provider.timeoutMs ?? oauthOptions.timeoutMs ?? 5000}`,
+                  `max_response_bytes = ${provider.maxResponseBytes ?? oauthOptions.maxResponseBytes ?? 65536}`,
+                  ...(provider.appBundleIdentifier !== undefined
+                    ? [`app_bundle_identifier = ${tomlString(provider.appBundleIdentifier)}`]
+                    : []),
+                  ...(provider.audience !== undefined
+                    ? [`audience = ${JSON.stringify(provider.audience)}`]
+                    : []),
+                  ...(provider.hd !== undefined
+                    ? [`hd = ${tomlString(provider.hd)}`]
+                    : []),
+                  ...(provider.accessType !== undefined
+                    ? [`access_type = ${tomlString(provider.accessType)}`]
+                    : []),
+                  ...(provider.display !== undefined
+                    ? [`display = ${tomlString(provider.display)}`]
+                    : []),
+                  ...(provider.includeGrantedScopes !== undefined
+                    ? [`include_granted_scopes = ${provider.includeGrantedScopes ? "true" : "false"}`]
+                    : []),
+                  ...(provider.tenantId !== undefined
+                    ? [`tenant_id = ${tomlString(provider.tenantId)}`]
+                    : []),
+                  ...(provider.authority !== undefined
+                    ? [`authority = ${tomlString(provider.authority)}`]
+                    : []),
+                  ...(provider.domain !== undefined
+                    ? [`domain = ${tomlString(provider.domain)}`]
+                    : []),
+                  ...(provider.region !== undefined
+                    ? [`region = ${tomlString(provider.region)}`]
+                    : []),
+                  ...(provider.userPoolId !== undefined
+                    ? [`user_pool_id = ${tomlString(provider.userPoolId)}`]
+                    : []),
+                  ...(provider.requireClientSecret !== undefined
+                    ? [`require_client_secret = ${provider.requireClientSecret ? "true" : "false"}`]
+                    : []),
+                  ...(provider.identityProvider !== undefined
+                    ? [`identity_provider = ${tomlString(provider.identityProvider)}`]
+                    : []),
+                  ...(provider.fields !== undefined
+                    ? [`fields = ${JSON.stringify(provider.fields)}`]
+                    : []),
+                  ...(provider.configId !== undefined
+                    ? [`config_id = ${tomlString(provider.configId)}`]
+                    : []),
+                  ...(provider.duration !== undefined
+                    ? [`duration = ${tomlString(provider.duration)}`]
+                    : []),
+                  ...(provider.claims !== undefined
+                    ? [`claims = ${JSON.stringify(provider.claims)}`]
+                    : []),
+                  ...(provider.permissions !== undefined
+                    ? [`permissions = ${tomlString(String(provider.permissions))}`]
+                    : []),
+                  ...(provider.scheme !== undefined
+                    ? [`scheme = ${tomlString(provider.scheme)}`]
+                    : []),
+                  ...(provider.lang !== undefined
+                    ? [`lang = ${tomlString(provider.lang)}`]
+                    : []),
+                  ...(provider.platformType !== undefined
+                    ? [`platform_type = ${tomlString(provider.platformType)}`]
+                    : []),
+                  ...(provider.environment !== undefined
+                    ? [`environment = ${tomlString(provider.environment)}`]
+                    : []),
+                  ...(provider.loginUrl !== undefined
+                    ? [`login_url = ${tomlString(provider.loginUrl)}`]
+                    : []),
+                  ...(provider.pkce !== undefined
+                    ? [`pkce = ${provider.pkce ? "true" : "false"}`]
+                    : []),
+                  ...(provider.disableProfilePhoto !== undefined
+                    ? [`disable_profile_photo = ${provider.disableProfilePhoto ? "true" : "false"}`]
+                    : []),
+                  ...(provider.profilePhotoSize !== undefined
+                    ? [`profile_photo_size = ${provider.profilePhotoSize}`]
+                    : []),
+                  ...(provider.tokenEndpointAuth !== undefined
+                    ? [`token_endpoint_auth = ${tomlString(provider.tokenEndpointAuth)}`]
+                    : []),
+                  ...(provider.userFieldMappings ?? []).flatMap((mapping) => [
+                    "",
+                    `[[auth.oauth.${id}.user_field_mappings]]`,
+                    `source = ${tomlString(mapping.source)}`,
+                    `target = ${tomlString(mapping.target)}`,
+                  ]),
+                  ...(provider.accountFieldMappings ?? []).flatMap((mapping) => [
+                    "",
+                    `[[auth.oauth.${id}.account_field_mappings]]`,
+                    `source = ${tomlString(mapping.source)}`,
+                    `target = ${tomlString(mapping.target)}`,
+                  ]),
+                ];
+                return lines;
+              })
+            : []),
+        ]
+      : []),
+    ...(oneTapConfig !== undefined
+      ? [
+          "",
+          "[auth.one_tap]",
+          "enabled = true",
+          ...(oneTapConfig.clientId !== undefined
+            ? [`client_id = ${tomlString(oneTapConfig.clientId)}`]
+            : []),
+          `disable_sign_up = ${oneTapConfig.disableSignUp ? "true" : "false"}`,
         ]
       : []),
     ...(accountOptions.validateUserInfo !== null

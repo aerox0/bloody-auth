@@ -328,17 +328,111 @@ pub fn OAuthFixtureProviderConfig.default() -> OAuthFixtureProviderConfig {
     }
 }
 
+/// Resolved configuration for one of the 35 social providers beyond GitHub.
+/// Secrets are resolved from host environment references by the settings
+/// loader and never rendered in TOML or diagnostics.
+@derive(Eq)
+pub struct OAuthProviderConfig {
+    pub id: str,
+    pub name: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub client_key: Option<str>,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub user_endpoint: Option<str>,
+    pub emails_endpoint: Option<str>,
+    pub jwks_endpoint: Option<str>,
+    pub verify_endpoint: Option<str>,
+    pub photo_endpoint: Option<str>,
+    pub debug_token_endpoint: Option<str>,
+    pub refresh_endpoint: Option<str>,
+    pub scopes: Vec<str>,
+    pub disable_default_scope: bool,
+    pub prompt: Option<str>,
+    pub disable_implicit_sign_up: bool,
+    pub disable_sign_up: bool,
+    pub require_email_verification: bool,
+    pub override_user_info_on_sign_in: bool,
+    pub issuer: Option<str>,
+    pub endpoint_issuer: Option<str>,
+    pub requires_id_token_nonce: bool,
+    pub user_field_mappings: Vec<OAuthFieldMapping>,
+    pub account_field_mappings: Vec<OAuthFieldMapping>,
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+    pub hd: Option<str>,
+    pub access_type: Option<str>,
+    pub display: Option<str>,
+    pub include_granted_scopes: bool,
+    pub app_bundle_identifier: Option<str>,
+    pub additional_audiences: Vec<str>,
+    pub tenant_id: Option<str>,
+    pub authority: Option<str>,
+    pub domain: Option<str>,
+    pub aws_region: Option<str>,
+    pub user_pool_id: Option<str>,
+    pub require_client_secret: bool,
+    pub identity_provider: Option<str>,
+    pub fields: Vec<str>,
+    pub config_id: Option<str>,
+    pub duration: Option<str>,
+    pub claims: Vec<str>,
+    pub lang: Option<str>,
+    pub platform_type: Option<str>,
+    pub environment: Option<str>,
+    pub login_url: Option<str>,
+    pub scheme: Option<str>,
+    pub pkce: bool,
+    pub disable_profile_photo: bool,
+    pub profile_photo_size: Option<u64>,
+    pub token_endpoint_auth: Option<str>,
+    pub permissions: Option<str>,
+    pub response_mode: Option<str>,
+    pub disable_id_token_sign_in: bool,
+}
+
+@derive(Eq)
+pub struct OneTapSettings {
+    pub enabled: bool,
+    pub client_id: Option<str>,
+    pub disable_sign_up: bool,
+}
+
+pub fn OneTapSettings.default() -> OneTapSettings {
+    OneTapSettings {
+        enabled: false,
+        client_id: Option.None,
+        disable_sign_up: false,
+    }
+}
+
 @derive(Eq)
 pub struct OAuthSettings {
     pub github: Option<GitHubProviderConfig>,
     pub fixture: Option<OAuthFixtureProviderConfig> = Option.None,
+    pub providers: Vec<OAuthProviderConfig> = Vec.new<OAuthProviderConfig>(),
 }
 
 pub fn OAuthSettings.default() -> OAuthSettings {
     OAuthSettings {
         github: Option.None,
         fixture: Option.None,
+        providers: Vec.new<OAuthProviderConfig>(),
     }
+}
+
+pub fn OAuthSettings.has_providers(settings: OAuthSettings) -> bool {
+    settings.github is Option.Some { .. } || settings.providers.len() > 0u64
+}
+
+pub fn OAuthSettings.provider(settings: OAuthSettings, id: str) -> Option<OAuthProviderConfig> {
+    for provider in settings.providers {
+        if provider.id == id {
+            return Option.Some(provider.clone())
+        }
+    }
+    Option.None
 }
 
 pub const OAUTH_MAX_TIMEOUT_MS: u64 = 60_000u64
@@ -937,6 +1031,7 @@ pub struct Config {
     pub encrypt_oauth_tokens: bool,
     pub account_linking: AccountLinkingSettings,
     pub oauth: OAuthSettings,
+    pub one_tap: OneTapSettings = OneTapSettings.default(),
     pub validate_user_info: Option<ValidateUserInfoRule> = Option.None,
 }
 
@@ -1010,6 +1105,7 @@ pub fn Config.default() -> Config {
         encrypt_oauth_tokens: false,
         account_linking: AccountLinkingSettings.default(),
         oauth: OAuthSettings.default(),
+        one_tap: OneTapSettings.default(),
         validate_user_info: Option.None,
     }
 }
@@ -1614,6 +1710,288 @@ priv fn validate_user_info_settings(config: Config) -> () fails { AuthError } {
     }
 }
 
+
+priv fn valid_oauth_token(value: str) -> bool {
+    !value.is_empty() && value.len <= 512u64 && !has_space_or_control(value.clone())
+}
+
+priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
+    if !oauth_provider_known(provider.id.clone()) || provider.id == "github" {
+        return false
+    }
+    if provider.id == "tiktok" {
+        match provider.client_key.clone() {
+            .Some(key) => if !valid_oauth_token(key) {
+                return false
+            },
+            .None => return false,
+        }
+        if !provider.client_id.is_empty() {
+            return false
+        }
+    } else {
+        if !valid_oauth_token(provider.client_id.clone()) {
+            return false
+        }
+    }
+    if provider.client_secret.is_empty()
+        || provider.client_secret.len > 2048u64
+        || has_space_or_control(provider.client_secret.clone())
+    {
+        return false
+    }
+    match provider.client_key.clone() {
+        .Some(key) => if !valid_oauth_token(key) {
+            return false
+        },
+        .None => (),
+    }
+    if !valid_oauth_endpoint(provider.authorization_endpoint.clone())
+        || !valid_oauth_endpoint(provider.token_endpoint.clone())
+    {
+        return false
+    }
+    for optional in [
+        provider.user_endpoint.clone(),
+        provider.emails_endpoint.clone(),
+        provider.jwks_endpoint.clone(),
+        provider.verify_endpoint.clone(),
+        provider.photo_endpoint.clone(),
+        provider.debug_token_endpoint.clone(),
+        provider.refresh_endpoint.clone(),
+    ] {
+        match optional {
+            .Some(url) => if !valid_oauth_endpoint(url) {
+                return false
+            },
+            .None => (),
+        }
+    }
+    for scope in provider.scopes {
+        if !valid_oauth_scope(scope) {
+            return false
+        }
+    }
+    match provider.prompt {
+        .Some(prompt) => if !valid_oauth_prompt(prompt) {
+            return false
+        },
+        .None => (),
+    }
+    match provider.issuer {
+        .Some(issuer) => if !valid_oauth_issuer(issuer) {
+            return false
+        },
+        .None => (),
+    }
+    match provider.endpoint_issuer {
+        .Some(issuer) => if !valid_oauth_issuer(issuer) {
+            return false
+        },
+        .None => (),
+    }
+    for mapping in provider.user_field_mappings {
+        if !valid_oauth_mapping(mapping) {
+            return false
+        }
+    }
+    for mapping in provider.account_field_mappings {
+        if !valid_oauth_mapping(mapping) {
+            return false
+        }
+    }
+    if provider.timeout_ms == 0u64 || provider.timeout_ms > OAUTH_MAX_TIMEOUT_MS {
+        return false
+    }
+    if provider.max_response_bytes == 0u64
+        || provider.max_response_bytes > OAUTH_MAX_RESPONSE_BYTES
+    {
+        return false
+    }
+    if provider.id == "apple" {
+        match provider.app_bundle_identifier {
+            .Some(value) => if !valid_oauth_token(value) {
+                return false
+            },
+            .None => (),
+        }
+        for audience in provider.additional_audiences {
+            if !valid_oauth_token(audience) {
+                return false
+            }
+        }
+    } else if provider.id == "google" {
+        match provider.hd {
+            .Some(value) => if value.is_empty() || value.len > 512u64 || has_space_or_control(value) {
+                return false
+            },
+            .None => (),
+        }
+        match provider.access_type {
+            .Some(value) => if value != "offline" && value != "online" {
+                return false
+            },
+            .None => (),
+        }
+        match provider.display {
+            .Some(value) => if value != "page" && value != "popup" && value != "touch" && value != "wap" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "microsoft" {
+        match provider.tenant_id {
+            .Some(value) => if !valid_oauth_token(value) {
+                return false
+            },
+            .None => (),
+        }
+        match provider.authority {
+            .Some(value) => if !valid_oauth_issuer(value) {
+                return false
+            },
+            .None => (),
+        }
+        match provider.profile_photo_size {
+            .Some(value) => if value != 48u64 && value != 64u64 && value != 96u64
+                && value != 120u64 && value != 240u64 && value != 360u64
+                && value != 432u64 && value != 504u64 && value != 648u64
+            {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "cognito" {
+        for required in [
+            provider.domain.clone(),
+            provider.aws_region.clone(),
+            provider.user_pool_id.clone(),
+        ] {
+            match required {
+                .Some(value) => if !valid_oauth_token(value) {
+                    return false
+                },
+                .None => return false,
+            }
+        }
+    } else if provider.id == "facebook" {
+        for field in provider.fields {
+            if !valid_oauth_scope(field) {
+                return false
+            }
+        }
+        match provider.config_id {
+            .Some(value) => if !valid_oauth_token(value) {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "dropbox" {
+        match provider.access_type {
+            .Some(value) => if value != "offline" && value != "online" && value != "legacy" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "reddit" {
+        match provider.duration {
+            .Some(value) => if value != "permanent" && value != "temporary" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "twitch" {
+        for claim in provider.claims {
+            if !valid_oauth_scope(claim) {
+                return false
+            }
+        }
+    } else if provider.id == "discord" {
+        match provider.permissions {
+            .Some(value) => if value.is_empty() || value.len > 32u64 {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "vk" {
+        match provider.scheme {
+            .Some(value) => if value != "light" && value != "dark" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "wechat" {
+        match provider.lang {
+            .Some(value) => if value != "cn" && value != "en" {
+                return false
+            },
+            .None => (),
+        }
+        match provider.platform_type {
+            .Some(value) => if value != "WebsiteApp" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "paypal" {
+        match provider.environment {
+            .Some(value) => if value != "sandbox" && value != "live" {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "salesforce" {
+        match provider.environment {
+            .Some(value) => if value != "sandbox" && value != "production" {
+                return false
+            },
+            .None => (),
+        }
+        match provider.login_url {
+            .Some(value) => if !valid_oauth_token(value) {
+                return false
+            },
+            .None => (),
+        }
+    } else if provider.id == "cloudflare" || provider.id == "vercel" {
+        match provider.token_endpoint_auth {
+            .Some(value) => if value != "none" && value != "client_secret_basic"
+                && value != "client_secret_post"
+            {
+                return false
+            },
+            .None => (),
+        }
+    }
+    true
+}
+
+priv fn validate_one_tap(config: Config) -> () fails { AuthError } {
+    let settings: OneTapSettings = config.one_tap
+    if !settings.enabled {
+        if settings.client_id is Option.Some { .. } || settings.disable_sign_up {
+            fail invalid_config()
+        }
+        return
+    }
+    match settings.client_id {
+        .Some(client_id) => {
+            if !valid_oauth_token(client_id) {
+                fail invalid_config()
+            }
+        },
+        .None => {
+            let google: Option<OAuthProviderConfig> = config.oauth.provider("google".clone())
+            match google {
+                .Some(provider) => if provider.client_id.is_empty() {
+                    fail invalid_config()
+                },
+                .None => fail invalid_config(),
+            }
+        },
+    }
+}
+
 priv fn validate_oauth(config: Config) -> () fails { AuthError } {
     match config.oauth.github.clone() {
         .None => (),
@@ -1670,6 +2048,16 @@ priv fn validate_oauth(config: Config) -> () fails { AuthError } {
                 fail invalid_config()
             }
         },
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    for provider in config.oauth.providers {
+        if seen.contains(provider.id.clone()) {
+            fail invalid_config()
+        }
+        seen.push(provider.id.clone())
+        if !valid_oauth_provider_config(provider.clone()) {
+            fail invalid_config()
+        }
     }
 }
 
@@ -2039,6 +2427,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_account(config.clone())?
     validate_user_info_settings(config.clone())?
     validate_oauth(config.clone())?
+    validate_one_tap(config.clone())?
     validate_email_verification(config.clone())?
     validate_email_password(config.clone())?
     validate_change_email(config.clone())?

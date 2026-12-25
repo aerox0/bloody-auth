@@ -1,5 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { BetterAuthOptions } from "better-auth";
+import {
+  NON_GITHUB_SOCIAL_PROVIDERS,
+  SOCIAL_COMMON_OPTION_KEYS,
+  SOCIAL_PROVIDER_EXTRA_KEYS,
+  type SocialProviderKey,
+} from "./social-providers.js";
 
 const BETTER_AUTH_DEFAULT_SECRET =
   "better-auth-secret-12345678901234567890";
@@ -124,12 +130,18 @@ export type ProfileOAuthFieldMapping = {
 };
 
 export type ProfileOAuthProvider = {
-  clientIdEnv: string;
+  clientIdEnv?: string;
   clientSecretEnv: string;
+  clientKeyEnv?: string;
   authorizationEndpointEnv?: string;
   tokenEndpointEnv?: string;
   userEndpointEnv?: string;
   emailsEndpointEnv?: string;
+  jwksEndpointEnv?: string;
+  verifyEndpointEnv?: string;
+  photoEndpointEnv?: string;
+  debugTokenEndpointEnv?: string;
+  refreshEndpointEnv?: string;
   disableDefaultScope?: boolean;
   scope?: string[];
   prompt?: "select_account" | "consent" | "login" | "none" | "select_account consent";
@@ -138,18 +150,55 @@ export type ProfileOAuthProvider = {
   requireEmailVerification?: boolean;
   overrideUserInfoOnSignIn?: boolean;
   issuer?: string;
+  endpointIssuer?: string;
   requiresIdTokenNonce?: boolean;
+  disableIdTokenSignIn?: boolean;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
   userFieldMappings?: ProfileOAuthFieldMapping[];
   accountFieldMappings?: ProfileOAuthFieldMapping[];
+  appBundleIdentifier?: string;
+  audience?: string[];
+  hd?: string;
+  accessType?: string;
+  display?: string;
+  includeGrantedScopes?: boolean;
+  tenantId?: string;
+  authority?: string;
+  domain?: string;
+  region?: string;
+  userPoolId?: string;
+  requireClientSecret?: boolean;
+  identityProvider?: string;
+  fields?: string[];
+  configId?: string;
+  duration?: string;
+  claims?: string[];
+  permissions?: number | string;
+  scheme?: string;
+  lang?: string;
+  platformType?: string;
+  environment?: string;
+  loginUrl?: string;
+  pkce?: boolean;
+  disableProfilePhoto?: boolean;
+  profilePhotoSize?: number;
+  tokenEndpointAuth?: "none" | "client_secret_basic" | "client_secret_post";
 };
 
 export type ProfileOAuthConfig = {
   github?: ProfileOAuthProvider;
+  providers?: Record<string, ProfileOAuthProvider>;
   serverContext?: Record<string, unknown>;
   allowPrivateIps?: boolean;
   trustRootsEnv?: string;
   timeoutMs?: number;
   maxResponseBytes?: number;
+};
+
+export type ProfileOneTapConfig = {
+  clientId?: string;
+  disableSignUp?: boolean;
 };
 
 export type Profile = {
@@ -161,6 +210,7 @@ export type Profile = {
   options: ProfileOptions;
   delivery?: ProfileDeliveryConfig;
   oauth?: ProfileOAuthConfig;
+  oneTap?: ProfileOneTapConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -193,6 +243,7 @@ const PROFILE_KEYS = new Set([
   "options",
   "delivery",
   "oauth",
+  "oneTap",
   "effects",
   "nodeEnv",
   "fixture",
@@ -207,6 +258,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "options",
   "delivery",
   "oauth",
+  "oneTap",
   "effects",
   "nodeEnv",
 ]);
@@ -1617,7 +1669,34 @@ function parseOAuthFieldMappings(
   });
 }
 
-function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
+export function parseOneTapConfig(value: unknown): ProfileOneTapConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oneTap must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["clientId", "disableSignUp"]), "oneTap");
+  const config: ProfileOneTapConfig = {};
+  if (value.clientId !== undefined) {
+    if (
+      typeof value.clientId !== "string" ||
+      value.clientId.length === 0 ||
+      value.clientId.length > 512 ||
+      hasControlCharacter(value.clientId) ||
+      /\s/.test(value.clientId)
+    ) {
+      throw new TypeError("oneTap.clientId must be a bounded non-empty string");
+    }
+    config.clientId = value.clientId;
+  }
+  if (value.disableSignUp !== undefined) {
+    if (typeof value.disableSignUp !== "boolean") {
+      throw new TypeError("oneTap.disableSignUp must be a boolean");
+    }
+    config.disableSignUp = value.disableSignUp;
+  }
+  return config;
+}
+
+export function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
   if (!isPlainRecord(value)) {
     throw new TypeError("Profile oauth must be a plain object");
   }
@@ -1625,6 +1704,7 @@ function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
     value,
     new Set([
       "github",
+      "providers",
       "serverContext",
       "allowPrivateIps",
       "trustRootsEnv",
@@ -1828,7 +1908,289 @@ function parseOAuthConfig(value: unknown): ProfileOAuthConfig {
     }
     config.github = provider;
   }
+  if (value.providers !== undefined) {
+    if (!isPlainRecord(value.providers)) {
+      throw new TypeError("oauth.providers must be a plain object");
+    }
+    const allowedIds = new Set<string>(NON_GITHUB_SOCIAL_PROVIDERS);
+    for (const id of Object.keys(value.providers)) {
+      if (!allowedIds.has(id)) {
+        throw new TypeError(`Unsupported oauth.providers.${id}`);
+      }
+    }
+    const providers: Record<string, ProfileOAuthProvider> = {};
+    for (const [id, entry] of Object.entries(value.providers)) {
+      providers[id] = parseProfileOAuthProvider(id, entry);
+    }
+    config.providers = providers;
+  }
   return config;
+}
+
+
+const OAUTH_ENV_FIELDS = [
+  "clientIdEnv",
+  "clientSecretEnv",
+  "clientKeyEnv",
+  "authorizationEndpointEnv",
+  "tokenEndpointEnv",
+  "userEndpointEnv",
+  "emailsEndpointEnv",
+  "jwksEndpointEnv",
+  "verifyEndpointEnv",
+  "photoEndpointEnv",
+  "debugTokenEndpointEnv",
+  "refreshEndpointEnv",
+] as const;
+
+const OAUTH_BOOLEAN_FIELDS = [
+  "disableDefaultScope",
+  "disableImplicitSignUp",
+  "disableSignUp",
+  "requireEmailVerification",
+  "overrideUserInfoOnSignIn",
+  "requiresIdTokenNonce",
+  "disableIdTokenSignIn",
+  "includeGrantedScopes",
+  "requireClientSecret",
+  "disableProfilePhoto",
+  "pkce",
+] as const;
+
+const OAUTH_CALLBACK_FIELDS = [
+  "mapProfileToUser",
+  "getUserInfo",
+  "getAccountFields",
+  "refreshAccessToken",
+  "verifyIdToken",
+] as const;
+
+function parseProfileOAuthProvider(
+  id: string,
+  value: unknown,
+): ProfileOAuthProvider {
+  const label = `oauth.providers.${id}`;
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  const allowed = new Set<string>([
+    ...SOCIAL_COMMON_OPTION_KEYS,
+    ...SOCIAL_PROVIDER_EXTRA_KEYS[id as SocialProviderKey],
+    ...OAUTH_CALLBACK_FIELDS,
+  ]);
+  assertKnownKeys(value, allowed, label);
+  for (const callback of OAUTH_CALLBACK_FIELDS) {
+    if (value[callback] !== undefined) {
+      throw new TypeError(
+        `Unsupported callback ${label}.${callback}; use typed mappings and host services`,
+      );
+    }
+  }
+  const envField = (key: string, required: boolean): string | undefined => {
+    const entry = value[key];
+    if (entry === undefined) {
+      if (required) throw new TypeError(`${label}.${key} is required`);
+      return undefined;
+    }
+    if (typeof entry !== "string" || !DELIVERY_ENV_NAME.test(entry)) {
+      throw new TypeError(`${label}.${key} must be an environment variable name`);
+    }
+    return entry;
+  };
+  const provider: ProfileOAuthProvider = {
+    clientSecretEnv: envField("clientSecretEnv", true)!,
+  };
+  if (id === "tiktok") {
+    const clientKeyEnv = envField("clientKeyEnv", true)!;
+    provider.clientKeyEnv = clientKeyEnv;
+    const clientIdEnv = envField("clientIdEnv", false);
+    if (clientIdEnv !== undefined) provider.clientIdEnv = clientIdEnv;
+  } else {
+    provider.clientIdEnv = envField("clientIdEnv", true)!;
+    const clientKeyEnv = envField("clientKeyEnv", false);
+    if (clientKeyEnv !== undefined) provider.clientKeyEnv = clientKeyEnv;
+  }
+  for (const key of OAUTH_ENV_FIELDS) {
+    if (
+      key === "clientIdEnv" ||
+      key === "clientSecretEnv" ||
+      key === "clientKeyEnv"
+    ) {
+      continue;
+    }
+    const parsed = envField(key, false);
+    if (parsed !== undefined) {
+      (provider as Record<string, unknown>)[key] = parsed;
+    }
+  }
+  for (const key of OAUTH_BOOLEAN_FIELDS) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`${label}.${key} must be a boolean`);
+      }
+      (provider as Record<string, unknown>)[key] = value[key];
+    }
+  }
+  for (const key of ["timeoutMs", "maxResponseBytes"] as const) {
+    if (value[key] !== undefined) {
+      const entry = value[key];
+      if (
+        typeof entry !== "number" ||
+        !Number.isInteger(entry) ||
+        entry <= 0 ||
+        entry > (key === "timeoutMs" ? 60000 : 65536)
+      ) {
+        throw new TypeError(`${label}.${key} is out of range`);
+      }
+      provider[key] = entry;
+    }
+  }
+  if (value.scope !== undefined) {
+    if (!Array.isArray(value.scope)) {
+      throw new TypeError(`${label}.scope must be a string array`);
+    }
+    provider.scope = value.scope.map((entry, index) => {
+      if (
+        typeof entry !== "string" ||
+        entry.length === 0 ||
+        entry.length > 256 ||
+        /[\s\u0000-\u001f\u007f]/.test(entry)
+      ) {
+        throw new TypeError(
+          `${label}.scope[${index}] must be a non-empty scope token`,
+        );
+      }
+      return entry;
+    });
+  }
+  if (value.prompt !== undefined) {
+    const allowedPrompts = new Set([
+      "select_account",
+      "consent",
+      "login",
+      "none",
+      "select_account consent",
+    ]);
+    if (
+      typeof value.prompt !== "string" ||
+      !allowedPrompts.has(value.prompt)
+    ) {
+      throw new TypeError(`${label}.prompt is not supported`);
+    }
+    provider.prompt = value.prompt as NonNullable<ProfileOAuthProvider["prompt"]>;
+  }
+  for (const key of ["issuer", "endpointIssuer", "authority"] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "string" || value[key].length === 0) {
+        throw new TypeError(`${label}.${key} must be a non-empty string`);
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(value[key]);
+      } catch {
+        throw new TypeError(`${label}.${key} must be a valid URL`);
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new TypeError(`${label}.${key} must be an http(s) URL`);
+      }
+      provider[key] = value[key];
+    }
+  }
+  for (const key of ["userFieldMappings", "accountFieldMappings"] as const) {
+    if (value[key] !== undefined) {
+      provider[key] = parseOAuthFieldMappings(
+        value[key],
+        `${label}.${key}`,
+      );
+    }
+  }
+  for (const key of ["audience", "fields", "claims"] as const) {
+    if (value[key] !== undefined) {
+      if (!Array.isArray(value[key])) {
+        throw new TypeError(`${label}.${key} must be a string array`);
+      }
+      const entries = value[key].map((entry, index) => {
+        if (
+          typeof entry !== "string" ||
+          entry.length === 0 ||
+          entry.length > 256 ||
+          /[\u0000-\u001f\u007f]/.test(entry)
+        ) {
+          throw new TypeError(
+            `${label}.${key}[${index}] must be a non-empty string`,
+          );
+        }
+        return entry;
+      });
+      (provider as Record<string, unknown>)[key] = entries;
+    }
+  }
+  for (const key of [
+    "appBundleIdentifier",
+    "hd",
+    "accessType",
+    "display",
+    "tenantId",
+    "domain",
+    "region",
+    "userPoolId",
+    "identityProvider",
+    "configId",
+    "duration",
+    "scheme",
+    "lang",
+    "platformType",
+    "environment",
+    "loginUrl",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (
+        typeof value[key] !== "string" ||
+        value[key].length === 0 ||
+        value[key].length > 512 ||
+        hasControlCharacter(value[key])
+      ) {
+        throw new TypeError(`${label}.${key} must be a bounded string`);
+      }
+      provider[key] = value[key];
+    }
+  }
+  if (value.permissions !== undefined) {
+    if (
+      (typeof value.permissions !== "number" ||
+        !Number.isInteger(value.permissions) ||
+        value.permissions < 0) &&
+      typeof value.permissions !== "string"
+    ) {
+      throw new TypeError(`${label}.permissions must be a non-negative integer`);
+    }
+    provider.permissions = value.permissions;
+  }
+  if (value.profilePhotoSize !== undefined) {
+    const size = value.profilePhotoSize;
+    if (
+      typeof size !== "number" ||
+      ![48, 64, 96, 120, 240, 360, 432, 504, 648].includes(size)
+    ) {
+      throw new TypeError(`${label}.profilePhotoSize is not supported`);
+    }
+    provider.profilePhotoSize = size;
+  }
+  if (value.tokenEndpointAuth !== undefined) {
+    if (
+      typeof value.tokenEndpointAuth !== "string" ||
+      !["none", "client_secret_basic", "client_secret_post"].includes(
+        value.tokenEndpointAuth,
+      )
+    ) {
+      throw new TypeError(`${label}.tokenEndpointAuth is not supported`);
+    }
+    provider.tokenEndpointAuth = value.tokenEndpointAuth as
+      | "none"
+      | "client_secret_basic"
+      | "client_secret_post";
+  }
+  return provider;
 }
 
 export function referenceProfile(profile: Profile): ReferenceProfile {
@@ -1862,6 +2224,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oauth !== undefined) {
     reference.oauth = parseOAuthConfig(profile.oauth);
   }
+  if (profile.oneTap !== undefined) {
+    reference.oneTap = parseOneTapConfig(profile.oneTap);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -1881,6 +2246,7 @@ export function validateReferenceProfile(
   const delivery =
     value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
   if (value.oauth !== undefined) parseOAuthConfig(value.oauth);
+  if (value.oneTap !== undefined) parseOneTapConfig(value.oneTap);
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

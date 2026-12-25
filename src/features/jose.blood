@@ -1,0 +1,561 @@
+namespace bloody_auth
+
+/// Pure Blood RS256 JOSE verification for social provider ID tokens and
+/// Google One Tap. Supports RSASSA-PKCS1-v1_5 with SHA-256 only; other JOSE
+/// algorithms are rejected until Plan 05.3. This implementation is functional
+/// interoperability, not an audited production crypto claim.
+pub const JOSE_RS256: str = "RS256"
+pub const JOSE_MAX_TOKEN_BYTES: u64 = 2_097_152u64
+pub const JOSE_MAX_JWKS_BYTES: u64 = 1_048_576u64
+pub const JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS: i64 = 30i64
+pub const JOSE_GOOGLE_MAX_TOKEN_AGE_SECONDS: i64 = 3600i64
+
+/// SHA-256 DigestInfo prefix from RFC 8017 section 9.2 notes.
+priv const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = [
+    0x30u8, 0x31u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8,
+    0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0x04u8,
+    0x20u8,
+]
+
+priv fn rs256_invalid_token() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        401u16,
+        "invalid_jwt".clone(),
+        "Invalid token".clone(),
+    )
+}
+
+priv fn rs256_unsupported_alg() -> AuthError {
+    AuthError.new(
+        .Unsupported,
+        401u16,
+        "unsupported_jose_algorithm".clone(),
+        "Unsupported JOSE algorithm".clone(),
+    )
+}
+
+priv fn rs256_invalid_keys() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        401u16,
+        "invalid_jwks".clone(),
+        "Invalid JWKS".clone(),
+    )
+}
+
+priv fn rs256_signature_failed() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        401u16,
+        "invalid_signature".clone(),
+        "Invalid signature".clone(),
+    )
+}
+
+priv fn rs256_parse_json_value(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn rs256_json_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(view) => match view.as_str_view() {
+            .Some(text) => Option.Some(text.to_owned()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn rs256_json_has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+priv fn rs256_b64url_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn rs256_bigint_from_bytes(bytes: [u8]) -> Option<std.bigint.BigInt> {
+    if bytes.len == 0u64 {
+        return Option.None
+    }
+    let hex: str = std.enc.hex_str(bytes)
+    let value: Option<std.bigint.BigInt> = try {
+        Option.Some(std.bigint.BigInt.parse_radix(hex, 16u32)?)
+    } catch {
+        _ => Option.None,
+    };
+    value
+}
+
+priv fn rs256_bigint_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let result: Option<std.bigint.BigInt> = try {
+        Option.Some(std.bigint.BigInt.rem(a, b)?)
+    } catch {
+        _ => Option.None,
+    };
+    result
+}
+
+/// Square-and-multiply modular exponentiation over unsigned BigInts.
+priv fn rs256_modpow(
+    base: std.bigint.BigInt,
+    exponent: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    let n: std.bigint.BigInt = modulus
+    if n.is_zero() || n.is_neg() || n == std.bigint.BigInt.one() {
+        return Option.None
+    }
+    let mut_result: Option<std.bigint.BigInt> = Option.Some(std.bigint.BigInt.one())
+    let mut_base: Option<std.bigint.BigInt> = rs256_bigint_rem(base, n.clone())
+    let mut_exp: std.bigint.BigInt = exponent.clone()
+    if mut_base is Option.None {
+        return Option.None
+    }
+    while !mut_exp.is_zero() {
+        let odd: bool = !std.bigint.BigInt.bit_and(
+            mut_exp.clone(),
+            std.bigint.BigInt.one(),
+        ).is_zero()
+        if odd {
+            let current: std.bigint.BigInt = mut_result ?? std.bigint.BigInt.zero()
+            let base_value: std.bigint.BigInt = mut_base ?? std.bigint.BigInt.zero()
+            let product: std.bigint.BigInt = std.bigint.BigInt.mul(current, base_value)
+            let next: Option<std.bigint.BigInt> = rs256_bigint_rem(product, n.clone())
+            match next {
+                .Some(value) => mut_result = Option.Some(value),
+                .None => return Option.None,
+            }
+        }
+        mut_exp = std.bigint.BigInt.shr(mut_exp.clone(), 1u64)
+        if !mut_exp.is_zero() {
+            let base_value: std.bigint.BigInt = mut_base ?? std.bigint.BigInt.zero()
+            let squared: std.bigint.BigInt = std.bigint.BigInt.mul(
+                base_value.clone(),
+                base_value,
+            )
+            let next: Option<std.bigint.BigInt> = rs256_bigint_rem(squared, n.clone())
+            match next {
+                .Some(value) => mut_base = Option.Some(value),
+                .None => return Option.None,
+            }
+        }
+    }
+    mut_result
+}
+
+@derive(Eq)
+priv struct RsaJwk {
+    pub kid: Option<str>,
+    pub n: std.bigint.BigInt,
+    pub e: std.bigint.BigInt,
+    pub modulus_bytes: u64,
+}
+
+priv fn rs256_parse_rsa_jwks(keys_json: str) -> Result<Vec<RsaJwk>, AuthError> {
+    if keys_json.is_empty() || keys_json.len > JOSE_MAX_JWKS_BYTES {
+        return Result.Err(rs256_invalid_keys())
+    }
+    let root: std.json.Value = match rs256_parse_json_value(keys_json) {
+        .Some(value) => value,
+        .None => return Result.Err(rs256_invalid_keys()),
+    };
+    if !(root is .Object { .. }) {
+        return Result.Err(rs256_invalid_keys())
+    }
+    let keys_view: Option<std.json.Value> = match root.get_view("keys") {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    };
+    let items: buf<std.json.Value> = match keys_view {
+        .Some(.List { items }) => items,
+        _ => return Result.Err(rs256_invalid_keys()),
+    };
+    let out: Vec<RsaJwk> = Vec.with_capacity<RsaJwk>(items.len())
+    let saw_key: bool = false
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: std.json.Value = items[i].clone()
+        if item is .Object { .. } {
+            saw_key = true
+            let kty: Option<str> = rs256_json_str(item.clone(), "kty".clone())
+            if kty != Option.Some("RSA".clone()) {
+                // Non-RSA keys are not eligible for RS256.
+                i += 1u64
+                continue
+            }
+            match rs256_json_str(item.clone(), "alg".clone()) {
+                .Some(alg) => if alg != JOSE_RS256 {
+                    i += 1u64
+                    continue
+                },
+                .None => (),
+            }
+            match rs256_json_str(item.clone(), "use".clone()) {
+                .Some(use_value) => if use_value != "sig" {
+                    i += 1u64
+                    continue
+                },
+                .None => (),
+            }
+            let kid: Option<str> = rs256_json_str(item.clone(), "kid".clone())
+            let n_text: Option<str> = rs256_json_str(item.clone(), "n".clone())
+            let e_text: Option<str> = rs256_json_str(item.clone(), "e".clone())
+            let n_b64: str = match n_text {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            let e_b64: str = match e_text {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            let n_bytes: Vec<u8> = match rs256_b64url_decode(n_b64) {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            let e_bytes: Vec<u8> = match rs256_b64url_decode(e_b64) {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            let n_int: std.bigint.BigInt = match rs256_bigint_from_bytes(n_bytes.view_of()) {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            let e_int: std.bigint.BigInt = match rs256_bigint_from_bytes(e_bytes.view_of()) {
+                .Some(value) => value,
+                .None => return Result.Err(rs256_invalid_keys()),
+            }
+            if n_int.is_zero() || n_int.is_neg() || e_int.is_zero() || e_int.is_neg() {
+                return Result.Err(rs256_invalid_keys())
+            }
+            let bit_len: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+            if bit_len < 1024u64 {
+                return Result.Err(rs256_invalid_keys())
+            }
+            let modulus_bytes: u64 = (bit_len + 7u64) / 8u64
+            out.push(RsaJwk {
+                kid: kid,
+                n: n_int,
+                e: e_int,
+                modulus_bytes: modulus_bytes,
+            })
+        }
+        i += 1u64
+    }
+    if !saw_key || out.len() == 0u64 {
+        return Result.Err(rs256_invalid_keys())
+    }
+    Result.Ok(out)
+}
+
+/// Verify an RSASSA-PKCS1-v1_5 SHA-256 signature over the signing input.
+priv fn rs256_verify_with_key(
+    signing_input: str,
+    signature: [u8],
+    key: RsaJwk,
+) -> bool {
+    let k: u64 = key.modulus_bytes
+    if signature.len != k || k < 62u64 {
+        return false
+    }
+    let s: std.bigint.BigInt = match rs256_bigint_from_bytes(signature) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if s.is_neg() || s >= key.n.clone() {
+        return false
+    }
+    let m: std.bigint.BigInt = match rs256_modpow(s, key.e.clone(), key.n.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input.clone()).view_of())
+    let expected: Vec<u8> = Vec.with_capacity<u8>(k)
+    expected.push(0x00u8)
+    expected.push(0x01u8)
+    let ps_len: u64 = k - 3u64 - 19u64 - 32u64
+    let i: u64 = 0u64
+    while i < ps_len {
+        expected.push(0xffu8)
+        i += 1u64
+    }
+    expected.push(0x00u8)
+    let p: u64 = 0u64
+    while p < 19u64 {
+        expected.push(SHA256_DIGEST_INFO_PREFIX[p])
+        p += 1u64
+    }
+    let h: u64 = 0u64
+    while h < 32u64 {
+        expected.push(digest[h])
+        h += 1u64
+    }
+    let expected_int: std.bigint.BigInt = match rs256_bigint_from_bytes(expected.view_of()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    m == expected_int
+}
+
+/// Verify the compact JWS RS256 signature and return the decoded payload JSON.
+/// This primitive checks header `alg`/`kid`, JWKS key type and the RSA
+/// PKCS#1 v1.5 SHA-256 signature only; claim policy is enforced by
+/// `jose_verify` and `jose_verify_full`.
+pub fn rs256_verify_signature(token: str, keys: str) -> str fails { AuthError } {
+    if token.is_empty() || token.len > JOSE_MAX_TOKEN_BYTES {
+        fail rs256_invalid_token()
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        fail rs256_invalid_token()
+    }
+    let header_b64: str = parts[0u64].clone()
+    let payload_b64: str = parts[1u64].clone()
+    let signature_b64: str = parts[2u64].clone()
+    if header_b64.is_empty() || payload_b64.is_empty() {
+        fail rs256_invalid_token()
+    }
+    let header_bytes: Vec<u8> = match rs256_b64url_decode(header_b64.clone()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    }
+    let header_text: str = try {
+        std.bytes.to_str(header_bytes.view_of())?
+    } catch {
+        _ => fail rs256_invalid_token(),
+    }
+    let header: std.json.Value = match rs256_parse_json_value(header_text) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    };
+    if !(header is .Object { .. }) {
+        fail rs256_invalid_token()
+    }
+    match rs256_json_str(header.clone(), "alg".clone()) {
+        .Some(alg) => if alg != JOSE_RS256 {
+            fail rs256_unsupported_alg()
+        },
+        .None => fail rs256_invalid_token(),
+    }
+    if rs256_json_has(header.clone(), "crit".clone())
+        || rs256_json_has(header.clone(), "b64".clone())
+    {
+        fail rs256_unsupported_alg()
+    }
+    if signature_b64.is_empty() {
+        fail rs256_invalid_token()
+    }
+    let header_kid: Option<str> = rs256_json_str(header, "kid".clone())
+    let signature: Vec<u8> = match rs256_b64url_decode(signature_b64) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    }
+    let jwks: Vec<RsaJwk> = match rs256_parse_rsa_jwks(keys) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let verified: bool = false
+    let matched_kid: bool = false
+    let i: u64 = 0u64
+    while i < jwks.len() {
+        let key: RsaJwk = jwks[i].clone()
+        let candidate: bool = match header_kid.clone() {
+            .Some(wanted) => match key.kid.clone() {
+                .Some(found) => if found == wanted { matched_kid = true; true } else { false },
+                .None => false,
+            },
+            .None => true,
+        }
+        if candidate && rs256_verify_with_key(signing_input.clone(), signature.view_of(), key) {
+            verified = true
+            break
+        }
+        i += 1u64
+    }
+    if !verified {
+        match header_kid {
+            .Some(_) => if !matched_kid {
+                fail rs256_signature_failed()
+            },
+            .None => (),
+        }
+        fail rs256_signature_failed()
+    }
+    let payload_bytes: Vec<u8> = match rs256_b64url_decode(payload_b64) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    }
+    let payload_text: str = try {
+        std.bytes.to_str(payload_bytes.view_of())?
+    } catch {
+        _ => fail rs256_invalid_token(),
+    }
+    let payload: std.json.Value = match rs256_parse_json_value(payload_text.clone()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    };
+    if !(payload is .Object { .. }) {
+        fail rs256_invalid_token()
+    }
+    payload_text
+}
+
+priv fn rs256_now_seconds() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns >= 0i64 {
+        ns / 1_000_000_000i64
+    } else {
+        -((-ns + 999_999_999i64) / 1_000_000_000i64)
+    }
+}
+
+priv fn rs256_claim_number(
+    payload: std.json.Value,
+    key: str,
+) -> Option<Option<f64>> {
+    match payload.get_view(key) {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            if !(owned is .Number { .. }) {
+                return .Some(.None)
+            }
+            match owned.as_f64() {
+                .Some(number) => .Some(.Some(number)),
+                .None => .Some(.None),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn rs256_audience_matches(payload: std.json.Value, audience: str) -> bool {
+    match payload.get_view("aud") {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            match owned {
+                .Str { value } => value == audience,
+                .List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match items[i].clone() {
+                            .Str { value } => if value == audience {
+                                return true
+                            },
+                            _ => (),
+                        }
+                        i += 1u64
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Verify a compact RS256 JWS and its ID-token claims. Enforces required
+/// `iss`, `sub`, `aud`, `exp`, `iat`, 30-second clock tolerance, and optional
+/// maximum token age. Returns the verified claims JSON.
+pub fn jose_verify_full(
+    token: str,
+    keys: str,
+    issuer: str,
+    audience: str,
+    alg: str,
+    max_age_seconds: i64,
+    tolerance_seconds: i64,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    if alg != JOSE_RS256 {
+        fail rs256_unsupported_alg()
+    }
+    if issuer.is_empty() || audience.is_empty() {
+        fail rs256_invalid_token()
+    }
+    let claims_text: str = rs256_verify_signature(token, keys)?
+    let payload: std.json.Value = match rs256_parse_json_value(claims_text.clone()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_token(),
+    };
+    if !(payload is .Object { .. }) {
+        fail rs256_invalid_token()
+    }
+    match rs256_json_str(payload.clone(), "iss".clone()) {
+        .Some(value) => if value != issuer {
+            fail rs256_invalid_token()
+        },
+        .None => fail rs256_invalid_token(),
+    }
+    match rs256_json_str(payload.clone(), "sub".clone()) {
+        .Some(value) => if value.is_empty() {
+            fail rs256_invalid_token()
+        },
+        .None => fail rs256_invalid_token(),
+    }
+    if !rs256_audience_matches(payload.clone(), audience) {
+        fail rs256_invalid_token()
+    }
+    let now: f64 = rs256_now_seconds().to_f64()
+    let tolerance: f64 = tolerance_seconds.to_f64()
+    let exp: f64 = match rs256_claim_number(payload.clone(), "exp".clone()) {
+        .Some(.Some(value)) => value,
+        _ => fail rs256_invalid_token(),
+    };
+    if exp <= now - tolerance {
+        fail rs256_invalid_token()
+    }
+    match rs256_claim_number(payload.clone(), "nbf".clone()) {
+        .Some(.Some(value)) => if value > now + tolerance {
+            fail rs256_invalid_token()
+        },
+        .Some(.None) => fail rs256_invalid_token(),
+        .None => (),
+    }
+    let iat: f64 = match rs256_claim_number(payload.clone(), "iat".clone()) {
+        .Some(.Some(value)) => value,
+        _ => fail rs256_invalid_token(),
+    };
+    if iat > now + tolerance {
+        fail rs256_invalid_token()
+    }
+    if max_age_seconds > 0i64 && now - iat > max_age_seconds.to_f64() + tolerance {
+        fail rs256_invalid_token()
+    }
+    claims_text
+}
+
+/// Verify a compact RS256 JWS against trusted JWKS JSON and return verified
+/// claims JSON. Pins algorithm, key type, issuer, audience and time.
+pub fn jose_verify(
+    token: str,
+    keys: str,
+    issuer: str,
+    audience: str,
+    alg: str,
+) -> str needs { std.sys.Clock } fails { AuthError } {
+    jose_verify_full(
+        token,
+        keys,
+        issuer,
+        audience,
+        alg,
+        0i64,
+        JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS,
+    )?
+}

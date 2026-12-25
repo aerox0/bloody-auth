@@ -1,0 +1,90 @@
+namespace bloody_auth
+
+pub fn discord(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "discord".clone(), .Discord, false)
+}
+
+pub fn discord_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://discord.com/api/oauth2/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["identify".clone(), "email".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    let prompt: str = match options.prompt.clone() {
+        .Some(value) => value,
+        .None => "none".clone(),
+    };
+    extras.push(KeyValue { key: "prompt".clone(), value: prompt })
+    if scopes.contains("bot".clone()) {
+        match options.permissions.clone() {
+            .Some(value) => extras.push(KeyValue { key: "permissions".clone(), value: value }),
+            .None => (),
+        }
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        false,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn discord_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://discord.com/api/oauth2/token".clone()
+    let without_verifier: Exchange = Exchange { code_verifier: Option.None, ..input.clone() }
+    social_exchange_form(provider, without_verifier, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn discord_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://discord.com/api/oauth2/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+pub fn discord_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let access: str = social_access_token(tokens)?
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://discord.com/api/users/@me".clone()
+    let data: std.json.Value = social_profile_get_json(provider.clone(), endpoint, access, Vec.new<KeyValue>())?
+    let id: str = social_js_string(social_json_get(data.clone(), "id".clone()))
+    let avatar_value: Option<std.json.Value> = social_json_get(data.clone(), "avatar".clone())
+    let image_url: str = match avatar_value {
+        .Some(.Str { value }) => {
+            let format: str = if value.starts_with("a_".clone()) { "gif".clone() } else { "png".clone() }
+            "https://cdn.discordapp.com/avatars/${id}/${value}.${format}".clone()
+        },
+        _ => {
+            let discriminator: str = social_json_str(data.clone(), "discriminator".clone()) ?? "0".clone()
+            let number: i64 = if discriminator == "0" {
+                let numeric: i64 = try { std.num.parse_i64(id.clone())? } catch { _ => 0i64 }
+                let shifted: i64 = numeric / 4194304i64
+                ((shifted % 6i64) + 6i64) % 6i64
+            } else {
+                let parsed: i64 = try { std.num.parse_i64(discriminator.clone())? } catch { _ => 0i64 }
+                ((parsed % 5i64) + 5i64) % 5i64
+            };
+            "https://cdn.discordapp.com/embed/avatars/${number}.png".clone()
+        },
+    }
+    let with_image: std.json.Value = social_json_set_string(data.clone(), "image_url".clone(), image_url.clone())
+    let global_name: str = social_json_str(data.clone(), "global_name".clone()) ?? "".clone()
+    let username: str = social_json_str(data.clone(), "username".clone()) ?? "".clone()
+    let name: str = if global_name.is_empty() { username } else { global_name }
+    let email: Option<str> = social_json_str(data.clone(), "email".clone())
+    let verified: bool = social_json_bool(data.clone(), "verified".clone()) ?? false
+    social_profile(provider.options.clone(), name, email, Option.Some(image_url), verified, id, with_image)?
+}
+
+pub fn discord_verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+    fail social_id_token_unsupported()
+}
+
+pub fn discord_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    discord_profile(provider, tokens)?
+}

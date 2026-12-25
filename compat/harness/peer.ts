@@ -34,6 +34,7 @@ import {
   type PeerEffectEvent,
 } from "./peer-common.js";
 import { pin, validatePin } from "./reference.js";
+import { pinnedProviderEndpoints } from "./social-providers.js";
 
 export type { PeerEffectEvent } from "./peer-common.js";
 
@@ -112,6 +113,195 @@ export async function migrateReference(
   } catch (error) {
     throw redactError(error, secrets);
   }
+}
+
+
+type WorkerEnvValue = (name: string, label: string) => string;
+
+function referenceSocialProviderOptions(
+  id: string,
+  config: Record<string, unknown>,
+  envValue: WorkerEnvValue,
+): Record<string, unknown> {
+  const cfg = config as Record<string, any>;
+  const providerOptions: Record<string, unknown> = {
+    clientSecret: envValue(cfg.clientSecretEnv, `${id} client secret`),
+    disableDefaultScope: cfg.disableDefaultScope ?? false,
+    scope: cfg.scope ?? [],
+    disableImplicitSignUp: cfg.disableImplicitSignUp ?? false,
+    disableSignUp: cfg.disableSignUp ?? false,
+    requireEmailVerification: cfg.requireEmailVerification ?? false,
+    overrideUserInfoOnSignIn: cfg.overrideUserInfoOnSignIn ?? false,
+  };
+  if (id === "tiktok") {
+    providerOptions.clientKey = envValue(cfg.clientKeyEnv, "tiktok client key");
+  } else {
+    providerOptions.clientId = envValue(cfg.clientIdEnv, `${id} client id`);
+    if (cfg.clientKeyEnv) {
+      providerOptions.clientKey = envValue(cfg.clientKeyEnv, `${id} client key`);
+    }
+  }
+  if (cfg.authorizationEndpointEnv) {
+    providerOptions.authorizationEndpoint = envValue(
+      cfg.authorizationEndpointEnv,
+      `${id} authorization endpoint`,
+    );
+  }
+  if (cfg.prompt) providerOptions.prompt = cfg.prompt;
+  if (cfg.requiresIdTokenNonce) providerOptions.requiresIdTokenNonce = true;
+  if (cfg.disableIdTokenSignIn) providerOptions.disableIdTokenSignIn = true;
+  if (id === "gitlab" || id === "paybin") {
+    if (cfg.endpointIssuer) providerOptions.issuer = cfg.endpointIssuer;
+  }
+  if (id === "apple") {
+    if (cfg.appBundleIdentifier) providerOptions.appBundleIdentifier = cfg.appBundleIdentifier;
+    if (cfg.audience) providerOptions.audience = cfg.audience;
+  } else if (id === "google") {
+    if (cfg.hd !== undefined) providerOptions.hd = cfg.hd;
+    if (cfg.accessType) providerOptions.accessType = cfg.accessType;
+    if (cfg.display) providerOptions.display = cfg.display;
+    if (cfg.includeGrantedScopes !== undefined) {
+      providerOptions.includeGrantedScopes = cfg.includeGrantedScopes;
+    }
+  } else if (id === "microsoft") {
+    if (cfg.tenantId) providerOptions.tenantId = cfg.tenantId;
+    if (cfg.authority) providerOptions.authority = cfg.authority;
+    if (cfg.disableProfilePhoto !== undefined) {
+      providerOptions.disableProfilePhoto = cfg.disableProfilePhoto;
+    }
+    if (cfg.profilePhotoSize !== undefined) {
+      providerOptions.profilePhotoSize = cfg.profilePhotoSize;
+    }
+  } else if (id === "cognito") {
+    if (cfg.domain) providerOptions.domain = cfg.domain;
+    if (cfg.region) providerOptions.region = cfg.region;
+    if (cfg.userPoolId) providerOptions.userPoolId = cfg.userPoolId;
+    if (cfg.requireClientSecret !== undefined) {
+      providerOptions.requireClientSecret = cfg.requireClientSecret;
+    }
+    if (cfg.identityProvider) providerOptions.identityProvider = cfg.identityProvider;
+  } else if (id === "facebook") {
+    if (cfg.fields) providerOptions.fields = cfg.fields;
+    if (cfg.configId) providerOptions.configId = cfg.configId;
+  } else if (id === "dropbox") {
+    if (cfg.accessType) providerOptions.accessType = cfg.accessType;
+  } else if (id === "reddit") {
+    if (cfg.duration) providerOptions.duration = cfg.duration;
+  } else if (id === "twitch") {
+    if (cfg.claims) providerOptions.claims = cfg.claims;
+  } else if (id === "discord") {
+    if (cfg.permissions !== undefined) {
+      providerOptions.permissions =
+        typeof cfg.permissions === "string"
+          ? Number(cfg.permissions)
+          : cfg.permissions;
+    }
+  } else if (id === "vk") {
+    if (cfg.scheme) providerOptions.scheme = cfg.scheme;
+  } else if (id === "wechat") {
+    if (cfg.lang) providerOptions.lang = cfg.lang;
+    if (cfg.platformType) providerOptions.platformType = cfg.platformType;
+  } else if (id === "paypal") {
+    if (cfg.environment) providerOptions.environment = cfg.environment;
+  } else if (id === "salesforce") {
+    if (cfg.environment) providerOptions.environment = cfg.environment;
+    if (cfg.loginUrl) providerOptions.loginUrl = cfg.loginUrl;
+  } else if (id === "cloudflare" || id === "vercel") {
+    if (cfg.tokenEndpointAuth) {
+      providerOptions.tokenEndpointAuth = { method: cfg.tokenEndpointAuth };
+    }
+  } else if (id === "zoom") {
+    if (cfg.pkce !== undefined) providerOptions.pkce = cfg.pkce;
+  }
+  const userMappings = cfg.userFieldMappings ?? [];
+  const accountMappings = cfg.accountFieldMappings ?? [];
+  if (userMappings.length > 0 || accountMappings.length > 0) {
+    providerOptions.mapProfileToUser = (profile: unknown) => {
+      const out: Record<string, unknown> = {};
+      if (isRecord(profile)) {
+        for (const mapping of userMappings) {
+          if (profile[mapping.source] !== undefined) {
+            out[mapping.target] = profile[mapping.source];
+          }
+        }
+        for (const mapping of accountMappings) {
+          if (
+            profile[mapping.source] !== undefined &&
+            out[mapping.source] === undefined
+          ) {
+            out[mapping.source] = profile[mapping.source];
+          }
+        }
+      }
+      return out;
+    };
+    providerOptions.getAccountFields = async (
+      _tokens: unknown,
+      userInfo: unknown,
+    ) => {
+      const out: Record<string, unknown> = {};
+      if (isRecord(userInfo)) {
+        for (const mapping of accountMappings) {
+          if (userInfo[mapping.source] !== undefined) {
+            out[mapping.target] = userInfo[mapping.source];
+          }
+        }
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+  }
+  return providerOptions;
+}
+
+function referenceSocialRewrites(
+  id: string,
+  config: Record<string, unknown>,
+  envValue: WorkerEnvValue,
+): Array<[string, string]> {
+  const cfg = config as Record<string, any>;
+  const pinned = pinnedProviderEndpoints(id, {
+    clientId: "",
+    clientSecret: "",
+    domain: cfg.domain,
+    region: cfg.region,
+    userPoolId: cfg.userPoolId,
+    tenantId: cfg.tenantId,
+    authority: cfg.authority,
+    endpointIssuer: cfg.endpointIssuer,
+    environment: cfg.environment,
+    loginUrl: cfg.loginUrl,
+    profilePhotoSize: cfg.profilePhotoSize,
+    redirectUri: "",
+  });
+  const pairs: Array<[string | undefined, string | undefined, string]> = [
+    [pinned.token, cfg.tokenEndpointEnv, `${id} token endpoint`],
+    [pinned.emails?.[0], cfg.emailsEndpointEnv, `${id} emails endpoint`],
+    [pinned.jwks?.[0], cfg.jwksEndpointEnv, `${id} jwks endpoint`],
+    [pinned.verify?.[0], cfg.verifyEndpointEnv, `${id} verify endpoint`],
+    [pinned.photo?.[0], cfg.photoEndpointEnv, `${id} photo endpoint`],
+    [pinned.debugToken?.[0], cfg.debugTokenEndpointEnv, `${id} debug token endpoint`],
+    [pinned.refresh?.[0], cfg.refreshEndpointEnv, `${id} refresh endpoint`],
+  ];
+  for (const userUrl of pinned.user ?? []) {
+    pairs.push([userUrl, cfg.userEndpointEnv, `${id} user endpoint`]);
+  }
+  const rewrites: Array<[string, string]> = [];
+  for (const [from, envName, label] of pairs) {
+    if (!from || !envName) continue;
+    rewrites.push([from, envValue(envName, label)]);
+  }
+  const expanded: Array<[string, string]> = [];
+  for (const [from, to] of rewrites) {
+    expanded.push([from, to]);
+    // betterFetch normalizes some URL path characters (e.g. @ -> %40, $ -> %24).
+    const encoded = from
+      .replace(/@/g, "%40")
+      .replace(/\$/g, "%24");
+    if (encoded !== from) expanded.push([encoded, to]);
+  }
+  // Match longer pinned URLs first so /user/emails wins over /user.
+  expanded.sort((a, b) => b[0].length - a[0].length);
+  return expanded;
 }
 
 export async function startReference(
@@ -472,6 +662,12 @@ type ReferenceJoseModule = {
     hash?: string,
   ): Promise<string>;
   base64url: { encode(bytes: Uint8Array): string };
+  importJWK(jwk: Record<string, unknown>, alg?: string): Promise<unknown>;
+  compactVerify(
+    token: string,
+    key: unknown,
+    options?: Record<string, unknown>,
+  ): Promise<{ payload: Uint8Array; protectedHeader: Record<string, unknown> }>;
 };
 
 type ReferencePurposeCrypto = {
@@ -1360,6 +1556,49 @@ async function runReferenceJoseDirect(
       return null;
     }
   }
+
+  if (operation === "jose.rs256Verify") {
+    const token = joseInputString(input, "token", true) ?? "";
+    const keysText = joseInputString(input, "keys", true) ?? "";
+    try {
+      const header = jose.decodeProtectedHeader(token);
+      if (header.alg !== "RS256") {
+        return { ok: false, code: "unsupported_jose_algorithm" };
+      }
+      const parsedKeys: unknown = JSON.parse(keysText);
+      if (!isRecord(parsedKeys) || !Array.isArray(parsedKeys.keys)) {
+        return { ok: false, code: "invalid_jwks" };
+      }
+      const kid = typeof header.kid === "string" ? header.kid : undefined;
+      const candidates = parsedKeys.keys.filter(
+        (entry): entry is Record<string, unknown> =>
+          isRecord(entry) &&
+          entry.kty === "RSA" &&
+          (entry.alg === undefined || entry.alg === "RS256") &&
+          (entry.use === undefined || entry.use === "sig") &&
+          (kid === undefined || entry.kid === kid),
+      );
+      if (candidates.length === 0) {
+        return { ok: false, code: "invalid_jwks" };
+      }
+      for (const jwk of candidates) {
+        try {
+          const key = await jose.importJWK(jwk, "RS256");
+          const verified = await jose.compactVerify(token, key, {
+            algorithms: ["RS256"],
+          });
+          const payloadText = new TextDecoder().decode(verified.payload);
+          const claims: unknown = JSON.parse(payloadText);
+          return { ok: true, claims };
+        } catch {
+          continue;
+        }
+      }
+      return { ok: false, code: "invalid_signature" };
+    } catch {
+      return { ok: false, code: "invalid_jwt" };
+    }
+  }
   if (operation === "jweEncode") {
     const claimsText = joseInputClaims(input);
     const payload = joseParseClaimsObject(claimsText);
@@ -2172,7 +2411,9 @@ async function runReferenceLinkedDirect(
   operation: string,
   input: Record<string, unknown>,
 ): Promise<unknown> {
-  operation = operation.replace("linked.facade.", "linked.direct.");
+  if (operation.startsWith("linked.facade.")) {
+    operation = operation.replace("linked.facade.", "linked.direct.");
+  }
   const headers = new Headers();
   const hasCookie =
     typeof input.cookie === "string" && input.cookie.length > 0;
@@ -2215,6 +2456,9 @@ async function runReferenceLinkedDirect(
     methodName = "callbackOAuth";
     const id = typeof input.id === "string" ? input.id : "fixture";
     args = withHeaders({ params: { id }, query });
+  } else if (operation === "oneTap.facade.callback") {
+    methodName = "oneTapCallback";
+    args = withHeaders({ body });
   } else {
     throw new Error(`Unknown linked direct operation: ${operation}`);
   }
@@ -3005,125 +3249,76 @@ async function runReferenceWorker(): Promise<void> {
               }
               return value;
             };
-            const githubConfig = oauthConfig.github;
-            if (githubConfig) {
-              const providerOptions: Record<string, unknown> = {
-                clientId: envValue(githubConfig.clientIdEnv, "oauth client id"),
-                clientSecret: envValue(
-                  githubConfig.clientSecretEnv,
-                  "oauth client secret",
+            const socialProviders: Record<string, Record<string, unknown>> = {};
+            const rewrites: Array<[string, string]> = [];
+            if (oauthConfig.github) {
+              socialProviders.github = referenceSocialProviderOptions(
+                "github",
+                oauthConfig.github as unknown as Record<string, unknown>,
+                envValue,
+              );
+              rewrites.push(
+                ...referenceSocialRewrites(
+                  "github",
+                  oauthConfig.github as unknown as Record<string, unknown>,
+                  envValue,
                 ),
-                disableDefaultScope: githubConfig.disableDefaultScope ?? false,
-                scope: githubConfig.scope ?? [],
-                disableImplicitSignUp: githubConfig.disableImplicitSignUp ?? false,
-                disableSignUp: githubConfig.disableSignUp ?? false,
-                requireEmailVerification:
-                  githubConfig.requireEmailVerification ?? false,
-                overrideUserInfoOnSignIn:
-                  githubConfig.overrideUserInfoOnSignIn ?? false,
+              );
+            }
+            for (const [id, providerConfig] of Object.entries(
+              oauthConfig.providers ?? {},
+            )) {
+              socialProviders[id] = referenceSocialProviderOptions(
+                id,
+                providerConfig as unknown as Record<string, unknown>,
+                envValue,
+              );
+              rewrites.push(
+                ...referenceSocialRewrites(
+                  id,
+                  providerConfig as unknown as Record<string, unknown>,
+                  envValue,
+                ),
+              );
+            }
+            if (Object.keys(socialProviders).length > 0) {
+              options.socialProviders = {
+                ...(isRecord(options.socialProviders)
+                  ? options.socialProviders
+                  : {}),
+                ...socialProviders,
               };
-              if (githubConfig.authorizationEndpointEnv) {
-                providerOptions.authorizationEndpoint = envValue(
-                  githubConfig.authorizationEndpointEnv,
-                  "oauth authorization endpoint",
-                );
-              }
-              if (githubConfig.prompt) providerOptions.prompt = githubConfig.prompt;
-              if (githubConfig.issuer) providerOptions.issuer = githubConfig.issuer;
-              if (githubConfig.requiresIdTokenNonce) {
-                providerOptions.requiresIdTokenNonce = true;
-              }
-              const userMappings = githubConfig.userFieldMappings ?? [];
-              const accountMappings = githubConfig.accountFieldMappings ?? [];
-              if (userMappings.length > 0 || accountMappings.length > 0) {
-                providerOptions.mapProfileToUser = (profile: unknown) => {
-                  const out: Record<string, unknown> = {};
-                  if (isRecord(profile)) {
-                    for (const mapping of userMappings) {
-                      if (profile[mapping.source] !== undefined) {
-                        out[mapping.target] = profile[mapping.source];
-                      }
-                    }
-                    for (const mapping of accountMappings) {
-                      if (
-                        profile[mapping.source] !== undefined &&
-                        out[mapping.source] === undefined
-                      ) {
-                        out[mapping.source] = profile[mapping.source];
-                      }
-                    }
-                  }
-                  return out;
-                };
-                providerOptions.getAccountFields = async (
-                  _tokens: unknown,
-                  userInfo: unknown,
-                ) => {
-                  const out: Record<string, unknown> = {};
-                  if (isRecord(userInfo)) {
-                    for (const mapping of accountMappings) {
-                      if (userInfo[mapping.source] !== undefined) {
-                        out[mapping.target] = userInfo[mapping.source];
-                      }
-                    }
-                  }
-                  return Object.keys(out).length > 0 ? out : undefined;
-                };
-              }
-              options.socialProviders = { github: providerOptions };
-              // Test-only fetch routing: keep pinned github.ts endpoints and
-              // behavior while directing requests to the controlled peer.
+            }
+            // Test-only fetch routing: keep pinned provider sources and
+            // behavior while directing requests to the controlled peer.
+            if (rewrites.length > 0) {
               const originalFetch = globalThis.fetch.bind(globalThis);
-              const tokenEndpoint = githubConfig.tokenEndpointEnv
-                ? envValue(githubConfig.tokenEndpointEnv, "oauth token endpoint")
-                : undefined;
-              const userEndpoint = githubConfig.userEndpointEnv
-                ? envValue(githubConfig.userEndpointEnv, "oauth user endpoint")
-                : undefined;
-              const emailsEndpoint = githubConfig.emailsEndpointEnv
-                ? envValue(githubConfig.emailsEndpointEnv, "oauth emails endpoint")
-                : undefined;
-              const rewrites: Array<[string, string]> = [];
-              if (tokenEndpoint) {
-                rewrites.push([
-                  "https://github.com/login/oauth/access_token",
-                  tokenEndpoint,
-                ]);
-              }
-              if (emailsEndpoint) {
-                rewrites.push(["https://api.github.com/user/emails", emailsEndpoint]);
-              }
-              if (userEndpoint) {
-                rewrites.push(["https://api.github.com/user", userEndpoint]);
-              }
-              if (rewrites.length > 0) {
-                globalThis.fetch = ((
-                  input: string | URL | Request,
-                  init?: RequestInit,
-                ): Promise<Response> => {
-                  const rawUrl =
-                    typeof input === "string"
-                      ? input
-                      : input instanceof URL
-                        ? input.href
-                        : input.url;
-                  let target = rawUrl;
-                  for (const [from, to] of rewrites) {
-                    if (
-                      rawUrl === from ||
-                      rawUrl.startsWith(`${from}?`) ||
-                      rawUrl.startsWith(`${from}/`)
-                    ) {
-                      target = `${to}${rawUrl.slice(from.length)}`;
-                      break;
-                    }
+              globalThis.fetch = ((
+                input: string | URL | Request,
+                init?: RequestInit,
+              ): Promise<Response> => {
+                const rawUrl =
+                  typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.href
+                      : input.url;
+                let target = rawUrl;
+                for (const [from, to] of rewrites) {
+                  if (
+                    rawUrl === from ||
+                    rawUrl.startsWith(`${from}?`) ||
+                    rawUrl.startsWith(`${from}/`)
+                  ) {
+                    target = `${to}${rawUrl.slice(from.length)}`;
+                    break;
                   }
-                  if (target !== rawUrl) {
-                    return originalFetch(target, init);
-                  }
-                  return originalFetch(input, init);
-                }) as typeof fetch;
-              }
+                }
+                if (target !== rawUrl) {
+                  return originalFetch(target, init);
+                }
+                return originalFetch(input, init);
+              }) as typeof fetch;
             }
             const apiEntry = resolve(
               dirname(cloneRequire.resolve("better-auth")),
@@ -3156,23 +3351,75 @@ async function runReferenceWorker(): Promise<void> {
             const existingHooks = isRecord(options.hooks) ? options.hooks : {};
             options.hooks = { ...existingHooks, before, after };
           }
+          const oneTapConfig = workerConfig.profile.oneTap;
+          if (oneTapConfig) {
+            const oneTapEntry = cloneRequire.resolve(
+              "better-auth/plugins/one-tap",
+            );
+            const oneTapModule = (await import(
+              pathToFileURL(oneTapEntry).href
+            )) as {
+              oneTap?: (options?: Record<string, unknown>) => unknown;
+              default?: unknown;
+            };
+            const oneTapFactory =
+              oneTapModule.oneTap ??
+              (isRecord(oneTapModule.default) &&
+              typeof oneTapModule.default.oneTap === "function"
+                ? (oneTapModule.default.oneTap as (options?: Record<string, unknown>) => unknown)
+                : undefined);
+            if (typeof oneTapFactory !== "function") {
+              throw new Error("Reference one-tap plugin is unavailable");
+            }
+            const pluginOptions: Record<string, unknown> = {};
+            if (oneTapConfig.clientId) pluginOptions.clientId = oneTapConfig.clientId;
+            if (oneTapConfig.disableSignUp !== undefined) {
+              pluginOptions.disableSignUp = oneTapConfig.disableSignUp;
+            }
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              oneTapFactory(pluginOptions),
+            ];
+          }
           const auth = betterAuth(options);
           authApi = auth.api;
           const authContext = await auth.$context;
           if (
-            oauthConfig?.github &&
+            oauthConfig &&
             authContext?.socialProviders &&
             Array.isArray(authContext.socialProviders)
           ) {
             for (const provider of authContext.socialProviders as Array<
-              Record<string, unknown>
+              Record<string, any>
             >) {
-              if (provider.id === "github") {
-                if (oauthConfig.github.issuer) {
-                  provider.issuer = oauthConfig.github.issuer;
-                }
-                if (oauthConfig.github.requiresIdTokenNonce) {
-                  provider.requiresIdTokenNonce = true;
+              const id = typeof provider.id === "string" ? provider.id : "";
+              const cfg =
+                id === "github"
+                  ? (oauthConfig.github as unknown as Record<string, any> | undefined)
+                  : (oauthConfig.providers?.[id] as unknown as Record<string, any> | undefined);
+              if (!cfg) continue;
+              if (cfg.issuer) provider.issuer = cfg.issuer;
+              if (cfg.requiresIdTokenNonce) provider.requiresIdTokenNonce = true;
+              if (cfg.authorizationEndpointEnv) {
+                const configured = process.env[cfg.authorizationEndpointEnv];
+                if (configured && typeof provider.createAuthorizationURL === "function") {
+                  const original = provider.createAuthorizationURL as (
+                    data: unknown,
+                  ) => unknown;
+                  provider.createAuthorizationURL = async (data: unknown) => {
+                    const url = await original.call(provider, data);
+                    const built = new URL(String(url));
+                    const target = new URL(configured);
+                    const out = new URL(`${target.origin}${target.pathname}`);
+                    for (const [key, value] of built.searchParams) {
+                      out.searchParams.append(key, value);
+                    }
+                    out.hash = built.hash;
+                    return out;
+                  };
                 }
               }
             }
@@ -3305,6 +3552,7 @@ async function runReferenceWorker(): Promise<void> {
           } else if (
             message.operation === "jwtSign" ||
             message.operation === "jwtVerify" ||
+            message.operation === "jose.rs256Verify" ||
             message.operation === "jweEncode" ||
             message.operation === "jweDecode"
           ) {
@@ -3462,7 +3710,8 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "linked.facade.unlinkAccount" ||
             message.operation === "linked.facade.accountInfo" ||
             message.operation === "linked.facade.getAccessToken" ||
-            message.operation === "linked.facade.refreshToken"
+            message.operation === "linked.facade.refreshToken" ||
+            message.operation === "oneTap.facade.callback"
           ) {
             if (!authApi) {
               throw new Error("Reference peer is not initialized");

@@ -100,6 +100,21 @@ describe("versioned contract inventory", () => {
     );
     expect(coreOperations).toHaveLength(33);
     expect(coreOperations.every((row) => row.status === "covered")).toBe(true);
+    const coveredNonCore = x.rows.filter(
+      (row) =>
+        !(
+          row.feature === "core" &&
+          (row.mode === "http" || row.mode === "library")
+        ) && row.status === "covered",
+    );
+    expect(coveredNonCore).toHaveLength(37);
+    expect(
+      coveredNonCore.every(
+        (row) =>
+          row.feature === "social" ||
+          (row.feature === "one-tap" && row.operation === "oneTapCallback"),
+      ),
+    ).toBe(true);
     expect(
       x.rows
         .filter(
@@ -107,7 +122,9 @@ describe("versioned contract inventory", () => {
             !(
               row.feature === "core" &&
               (row.mode === "http" || row.mode === "library")
-            ),
+            ) &&
+            !(row.feature === "social") &&
+            !(row.feature === "one-tap" && row.operation === "oneTapCallback"),
         )
         .every((row) => row.status === "uncovered"),
     ).toBe(true);
@@ -156,7 +173,7 @@ describe("versioned contract inventory", () => {
       }>;
     };
     expect(matrix.schema).toBe(1);
-    expect(matrix.plan).toBe("2026-12-23-03-core");
+    expect(matrix.plan).toBe("2026-12-23-04-identity-and-access");
     expect(matrix.betterAuth).toEqual({
       version: x.version,
       commit: x.commit,
@@ -179,8 +196,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(33);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 33);
+    expect(matrix.summary.coveredRows).toBe(70);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 70);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -203,13 +220,13 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(entry?.planGate).toBe("03");
+        expect(["03", "04"]).toContain(entry?.planGate);
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
-        expect(entry?.notes).toMatch(/Plan 03/);
+        expect(entry?.notes).toMatch(/Plan 0[34]/);
       } else {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);
@@ -220,6 +237,29 @@ describe("versioned contract inventory", () => {
         expect(entry?.notes).toMatch(/uncovered/i);
       }
     }
+    const socialRows = matrix.rows.filter((row) => row.feature === "social");
+    expect(socialRows).toHaveLength(36);
+    expect(socialRows.every((row) => row.status === "covered")).toBe(true);
+    expect(
+      socialRows.every(
+        (row) =>
+          row.planGate === "04" &&
+          row.configs.includes("social") &&
+          row.cases.includes("compat/cases/social.test.ts") &&
+          row.results === "passed",
+      ),
+    ).toBe(true);
+    const oneTapCallback = matrix.rows.find(
+      (row) =>
+        row.feature === "one-tap" && row.operation === "oneTapCallback",
+    );
+    expect(oneTapCallback?.status).toBe("covered");
+    expect(oneTapCallback?.planGate).toBe("04");
+    expect(oneTapCallback?.cases).toContain("compat/cases/social.test.ts");
+    const oneTapPlugin = matrix.rows.find(
+      (row) => row.feature === "one-tap" && row.operation === "oneTap",
+    );
+    expect(oneTapPlugin?.status).toBe("uncovered");
   });
 
   it("inventories companion package subpath and client exports", async () => {

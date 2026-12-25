@@ -1,0 +1,197 @@
+namespace bloody_auth
+
+/// Google One Tap callback feature. Only registered when `one_tap.enabled` is
+/// configured; the route verifies Google ID tokens with RS256 and resolves
+/// identity through the shared OAuth subject-based linking path.
+pub fn one_tap_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.one_tap.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "One Tap feature is not enabled".clone(),
+        )
+    }
+    let operation: Operation = Operation {
+        id: "oneTapCallback".clone(),
+        method: .Post,
+        path: "/one-tap/callback".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OneTapCallbackInput".clone(),
+        output_type: "OneTapCallbackOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "BAD_REQUEST".clone(), status: 400u16, message: "Invalid JSON in request body".clone() },
+            ErrorSpec { code: "EMAIL_NOT_VERIFIED".clone(), status: 403u16, message: "Email not verified".clone() },
+            ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+            ErrorSpec { code: "account_hook_binding_conflict".clone(), status: 409u16, message: "Account hook changed the selected authentication binding".clone() },
+            ErrorSpec { code: "account_ownership_conflict".clone(), status: 409u16, message: "Account is already linked to another user".clone() },
+            ErrorSpec { code: "session_hook_user_conflict".clone(), status: 409u16, message: "Session hook changed the selected user".clone() },
+            ErrorSpec { code: "user_hook_selection_conflict".clone(), status: 409u16, message: "User hook changed the selected user".clone() },
+            ErrorSpec { code: "user_not_found".clone(), status: 404u16, message: "User not found".clone() },
+        ],
+        ..Operation.default("oneTapCallback", .Post, "/one-tap/callback")
+    }
+    let input: PublicType = PublicType {
+        name: "OneTapCallbackInput".clone(),
+        fields: [
+            PublicField { name: "idToken".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let output: PublicType = PublicType {
+        name: "OneTapCallbackOutput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "UserJson".clone(), optional: false },
+        ],
+    }
+    Feature {
+        name: "one_tap".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [input, output],
+        operations: [operation],
+        ..Feature.new("one_tap")
+    }
+}
+
+priv fn one_tap_error(status: u16, message: str) -> Reply {
+    Reply.json(
+        status,
+        OneTapMessageBody {
+            message: message.clone(),
+        },
+    )
+}
+
+@derive(std.Json, Eq)
+priv struct OneTapMessageBody {
+    pub message: str,
+}
+
+@derive(Eq)
+priv struct OneTapClaims {
+    pub id_token: str,
+    pub callback_url: Option<str>,
+}
+
+priv fn one_tap_parse_body(call: Call) -> Result<OneTapClaims, Reply> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err(one_tap_error(400u16, "Invalid JSON in request body".clone())),
+    };
+    let token: str = match social_json_get(root.clone(), "idToken".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return Result.Err(one_tap_error(400u16, "[body.idToken] Invalid input: expected string, received undefined".clone())),
+    };
+    if token.is_empty() {
+        return Result.Err(one_tap_error(400u16, "[body.idToken] Invalid input: expected string, received empty".clone()))
+    }
+    let callback_url: Option<str> = match social_json_get(root, "callbackURL".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        _ => Option.None,
+    };
+    Result.Ok(OneTapClaims {
+        id_token: token,
+        callback_url: callback_url,
+    })
+}
+
+pub fn one_tap_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+    OAuthProviderService,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let body: OneTapClaims = match one_tap_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let google_configured: Option<OAuthProviderConfig> = config.oauth.provider("google".clone())
+    let audience: str = match config.one_tap.client_id.clone() {
+        .Some(value) => if value.is_empty() {
+            match google_configured.clone() {
+                .Some(provider) => provider.client_id.clone(),
+                .None => "".clone(),
+            }
+        } else {
+            value
+        },
+        .None => match google_configured.clone() {
+            .Some(provider) => provider.client_id.clone(),
+            .None => "".clone(),
+        },
+    };
+    if audience.is_empty() {
+        return one_tap_error(
+            400u16,
+            "Google client ID is required for One Tap. Set it on the oneTap plugin (clientId) or on socialProviders.google.".clone(),
+        )
+    }
+    let base_provider: Provider = google(config.clone())?
+    let provider: Provider = Provider {
+        options: ProviderOptions {
+            client_id: audience.clone(),
+            disable_sign_up: config.one_tap.disable_sign_up || base_provider.options.disable_sign_up,
+            ..base_provider.options.clone()
+        },
+        ..base_provider.clone()
+    };
+    let id_token: IdToken = IdToken {
+        token: body.id_token.clone(),
+        nonce: Option.None,
+        access_token: Option.None,
+        refresh_token: Option.None,
+        expires_at: Option.None,
+        user_json: Option.None,
+    };
+    let verified: Result<Profile, AuthError> = try {
+        Result.Ok(Provider.verify_id(provider.clone(), id_token)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let profile: Profile = match verified {
+        .Ok(value) => value,
+        .Err(_) => return one_tap_error(400u16, "invalid id token".clone()),
+    };
+    let raw_email: Option<str> = profile.email.clone()
+    let email: str = match raw_email {
+        .Some(value) => if value.is_empty() { "".clone() } else { value },
+        .None => "".clone(),
+    };
+    if email.is_empty() {
+        return one_tap_error(400u16, "Email not available in token".clone())
+    }
+    if !github_valid_subject(profile.account_subject.clone()) {
+        return one_tap_error(400u16, "invalid id token".clone())
+    }
+    let account_data: OAuthAccountData = OAuthAccountData {
+        provider_id: "google".clone(),
+        account_id: profile.account_subject.clone(),
+        access_token: Option.None,
+        refresh_token: Option.None,
+        id_token: Option.Some(body.id_token.clone()),
+        access_token_expires_at: Option.None,
+        refresh_token_expires_at: Option.None,
+        scope: Option.Some("openid,profile,email".clone()),
+    }
+    let reply: Reply = oauth_one_tap_complete(
+        call.clone(),
+        config,
+        provider,
+        profile,
+        account_data,
+        body.callback_url.clone(),
+    )
+    reply
+}

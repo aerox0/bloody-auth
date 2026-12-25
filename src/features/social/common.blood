@@ -1,0 +1,1156 @@
+namespace bloody_auth
+
+// Shared typed helpers for the social provider adapters: configuration
+// mapping, bounded HTTPS requests, token/profile normalization and RS256
+// ID-token verification. No JavaScript callbacks are stored or executed.
+
+pub fn social_config(config: Config, id: str) -> OAuthProviderConfig {
+    match config.oauth.provider(id.clone()) {
+        .Some(cfg) => cfg,
+        .None => oauth_default_provider(id),
+    }
+}
+
+pub fn social_provider(
+    config: Config,
+    id: str,
+    kind: ProviderKind,
+    supports_id_token: bool,
+) -> Provider {
+    let cfg: OAuthProviderConfig = social_config(config, id)
+    let options: ProviderOptions = ProviderOptions {
+        client_id: cfg.client_id.clone(),
+        client_secret: cfg.client_secret.clone(),
+        client_key: cfg.client_key.clone(),
+        scopes: cfg.scopes.clone(),
+        disable_default_scope: cfg.disable_default_scope,
+        redirect_uri: Option.None,
+        authorization_endpoint: Option.Some(cfg.authorization_endpoint.clone()),
+        token_endpoint: Option.Some(cfg.token_endpoint.clone()),
+        user_endpoint: cfg.user_endpoint.clone(),
+        emails_endpoint: cfg.emails_endpoint.clone(),
+        prompt: cfg.prompt.clone(),
+        disable_implicit_sign_up: cfg.disable_implicit_sign_up,
+        disable_sign_up: cfg.disable_sign_up,
+        require_email_verification: cfg.require_email_verification,
+        override_user_info_on_sign_in: cfg.override_user_info_on_sign_in,
+        issuer: cfg.issuer.clone(),
+        requires_id_token_nonce: cfg.requires_id_token_nonce,
+        supports_id_token: supports_id_token && !cfg.disable_id_token_sign_in,
+        supports_refresh: true,
+        supports_user_info: true,
+        user_field_mappings: cfg.user_field_mappings.clone(),
+        account_field_mappings: cfg.account_field_mappings.clone(),
+        timeout_ms: cfg.timeout_ms,
+        max_response_bytes: cfg.max_response_bytes,
+        hd: cfg.hd.clone(),
+        access_type: cfg.access_type.clone(),
+        display: cfg.display.clone(),
+        include_granted_scopes: cfg.include_granted_scopes,
+        app_bundle_identifier: cfg.app_bundle_identifier.clone(),
+        additional_audiences: cfg.additional_audiences.clone(),
+        tenant_id: cfg.tenant_id.clone(),
+        authority: cfg.authority.clone(),
+        domain: cfg.domain.clone(),
+        aws_region: cfg.aws_region.clone(),
+        user_pool_id: cfg.user_pool_id.clone(),
+        require_client_secret: cfg.require_client_secret,
+        identity_provider: cfg.identity_provider.clone(),
+        fields: cfg.fields.clone(),
+        config_id: cfg.config_id.clone(),
+        duration: cfg.duration.clone(),
+        claims: cfg.claims.clone(),
+        lang: cfg.lang.clone(),
+        platform_type: cfg.platform_type.clone(),
+        environment: cfg.environment.clone(),
+        login_url: cfg.login_url.clone(),
+        scheme: cfg.scheme.clone(),
+        pkce: cfg.pkce,
+        disable_profile_photo: cfg.disable_profile_photo,
+        profile_photo_size: cfg.profile_photo_size,
+        token_endpoint_auth: cfg.token_endpoint_auth.clone(),
+        permissions: cfg.permissions.clone(),
+        response_mode: cfg.response_mode.clone(),
+        disable_id_token_sign_in: cfg.disable_id_token_sign_in,
+        jwks_endpoint: cfg.jwks_endpoint.clone(),
+        verify_endpoint: cfg.verify_endpoint.clone(),
+        photo_endpoint: cfg.photo_endpoint.clone(),
+        debug_token_endpoint: cfg.debug_token_endpoint.clone(),
+        refresh_endpoint: cfg.refresh_endpoint.clone(),
+    }
+    Provider {
+        id: cfg.id.clone(),
+        name: cfg.name.clone(),
+        kind: kind,
+        options: options,
+    }
+}
+
+pub fn social_error(status: u16, code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, status, code, message)
+}
+
+pub fn social_invalid_config() -> AuthError {
+    social_error(400u16, "oauth_invalid_config".clone(), "OAuth provider configuration is invalid".clone())
+}
+
+pub fn social_exchange_failed() -> AuthError {
+    social_error(400u16, "oauth_exchange_failed".clone(), "OAuth token exchange failed".clone())
+}
+
+pub fn social_provider_error() -> AuthError {
+    social_error(400u16, "oauth_provider_error".clone(), "OAuth provider rejected the request".clone())
+}
+
+pub fn social_user_info_failed() -> AuthError {
+    social_error(400u16, "oauth_user_info_failed".clone(), "OAuth user info request failed".clone())
+}
+
+pub fn social_redirect_refused() -> AuthError {
+    social_error(400u16, "oauth_redirect_refused".clone(), "OAuth provider redirect refused".clone())
+}
+
+pub fn social_subject_invalid() -> AuthError {
+    social_error(400u16, "oauth_subject_invalid".clone(), "OAuth provider subject is invalid".clone())
+}
+
+pub fn social_id_token_unsupported() -> AuthError {
+    AuthError.new(.Unsupported, 404u16, "oauth_id_token_unsupported".clone(), "id_token not supported".clone())
+}
+
+pub fn social_id_token_invalid() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "invalid_token".clone(), "Invalid token".clone())
+}
+
+pub fn social_timeout(provider: Provider) -> http.ClientTimeout {
+    let timeout: u64 = provider.options.timeout_ms
+    http.ClientTimeout {
+        connect_ms: timeout,
+        headers_ms: timeout,
+        total_ms: timeout,
+        idle_ms: timeout,
+    }
+}
+
+priv fn social_http_error_code(err: http.ClientError) -> AuthError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.TooManyRedirects { .. } => social_redirect_refused(),
+            http.RequestError.Downgrade { .. } => social_redirect_refused(),
+            _ => social_exchange_failed(),
+        },
+        http.ClientError.Response { .. } => social_exchange_failed(),
+    }
+}
+
+pub fn social_execute(
+    provider: Provider,
+    request: http.ClientRequest,
+) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let prepared: http.ClientRequest = request.clone()
+        .with_timeout(social_timeout(provider.clone()))
+        .with_max_response_bytes(provider.options.max_response_bytes)
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(prepared)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(response) => response,
+        .Err(err) => fail social_http_error_code(err),
+    }
+}
+
+priv fn social_with_headers(
+    request: http.ClientRequest,
+    headers: Vec<KeyValue>,
+) -> http.ClientRequest fails { AuthError } {
+    let req: http.ClientRequest = request.clone()
+    for header in headers {
+        let next: Result<http.ClientRequest, http.InvalidHeader> = try {
+            Result.Ok(req.with_header(header.key.clone(), header.value.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match next {
+            .Ok(value) => req = value,
+            .Err(_) => fail social_exchange_failed(),
+        }
+    }
+    req
+}
+
+pub fn social_http_get(
+    provider: Provider,
+    url: str,
+    headers: Vec<KeyValue>,
+) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let base: http.ClientRequest = http.ClientRequest.get(url.clone())
+    let with_headers: http.ClientRequest = social_with_headers(base, headers)?
+    social_execute(provider, with_headers)?
+}
+
+pub fn social_http_post_form(
+    provider: Provider,
+    url: str,
+    pairs: Vec<KeyValue>,
+    headers: Vec<KeyValue>,
+) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let body: str = social_form_encode(pairs)
+    let all_headers: Vec<KeyValue> = Vec.new<KeyValue>()
+    all_headers.push(KeyValue { key: "content-type".clone(), value: "application/x-www-form-urlencoded".clone() })
+    all_headers.push(KeyValue { key: "accept".clone(), value: "application/json".clone() })
+    for header in headers {
+        all_headers.push(header.clone())
+    }
+    let base: http.ClientRequest = http.ClientRequest.post(url.clone())
+    let with_headers: http.ClientRequest = social_with_headers(base, all_headers)?
+    social_execute(provider, with_headers.with_text_body(body))?
+}
+
+pub fn social_http_post_json(
+    provider: Provider,
+    url: str,
+    body_json: str,
+    headers: Vec<KeyValue>,
+) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let all_headers: Vec<KeyValue> = Vec.new<KeyValue>()
+    all_headers.push(KeyValue { key: "content-type".clone(), value: "application/json".clone() })
+    all_headers.push(KeyValue { key: "accept".clone(), value: "application/json".clone() })
+    for header in headers {
+        all_headers.push(header.clone())
+    }
+    let base: http.ClientRequest = http.ClientRequest.post(url.clone())
+    let with_headers: http.ClientRequest = social_with_headers(base, all_headers)?
+    social_execute(provider, with_headers.with_text_body(body_json))?
+}
+
+pub fn social_http_post_empty(
+    provider: Provider,
+    url: str,
+    headers: Vec<KeyValue>,
+) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let base: http.ClientRequest = http.ClientRequest.post(url.clone())
+    let with_headers: http.ClientRequest = social_with_headers(base, headers)?
+    social_execute(provider, with_headers)?
+}
+
+pub fn social_response_text(response: http.ClientResponse) -> Option<str> {
+    try {
+        Option.Some(std.bytes.to_str(response.body.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn social_response_json(
+    response: http.ClientResponse,
+    fail_code: str,
+) -> Result<std.json.Value, AuthError> {
+    if response.status >= 300u16 && response.status < 400u16 {
+        return Result.Err(social_redirect_refused())
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        return Result.Err(social_error(400u16, fail_code.clone(), "OAuth provider request failed".clone()))
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => return Result.Err(social_error(400u16, fail_code.clone(), "OAuth provider request failed".clone())),
+    };
+    match social_parse_json(text) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(social_error(400u16, fail_code.clone(), "OAuth provider request failed".clone())),
+    }
+}
+
+pub fn social_parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn social_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+pub fn social_json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match social_json_get(obj, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn social_json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match social_json_get(obj, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn social_parse_bool_value(value: Option<std.json.Value>) -> Option<bool> {
+    match value {
+        .Some(.Bool { value }) => Option.Some(value),
+        .Some(.Str { value }) => {
+            if value == "true" {
+                Option.Some(true)
+            } else if value == "false" {
+                Option.Some(false)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn social_parse_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
+    social_parse_bool_value(social_json_get(obj, key))
+}
+
+pub fn social_json_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match social_json_get(obj, key) {
+        .Some(.Number { .. }) => match social_json_get(obj, key) {
+            .Some(value) => match value.as_i64() {
+                .Some(number) => Option.Some(number),
+                .None => match value.as_u64() {
+                    .Some(unsigned) => if unsigned <= std.i64.MAX.to_u64() {
+                        Option.Some(unsigned.to_i64())
+                    } else {
+                        Option.None
+                    },
+                    .None => Option.None,
+                },
+            },
+            .None => Option.None,
+        },
+        .Some(.Str { value }) => try {
+            Option.Some(std.num.parse_i64(value.trim().clone())?)
+        } catch {
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn social_json_array(obj: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match social_json_get(obj, key) {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn social_json_object_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match social_json_get(obj, key) {
+        .Some(value) if value is .Object { .. } => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn social_json_set_string(
+    obj: std.json.Value,
+    key: str,
+    text: str,
+) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                if keys[i] == key {
+                    out_values.push(std.json.Value.Str { value: text.clone() })
+                    found = true
+                } else {
+                    out_values.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            if !found {
+                out_keys.push(key.clone())
+                out_values.push(std.json.Value.Str { value: text.clone() })
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => .Null,
+    }
+}
+
+pub fn social_json_set_value(
+    obj: std.json.Value,
+    key: str,
+    value: std.json.Value,
+) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                if keys[i] == key {
+                    out_values.push(value.clone())
+                    found = true
+                } else {
+                    out_values.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            if !found {
+                out_keys.push(key.clone())
+                out_values.push(value.clone())
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => .Null,
+    }
+}
+
+pub fn social_json_str_array(items: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for item in items {
+        match item {
+            .Str { value } => out.push(value.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn social_form_encode(pairs: Vec<KeyValue>) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    for pair in pairs {
+        parts.push(
+            "${url_search_params_encode(pair.key.clone())}=${url_search_params_encode(pair.value.clone())}",
+        )
+    }
+    std.text.join(parts, "&".clone())
+}
+
+pub fn social_url_with_query(endpoint: str, pairs: Vec<KeyValue>) -> str {
+    let query: str = social_form_encode(pairs)
+    if query.is_empty() {
+        endpoint.clone()
+    } else if endpoint.contains("?".clone()) {
+        "${endpoint}&${query}"
+    } else {
+        "${endpoint}?${query}"
+    }
+}
+
+pub fn social_reserved_authorization_param(name: str) -> bool {
+    name == "state"
+        || name == "client_id"
+        || name == "redirect_uri"
+        || name == "response_type"
+        || name == "code_challenge"
+        || name == "code_challenge_method"
+        || name == "nonce"
+        || name == "scope"
+}
+
+/// Mirrors upstream createAuthorizationURL.withQueryParams: preserve existing
+/// query pairs not replaced by new params, then append encoded params.
+pub fn social_merge_query(endpoint: str, params: Vec<KeyValue>) -> str {
+    let hash_at: Option<u64> = try {
+        Option.Some(endpoint.find("#")?)
+    } catch {
+        _ => Option.None,
+    };
+    let (before_hash, fragment): (str, str) = match hash_at {
+        .Some(at) => (endpoint[0u64..at].clone(), endpoint[at..endpoint.len].clone()),
+        .None => (endpoint.clone(), "".clone()),
+    };
+    let q_at: Option<u64> = try {
+        Option.Some(before_hash.find("?")?)
+    } catch {
+        _ => Option.None,
+    };
+    let (base, existing): (str, str) = match q_at {
+        .Some(at) => (
+            before_hash[0u64..at].clone(),
+            before_hash[at + 1u64..before_hash.len].clone(),
+        ),
+        .None => (before_hash, "".clone()),
+    };
+    let kept: Vec<str> = Vec.new<str>()
+    if !existing.is_empty() {
+        for pair in existing.split("&") {
+            if pair.is_empty() {
+                kept.push("".clone())
+                continue
+            }
+            let parts: Vec<str> = pair.splitn("=", 2u64)
+            let name: str = decode_form(parts[0u64].clone())
+            let replaced: bool = false
+            for param in params.clone() {
+                if param.key == name {
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                kept.push(pair.clone())
+            }
+        }
+    }
+    let added_parts: Vec<str> = Vec.with_capacity<str>(params.len())
+    for param in params {
+        added_parts.push(
+            "${url_search_params_encode(param.key.clone())}=${url_search_params_encode(param.value.clone())}",
+        )
+    }
+    let added: str = std.text.join(added_parts, "&".clone())
+    let search: str = if added.is_empty() {
+        std.text.join(kept, "&".clone())
+    } else if kept.len() == 0u64 {
+        added
+    } else {
+        "${std.text.join(kept, "&".clone())}&${added}"
+    }
+    if search.is_empty() {
+        "${base}${fragment}"
+    } else {
+        "${base}?${search}${fragment}"
+    }
+}
+
+
+pub fn social_params_set(
+    params: Vec<KeyValue>,
+    key: str,
+    value: str,
+) -> Vec<KeyValue> {
+    let out: Vec<KeyValue> = params.clone()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].key == key {
+            out[i].value = value.clone()
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        out.push(KeyValue { key: key.clone(), value: value.clone() })
+    }
+    out
+}
+
+pub fn social_authorize_url(
+    endpoint: str,
+    client_param: str,
+    client_id: str,
+    state: str,
+    redirect_uri: str,
+    code_verifier: str,
+    include_pkce: bool,
+    scopes: Vec<str>,
+    scope_joiner: str,
+    extras: Vec<KeyValue>,
+    additional_params: Vec<KeyValue>,
+    skip_additional: Vec<str>,
+) -> str fails { AuthError } {
+    if client_id.is_empty() {
+        fail social_invalid_config()
+    }
+    let params: Vec<KeyValue> = Vec.new<KeyValue>()
+    params.push(KeyValue { key: "response_type".clone(), value: "code".clone() })
+    params.push(KeyValue { key: client_param.clone(), value: client_id.clone() })
+    params.push(KeyValue { key: "state".clone(), value: state.clone() })
+    if scopes.len() > 0u64 {
+        params.push(KeyValue {
+            key: "scope".clone(),
+            value: std.text.join(scopes, scope_joiner.clone()),
+        })
+    }
+    params.push(KeyValue { key: "redirect_uri".clone(), value: redirect_uri.clone() })
+    let mut_set: Vec<KeyValue> = params.clone()
+    for extra in extras.clone() {
+        if !extra.value.is_empty() {
+            mut_set = social_params_set(mut_set, extra.key.clone(), extra.value.clone())
+        }
+    }
+    if include_pkce && !code_verifier.is_empty() {
+        mut_set = social_params_set(mut_set, "code_challenge_method".clone(), "S256".clone())
+        mut_set = social_params_set(mut_set, "code_challenge".clone(), pkce_s256_challenge(code_verifier.clone()))
+    }
+    for extra in additional_params {
+        if social_reserved_authorization_param(extra.key.clone()) {
+            continue
+        }
+        if skip_additional.contains(extra.key.clone()) {
+            continue
+        }
+        mut_set = social_params_set(mut_set, extra.key.clone(), extra.value.clone())
+    }
+    social_merge_query(endpoint, mut_set)
+}
+
+
+pub fn social_scopes(
+    options: ProviderOptions,
+    default_scopes: Vec<str>,
+    input_scopes: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if !options.disable_default_scope {
+        for scope in default_scopes {
+            out.push(scope.clone())
+        }
+    }
+    for scope in options.scopes {
+        out.push(scope.clone())
+    }
+    for scope in input_scopes {
+        out.push(scope.clone())
+    }
+    out
+}
+
+pub fn social_split_scope_text(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let whitespace: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if whitespace {
+            if !current.is_empty() {
+                out.push(current.clone())
+                current = "".clone()
+            }
+        } else {
+            std.text.push_byte(mut current, b)
+        }
+        i += 1u64
+    }
+    if !current.is_empty() {
+        out.push(current)
+    }
+    out
+}
+
+pub fn social_parse_scope(value: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match value {
+        .Some(.Str { value }) => {
+            for part in social_split_scope_text(value) {
+                out.push(part.clone())
+            }
+        },
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => {
+                        let trimmed: str = value.trim().clone()
+                        if !trimmed.is_empty() {
+                            out.push(trimmed)
+                        }
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn social_expiry_from_seconds(seconds: i64) -> Option<str> needs { std.sys.Clock } {
+    if seconds <= 0i64 {
+        return Option.None
+    }
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let expires: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds))?
+    } catch {
+        _ => return Option.None,
+    }
+    Option.Some(format_iso_millis(expires))
+}
+
+pub fn social_tokens_from_object(
+    obj: std.json.Value,
+    raw_json: str,
+) -> Result<Tokens, AuthError> needs { std.sys.Clock } {
+    if social_json_get(obj.clone(), "error".clone()) is .Some(_) {
+        return Result.Err(social_provider_error())
+    }
+    let expires_seconds: Option<i64> = social_json_i64(obj.clone(), "expires_in".clone())
+    let refresh_expires_seconds: Option<i64> =
+        social_json_i64(obj.clone(), "refresh_token_expires_in".clone())
+    Result.Ok(Tokens {
+        token_type: social_json_str(obj.clone(), "token_type".clone()),
+        access_token: social_json_str(obj.clone(), "access_token".clone()),
+        refresh_token: social_json_str(obj.clone(), "refresh_token".clone()),
+        access_token_expires_at: match expires_seconds {
+            .Some(seconds) => social_expiry_from_seconds(seconds),
+            .None => Option.None,
+        },
+        refresh_token_expires_at: match refresh_expires_seconds {
+            .Some(seconds) => social_expiry_from_seconds(seconds),
+            .None => Option.None,
+        },
+        scopes: social_parse_scope(social_json_get(obj.clone(), "scope".clone())),
+        id_token: social_json_str(obj, "id_token".clone()),
+        raw_json: raw_json.clone(),
+    })
+}
+
+pub fn social_basic_authorization(client_id: str, client_secret: str) -> str {
+    let payload: str = "${url_search_params_encode(client_id.clone())}:${url_search_params_encode(client_secret.clone())}"
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let encoded: str = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    "Basic ${encoded}".clone()
+}
+
+pub fn social_apply_token_auth(
+    options: ProviderOptions,
+    pairs: Vec<KeyValue>,
+    headers: Vec<KeyValue>,
+    auth_mode: str,
+) -> (Vec<KeyValue>, Vec<KeyValue>) {
+    let out_pairs: Vec<KeyValue> = pairs.clone()
+    let out_headers: Vec<KeyValue> = headers.clone()
+    if auth_mode == "basic" {
+        let auth: KeyValue = KeyValue {
+            key: "authorization".clone(),
+            value: social_basic_authorization(options.client_id.clone(), options.client_secret.clone()),
+        }
+        out_headers.push(auth)
+    } else if auth_mode == "none" {
+        if !options.client_id.is_empty() {
+            out_pairs.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+        }
+    } else if auth_mode == "tiktok" {
+        match options.client_key.clone() {
+            .Some(key) => out_pairs.push(KeyValue { key: "client_key".clone(), value: key }),
+            .None => (),
+        }
+        if !options.client_secret.is_empty() {
+            out_pairs.push(KeyValue { key: "client_secret".clone(), value: options.client_secret.clone() })
+        }
+    } else {
+        if !options.client_id.is_empty() {
+            out_pairs.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+        }
+        if !options.client_secret.is_empty() {
+            out_pairs.push(KeyValue { key: "client_secret".clone(), value: options.client_secret.clone() })
+        }
+    }
+    (out_pairs, out_headers)
+}
+
+pub fn social_exchange_form(
+    provider: Provider,
+    input: Exchange,
+    endpoint: str,
+    auth_mode: str,
+    extra_headers: Vec<KeyValue>,
+) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let redirect: str = match options.redirect_uri.clone() {
+        .Some(value) => value,
+        .None => input.redirect_uri.clone(),
+    }
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "authorization_code".clone() })
+    pairs.push(KeyValue { key: "code".clone(), value: input.code.clone() })
+    match input.code_verifier.clone() {
+        .Some(value) => if !value.is_empty() {
+            pairs.push(KeyValue { key: "code_verifier".clone(), value: value })
+        },
+        .None => (),
+    }
+    match options.client_key.clone() {
+        .Some(key) => if !key.is_empty() && auth_mode != "tiktok" {
+            pairs.push(KeyValue { key: "client_key".clone(), value: key })
+        },
+        .None => (),
+    }
+    match input.device_id.clone() {
+        .Some(value) => if !value.is_empty() {
+            pairs.push(KeyValue { key: "device_id".clone(), value: value })
+        },
+        .None => (),
+    }
+    pairs.push(KeyValue { key: "redirect_uri".clone(), value: redirect })
+    let (final_pairs, final_headers): (Vec<KeyValue>, Vec<KeyValue>) =
+        social_apply_token_auth(options, pairs, extra_headers, auth_mode)
+    let response: http.ClientResponse = social_http_post_form(
+        provider.clone(),
+        endpoint,
+        final_pairs,
+        final_headers,
+    )?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    match social_tokens_from_object(obj, text) {
+        .Ok(tokens) => tokens,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn social_refresh_form(
+    provider: Provider,
+    refresh_token: str,
+    endpoint: str,
+    auth_mode: str,
+    extra_params: Vec<KeyValue>,
+    extra_headers: Vec<KeyValue>,
+) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "refresh_token".clone() })
+    pairs.push(KeyValue { key: "refresh_token".clone(), value: refresh_token.clone() })
+    for extra in extra_params {
+        if extra.key != "grant_type" && extra.key != "refresh_token" {
+            pairs.push(extra.clone())
+        }
+    }
+    let (final_pairs, final_headers): (Vec<KeyValue>, Vec<KeyValue>) =
+        social_apply_token_auth(options, pairs, extra_headers, auth_mode)
+    let response: http.ClientResponse = social_http_post_form(
+        provider.clone(),
+        endpoint,
+        final_pairs,
+        final_headers,
+    )?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    let tokens: Tokens = match social_tokens_from_object(obj, text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail social_exchange_failed()
+        },
+        .None => fail social_exchange_failed(),
+    }
+    tokens
+}
+
+pub fn social_mapped_fields_json(
+    raw: std.json.Value,
+    mappings: Vec<OAuthFieldMapping>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    for mapping in mappings {
+        match social_json_get(raw.clone(), mapping.source.clone()) {
+            .Some(value) => {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    mapping.target.clone(),
+                    value.encode(),
+                )
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn social_profile(
+    options: ProviderOptions,
+    name: str,
+    email: Option<str>,
+    image: Option<str>,
+    email_verified: bool,
+    subject: str,
+    data: std.json.Value,
+) -> Profile fails { AuthError } {
+    if !github_valid_subject(subject.clone()) {
+        fail social_subject_invalid()
+    }
+    let data_json: str = data.encode()
+    let user_fields_json: str =
+        social_mapped_fields_json(data.clone(), options.user_field_mappings.clone())
+    let account_fields_json: str =
+        social_mapped_fields_json(data.clone(), options.account_field_mappings.clone())
+    Profile {
+        name: name.clone(),
+        email: email.clone(),
+        image: image.clone(),
+        email_verified: email_verified,
+        data_json: data_json,
+        account_subject: subject.clone(),
+        user_fields_json: user_fields_json,
+        account_fields_json: account_fields_json,
+    }
+}
+
+pub fn social_placeholder_email(identifier: str, ns: str) -> str fails { AuthError } {
+    if identifier.is_empty() || identifier.len > 256u64 {
+        fail social_subject_invalid()
+    }
+    let i: u64 = 0u64
+    while i < identifier.len {
+        let b: u8 = identifier.byte(i)
+        let allowed: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8
+        if !allowed {
+            fail social_subject_invalid()
+        }
+        i += 1u64
+    }
+    "${identifier}@${ns}.placeholder.invalid".clone()
+}
+
+pub fn social_js_string(value: Option<std.json.Value>) -> str {
+    github_js_string(value)
+}
+
+pub fn social_jwt_decode_payload(token: str) -> Option<std.json.Value> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(parts[1u64].clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    match decoded {
+        .Some(bytes) => {
+            let text: str = try {
+                std.bytes.to_str(bytes.view_of())?
+            } catch {
+                _ => return Option.None,
+            };
+            match social_parse_json(text) {
+                .Some(value) if value is .Object { .. } => Option.Some(value),
+                _ => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn social_sha256_hex(value: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(value)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn social_fetch_jwks(provider: Provider, endpoint: str) -> str needs { http.Client } fails { AuthError } {
+    let response: http.ClientResponse = social_http_get(
+        provider,
+        endpoint,
+        Vec.new<KeyValue>(),
+    )?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_id_token_invalid()
+    }
+    match social_response_text(response) {
+        .Some(text) => text,
+        .None => fail social_id_token_invalid(),
+    }
+}
+
+/// Verify a compact RS256 ID token against trusted JWKS, issuer list, audience
+/// list and maximum token age. Returns the verified claims JSON.
+pub fn social_verify_rs256(
+    provider: Provider,
+    token: str,
+    jwks_endpoint: str,
+    issuers: Vec<str>,
+    audiences: Vec<str>,
+    max_age_seconds: i64,
+) -> str needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let keys: str = social_fetch_jwks(provider, jwks_endpoint)?
+    let i: u64 = 0u64
+    while i < issuers.len() {
+        let j: u64 = 0u64
+        while j < audiences.len() {
+            let verified: Result<str, AuthError> = try {
+                Result.Ok(jose_verify_full(
+                    token.clone(),
+                    keys.clone(),
+                    issuers[i].clone(),
+                    audiences[j].clone(),
+                    JOSE_RS256.clone(),
+                    max_age_seconds,
+                    JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match verified {
+                .Ok(claims) => return claims,
+                .Err(_) => (),
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    fail social_id_token_invalid()
+}
+
+pub fn social_google_hd_allowed(configured: Option<str>, token_hd: Option<str>) -> bool {
+    match configured {
+        .Some(expected) => {
+            if expected.is_empty() {
+                return true
+            }
+            let actual: str = match token_hd {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if actual.is_empty() {
+                return false
+            }
+            if expected == "*" {
+                return true
+            }
+            actual == expected
+        },
+        .None => true,
+    }
+}
+
+pub fn social_verify_id_nonce(
+    claims_json: str,
+    expected: Option<str>,
+    allow_sha256: bool,
+) -> bool {
+    let wanted: str = match expected {
+        .Some(value) => value,
+        .None => return true,
+    };
+    if wanted.is_empty() {
+        return true
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    match social_json_str(claims, "nonce".clone()) {
+        .Some(claim) => {
+            if claim == wanted {
+                return true
+            }
+            if allow_sha256 && claim == social_sha256_hex(wanted) {
+                return true
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Decode an ID token payload and build a profile. Used by redirect-flow
+/// providers whose upstream getUserInfo decodes the token returned by the
+/// token exchange.
+pub fn social_profile_from_id_token(
+    provider: Provider,
+    token: str,
+) -> Profile fails { AuthError } {
+    let claims: std.json.Value = match social_jwt_decode_payload(token) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    let name: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let image: Option<str> = social_json_str(claims.clone(), "picture".clone())
+    let email_verified: bool = social_parse_bool_field(claims.clone(), "email_verified".clone()) ?? false
+    let subject: str = social_js_string(social_json_get(claims.clone(), "sub".clone()))
+    social_profile(
+        provider.options.clone(),
+        name,
+        email,
+        image,
+        email_verified,
+        subject,
+        claims,
+    )?
+}
+
+pub fn social_bearer_headers(access_token: str) -> Vec<KeyValue> {
+    let headers: Vec<KeyValue> = Vec.new<KeyValue>()
+    headers.push(KeyValue {
+        key: "authorization".clone(),
+        value: "Bearer ${access_token}".clone(),
+    })
+    headers
+}
+
+pub fn social_profile_get_json(
+    provider: Provider,
+    endpoint: str,
+    access_token: str,
+    extra_headers: Vec<KeyValue>,
+) -> std.json.Value needs { http.Client } fails { AuthError } {
+    let headers: Vec<KeyValue> = social_bearer_headers(access_token)
+    for header in extra_headers {
+        headers.push(header.clone())
+    }
+    let response: http.ClientResponse = social_http_get(provider, endpoint, headers)?
+    match social_response_json(response, "oauth_user_info_failed".clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn social_access_token(tokens: Tokens) -> str fails { AuthError } {
+    match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail social_user_info_failed()
+        } else {
+            value
+        },
+        .None => fail social_user_info_failed(),
+    }
+}

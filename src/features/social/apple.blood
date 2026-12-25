@@ -1,0 +1,115 @@
+namespace bloody_auth
+
+pub fn apple(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "apple".clone(), .Apple, true)
+}
+
+pub fn apple_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://appleid.apple.com/auth/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["email".clone(), "name".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    extras.push(KeyValue { key: "response_type".clone(), value: "code id_token".clone() })
+    extras.push(KeyValue { key: "response_mode".clone(), value: "form_post".clone() })
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn apple_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://appleid.apple.com/auth/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn apple_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://appleid.apple.com/auth/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+priv fn apple_profile_from_claims(
+    provider: Provider,
+    claims: std.json.Value,
+    user_json: Option<str>,
+) -> Profile fails { AuthError } {
+    let name: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let mut_name: str = name.clone()
+    match user_json {
+        .Some(text) => match social_parse_json(text) {
+            .Some(parsed) => match social_json_object_value(parsed, "name".clone()) {
+                .Some(name_obj) => {
+                    let first: str = social_json_str(name_obj.clone(), "firstName".clone()) ?? "".clone()
+                    let last: str = social_json_str(name_obj, "lastName".clone()) ?? "".clone()
+                    mut_name = "${first} ${last}".trim().clone()
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let verified: bool = social_parse_bool_field(claims.clone(), "email_verified".clone()) ?? false
+    let subject: str = social_js_string(social_json_get(claims.clone(), "sub".clone()))
+    let enriched: std.json.Value = social_json_set_string(claims, "name".clone(), mut_name.clone())
+    social_profile(provider.options.clone(), mut_name, email, Option.None, verified, subject, enriched)?
+}
+
+pub fn apple_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let token: str = match tokens.id_token.clone() {
+        .Some(value) => if value.is_empty() { fail social_user_info_failed() } else { value },
+        .None => fail social_user_info_failed(),
+    };
+    let claims: std.json.Value = match social_jwt_decode_payload(token) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    apple_profile_from_claims(provider, claims, tokens.user_json.clone())?
+}
+
+pub fn apple_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.jwks_endpoint.clone() ?? "https://appleid.apple.com/auth/keys".clone()
+    let audiences: Vec<str> = Vec.new<str>()
+    if options.additional_audiences.len() > 0u64 {
+        for audience in options.additional_audiences.clone() {
+            audiences.push(audience.clone())
+        }
+    } else {
+        match options.app_bundle_identifier.clone() {
+            .Some(value) => if !value.is_empty() { audiences.push(value) } else { audiences.push(options.client_id.clone()) },
+            .None => audiences.push(options.client_id.clone()),
+        }
+    }
+    let claims_json: str = social_verify_rs256(
+        provider.clone(),
+        input.token.clone(),
+        endpoint,
+        ["https://appleid.apple.com".clone()],
+        audiences,
+        3600i64,
+    )?
+    if !social_verify_id_nonce(claims_json.clone(), input.nonce.clone(), true) {
+        fail social_id_token_invalid()
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    apple_profile_from_claims(provider, claims, input.user_json.clone())?
+}
+
+pub fn apple_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    apple_profile(provider, tokens)?
+}

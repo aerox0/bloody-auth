@@ -1,0 +1,128 @@
+namespace bloody_auth
+
+pub fn cognito(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "cognito".clone(), .Cognito, true)
+}
+
+pub fn cognito_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://cognito.example.test/oauth2/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["openid".clone(), "profile".clone(), "email".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    match options.prompt.clone() {
+        .Some(value) => extras.push(KeyValue { key: "prompt".clone(), value: value }),
+        .None => (),
+    }
+    match options.identity_provider.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "identity_provider".clone(), value: value }) },
+        .None => (),
+    }
+    let url: str = social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+    url.replace("+".clone(), "%20".clone())
+}
+
+pub fn cognito_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://cognito.example.test/oauth2/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn cognito_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://cognito.example.test/oauth2/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+priv fn cognito_profile_from_claims(provider: Provider, claims: std.json.Value) -> Profile fails { AuthError } {
+    let name_value: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let given: str = social_json_str(claims.clone(), "given_name".clone()) ?? "".clone()
+    let username: str = social_json_str(claims.clone(), "username".clone()) ?? "".clone()
+    let name: str = if !name_value.is_empty() {
+        name_value
+    } else if !given.is_empty() {
+        given
+    } else {
+        username
+    };
+    let enriched: std.json.Value = social_json_set_string(claims.clone(), "name".clone(), name.clone())
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let image: Option<str> = social_json_str(claims.clone(), "picture".clone())
+    let verified: bool = social_parse_bool_field(claims.clone(), "email_verified".clone()) ?? false
+    let subject: str = social_js_string(social_json_get(claims.clone(), "sub".clone()))
+    social_profile(provider.options.clone(), name, email, image, verified, subject, enriched)?
+}
+
+pub fn cognito_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    match tokens.id_token.clone() {
+        .Some(token) => if !token.is_empty() {
+            match social_jwt_decode_payload(token) {
+                .Some(claims) => return cognito_profile_from_claims(provider, claims)?,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let access: str = social_access_token(tokens)?
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://cognito.example.test/oauth2/userinfo".clone()
+    let data: std.json.Value = social_profile_get_json(provider.clone(), endpoint, access, Vec.new<KeyValue>())?
+    let name_value: str = social_json_str(data.clone(), "name".clone()) ?? "".clone()
+    let given: str = social_json_str(data.clone(), "given_name".clone()) ?? "".clone()
+    let username: str = social_json_str(data.clone(), "username".clone()) ?? "".clone()
+    let name: str = if !name_value.is_empty() {
+        name_value
+    } else if !given.is_empty() {
+        given
+    } else {
+        username
+    };
+    let email: Option<str> = social_json_str(data.clone(), "email".clone())
+    let image: Option<str> = social_json_str(data.clone(), "picture".clone())
+    let verified: bool = social_parse_bool_field(data.clone(), "email_verified".clone()) ?? false
+    let subject: str = social_js_string(social_json_get(data.clone(), "sub".clone()))
+    social_profile(provider.options.clone(), name, email, image, verified, subject, data)?
+}
+
+pub fn cognito_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.jwks_endpoint.clone() ?? "https://cognito-idp.example.amazonaws.com/pool/.well-known/jwks.json".clone()
+    let aws_region: str = options.aws_region.clone() ?? "".clone()
+    let pool: str = options.user_pool_id.clone() ?? "".clone()
+    let issuer: str = "https://cognito-idp.${aws_region}.amazonaws.com/${pool}".clone()
+    let audiences: Vec<str> = Vec.new<str>()
+    audiences.push(options.client_id.clone())
+    for audience in options.additional_audiences.clone() {
+        audiences.push(audience.clone())
+    }
+    let claims_json: str = social_verify_rs256(
+        provider.clone(),
+        input.token.clone(),
+        endpoint,
+        [issuer],
+        audiences,
+        3600i64,
+    )?
+    if !social_verify_id_nonce(claims_json.clone(), input.nonce.clone(), false) {
+        fail social_id_token_invalid()
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    cognito_profile_from_claims(provider, claims)?
+}
+
+pub fn cognito_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    cognito_profile(provider, tokens)?
+}

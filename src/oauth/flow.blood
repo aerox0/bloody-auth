@@ -1913,6 +1913,89 @@ priv fn oauth_dispatch_verification_email(
     }
 }
 
+
+@derive(std.Json, Eq)
+priv struct OneTapErrorBody {
+    pub message: str,
+}
+
+pub fn oauth_one_tap_complete(
+    call: Call,
+    config: Config,
+    provider: Provider,
+    profile: Profile,
+    account_data: OAuthAccountData,
+    callback_url: Option<str>,
+) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let result: OAuthUserResult = oauth_handle_user_info(
+        call.clone(),
+        config.clone(),
+        provider.clone(),
+        profile,
+        account_data,
+        Option.None,
+        callback_url,
+        false,
+        true,
+    )
+    if result.error_code is Option.Some { .. } {
+        let code: str = result.error_code.clone() ?? "".clone()
+        if code == "email_not_verified" {
+            return credential_error(
+                403u16,
+                "EMAIL_NOT_VERIFIED".clone(),
+                "Email not verified".clone(),
+            )
+        }
+        if code == "internal_server_error" {
+            return Reply.empty(500u16)
+        }
+        let message: str = code.replace("_".clone(), " ".clone())
+        return Reply.json(401u16, OneTapErrorBody { message: message })
+    }
+    let session: Session = match result.session.clone() {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    }
+    let user: User = match result.user.clone() {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    }
+    let headers_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(oauth_session_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            result.account_headers.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_headers: Vec<Header> = match headers_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user_json: str = match oauth_user_public_json(config.clone(), user.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let body: str = "{\"token\":${json_quote(session.token)},\"user\":${user_json}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    for header in session_headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
 priv fn oauth_handle_user_info(
     call: Call,
     config: Config,
@@ -3589,6 +3672,7 @@ pub fn oauth_finish(call: Call) -> Reply needs {
         },
     };
     tokens.expected_id_token_nonce = parsed.id_token_nonce.clone()
+    tokens.user_json = oauth_callback_map_value(query_map.clone(), "user".clone())
     let profile_result: Result<Profile, AuthError> = try {
         Result.Ok(provider.profile(tokens.clone())?)
     } catch {
