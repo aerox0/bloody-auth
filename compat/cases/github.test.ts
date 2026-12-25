@@ -15,6 +15,7 @@ import { startGithubPeer, type GithubPeer } from "../harness/github-peer.js";
 import { ensureBloodHosts } from "../harness/probes.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
+import { record, type Trace } from "../harness/trace.js";
 import {
   GITHUB_EMAIL_TEMPLATE,
   GITHUB_ENV,
@@ -527,6 +528,19 @@ async function verifyLocalEmail(
   );
   expect(row?.[p.user.emailVerified]).toBe(true);
 }
+async function waitForHookEffect(s: Pair, name: string): Promise<Trace> {
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const trace = await record(s);
+    if (trace.effects.hooks.some((hook) => hook.name === name)) return trace;
+    if (Date.now() > deadline) {
+      expect(trace.effects.hooks.some((hook) => hook.name === name)).toBe(true);
+      return trace;
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+}
+
 function sha256Challenge(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
 }
@@ -793,6 +807,45 @@ describe("github state and callback handling", () => {
       expect(replay.headers.get("location")).toBe(
         `${defaultError}?error=state_mismatch`,
       );
+
+      // Expired encrypted state payload is rejected and clears the cookie.
+      requirePeer().reset();
+      const expiryFlow = await beginGithub(s, s.a);
+      const expiryCookie = cookieNamed(
+        setCookies(expiryFlow.response),
+        "better-auth.oauth_state",
+      );
+      const expiryRaw = decodeFormCookie(cookieValue(expiryCookie));
+      const openedExpiry = await s.a.direct("openPurpose", {
+        purpose: "oauth-state-cookie",
+        value: expiryRaw,
+      });
+      const expiryPayload = (
+        typeof openedExpiry === "string"
+          ? JSON.parse(openedExpiry)
+          : openedExpiry
+      ) as Record<string, unknown>;
+      expiryPayload.expiresAt = 1;
+      const resealed = (await s.a.direct("sealPurpose", {
+        purpose: "oauth-state-cookie",
+        plain: JSON.stringify(expiryPayload),
+      })) as string;
+      const expiryAuth = requirePeer().authorizeFromUrl(expiryFlow.body.url);
+      const expiryResp = await s.b.request(
+        `/callback/github?code=${encodeURIComponent(expiryAuth.code)}&state=${encodeURIComponent(expiryFlow.state)}`,
+        {
+          method: "GET",
+          credentials: "omit",
+          headers: {
+            cookie: `better-auth.oauth_state=${encodeURIComponent(resealed)}`,
+          },
+        },
+      );
+      expect(expiryResp.status).toBe(302);
+      expect(expiryResp.headers.get("location")).toBe(
+        `${defaultError}?error=state_mismatch`,
+      );
+      expectExpiredCookie(setCookies(expiryResp), "better-auth.oauth_state");
     });
   });
 
@@ -1004,6 +1057,77 @@ describe("github state and callback handling", () => {
       expect(postJsonResp.headers.get("location")).toBe(
         `${s.profile.origin}${s.profile.basePath}/callback/github?code=json-code&state=query-wins&iss=issuer`,
       );
+    });
+  });
+
+  it("handles duplicate callback query and form keys like better-call", { timeout: 600_000 }, async () => {
+    await runPair(githubProfile, async (s) => {
+      // Duplicate unknown GET query keys are stripped without failing validation.
+      requirePeer().reset();
+      const unknownStart = await beginGithub(s, s.a);
+      const unknownAuth = requirePeer().authorizeFromUrl(unknownStart.body.url);
+      const unknownResp = await s.b.get(
+        `/callback/github?code=${encodeURIComponent(unknownAuth.code)}&state=${encodeURIComponent(unknownStart.state)}&utm=a&utm=b`,
+      );
+      expect(unknownResp.status).toBe(302);
+      expect(unknownResp.headers.get("location")).toBe("/done");
+      const unknownSession = (await (await s.a.get("/get-session")).json()) as {
+        user?: { emailVerified?: boolean };
+      };
+      expect(unknownSession.user?.emailVerified).toBe(true);
+
+      // Duplicate schema-known GET query keys become arrays and fail schema parse.
+      requirePeer().reset();
+      const knownStart = await beginGithub(s, s.a);
+      const knownAuth = requirePeer().authorizeFromUrl(knownStart.body.url);
+      const knownResp = await s.b.get(
+        `/callback/github?code=${encodeURIComponent(knownAuth.code)}&state=${encodeURIComponent(knownStart.state)}&state=${encodeURIComponent("other")}`,
+      );
+      expect(knownResp.status).toBe(400);
+      const knownBody = (await knownResp.json()) as {
+        code?: string;
+        message?: string;
+      };
+      expect(knownBody.code).toBe("VALIDATION_ERROR");
+      expect(knownBody.message).toBe(
+        "[query.state] Invalid input: expected string, received array",
+      );
+
+      // Duplicate form fields last-win upstream, including known fields.
+      requirePeer().reset();
+      const formStart = await beginGithub(s, s.a);
+      const formAuth = requirePeer().authorizeFromUrl(formStart.body.url);
+      const formBody = [
+        `state=${encodeURIComponent("wrong")}`,
+        `state=${encodeURIComponent(formStart.state)}`,
+        "code=bad-code",
+        `code=${encodeURIComponent(formAuth.code)}`,
+        "utm=a",
+        "utm=b",
+      ].join("&");
+      const formResp = await s.b.request("/callback/github", {
+        method: "POST",
+        credentials: "omit",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: formBody,
+      });
+      expect(formResp.status).toBe(302);
+      const formLocation = new URL(formResp.headers.get("location") ?? "");
+      expect(formLocation.origin).toBe(s.profile.origin);
+      expect(formLocation.pathname).toBe(
+        `${s.profile.basePath}/callback/github`,
+      );
+      expect(formLocation.searchParams.get("state")).toBe(formStart.state);
+      expect(formLocation.searchParams.get("code")).toBe(formAuth.code);
+      const formGet = await s.b.request(
+        `/callback/github${formLocation.search}`,
+        {
+          method: "GET",
+          headers: { cookie: cookiePair(formStart.stateCookie) },
+        },
+      );
+      expect(formGet.status).toBe(302);
+      expect(formGet.headers.get("location")).toBe("/done");
     });
   });
 
@@ -1354,7 +1478,6 @@ describe("github signup and account policy", () => {
       requirePeer().reset();
       requirePeer().setBehavior({
         profile: {
-          ...requirePeer().authorizations,
           login: "renamed",
           id: 583231,
           name: "Renamed Octocat",
@@ -1931,6 +2054,14 @@ describe("github storage and provider variants", () => {
           serverContext: { forged: true },
         },
       });
+      const p = physicalFor(s.profile);
+      const storedRow = await stateVerificationRow(s, start.state);
+      expect(storedRow).toBeDefined();
+      const stored = JSON.parse(
+        String(storedRow![p.verification.value]),
+      ) as Record<string, unknown>;
+      expect(stored.marker).toBe("client");
+      expect(stored.serverContext).toEqual({ tenant: "acme", role: "member" });
       const auth = requirePeer().authorizeFromUrl(start.body.url);
       const callback = await callbackGithub(s.b, auth.code, start.state);
       expect(callback.response.status).toBe(302);
@@ -1949,6 +2080,15 @@ describe("github storage and provider variants", () => {
       const start = await beginGithub(s, s.a, {
         additionalData: { serverContext: { forged: true } },
       });
+      const p = physicalFor(s.profile);
+      const storedRow = await stateVerificationRow(s, start.state);
+      expect(storedRow).toBeDefined();
+      const stored = JSON.parse(
+        String(storedRow![p.verification.value]),
+      ) as Record<string, unknown>;
+      expect(
+        Object.prototype.hasOwnProperty.call(stored, "serverContext"),
+      ).toBe(false);
       const auth = requirePeer().authorizeFromUrl(start.body.url);
       const callback = await callbackGithub(s.b, auth.code, start.state);
       expect(callback.response.status).toBe(302);
@@ -1964,6 +2104,38 @@ describe("github storage and provider variants", () => {
     });
   });
 
+
+  it("emits user.create.after hook effects for OAuth registration", { timeout: 600_000 }, async () => {
+    const hookProfile: Profile = {
+      ...githubProfile,
+      id: "github-hook",
+      effects: {
+        hooks: [{ hook: "user.create.after", name: "github.afterCreate" }],
+      },
+    };
+    await runPair(hookProfile, async (s) => {
+      requirePeer().reset();
+      const start = await beginGithub(s, s.a);
+      const auth = requirePeer().authorizeFromUrl(start.body.url);
+      const callback = await callbackGithub(s.b, auth.code, start.state);
+      expect(callback.response.status).toBe(302);
+      expect(callback.location).toBe("/done");
+      if (!sideIsBloodStandalone(s, s.b)) {
+        const trace = await waitForHookEffect(s, "github.afterCreate");
+        const hook = trace.effects.hooks.find(
+          (entry) =>
+            entry.name === "github.afterCreate" && entry.peer === "b",
+        );
+        expect(hook).toBeDefined();
+        expect(hook!.data).toMatchObject({
+          user: {
+            email: "octocat@example.test",
+            emailVerified: true,
+          },
+        });
+      }
+    });
+  });
 
   it("validates issuer and ID-token nonce binding", { timeout: 600_000 }, async () => {
     await runPair(githubIssuerProfile, async (s) => {
@@ -2158,6 +2330,13 @@ describe("github direct invocation", () => {
       expect(invalid.ok).toBe(true);
       expect(invalid.redirect).toBe(true);
       expect(invalid.location).toContain("error=invalid_callback_request");
+      const invalidHeaders = (await s.b.direct("oauth.direct.callback", {
+        id: "github",
+        returnHeaders: true,
+      })) as { ok: true; redirect: true; location: string };
+      expect(invalidHeaders.ok).toBe(true);
+      expect(invalidHeaders.redirect).toBe(true);
+      expect(invalidHeaders.location).toContain("error=invalid_callback_request");
 
       requirePeer().reset();
       const facade = (await s.a.direct("oauth.facade.begin", {
@@ -2175,6 +2354,102 @@ describe("github direct invocation", () => {
       expect(new URL(facade.value.url).searchParams.get("client_id")).toBe(
         CLIENT_ID,
       );
+
+      // Typed callback façades exercise api_callback_o_auth,
+      // api_callback_o_auth_post and api_oauth_finish directly.
+      requirePeer().reset();
+      const facadeCallbackStart = await beginGithub(s, s.a);
+      const facadeCallbackAuth = requirePeer().authorizeFromUrl(
+        facadeCallbackStart.body.url,
+      );
+      const facadeCallback = (await s.b.direct("oauth.facade.callback", {
+        id: "github",
+        code: facadeCallbackAuth.code,
+        state: facadeCallbackStart.state,
+        cookie: cookiePair(facadeCallbackStart.stateCookie),
+      })) as { ok: true; redirect: true; location: string };
+      expect(facadeCallback.ok).toBe(true);
+      expect(facadeCallback.redirect).toBe(true);
+      expect(facadeCallback.location).toBe("/done");
+
+      requirePeer().reset();
+      const facadePostStart = await beginGithub(s, s.a);
+      const facadePostAuth = requirePeer().authorizeFromUrl(
+        facadePostStart.body.url,
+      );
+      const facadePost = (await s.b.direct("oauth.facade.callbackPost", {
+        id: "github",
+        code: facadePostAuth.code,
+        state: facadePostStart.state,
+      })) as { ok: true; redirect: true; location: string };
+      expect(facadePost.ok).toBe(true);
+      expect(facadePost.redirect).toBe(true);
+      const facadePostUrl = new URL(facadePost.location);
+      expect(facadePostUrl.origin).toBe(s.profile.origin);
+      expect(facadePostUrl.pathname).toBe(
+        `${s.profile.basePath}/callback/github`,
+      );
+      expect(facadePostUrl.searchParams.get("code")).toBe(facadePostAuth.code);
+      expect(facadePostUrl.searchParams.get("state")).toBe(facadePostStart.state);
+
+      requirePeer().reset();
+      const facadeFinishStart = await beginGithub(s, s.a);
+      const facadeFinishAuth = requirePeer().authorizeFromUrl(
+        facadeFinishStart.body.url,
+      );
+      const facadeFinish = (await s.b.direct("oauth.facade.finish", {
+        id: "github",
+        code: facadeFinishAuth.code,
+        state: facadeFinishStart.state,
+        cookie: cookiePair(facadeFinishStart.stateCookie),
+      })) as { ok: true; redirect: true; location: string };
+      expect(facadeFinish.ok).toBe(true);
+      expect(facadeFinish.redirect).toBe(true);
+      expect(facadeFinish.location).toBe("/done");
+    });
+  });
+
+  it("returns 404 PROVIDER_NOT_FOUND for unknown providers over HTTP and direct", { timeout: 600_000 }, async () => {
+    await runPair(githubProfile, async (s) => {
+      const httpResp = await postJson(
+        s.a,
+        s.profile.origin,
+        "/sign-in/social",
+        { provider: "not-a-provider", callbackURL: "/done" },
+      );
+      expect(httpResp.status).toBe(404);
+      const httpBody = (await httpResp.json()) as {
+        code?: string;
+        message?: string;
+      };
+      expect(httpBody.code).toBe("PROVIDER_NOT_FOUND");
+      expect(httpBody.message).toBe("Provider not found");
+
+      const direct = (await s.a.direct("oauth.direct.begin", {
+        body: { provider: "not-a-provider", callbackURL: "/done" },
+      })) as {
+        ok: boolean;
+        status?: number;
+        code?: string;
+        message?: string;
+      };
+      expect(direct.ok).toBe(false);
+      expect(direct.status).toBe(404);
+      expect(direct.code).toBe("PROVIDER_NOT_FOUND");
+      expect(direct.message).toBe("Provider not found");
+
+      const facade = (await s.a.direct("oauth.facade.begin", {
+        body: { provider: "not-a-provider", callbackURL: "/done" },
+      })) as {
+        ok: boolean;
+        status?: number;
+        code?: string;
+        message?: string;
+      };
+      expect(facade.ok).toBe(false);
+      expect(facade.status).toBe(404);
+      expect(facade.code).toBe("PROVIDER_NOT_FOUND");
+      expect(facade.message).toBe("Provider not found");
     });
   });
 });
@@ -2246,6 +2521,17 @@ describe("github profile and TOML validation", () => {
           github: {
             ...(base.oauth as { github: Record<string, unknown> }).github,
             unknownKey: true,
+          },
+        }),
+      ),
+    ).toThrow(/unsupported field/i);
+    expect(() =>
+      referenceProfile(
+        withOAuth({
+          ...base.oauth,
+          github: {
+            ...(base.oauth as { github: Record<string, unknown> }).github,
+            allowIdpInitiated: true,
           },
         }),
       ),
@@ -2367,6 +2653,14 @@ describe("github profile and TOML validation", () => {
           toml: base.replace(
             "[auth.oauth.github]\n",
             "[auth.oauth.google]\nclient_id_env = \"A\"\n\n[auth.oauth.github]\n",
+          ),
+          code: "unknown_config_key",
+        },
+        {
+          label: "unsupported-allow-idp-initiated",
+          toml: base.replace(
+            "[auth.oauth.github]\n",
+            "[auth.oauth.github]\nallow_idp_initiated = true\n",
           ),
           code: "unknown_config_key",
         },

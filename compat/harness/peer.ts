@@ -1645,7 +1645,7 @@ async function runReferenceOAuthDirect(
       return referenceOAuthError(error, includeHeaders);
     }
   }
-  if (operation === "oauth.direct.callback" || operation === "oauth.facade.callback") {
+  if (operation === "oauth.direct.callback") {
     const method = authApi.callbackOAuth;
     if (typeof method !== "function") {
       throw new Error("Reference callbackOAuth API is unavailable");
@@ -1678,6 +1678,48 @@ async function runReferenceOAuthDirect(
     if (Object.keys(query).length > 0) args.query = query;
     if (isRecord(input.body)) args.body = input.body;
     if (requestedMethod === "POST") args.method = "POST";
+    if (includeHeaders) args.returnHeaders = true;
+    try {
+      const raw = await (
+        method as (input: Record<string, unknown>) => Promise<unknown>
+      ).call(authApi, args);
+      return referenceOAuthEnvelope(raw, includeHeaders);
+    } catch (error) {
+      return referenceOAuthError(error, includeHeaders);
+    }
+  }
+  if (
+    operation === "oauth.facade.callback" ||
+    operation === "oauth.facade.callbackPost" ||
+    operation === "oauth.facade.finish"
+  ) {
+    const method = authApi.callbackOAuth;
+    if (typeof method !== "function") {
+      throw new Error("Reference callbackOAuth API is unavailable");
+    }
+    const id = typeof input.id === "string" ? input.id : "github";
+    const fields: Record<string, unknown> = {};
+    for (const key of [
+      "code",
+      "error",
+      "device_id",
+      "error_description",
+      "state",
+      "user",
+      "iss",
+    ]) {
+      if (typeof input[key] === "string") fields[key] = input[key];
+    }
+    const args: Record<string, unknown> = {
+      params: { id },
+      headers,
+    };
+    if (operation === "oauth.facade.callbackPost") {
+      args.method = "POST";
+      if (Object.keys(fields).length > 0) args.body = fields;
+    } else if (Object.keys(fields).length > 0) {
+      args.query = fields;
+    }
     if (includeHeaders) args.returnHeaders = true;
     try {
       const raw = await (
@@ -2859,7 +2901,9 @@ async function runReferenceWorker(): Promise<void> {
             message.operation === "oauth.direct.callback" ||
             message.operation === "oauth.direct.linkBegin" ||
             message.operation === "oauth.facade.begin" ||
-            message.operation === "oauth.facade.callback"
+            message.operation === "oauth.facade.callback" ||
+            message.operation === "oauth.facade.callbackPost" ||
+            message.operation === "oauth.facade.finish"
           ) {
             value = await runReferenceOAuthDirect(
               authApi,

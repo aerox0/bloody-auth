@@ -28,6 +28,60 @@ priv fn oauth_test_github_config(secret: str) -> Config {
     }
 }
 
+priv layer OAuthTestFailDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv fn oauth_test_begin_call(config: Config, body: str) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path("/sign-in/social".clone()),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: body.clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/social".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: body.len,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
 test "oauth_pkce_standard_vector_and_random_shapes" {
     // RFC 7636 Appendix B verifier/challenge vector.
     assert pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone())
@@ -51,8 +105,6 @@ test "oauth_pkce_standard_vector_and_random_shapes" {
     }
     assert oauth_decode_cookie_value("%24ba%241%24abc".clone()) == "$$ba$$1$$abc"
     assert oauth_decode_cookie_value("%ZZ".clone()) == "%ZZ"
-    assert oauth_social_provider_valid("github".clone())
-    assert !oauth_social_provider_valid("not-a-provider".clone())
     let config: Config = oauth_test_github_config("synthetic-oauth-test-secret".clone())
     assert oauth_default_error_url(config.clone()) == "http://127.0.0.1/api/auth/error"
     let custom: Config = Config {
@@ -558,16 +610,21 @@ test "oauth_provider_service_dispatch_custom_and_config_selection" {
     let secret: str = "synthetic-oauth-config-secret-0123456789".clone()
     let base: Config = oauth_test_github_config(secret)
     assert configured_provider(base.clone(), "github".clone()) is Option.None
-    let github: GitHubProviderConfig = GitHubProviderConfig {
+    let github_cfg: GitHubProviderConfig = GitHubProviderConfig {
         client_id: "client".clone(),
         client_secret: "secret".clone(),
         ..GitHubProviderConfig.default()
     }
     let configured: Config = Config {
-        oauth: OAuthSettings { github: Option.Some(github) },
+        oauth: OAuthSettings { github: Option.Some(github_cfg) },
         ..base
     }
     validate_config(configured.clone())?
+    let factory_provider: Provider = github(configured.clone())
+    assert factory_provider.kind is ProviderKind.GitHub
+    assert factory_provider.options.client_id == "client"
+    assert factory_provider.options.authorization_endpoint
+        == Option.Some("https://github.com/login/oauth/authorize".clone())
     let provider: Provider = match configured_provider(configured.clone(), "github".clone()) {
         .Some(value) => value,
         .None => {
@@ -579,7 +636,13 @@ test "oauth_provider_service_dispatch_custom_and_config_selection" {
     assert provider.options.client_id == "client"
     assert provider.options.authorization_endpoint
         == Option.Some("https://github.com/login/oauth/authorize".clone())
-    assert configured_provider(configured, "google".clone()) is Option.None
+    assert configured_provider(configured.clone(), "google".clone()) is Option.None
+    assert configured_provider(configured.clone(), "not-a-provider".clone()) is Option.None
+    let default_provider: Provider = github(oauth_test_github_config("synthetic-oauth-test-secret".clone()))
+    assert default_provider.kind is ProviderKind.GitHub
+    assert default_provider.options.client_id.is_empty()
+    assert default_provider.options.authorization_endpoint
+        == Option.Some("https://github.com/login/oauth/authorize".clone())
 }
 
 priv fn provider_placeholder() -> Provider {
@@ -707,4 +770,102 @@ test "oauth_and_account_config_validation_rejects_unsafe_values" {
         assert rejected
         i += 1u64
     }
+}
+
+test "vendor_http_client_respects_caller_user_agent_header" {
+    let url: http.Url = http.parse_url("https://example.test/path".clone())?
+    let custom: str = http.format_request_head(
+        http.Method.Get,
+        url.clone(),
+        "*/*".clone(),
+        "User-Agent: custom-agent\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert custom.contains("User-Agent: custom-agent")
+    assert !custom.contains("User-Agent: blood")
+    let mixed: str = http.format_request_head(
+        http.Method.Get,
+        url.clone(),
+        "*/*".clone(),
+        "uSeR-aGeNt: mixed-agent\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert mixed.contains("uSeR-aGeNt: mixed-agent")
+    assert !mixed.contains("User-Agent: blood")
+    let defaulted: str = http.format_request_head(
+        http.Method.Get,
+        url,
+        "*/*".clone(),
+        "X-Test: 1\r\n".clone(),
+        0u64,
+        true,
+    )?
+    assert defaulted.contains("User-Agent: blood")
+    assert defaulted.contains("X-Test: 1")
+}
+
+test "oauth_begin_unknown_provider_returns_404_without_enum_validation" {
+    let config: Config = oauth_test_github_config(
+        "synthetic-oauth-unknown-provider-secret-0123456789".clone(),
+    )
+    let call: Call = oauth_test_begin_call(
+        config,
+        "{\"provider\":\"not-a-provider\",\"callbackURL\":\"/done\"}".clone(),
+    )
+    let reply: Reply = provide {
+        OAuthTestFailDb,
+        bloody_auth.IdentityHooks.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bloody_auth.CacheSigner.Default,
+        bloody_auth.EmailServices.None,
+        OAuthProviderService.None,
+        bloody_auth.OAuthContext.None,
+    } {
+        oauth_begin(call)
+    }
+    assert reply.status == 404u16
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    assert text.contains("PROVIDER_NOT_FOUND")
+    assert text.contains("Provider not found")
+}
+
+test "oauth_begin_storage_failure_maps_to_state_generation_error_shape" {
+    let secret: str = "synthetic-oauth-state-failure-secret-0123456789".clone()
+    let base: Config = oauth_test_github_config(secret)
+    let github_cfg: GitHubProviderConfig = GitHubProviderConfig {
+        client_id: "client".clone(),
+        client_secret: "secret".clone(),
+        ..GitHubProviderConfig.default()
+    }
+    let config: Config = Config {
+        oauth: OAuthSettings { github: Option.Some(github_cfg) },
+        ..base
+    }
+    let call: Call = oauth_test_begin_call(
+        config,
+        "{\"provider\":\"github\",\"callbackURL\":\"/done\"}".clone(),
+    )
+    let reply: Reply = provide {
+        OAuthTestFailDb,
+        bloody_auth.IdentityHooks.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bloody_auth.CacheSigner.Default,
+        bloody_auth.EmailServices.None,
+        OAuthProviderService.None,
+        bloody_auth.OAuthContext.None,
+    } {
+        oauth_begin(call)
+    }
+    assert reply.status == 500u16
+    let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    assert text == "{\"message\":\"Unable to create verification\"}"
+    assert !text.contains("cause")
 }
