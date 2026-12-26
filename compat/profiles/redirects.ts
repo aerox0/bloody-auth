@@ -8,6 +8,9 @@ import type {
 export const REDIRECTS_TRUST_ROOTS_ENV = "BLOOD_TEST_REDIRECTS_CA_FILE";
 export const REDIRECTS_PROXY_SECRET_ENV = "BLOOD_TEST_REDIRECTS_PROXY_SECRET";
 export const REDIRECTS_PROXY_SECRET = "synthetic-redirects-proxy-secret-0123456789";
+export const REDIRECTS_PROXY_SECRETS_ENV = "BLOOD_TEST_REDIRECTS_PROXY_SECRETS";
+export const REDIRECTS_PROXY_SECRETS =
+  "2:synthetic-redirects-proxy-secret-b-0123456789,1:synthetic-redirects-proxy-secret-a-0123456789";
 
 export type RedirectsEnvSet = {
   clientId: string;
@@ -189,11 +192,77 @@ export const redirectsProxySecretEnvProfile: Profile = redirectsProfileFor({
   },
 });
 
+export const redirectsProxySecretsProfile: Profile = redirectsProfileFor({
+  id: "redirects-proxy-secrets",
+  oauthPopup: true,
+  oauthProxy: {
+    ...proxyOptions,
+    secretsEnv: REDIRECTS_PROXY_SECRETS_ENV,
+  },
+});
+
+export const redirectsPopupCookieProfile: Profile = (() => {
+  const profile = redirectsProfileFor({
+    id: "redirects-popup-cookie",
+    oauthPopup: true,
+  });
+  const options = profile.options as Record<string, unknown>;
+  const advanced = options.advanced as Record<string, unknown>;
+  return {
+    ...profile,
+    options: {
+      ...options,
+      advanced: {
+        ...advanced,
+        cookies: {
+          oauth_popup: {
+            name: "custom.oauth_popup",
+            attributes: {
+              path: "/auth",
+              sameSite: "strict",
+              maxAge: 120,
+            },
+          },
+        },
+      },
+    } as Profile["options"],
+  };
+})();
+
+export const redirectsPopupFailureProfile: Profile = (() => {
+  const profile = redirectsProfileFor({
+    id: "redirects-popup-failure",
+    oauthPopup: true,
+  });
+  return {
+    ...profile,
+    genericOAuth: {
+      providers: [
+        {
+          providerId: "broken",
+          clientIdEnv: REDIRECTS_GITHUB_ENV.clientId,
+          clientSecretEnv: REDIRECTS_GITHUB_ENV.clientSecret,
+          tokenUrlEnv: REDIRECTS_GITHUB_ENV.tokenUrl,
+          userInfoUrlEnv: REDIRECTS_GITHUB_ENV.userUrl,
+        },
+      ],
+    },
+  };
+})();
+
 export const redirectsSameOriginProfile: Profile = redirectsProfileFor({
   id: "redirects-same-origin",
   oauthPopup: true,
   oauthProxy: {
     productionURL: "{origin}",
+    maxAge: 60,
+  },
+});
+
+export const redirectsProxyFallbackProfile: Profile = redirectsProfileFor({
+  id: "redirects-proxy-fallback",
+  oauthPopup: true,
+  oauthProxy: {
     maxAge: 60,
   },
 });

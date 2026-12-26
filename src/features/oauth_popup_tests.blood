@@ -143,15 +143,64 @@ test "oauth_popup_marker_cookie_signed_roundtrip_and_expire" {
     assert expired.value.contains("Max-Age=0")
 
     let custom: CookieSettings = CookieSettings {
-        name: "custom.session_token".clone(),
+        popup_name: "custom.oauth_popup".clone(),
+        popup_attributes: CookieAttributes {
+            path: Option.Some("/auth".clone()),
+            same_site: .Strict,
+            max_age: Option.Some(120u64),
+            ..CookieAttributes.default()
+        },
         ..settings.clone()
     }
     let custom_header: Header = oauth_popup_marker_header(
-        custom,
+        custom.clone(),
         "https://app.example.test".clone(),
         "n".clone(),
     )?
     assert custom_header.value.starts_with("custom.oauth_popup=")
+    assert custom_header.value.contains("Max-Age=120")
+    assert custom_header.value.contains("Path=/auth")
+    assert custom_header.value.contains("SameSite=Strict")
+    let custom_expired: Header = oauth_popup_expire_header(custom)?
+    assert custom_expired.value.starts_with("custom.oauth_popup=;")
+    assert custom_expired.value.contains("Max-Age=0")
+    assert custom_expired.value.contains("Path=/auth")
+    assert custom_expired.value.contains("SameSite=Strict")
+}
+
+priv service PopupStateCapture {
+    fn set(state_json: str) -> ();
+    fn get() -> Option<str>;
+}
+
+priv layer PopupStateCapture.Default: PopupStateCapture {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn set(state_json: str) -> () {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut xs: Vec<str>| {
+            xs = Vec.new<str>()
+            xs.push(state_json.clone())
+        })
+    }
+
+    fn get() -> Option<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Option<str>>(
+            state,
+            |mut xs: Vec<str>| -> Option<str> {
+                if xs.len() == 0u64 {
+                    Option.None
+                } else {
+                    Option.Some(xs[0u64].clone())
+                }
+            },
+        )
+    }
+}
+
+priv layer PopupRecordingOAuthContext: OAuthContext needs { PopupStateCapture } {
+    fn server_context() -> Option<str> { Option.None }
+    fn record_state(state_json: str) -> () { PopupStateCapture.set(state_json) }
 }
 
 test "oauth_popup_cookie_token_parsing" {
@@ -299,5 +348,73 @@ test "oauth_popup_facade_and_untrusted_direct_isolation" {
             e => e
         };
         assert direct_error.code == "untrusted_context"
+    }
+}
+
+test "oauth_popup_start_failure_preserves_headers_and_state_context" {
+    let base: Config = popup_test_config(true, false)
+    let config: Config = Config {
+        store_state_strategy: .Cookie,
+        trusted_origins: ["https://app.example.test".clone()],
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                client_id: "fixture-client".clone(),
+                client_secret: "fixture-secret".clone(),
+                ..GitHubProviderConfig.default()
+            }),
+            ..base.oauth.clone()
+        },
+        ..base.clone()
+    }
+    let auth: Auth = configure(config)?
+    provide { PopupStateCapture.Default } {
+        provide {
+            bloody_auth.EmailServices.None,
+            bloody_auth.OAuthProviderService.None,
+            PopupRecordingOAuthContext,
+            bloody_auth.OrganizationServices.None,
+            bloody_auth.DispatchHooks.None,
+            bloody_auth.CustomOperations.None,
+            PopupTestDb,
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            bloody_auth.RateLimitMemory.Default,
+            bloody_auth.PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            bloody_auth.CacheSigner.Default,
+        } {
+            let reply: Reply = invoke(
+                auth.clone(),
+                TrustedContext.library(),
+                "oauthPopupStart".clone(),
+                "{\"provider\":\"github\",\"popupOrigin\":\"https://app.example.test\",\"popupNonce\":\"n-fail\"}".clone(),
+            )?
+            assert reply.status == 200u16
+            let body: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+            assert body.contains("popup_sign_in_failed")
+            assert body.contains("Failed to start the OAuth flow.")
+            let has_state_cookie: bool = false
+            let has_marker_cookie: bool = false
+            for header in reply.headers.clone() {
+                if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+                    if header.value.starts_with("better-auth.oauth_state=") {
+                        has_state_cookie = true
+                    }
+                    if header.value.starts_with("better-auth.oauth_popup=") {
+                        has_marker_cookie = true
+                    }
+                }
+            }
+            assert has_state_cookie
+            assert has_marker_cookie
+            let captured: Option<str> = PopupStateCapture.get()
+            assert captured is Option.Some
+            let state_json: str = captured ?? "".clone()
+            assert state_json.contains("\"codeVerifier\"")
+            assert state_json.contains("\"expiresAt\"")
+            assert state_json.contains("\"callbackURL\"")
+        }
     }
 }

@@ -18,11 +18,10 @@ pub fn oauth_proxy_feature(config: Config) -> Feature fails { AuthError } {
         path: "/callback/:id/oauth-proxy".clone(),
         visibility: .Public,
         policy: .Public,
-        input_type: "OAuthProxyCompletionInput".clone(),
+        input_type: "OAuthProxyCompletionQueryInput".clone(),
         output_type: "OAuthProxyCompletionOutput".clone(),
         handler: .Builtin,
         errors: [
-            ErrorSpec { code: "FORBIDDEN".clone(), status: 403u16, message: "Forbidden".clone() },
             ErrorSpec { code: "INVALID_CALLBACK_URL".clone(), status: 403u16, message: "Invalid callbackURL".clone() },
             ErrorSpec { code: "INVALID_ERROR_CALLBACK_URL".clone(), status: 403u16, message: "Invalid errorCallbackURL".clone() },
             ErrorSpec { code: "INVALID_NEW_USER_CALLBACK_URL".clone(), status: 403u16, message: "Invalid newUserCallbackURL".clone() },
@@ -44,7 +43,7 @@ pub fn oauth_proxy_feature(config: Config) -> Feature fails { AuthError } {
         path: "/oauth-proxy-callback".clone(),
         visibility: .Public,
         policy: .Public,
-        input_type: "OAuthProxyCompletionInput".clone(),
+        input_type: "OAuthProxyCompletionQueryInput".clone(),
         output_type: "OAuthProxyCompletionOutput".clone(),
         handler: .Builtin,
         errors: [
@@ -57,9 +56,8 @@ pub fn oauth_proxy_feature(config: Config) -> Feature fails { AuthError } {
         ..Operation.default("oAuthProxy", .Get, "/oauth-proxy-callback")
     }
     let input: PublicType = PublicType {
-        name: "OAuthProxyCompletionInput".clone(),
+        name: "OAuthProxyCompletionQueryInput".clone(),
         fields: [
-            PublicField { name: "id".clone(), type_name: "str".clone(), optional: true },
             PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: false },
             PublicField { name: "profile".clone(), type_name: "str".clone(), optional: true },
         ],
@@ -895,13 +893,9 @@ pub fn oauth_proxy_before_callback(
         ))
     }
     if state_callback_url.is_empty() {
-        return Option.Some(oauth_error_redirect_reply(
-            config.clone(),
-            Option.Some(error_url),
-            "no_callback_url".clone(),
-            Option.None,
-            Vec.new<Header>(),
-        ))
+        // Upstream `new URL(stateData.callbackURL)` throws for a missing state
+        // callback URL, producing an uncaught 500 before any redirect.
+        return Option.Some(Reply.empty(500u16))
     }
     let final_callback_url: str = match proxy_query_param(
         state_callback_url.clone(),
@@ -1003,12 +997,16 @@ pub fn oauth_proxy_before_callback(
         ),
         .None => a6,
     }
-    let a8: bool = json_object_entry(
-        mut account_json,
-        a7,
-        "scope".clone(),
-        json_quote(scope_join.clone()),
-    )
+    let a8: bool = if mut_tokens.scopes_present {
+        json_object_entry(
+            mut account_json,
+            a7,
+            "scope".clone(),
+            json_quote(scope_join.clone()),
+        )
+    } else {
+        a7
+    }
     let _ = a8
     account_json.push("}")
     let profile_json_value: str = match proxy_json_parse_object(profile.data_json.clone()) {
@@ -1032,12 +1030,16 @@ pub fn oauth_proxy_before_callback(
         "profile".clone(),
         profile_json_value,
     )
-    let p3: bool = json_object_entry(
-        mut payload_json,
-        p2,
-        "scopes".clone(),
-        scopes_list,
-    )
+    let p3: bool = if mut_tokens.scopes_present {
+        json_object_entry(
+            mut payload_json,
+            p2,
+            "scopes".clone(),
+            scopes_list,
+        )
+    } else {
+        p2
+    }
     let p4: bool = json_object_entry(
         mut payload_json,
         p3,
@@ -1155,6 +1157,18 @@ pub fn oauth_proxy_after_callback(
         },
         .None => reply,
     }
+}
+
+/// Mirrors pinned oauth-proxy expiry check:
+/// `age > maxAge || age < -10` seconds, with arbitrary finite maxAge values
+/// (0, negative, fractional and >86400 all have exact runtime semantics).
+pub fn oauth_proxy_payload_expired(
+    now_ms: i64,
+    timestamp: f64,
+    max_age: f64,
+) -> bool {
+    let age: f64 = (now_ms.to_f64() - timestamp) / 1000.0
+    age > max_age || age < -10.0
 }
 
 @derive(Eq)
@@ -1568,10 +1582,11 @@ priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
         }
     }
     let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
-    let now_f: f64 = now_ms.to_f64()
-    let age: f64 = (now_f - payload.timestamp) / 1000.0
-    let max_age: f64 = config.oauth_proxy.max_age.to_f64()
-    if age > max_age || age < -10.0 {
+    if oauth_proxy_payload_expired(
+        now_ms,
+        payload.timestamp,
+        config.oauth_proxy.max_age,
+    ) {
         return oauth_error_redirect_reply(
             config.clone(),
             Option.Some(error_url),
@@ -1580,11 +1595,13 @@ priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
             Vec.new<Header>(),
         )
     }
-    let restored: OAuthRestoredState = match oauth_restore_proxy_state(
-        call.clone(),
-        config.clone(),
-        payload.state.clone(),
-    ) {
+    let (restored_opt, restore_failure_headers): (Option<OAuthRestoredState>, Vec<Header>) =
+        oauth_restore_proxy_state_with_headers(
+            call.clone(),
+            config.clone(),
+            payload.state.clone(),
+        )
+    let restored: OAuthRestoredState = match restored_opt {
         .Some(value) => value,
         .None => {
             return oauth_error_redirect_reply(
@@ -1592,7 +1609,7 @@ priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
                 Option.Some(error_url),
                 "state_mismatch".clone(),
                 Option.None,
-                Vec.new<Header>(),
+                restore_failure_headers,
             )
         },
     };
@@ -1602,17 +1619,17 @@ priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
     let account_data: OAuthAccountData = proxy_account_from_payload(payload.clone())
     match restored.link.clone() {
         .Some(link) => {
-            let scopes: Vec<str> = match payload.scopes.clone() {
-                .Some(list) => list,
+            let scopes: Option<Vec<str>> = match payload.scopes.clone() {
+                .Some(list) => Option.Some(list),
                 .None => match payload.account_scope.clone() {
                     .Some(scope) => {
                         let out: Vec<str> = Vec.new<str>()
                         for part in scope.split(",") {
                             out.push(part.clone())
                         }
-                        out
+                        Option.Some(out)
                     },
-                    .None => Vec.new<str>(),
+                    .None => Option.None,
                 },
             };
             let linked: Result<(LinkOutcome, Vec<Header>), AuthError> = try {
@@ -1677,13 +1694,16 @@ priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
     if result.error_code is Option.Some { .. } {
         let code: str = result.error_code.clone() ?? "".clone()
         match result.error_status.clone() {
-            .Some(status) => if status >= 500u16 {
-                return Reply.empty(500u16)
-            } else {
+            .Some(status) => {
+                let mapped_code: str = if status >= 500u16 {
+                    "internal_server_error".clone()
+                } else {
+                    code
+                };
                 return oauth_error_redirect_reply(
                     config.clone(),
                     Option.Some(error_url),
-                    code,
+                    mapped_code,
                     result.error_description.clone(),
                     state_headers,
                 )

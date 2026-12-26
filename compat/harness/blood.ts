@@ -1232,12 +1232,14 @@ type HostCookieSettings = {
   dontRememberName: string;
   stateName: string;
   oauthStateName: string;
+  popupName: string;
   sessionToken: HostCookieAttributes;
   sessionData: HostCookieAttributes;
   accountData: HostCookieAttributes;
   dontRemember: HostCookieAttributes;
   state: HostCookieAttributes;
   oauthState: HostCookieAttributes;
+  popup: HostCookieAttributes;
 };
 
 function defaultHostCookieAttributes(): HostCookieAttributes {
@@ -1394,6 +1396,7 @@ function hostCookieSettings(
       "dont_remember",
       "state",
       "oauth_state",
+      "oauth_popup",
     ],
     "options.advanced.cookies",
   );
@@ -1406,6 +1409,7 @@ function hostCookieSettings(
     "dont_remember",
     "state",
     "oauth_state",
+    "oauth_popup",
   ]) {
     const raw = cookiesRecord[key];
     if (raw === undefined) {
@@ -1466,6 +1470,7 @@ function hostCookieSettings(
   const dontRemember = apply(null, "dont_remember");
   const state = apply(null, "state");
   const oauthState = apply(null, "oauth_state");
+  const popup = apply(null, "oauth_popup");
   const rawName = (key: string, fallbackLeaf: string): string =>
     entries[key]!.name ?? `${prefix}.${fallbackLeaf}`;
   return {
@@ -1476,12 +1481,14 @@ function hostCookieSettings(
     dontRememberName: rawName("dont_remember", "dont_remember"),
     stateName: rawName("state", "state"),
     oauthStateName: rawName("oauth_state", "oauth_state"),
+    popupName: rawName("oauth_popup", "oauth_popup"),
     sessionToken,
     sessionData,
     accountData,
     dontRemember,
     state,
     oauthState,
+    popup,
   };
 }
 
@@ -3259,11 +3266,13 @@ function hostConfigToml(
           ...(oauthProxyConfig.maxAge !== undefined
             ? [`max_age = ${oauthProxyConfig.maxAge}`]
             : []),
-          ...(oauthProxyConfig.secretEnv !== undefined
-            ? [`secret_env = ${tomlString(oauthProxyConfig.secretEnv)}`]
-            : oauthProxyConfig.secret !== undefined
-              ? [`secret_env = "BLOOD_PROFILE_OAUTH_PROXY_SECRET"`]
-              : []),
+          ...(oauthProxyConfig.secretsEnv !== undefined
+            ? [`secrets_env = ${tomlString(oauthProxyConfig.secretsEnv)}`]
+            : oauthProxyConfig.secretEnv !== undefined
+              ? [`secret_env = ${tomlString(oauthProxyConfig.secretEnv)}`]
+              : oauthProxyConfig.secret !== undefined
+                ? [`secret_env = "BLOOD_PROFILE_OAUTH_PROXY_SECRET"`]
+                : []),
         ]
       : []),
     ...(twoFactorConfig !== undefined
@@ -3491,6 +3500,7 @@ function hostConfigToml(
     `dont_remember_name = ${JSON.stringify(cookieSettings.dontRememberName)}`,
     `state_name = ${JSON.stringify(cookieSettings.stateName)}`,
     `oauth_state_name = ${JSON.stringify(cookieSettings.oauthStateName)}`,
+    `oauth_popup_name = ${JSON.stringify(cookieSettings.popupName)}`,
     `secure_prefix = ${JSON.stringify(cookieSettings.securePrefix)}`,
     ...cookieAttributeLines(cookieSettings.sessionToken, "session_token"),
     ...cookieAttributeLines(cookieSettings.sessionData, "session_data"),
@@ -3498,6 +3508,7 @@ function hostConfigToml(
     ...cookieAttributeLines(cookieSettings.dontRemember, "dont_remember"),
     ...cookieAttributeLines(cookieSettings.state, "state"),
     ...cookieAttributeLines(cookieSettings.oauthState, "oauth_state"),
+    ...cookieAttributeLines(cookieSettings.popup, "oauth_popup"),
     "",
     "[auth.email_password]",
     `auto_sign_in = ${emailPassword.autoSignIn ? "true" : "false"}`,

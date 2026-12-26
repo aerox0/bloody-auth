@@ -714,6 +714,9 @@ priv fn oauth_generate_state(
         options.id_token_nonce.clone(),
         Option.Some(state.clone()),
     )
+    // Mirror upstream `generateState` calling `setOAuthState(stateData)`
+    // before persisting the state, including for popup start failures.
+    OAuthContext.record_state(payload.clone())
     let strategy: StoreStateStrategy = config.store_state_strategy
     if strategy is StoreStateStrategy.Cookie {
         let purpose_result: Result<KeyRing, AuthError> = try {
@@ -1578,6 +1581,13 @@ pub fn oauth_session_headers(
 }
 
 pub fn oauth_merge_scopes(stored: Option<str>, incoming: Vec<str>) -> str {
+    oauth_merge_scopes_opt(stored, Option.Some(incoming.clone()))
+}
+
+priv fn oauth_merge_scopes_opt(
+    stored: Option<str>,
+    incoming: Option<Vec<str>>,
+) -> str {
     let out: Vec<str> = Vec.new<str>()
     match stored {
         .Some(text) => {
@@ -1590,11 +1600,16 @@ pub fn oauth_merge_scopes(stored: Option<str>, incoming: Vec<str>) -> str {
         },
         .None => (),
     }
-    for scope in incoming {
-        let trimmed: str = scope.trim().clone()
-        if !trimmed.is_empty() && !out.contains(trimmed.clone()) {
-            out.push(trimmed)
-        }
+    match incoming {
+        .Some(scopes) => {
+            for scope in scopes {
+                let trimmed: str = scope.trim().clone()
+                if !trimmed.is_empty() && !out.contains(trimmed.clone()) {
+                    out.push(trimmed)
+                }
+            }
+        },
+        .None => (),
     }
     std.text.join(out, ",".clone())
 }
@@ -1693,7 +1708,7 @@ priv fn oauth_link_account_inner(
     profile: Profile,
     account_data: OAuthAccountData,
     account_fields: Option<str>,
-    scopes: Vec<str>,
+    scopes: Option<Vec<str>>,
     account_headers: Vec<Header>,
 ) -> (LinkOutcome, Vec<Header>) needs {
     sql.Db,
@@ -1777,7 +1792,7 @@ priv fn oauth_link_account_inner(
                 )
             }
             let merged_scope: str =
-                oauth_merge_scopes(account.scope.clone(), scopes.clone())
+                oauth_merge_scopes_opt(account.scope.clone(), scopes.clone())
             let tokens: (Option<str>, Option<str>) =
                 oauth_encrypt_account_tokens(config.clone(), account_data.clone())?
             let scope_value: Option<str> = if merged_scope.is_empty() {
@@ -1817,7 +1832,10 @@ priv fn oauth_link_account_inner(
         .None => {
             let tokens: (Option<str>, Option<str>) =
                 oauth_encrypt_account_tokens(config.clone(), account_data.clone())?
-            let scope_text: str = std.text.join(scopes.clone(), ",".clone())
+            let scope_value: Option<str> = match scopes.clone() {
+                .Some(list) => Option.Some(std.text.join(list, ",".clone())),
+                .None => account_data.scope.clone(),
+            };
             let mut_out: str = oauth_account_json_base(account_fields.clone())
             mut_out = oauth_json_add(
                 mut_out,
@@ -1839,7 +1857,7 @@ priv fn oauth_link_account_inner(
                 account_data.clone(),
                 tokens.0,
                 tokens.1,
-                Option.Some(scope_text),
+                scope_value,
             )
             let stored: Option<StoredAccount> = link_account_with_config(
                 config.clone(),
@@ -1883,7 +1901,7 @@ priv fn oauth_link_account(
     profile: Profile,
     account_data: OAuthAccountData,
     account_fields: Option<str>,
-    scopes: Vec<str>,
+    scopes: Option<Vec<str>>,
     account_headers: Vec<Header>,
 ) -> Result<(LinkOutcome, Vec<Header>), AuthError> needs {
     sql.Db,
@@ -3143,11 +3161,11 @@ pub fn oauth_generate_state_public(
 /// `parseGenericState(ctx, state, { skipStateCookieCheck: true })`: database
 /// state skips the signed state cookie check and consumes the verification
 /// row; cookie state still requires and decrypts the `oauth_state` cookie.
-pub fn oauth_restore_proxy_state(
+pub fn oauth_restore_proxy_state_with_headers(
     call: Call,
     config: Config,
     state: str,
-) -> Option<OAuthRestoredState> needs {
+) -> (Option<OAuthRestoredState>, Vec<Header>) needs {
     sql.Db,
     VerificationHooks,
     VerificationCleanup,
@@ -3177,21 +3195,37 @@ pub fn oauth_restore_proxy_state(
                 }),
                 .None => Option.None,
             };
-            Option.Some(OAuthRestoredState {
-                raw_json: parsed.raw_json,
-                callback_url: parsed.callback_url,
-                code_verifier: parsed.code_verifier,
-                error_url: parsed.error_url,
-                new_user_url: parsed.new_user_url,
-                request_sign_up: parsed.request_sign_up,
-                id_token_nonce: parsed.id_token_nonce,
-                link: link,
-                headers: pair.1,
-                server_context_json: parsed.server_context,
-            })
+            (
+                Option.Some(OAuthRestoredState {
+                    raw_json: parsed.raw_json,
+                    callback_url: parsed.callback_url,
+                    code_verifier: parsed.code_verifier,
+                    error_url: parsed.error_url,
+                    new_user_url: parsed.new_user_url,
+                    request_sign_up: parsed.request_sign_up,
+                    id_token_nonce: parsed.id_token_nonce,
+                    link: link,
+                    headers: pair.1.clone(),
+                    server_context_json: parsed.server_context,
+                }),
+                pair.1,
+            )
         },
-        .Err(_) => Option.None,
+        .Err(failure) => (Option.None, failure.headers),
     }
+}
+
+pub fn oauth_restore_proxy_state(
+    call: Call,
+    config: Config,
+    state: str,
+) -> Option<OAuthRestoredState> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+} {
+    oauth_restore_proxy_state_with_headers(call, config, state).0
 }
 
 /// Link an OAuth account from a decrypted proxy passthrough payload.
@@ -3202,7 +3236,7 @@ pub fn oauth_link_account_for_proxy(
     link: OAuthLinkData,
     profile: Profile,
     account_data: OAuthAccountData,
-    scopes: Vec<str>,
+    scopes: Option<Vec<str>>,
     account_headers: Vec<Header>,
 ) -> Result<(LinkOutcome, Vec<Header>), AuthError> needs {
     sql.Db,
@@ -3798,7 +3832,14 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
         provider_id.clone(),
         proxy_callback_map,
     ) {
-        .Some(reply) => return reply,
+        .Some(reply) => {
+            // Mirror upstream's before-hook short-circuit: a redirect thrown by
+            // the proxy before hook skips endpoint dispatch and all after hooks.
+            return reply.with_added_header(
+                "x-bloody-before-hook-short-circuit".clone(),
+                "1".clone(),
+            )
+        },
         .None => (),
     }
     if call.method is http.Method.Post {
@@ -4055,6 +4096,16 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
         )
     }
     let scope_text: str = std.text.join(tokens.scopes.clone(), ",".clone())
+    let scope_value: Option<str> = if tokens.scopes_present {
+        Option.Some(scope_text)
+    } else {
+        Option.None
+    };
+    let link_scopes: Option<Vec<str>> = if tokens.scopes_present {
+        Option.Some(tokens.scopes.clone())
+    } else {
+        Option.None
+    };
     let account_data: OAuthAccountData = OAuthAccountData {
         provider_id: provider.id.clone(),
         account_id: profile.account_subject.clone(),
@@ -4063,7 +4114,7 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
         id_token: tokens.id_token.clone(),
         access_token_expires_at: tokens.access_token_expires_at.clone(),
         refresh_token_expires_at: tokens.refresh_token_expires_at.clone(),
-        scope: Option.Some(scope_text),
+        scope: scope_value,
     };
     let account_fields_result: Result<Option<str>, AuthError> =
         oauth_project_account_fields(config.clone(), profile.clone());
@@ -4106,7 +4157,7 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
                 profile.clone(),
                 account_data.clone(),
                 account_fields.clone(),
-                tokens.scopes.clone(),
+                link_scopes.clone(),
                 state_headers.clone(),
             )?)
         } catch {
@@ -4259,6 +4310,18 @@ pub fn oauth_finish(call: Call) -> Reply needs {
 } {
     let config: Config = call.config.clone()
     let reply: Reply = oauth_finish_inner(call.clone())
+    if reply.header("x-bloody-before-hook-short-circuit".clone()) is .Some(_) {
+        let kept: Vec<Header> = Vec.new<Header>()
+        for header in reply.headers.clone() {
+            if !header.name.eq_ignore_ascii_case(
+                "x-bloody-before-hook-short-circuit".clone(),
+            ) {
+                kept.push(header.clone())
+            }
+        }
+        reply.headers = kept
+        return reply
+    }
     let popup_reply: Reply = oauth_popup_after_callback(
         config.clone(),
         call.clone(),

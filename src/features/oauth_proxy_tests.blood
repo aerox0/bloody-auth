@@ -456,8 +456,35 @@ test "oauth_proxy_feature_metadata_routes_and_validation" {
     assert feature.operations[0u64].method is http.Method.Get
     assert feature.operations[0u64].visibility is Visibility.Public
     assert feature.operations[0u64].policy is Policy.Public
+    assert feature.operations[0u64].input_type == "OAuthProxyCompletionQueryInput"
+    assert feature.operations[0u64].output_type == "OAuthProxyCompletionOutput"
+    let has_forbidden: bool = false
+    for spec in feature.operations[0u64].errors.clone() {
+        if spec.code == "FORBIDDEN" {
+            has_forbidden = true
+        }
+    }
+    assert !has_forbidden
     assert feature.operations[1u64].id == "oAuthProxy"
     assert feature.operations[1u64].path == "/oauth-proxy-callback"
+    assert feature.operations[1u64].input_type == "OAuthProxyCompletionQueryInput"
+    let query_input_found: bool = false
+    let facade_input_found: bool = false
+    for public_type in feature.public_types.clone() {
+        if public_type.name == "OAuthProxyCompletionQueryInput" {
+            query_input_found = true
+            assert public_type.fields.len() == 2u64
+            assert public_type.fields[0u64].name == "callbackURL"
+            assert !public_type.fields[0u64].optional
+            assert public_type.fields[1u64].name == "profile"
+            assert public_type.fields[1u64].optional
+        }
+        if public_type.name == "OAuthProxyCompletionInput" {
+            facade_input_found = true
+        }
+    }
+    assert query_input_found
+    assert !facade_input_found
 
     let dynamic: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
         auth.clone(),
@@ -484,25 +511,56 @@ test "oauth_proxy_feature_metadata_routes_and_validation" {
         "/callback/github/oauth-proxy".clone(),
     ) is Option.Some
 
+    for good in [
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 0.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: -1.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 1.5,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 86_401.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            current_url: Option.Some(
+                "ftp://user:pass@preview.example.test/path?x=1#fragment".clone(),
+            ),
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some(
+                "HTTP://preview.example.test/prefix?x=1#fragment".clone(),
+            ),
+            ..OAuthProxySettings.default()
+        },
+    ] {
+        validate_config(Config {
+            oauth_proxy: good.clone(),
+            ..config.clone()
+        })?
+    }
     for bad in [
         OAuthProxySettings {
             enabled: true,
-            max_age: 0u64,
+            current_url: Option.Some("not a url".clone()),
             ..OAuthProxySettings.default()
         },
         OAuthProxySettings {
             enabled: true,
-            max_age: 86_401u64,
-            ..OAuthProxySettings.default()
-        },
-        OAuthProxySettings {
-            enabled: true,
-            current_url: Option.Some("ftp://preview.example.test".clone()),
-            ..OAuthProxySettings.default()
-        },
-        OAuthProxySettings {
-            enabled: true,
-            production_url: Option.Some("http://preview.example.test/path".clone()),
+            production_url: Option.Some("http://[::1".clone()),
             ..OAuthProxySettings.default()
         },
         OAuthProxySettings {
@@ -522,4 +580,170 @@ test "oauth_proxy_feature_metadata_routes_and_validation" {
         }
         assert rejected
     }
+}
+
+test "oauth_proxy_option_urls_and_max_age_runtime_semantics" {
+    assert valid_proxy_url("ftp://preview.example.test".clone())
+    assert valid_proxy_url("http://preview.example.test/path?x=1#f".clone())
+    assert valid_proxy_url("HTTP://user:pass@preview.example.test/path".clone())
+    assert valid_proxy_url("HTTPS://preview.example.test".clone())
+    assert !valid_proxy_url("not a url".clone())
+    assert !valid_proxy_url("".clone())
+
+    let now: i64 = 1_000_000i64
+    let timestamp: f64 = 1_000.0
+    // Exact upstream check: age > maxAge || age < -10.
+    assert !oauth_proxy_payload_expired(now, timestamp, 999.0)
+    assert oauth_proxy_payload_expired(now, timestamp, 998.999)
+    // maxAge 0 rejects any positive age but accepts the exact timestamp.
+    assert !oauth_proxy_payload_expired(now, now.to_f64(), 0.0)
+    assert oauth_proxy_payload_expired(now, (now - 1i64).to_f64(), 0.0)
+    // Negative maxAge rejects even age 0 because 0 > negative.
+    assert oauth_proxy_payload_expired(now, now.to_f64(), -1.0)
+    // Fractional maxAge compares exactly in seconds.
+    assert !oauth_proxy_payload_expired(now, 999_600.0, 0.5)
+    assert oauth_proxy_payload_expired(now, 999_499.0, 0.5)
+    // Values above 86400 are honored without clamping.
+    assert !oauth_proxy_payload_expired(now, (now - 90_000_000i64).to_f64(), 100_000.0)
+    assert oauth_proxy_payload_expired(now, (now - 90_000_000i64).to_f64(), 86_401.0)
+    // Future skew is accepted up to exactly -10s and rejected below it.
+    assert !oauth_proxy_payload_expired(now, (now + 10_000i64).to_f64(), 60.0)
+    assert oauth_proxy_payload_expired(now, (now + 10_001i64).to_f64(), 60.0)
+}
+
+priv layer ProxyScopeLessProviderService: OAuthProviderService {
+    fn authorize(_provider: Provider, _input: Authorization) -> str fails { AuthError } {
+        "https://provider.example.test/authorize".clone()
+    }
+
+    fn exchange(_provider: Provider, _input: Exchange) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("scopeless-access".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            scopes_present: false,
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn profile(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        Profile {
+            name: "Scope Less".clone(),
+            email: Option.Some("scopeless@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: "scopeless-subject".clone(),
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+
+    fn refresh(_provider: Provider, _token: str) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("scopeless-access".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            scopes_present: false,
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+
+    fn expected_issuer(_provider: Provider) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn logout_url(_provider: Provider, _input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn refresh_with_context(_provider: Provider, _token: str, _ctx: RefreshContext) -> Tokens fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+}
+
+test "oauth_proxy_before_callback_omits_scopes_for_scope_less_provider" {
+    let base: Config = proxy_test_config()
+    let config: Config = Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                client_id: "fixture-client".clone(),
+                client_secret: "fixture-secret".clone(),
+                ..GitHubProviderConfig.default()
+            }),
+            ..base.oauth.clone()
+        },
+        ..base.clone()
+    };
+    let state_plain: str = "{\"callbackURL\":\"http://localhost:3000/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdone\",\"codeVerifier\":\"verifier\",\"oauthState\":\"original-state\",\"expiresAt\":9999999999999}"
+    let state_cookie: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            config.clone(),
+            "oauth-proxy-state".clone(),
+            state_plain,
+        )?
+    }
+    let package_plain: str = "{\"state\":\"original-state\",\"stateCookie\":${json_quote(state_cookie)},\"isOAuthProxy\":true}"
+    let encrypted_package: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            config.clone(),
+            "oauth-proxy-package".clone(),
+            package_plain,
+        )?
+    }
+    let callback_map: Vec<KeyValue> = [
+        KeyValue { key: "state".clone(), value: encrypted_package },
+        KeyValue { key: "code".clone(), value: "code-value".clone() },
+    ]
+    let call: Call = proxy_test_call(config.clone(), "127.0.0.1".clone(), Vec.new<Header>())
+    let reply_opt: Option<Reply> = provide {
+        ProxyScopeLessProviderService,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+    } {
+        oauth_proxy_before_callback(
+            config.clone(),
+            call,
+            "github".clone(),
+            callback_map,
+        )
+    };
+    assert reply_opt is Option.Some
+    let reply: Reply = reply_opt ?? Reply.empty(500u16)
+    assert reply.status == 302u16
+    let location: str = reply.header("Location".clone()) ?? "".clone()
+    let marker: str = "profile=".clone()
+    let at: u64 = try {
+        location.find(marker)?
+    } catch {
+        _ => 0u64
+    };
+    assert at > 0u64
+    let profile_encoded: str = location[at + marker.len..location.len].clone()
+    let profile_encrypted: str = decode_form(profile_encoded)
+    let payload_text: str = oauth_proxy_open_purpose(
+        config,
+        "oauth-proxy-profile".clone(),
+        profile_encrypted,
+    )?
+    assert payload_text.contains("\"userInfo\"")
+    assert payload_text.contains("\"scopes\"") == false
+    assert payload_text.contains("\"scope\"") == false
+    assert payload_text.contains("\"providerId\":\"github\"")
 }

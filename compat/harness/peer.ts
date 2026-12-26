@@ -4471,7 +4471,40 @@ async function runReferenceWorker(): Promise<void> {
             if (oauthProxyConfig.maxAge !== undefined) {
               pluginOptions.maxAge = oauthProxyConfig.maxAge;
             }
-            if (oauthProxyConfig.secretEnv !== undefined) {
+            if (oauthProxyConfig.secretsEnv !== undefined) {
+              const raw = envValue(
+                oauthProxyConfig.secretsEnv,
+                "oauth proxy versioned secrets",
+              );
+              const entries = raw.split(",").map((part, index) => {
+                const trimmed = part.trim();
+                const colon = trimmed.indexOf(":");
+                if (colon <= 0) {
+                  throw new Error(
+                    `Invalid oauth proxy versioned secret entry at position ${index + 1}`,
+                  );
+                }
+                const version = Number(trimmed.slice(0, colon).trim());
+                const value = trimmed.slice(colon + 1).trim();
+                if (
+                  !Number.isSafeInteger(version) ||
+                  version < 0 ||
+                  value.length === 0
+                ) {
+                  throw new Error(
+                    `Invalid oauth proxy versioned secret entry at position ${index + 1}`,
+                  );
+                }
+                return [version, value] as const;
+              });
+              if (entries.length === 0) {
+                throw new Error("oauth proxy versioned secrets must not be empty");
+              }
+              pluginOptions.secret = {
+                keys: new Map(entries),
+                currentVersion: entries[0]![0],
+              };
+            } else if (oauthProxyConfig.secretEnv !== undefined) {
               pluginOptions.secret = envValue(
                 oauthProxyConfig.secretEnv,
                 "oauth proxy secret",

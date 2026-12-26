@@ -213,6 +213,7 @@ export type ProfileOAuthProxyConfig = {
   maxAge?: number;
   secret?: string;
   secretEnv?: string;
+  secretsEnv?: string;
 };
 
 export type ProfileGenericOAuthPresetName =
@@ -1949,8 +1950,7 @@ function validateOAuthProxyURL(value: unknown, label: string): string {
     typeof value !== "string" ||
     value.length === 0 ||
     value.length > 2048 ||
-    hasControlCharacter(value) ||
-    /\s/.test(value)
+    hasControlCharacter(value)
   ) {
     throw new TypeError(`${label} must be a bounded non-empty URL string`);
   }
@@ -1958,23 +1958,10 @@ function validateOAuthProxyURL(value: unknown, label: string): string {
     .replace(OAUTH_PROXY_URL_PLACEHOLDERS, (match) =>
       match === "{port}" ? "1" : match === "{host}" ? "127.0.0.1" : "http://127.0.0.1:1",
     );
-  let parsed: URL;
   try {
-    parsed = new URL(resolved);
+    new URL(resolved);
   } catch {
     throw new TypeError(`${label} must be a valid URL`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new TypeError(`${label} must be an http(s) URL`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new TypeError(`${label} must not include credentials`);
-  }
-  if (parsed.search || parsed.hash) {
-    throw new TypeError(`${label} must not include a query or fragment`);
-  }
-  if (parsed.pathname !== "/" && parsed.pathname !== "") {
-    throw new TypeError(`${label} must be an origin URL`);
   }
   return value;
 }
@@ -1994,6 +1981,7 @@ export function parseOAuthProxyConfig(
       "maxAge",
       "secret",
       "secretEnv",
+      "secretsEnv",
     ]),
     "oauthProxy",
   );
@@ -2019,22 +2007,18 @@ export function parseOAuthProxyConfig(
   }
   if (value.maxAge !== undefined) {
     const maxAge = value.maxAge;
-    if (
-      typeof maxAge !== "number" ||
-      !Number.isFinite(maxAge) ||
-      !Number.isInteger(maxAge) ||
-      maxAge < 1 ||
-      maxAge > 86400
-    ) {
-      throw new TypeError(
-        "oauthProxy.maxAge must be an integer from 1 to 86400",
-      );
+    if (typeof maxAge !== "number" || !Number.isFinite(maxAge)) {
+      throw new TypeError("oauthProxy.maxAge must be a finite number");
     }
     config.maxAge = maxAge;
   }
-  if (value.secret !== undefined && value.secretEnv !== undefined) {
+  if (
+    (value.secret !== undefined && value.secretEnv !== undefined) ||
+    (value.secret !== undefined && value.secretsEnv !== undefined) ||
+    (value.secretEnv !== undefined && value.secretsEnv !== undefined)
+  ) {
     throw new TypeError(
-      "oauthProxy.secret and oauthProxy.secretEnv cannot both be set",
+      "oauthProxy.secret, oauthProxy.secretEnv and oauthProxy.secretsEnv cannot both be set",
     );
   }
   if (value.secret !== undefined) {
@@ -2057,13 +2041,23 @@ export function parseOAuthProxyConfig(
     }
     config.secretEnv = value.secretEnv;
   }
+  if (value.secretsEnv !== undefined) {
+    if (
+      typeof value.secretsEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.secretsEnv)
+    ) {
+      throw new TypeError("oauthProxy.secretsEnv must be an environment variable name");
+    }
+    config.secretsEnv = value.secretsEnv;
+  }
   if (
     config.enabled === false &&
     (config.currentURL !== undefined ||
       config.productionURL !== undefined ||
       config.maxAge !== undefined ||
       config.secret !== undefined ||
-      config.secretEnv !== undefined)
+      config.secretEnv !== undefined ||
+      config.secretsEnv !== undefined)
   ) {
     throw new TypeError("oauthProxy options require enabled true");
   }

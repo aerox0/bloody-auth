@@ -210,13 +210,22 @@ pub fn oauth_popup_completion_reply(
 }
 
 priv fn popup_marker_raw_name(settings: CookieSettings) -> str {
-    auth_cookie_raw_name(settings, OAUTH_POPUP_MARKER_COOKIE.clone())
+    settings.popup_name.clone()
 }
 
 priv fn popup_marker_attributes(settings: CookieSettings, max_age: u64) -> CookieAttributes {
+    let base: CookieAttributes = settings.popup_attributes.clone()
+    let effective_max_age: u64 = if max_age == 0u64 {
+        0u64
+    } else {
+        match base.max_age {
+            .Some(configured) => configured,
+            .None => max_age,
+        }
+    };
     CookieAttributes {
-        max_age: Option.Some(max_age),
-        ..settings.state_attributes.clone()
+        max_age: Option.Some(effective_max_age),
+        ..base
     }
 }
 
@@ -323,8 +332,65 @@ priv fn popup_filtered_additional_data(raw: str) -> str {
             out.push("}")
             out
         },
+        // Match `Object.entries(parsed)` for arrays: spread numeric index keys.
+        .Some(.List { items }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < items.len() {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    std.text.show(i),
+                    items[i].clone().encode(),
+                )
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
+        // Match `Object.entries(parsed)` for strings: spread character indices.
+        .Some(.Str { value }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            for cp: u32 in value.chars() {
+                let ch: str = ""
+                std.text.push_char(mut ch, std.text.Char(cp))
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    std.text.show(i),
+                    json_quote(ch),
+                )
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
         _ => "{}".clone(),
     }
+}
+
+priv fn popup_sign_in_failed_reply(
+    popup_origin: str,
+    popup_nonce: str,
+    headers: Vec<Header>,
+) -> Reply {
+    let reply: Reply = oauth_popup_completion_reply(
+        popup_origin,
+        popup_nonce,
+        Option.None,
+        Option.None,
+        Option.Some("popup_sign_in_failed".clone()),
+        Option.Some("Failed to start the OAuth flow.".clone()),
+    )
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
 }
 
 priv fn popup_redirect_error(
@@ -491,78 +557,105 @@ pub fn oauth_popup_handle(call: Call) -> Reply needs {
         },
         .None => Option.None,
     }
-    let started: Result<(str, Vec<Header>), AuthError> = try {
-        let code_verifier: str = oauth_random_string(OAUTH_CODE_VERIFIER_LENGTH)?
-        let id_token_nonce: Option<str> = if provider.options.requires_id_token_nonce {
-            Option.Some(oauth_random_string(32u64)?)
-        } else {
-            Option.None
-        }
-        let generated: OAuthStateGenerated = oauth_generate_state_public(
-            config.clone(),
-            callback_url,
-            code_verifier,
-            additional_data_json,
-            error_url_opt.clone(),
-            new_user_url_opt.clone(),
-            if (request_sign_up_opt.clone() ?? "").clone() == "true" {
-                Option.Some(true)
-            } else {
-                Option.None
-            },
-            id_token_nonce.clone(),
-        )?
-        let marker: Header = oauth_popup_marker_header(
-            config.cookies.clone(),
-            popup_origin.clone(),
-            popup_nonce.clone(),
-        )?
-        let mut_scopes: Vec<str> = Vec.new<str>()
-        match scopes_opt.clone() {
-            .Some(text) => if !text.is_empty() {
-                for part in text.split(",") {
-                    mut_scopes.push(part.clone())
-                }
-            },
-            .None => (),
-        }
-        let authorization: Authorization = Authorization {
-            state: generated.state.clone(),
-            code_verifier: generated.code_verifier.clone(),
-            scopes: mut_scopes,
-            redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
-            login_hint: Option.None,
-            additional_params: Vec.new<KeyValue>(),
-            id_token_nonce: id_token_nonce,
-            display: Option.None,
-        };
-        let url: str = provider.authorize(authorization)?
-        let mut_headers: Vec<Header> = generated.headers.clone()
-        mut_headers.push(marker)
-        Result.Ok((url, mut_headers))
-    } catch {
-        _ => Result.Err(AuthError.new(
-            .Internal,
-            500u16,
-            "popup_sign_in_failed".clone(),
-            "Failed to start the OAuth flow.".clone(),
-        )),
-    };
-    let (provider_url, headers): (str, Vec<Header>) = match started {
+    let code_verifier: str = match oauth_random_string(OAUTH_CODE_VERIFIER_LENGTH) {
         .Ok(value) => value,
         .Err(_) => {
-            return oauth_popup_completion_reply(
-                popup_origin,
-                popup_nonce,
-                Option.None,
-                Option.None,
-                Option.Some("popup_sign_in_failed".clone()),
-                Option.Some("Failed to start the OAuth flow.".clone()),
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let id_token_nonce: Option<str> = if provider.options.requires_id_token_nonce {
+        match oauth_random_string(32u64) {
+            .Ok(value) => Option.Some(value),
+            .Err(_) => {
+                return popup_sign_in_failed_reply(
+                    popup_origin.clone(),
+                    popup_nonce.clone(),
+                    Vec.new<Header>(),
+                )
+            },
+        }
+    } else {
+        Option.None
+    };
+    let generated: OAuthStateGenerated = match oauth_generate_state_public(
+        config.clone(),
+        callback_url,
+        code_verifier,
+        additional_data_json,
+        error_url_opt.clone(),
+        new_user_url_opt.clone(),
+        if (request_sign_up_opt.clone() ?? "").clone() == "true" {
+            Option.Some(true)
+        } else {
+            Option.None
+        },
+        id_token_nonce.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let mut_headers: Vec<Header> = generated.headers.clone()
+    let marker: Header = match oauth_popup_marker_header(
+        config.cookies.clone(),
+        popup_origin.clone(),
+        popup_nonce.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                mut_headers,
+            )
+        },
+    };
+    mut_headers.push(marker)
+    let mut_scopes: Vec<str> = Vec.new<str>()
+    match scopes_opt.clone() {
+        .Some(text) => if !text.is_empty() {
+            for part in text.split(",") {
+                mut_scopes.push(part.clone())
+            }
+        },
+        .None => (),
+    }
+    let authorization: Authorization = Authorization {
+        state: generated.state.clone(),
+        code_verifier: generated.code_verifier.clone(),
+        scopes: mut_scopes,
+        redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+        login_hint: Option.None,
+        additional_params: Vec.new<KeyValue>(),
+        id_token_nonce: id_token_nonce,
+        display: Option.None,
+    };
+    let url_result: Result<str, AuthError> = try {
+        Result.Ok(provider.authorize(authorization)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let provider_url: str = match url_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                mut_headers,
             )
         },
     };
     let reply: Reply = ctx_redirect(provider_url, 302u16)
-    for header in headers {
+    for header in mut_headers {
         reply.headers.push(header.clone())
     }
     reply

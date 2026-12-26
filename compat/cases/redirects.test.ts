@@ -14,15 +14,21 @@ import {
   REDIRECTS_GITHUB_ENV,
   REDIRECTS_PROXY_SECRET,
   REDIRECTS_PROXY_SECRET_ENV,
+  REDIRECTS_PROXY_SECRETS,
+  REDIRECTS_PROXY_SECRETS_ENV,
   REDIRECTS_TRUST_ROOTS_ENV,
   redirectsCookieStateProfile,
   redirectsDisabledProfile,
+  redirectsPopupCookieProfile,
+  redirectsPopupFailureProfile,
   redirectsPopupOnlyProfile,
   redirectsProfile,
+  redirectsProxyFallbackProfile,
   redirectsProxyOnlyProfile,
   redirectsProxyRequestOriginProfile,
   redirectsProxySecretEnvProfile,
   redirectsProxySecretProfile,
+  redirectsProxySecretsProfile,
   redirectsSameOriginProfile,
 } from "../profiles/redirects.js";
 
@@ -44,6 +50,7 @@ beforeAll(async () => {
   process.env[REDIRECTS_GITHUB_ENV.userUrl] = peer.userUrl;
   process.env[REDIRECTS_GITHUB_ENV.emailsUrl] = peer.emailsUrl;
   process.env[REDIRECTS_PROXY_SECRET_ENV] = REDIRECTS_PROXY_SECRET;
+  process.env[REDIRECTS_PROXY_SECRETS_ENV] = REDIRECTS_PROXY_SECRETS;
 });
 
 afterAll(async () => {
@@ -53,6 +60,7 @@ afterAll(async () => {
   }
   delete process.env[REDIRECTS_TRUST_ROOTS_ENV];
   delete process.env[REDIRECTS_PROXY_SECRET_ENV];
+  delete process.env[REDIRECTS_PROXY_SECRETS_ENV];
   for (const close of [() => peer?.close(), () => closeDatabaseFixture()]) {
     try {
       await close();
@@ -266,27 +274,36 @@ function baseProxyPayload(overrides: Record<string, unknown> = {}): Record<strin
   };
 }
 
-async function rawProxySignIn(
+async function rawProxyRequest(
   s: Pair,
   host: string,
-): Promise<{ status: number; body: string }> {
+  method: string,
+  path: string,
+  body: object,
+  options: { cookie?: string; side?: "a" | "b" } = {},
+): Promise<{
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}> {
   const target = new URL(s.profile.origin);
-  const basePath = s.profile.basePath;
+  const side = options.side ?? "a";
+  const payload = JSON.stringify(body);
   return await new Promise((resolve, reject) => {
+    const headers: Record<string, string | number> = {
+      Host: host,
+      Origin: s.profile.origin,
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+    };
+    if (options.cookie !== undefined) headers.Cookie = options.cookie;
     const req = httpRequest(
       {
         hostname: target.hostname,
         port: Number(target.port),
-        method: "POST",
-        path: `${basePath}/sign-in/social?__bloody_test_peer=a`,
-        headers: {
-          Host: host,
-          Origin: s.profile.origin,
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(
-            JSON.stringify({ provider: "github", callbackURL: "/done", disableRedirect: true }),
-          ),
-        },
+        method,
+        path: `${s.profile.basePath}${path}?__bloody_test_peer=${side}`,
+        headers,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -294,16 +311,32 @@ async function rawProxySignIn(
         res.on("end", () => {
           resolve({
             status: res.statusCode ?? 0,
+            headers: res.headers,
             body: Buffer.concat(chunks).toString("utf8"),
           });
         });
       },
     );
     req.on("error", reject);
-    req.end(
-      JSON.stringify({ provider: "github", callbackURL: "/done", disableRedirect: true }),
-    );
+    req.end(payload);
   });
+}
+
+async function rawProxySignIn(
+  s: Pair,
+  host: string,
+): Promise<{
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}> {
+  return await rawProxyRequest(
+    s,
+    host,
+    "POST",
+    "/sign-in/social",
+    { provider: "github", callbackURL: "/done", disableRedirect: true },
+  );
 }
 
 async function installResponseCookies(
@@ -528,6 +561,41 @@ scenario("redirects", async (s) => {
   expect(storedState.link).toBeUndefined();
   expect(storedState.serverContext).toBeUndefined();
   expect(storedState.callbackURL).toBe("/dashboard");
+
+  for (const [rawAdditional, expectedEntries] of [
+    [JSON.stringify(["alpha", "beta"]), { "0": "alpha", "1": "beta" }],
+    [JSON.stringify("xy"), { "0": "x", "1": "y" }],
+    [JSON.stringify(42), {}],
+    ["null", {}],
+  ] as const) {
+    await clearTables(s);
+    githubPeer.reset();
+    const parityStart = await popupStartRaw(s.a, {
+      provider: "github",
+      popupOrigin: s.profile.origin,
+      popupNonce: "n-data-shape",
+      callbackURL: "/dashboard",
+      additionalData: rawAdditional,
+    });
+    expect(parityStart.status, rawAdditional).toBe(302);
+    const parityState = new URL(
+      parityStart.headers.get("location") ?? "",
+    ).searchParams.get("state");
+    const parityRows = await s.db.query(
+      'SELECT value FROM "public"."verification" WHERE identifier = $1',
+      [`auth-state:${parityState}`],
+    );
+    expect(parityRows.rows, rawAdditional).toHaveLength(1);
+    const parityStored = JSON.parse(
+      parityRows.rows[0].value as string,
+    ) as Record<string, unknown>;
+    for (const [key, value] of Object.entries(expectedEntries)) {
+      expect(parityStored[key], `${rawAdditional}:${key}`).toBe(value);
+    }
+    if (Object.keys(expectedEntries).length === 0) {
+      expect(parityStored["0"], rawAdditional).toBeUndefined();
+    }
+  }
 
   await clearTables(s);
   githubPeer.reset();
@@ -1140,6 +1208,84 @@ scenario("redirects", async (s) => {
 
   await clearTables(s);
   githubPeer.reset();
+  const newUserStart = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+    provider: "github",
+    callbackURL: `${preview}/done`,
+    newUserCallbackURL: `${preview}/welcome`,
+    errorCallbackURL: `${preview}/error`,
+    disableRedirect: true,
+  });
+  expect(newUserStart.status).toBe(200);
+  const newUserBody = (await newUserStart.json()) as { url?: string };
+  const newUserAuth = githubPeer.authorizeFromUrl(newUserBody.url!);
+  const newUserProduction = await s.b.get(
+    `/callback/github?code=${encodeURIComponent(newUserAuth.code)}&state=${encodeURIComponent(newUserAuth.state)}`,
+  );
+  expect(newUserProduction.status).toBe(302);
+  const newUserProxyLocation = newUserProduction.headers.get("location") ?? "";
+  const newUserProxyUrl = new URL(newUserProxyLocation);
+  const newUserProfileParam = newUserProxyUrl.searchParams.get("profile") ?? "";
+  const newUserPayload = JSON.parse(
+    (await s.a.direct("openPurpose", {
+      purpose: "oauth-proxy-profile",
+      value: newUserProfileParam,
+    })) as string,
+  ) as Record<string, any>;
+  expect(newUserPayload.newUserURL).toBe(`${preview}/welcome`);
+  expect(newUserPayload.errorURL).toBe(`${preview}/error`);
+  const newUserCompletion = await s.a.get(
+    relativeAuthPath(newUserProxyLocation, s.profile.basePath),
+  );
+  expect(newUserCompletion.status).toBe(302);
+  expect(newUserCompletion.headers.get("location")).toBe(`${preview}/welcome`);
+  expect((await s.db.query('SELECT id FROM "public"."user"')).rows).toHaveLength(1);
+
+  await clearTables(s);
+  githubPeer.reset();
+  const errorUrlStart = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+    provider: "github",
+    callbackURL: `${preview}/done`,
+    errorCallbackURL: `${preview}/err`,
+    disableRedirect: true,
+  });
+  expect(errorUrlStart.status).toBe(200);
+  const errorUrlBody = (await errorUrlStart.json()) as { url?: string };
+  const errorUrlPackage = JSON.parse(
+    (await s.a.direct("openPurpose", {
+      purpose: "oauth-proxy-package",
+      value: new URL(errorUrlBody.url!).searchParams.get("state") ?? "",
+    })) as string,
+  ) as { state: string };
+  const errorUrlPayload = await craftProxyPayload(
+    s.a,
+    baseProxyPayload({
+      state: errorUrlPackage.state,
+      callbackURL: `${preview}/done`,
+      errorURL: `${preview}/err`,
+      disableSignUp: true,
+      userInfo: {
+        id: "error-url-user",
+        email: "error-url@example.test",
+        name: "Error URL User",
+        emailVerified: true,
+      },
+      account: {
+        providerId: "github",
+        accountId: "error-url-user",
+        accessToken: "error-url-token",
+      },
+    }),
+  );
+  const errorUrlCompletion = await s.a.get(
+    `/callback/github/oauth-proxy?callbackURL=${encodeURIComponent(`${preview}/done`)}&profile=${encodeURIComponent(errorUrlPayload)}`,
+  );
+  expect(errorUrlCompletion.status).toBe(302);
+  expect(errorUrlCompletion.headers.get("location")).toBe(
+    `${preview}/err?error=signup_disabled`,
+  );
+
+  await clearTables(s);
+  githubPeer.reset();
   const linkEmail = "octocat@example.test";
   const linkPassword = "synthetic-pass-12345";
   const signUp = await postJson(s.a, s.profile.origin, "/sign-up/email", {
@@ -1186,6 +1332,121 @@ scenario("redirects", async (s) => {
   );
   expect(linkedAccounts.rows).toHaveLength(1);
   expect((await s.db.query('SELECT id FROM "public"."user"')).rows).toHaveLength(1);
+
+  // Scope-less payload completion omits account.scope and stores null.
+  await clearTables(s);
+  githubPeer.reset();
+  const omittedStart = await postJson(s.a, s.profile.origin, "/sign-in/social", {
+    provider: "github",
+    callbackURL: `${preview}/done`,
+    disableRedirect: true,
+  });
+  expect(omittedStart.status).toBe(200);
+  const omittedBody = (await omittedStart.json()) as { url?: string };
+  const omittedPackage = JSON.parse(
+    (await s.a.direct("openPurpose", {
+      purpose: "oauth-proxy-package",
+      value: new URL(omittedBody.url!).searchParams.get("state") ?? "",
+    })) as string,
+  ) as { state: string };
+  const omittedPayload = await craftProxyPayload(
+    s.a,
+    baseProxyPayload({
+      state: omittedPackage.state,
+      callbackURL: `${preview}/done`,
+      userInfo: {
+        id: "scope-omitted-user",
+        email: "scope-omitted@example.test",
+        name: "Scope Omitted User",
+        emailVerified: true,
+      },
+      account: {
+        providerId: "github",
+        accountId: "scope-omitted-user",
+        accessToken: "scope-omitted-token",
+      },
+    }),
+  );
+  const omittedCompletion = await s.a.get(
+    `/callback/github/oauth-proxy?callbackURL=${encodeURIComponent(`${preview}/done`)}&profile=${encodeURIComponent(omittedPayload)}`,
+  );
+  expect(omittedCompletion.status).toBe(302);
+  expect(omittedCompletion.headers.get("location")).toBe(`${preview}/done`);
+  const omittedAccounts = await s.db.query(
+    'SELECT scope FROM "public"."account" WHERE "accountId" = $1',
+    ["scope-omitted-user"],
+  );
+  expect(omittedAccounts.rows).toHaveLength(1);
+  expect(omittedAccounts.rows[0].scope).toBeNull();
+
+  // Link fallback: payload.scopes absent, account.scope split feeds mergeScopes.
+  await clearTables(s);
+  githubPeer.reset();
+  const fallbackEmail = "link-fallback@example.test";
+  const fallbackPassword = "synthetic-pass-12345";
+  expect(
+    (
+      await postJson(s.a, s.profile.origin, "/sign-up/email", {
+        name: "Fallback Link User",
+        email: fallbackEmail,
+        password: fallbackPassword,
+      })
+    ).status,
+  ).toBe(200);
+  const fallbackSignIn = await postJson(s.a, s.profile.origin, "/sign-in/email", {
+    email: fallbackEmail,
+    password: fallbackPassword,
+  });
+  expect(fallbackSignIn.status).toBe(200);
+  const fallbackSessionCookie = fallbackSignIn.headers
+    .getSetCookie()
+    .find((cookie) => cookie.startsWith("better-auth.session_token="))!
+    .split(";")[0]!;
+  const fallbackLinkStart = await postJson(
+    s.a,
+    s.profile.origin,
+    "/link-social",
+    { provider: "github", callbackURL: "/settings", disableRedirect: true },
+    { cookie: fallbackSessionCookie },
+  );
+  expect(fallbackLinkStart.status).toBe(200);
+  const fallbackLinkBody = (await fallbackLinkStart.json()) as { url?: string };
+  const fallbackLinkPackage = JSON.parse(
+    (await s.a.direct("openPurpose", {
+      purpose: "oauth-proxy-package",
+      value: new URL(fallbackLinkBody.url!).searchParams.get("state") ?? "",
+    })) as string,
+  ) as { state: string };
+  const fallbackPayload = await craftProxyPayload(
+    s.a,
+    baseProxyPayload({
+      state: fallbackLinkPackage.state,
+      callbackURL: "/settings",
+      userInfo: {
+        id: "fallback-subject",
+        email: fallbackEmail,
+        name: "Fallback Link User",
+        emailVerified: true,
+      },
+      account: {
+        providerId: "github",
+        accountId: "fallback-subject",
+        accessToken: "fallback-token",
+        scope: "read:user,user:email",
+      },
+    }),
+  );
+  const fallbackCompletion = await s.a.get(
+    `/callback/github/oauth-proxy?callbackURL=${encodeURIComponent("/settings")}&profile=${encodeURIComponent(fallbackPayload)}`,
+  );
+  expect(fallbackCompletion.status).toBe(302);
+  expect(fallbackCompletion.headers.get("location")).toBe("/settings");
+  const fallbackAccounts = await s.db.query(
+    'SELECT scope FROM "public"."account" WHERE "accountId" = $1',
+    ["fallback-subject"],
+  );
+  expect(fallbackAccounts.rows).toHaveLength(1);
+  expect(fallbackAccounts.rows[0].scope).toBe("read:user,user:email");
 });
 
 it("redirects cookie state strategy", { timeout: 600_000 }, async () => {
@@ -1272,6 +1533,7 @@ it("redirects dedicated and env proxy secrets", { timeout: 600_000 }, async () =
   for (const profile of [
     redirectsProxySecretProfile,
     redirectsProxySecretEnvProfile,
+    redirectsProxySecretsProfile,
   ]) {
     await runPair(profile, async (s) => {
       const githubPeer = requirePeer();
@@ -1326,6 +1588,69 @@ it("redirects disabled siblings and same-origin skip", { timeout: 600_000 }, asy
         `/oauth-proxy-callback?callbackURL=${encodeURIComponent("/dashboard")}`,
         { method: "GET", credentials: "omit" },
       );
+      const tables = await s.db.query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+      );
+      expect(tables.rows.map((row) => row.table_name), profile.id).toEqual([
+        "account",
+        "session",
+        "user",
+        "verification",
+      ]);
+      const bloodSide =
+        s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+      if (bloodSide !== null) {
+        const summary = (await bloodSide.direct("registry.inventory", {})) as {
+          features: string[];
+          operations: Array<{
+            id: string;
+            path: string;
+            input_type: string;
+            output_type: string;
+            errors: string[];
+          }>;
+          public_types: string[];
+          public_type_defs: Array<{
+            name: string;
+            fields: Array<{ name: string; optional: boolean }>;
+          }>;
+        };
+        const wantsPopup = profile.id !== "redirects-disabled" && profile.id !== "redirects-proxy-only";
+        const wantsProxy = profile.id !== "redirects-disabled" && profile.id !== "redirects-popup-only";
+        expect(summary.features.includes("oauth_popup"), profile.id).toBe(wantsPopup);
+        expect(summary.features.includes("oauth_proxy"), profile.id).toBe(wantsProxy);
+        const opIds = summary.operations.map((op) => op.id);
+        expect(opIds.includes("oauthPopupStart"), profile.id).toBe(wantsPopup);
+        expect(opIds.includes("oauthProxyCompletion"), profile.id).toBe(wantsProxy);
+        expect(opIds.includes("oAuthProxy"), profile.id).toBe(wantsProxy);
+        expect(summary.public_types.includes("OAuthPopupStartInput"), profile.id).toBe(wantsPopup);
+        expect(summary.public_types.includes("OAuthPopupStartOutput"), profile.id).toBe(wantsPopup);
+        expect(summary.public_types.includes("OAuthProxyCompletionQueryInput"), profile.id).toBe(wantsProxy);
+        expect(summary.public_types.includes("OAuthProxyCompletionOutput"), profile.id).toBe(wantsProxy);
+        expect(summary.public_types.includes("OAuthProxyCompletionInput"), profile.id).toBe(false);
+        if (wantsProxy) {
+          const queryInput = summary.public_type_defs.find(
+            (def) => def.name === "OAuthProxyCompletionQueryInput",
+          );
+          expect(queryInput?.fields.map((field) => field.name)).toEqual([
+            "callbackURL",
+            "profile",
+          ]);
+          expect(queryInput?.fields.map((field) => field.optional)).toEqual([
+            false,
+            true,
+          ]);
+          const dynamic = summary.operations.find(
+            (op) => op.id === "oauthProxyCompletion",
+          );
+          expect(dynamic?.input_type).toBe("OAuthProxyCompletionQueryInput");
+          expect(dynamic?.output_type).toBe("OAuthProxyCompletionOutput");
+          expect(dynamic?.errors).not.toContain("FORBIDDEN");
+          expect(dynamic?.errors).toContain("INVALID_CALLBACK_URL");
+          const legacyOp = summary.operations.find((op) => op.id === "oAuthProxy");
+          expect(legacyOp?.input_type).toBe("OAuthProxyCompletionQueryInput");
+        }
+      }
       if (profile.id === "redirects-disabled") {
         expect(popup.status).toBe(404);
         expect(completion.status).toBe(404);
@@ -1345,32 +1670,6 @@ it("redirects disabled siblings and same-origin skip", { timeout: 600_000 }, asy
         );
         expect(callback.status).toBe(302);
         expect(callback.headers.get("location")).toBe("/done");
-        const tables = await s.db.query(
-          "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
-        );
-        expect(tables.rows.map((row) => row.table_name)).toEqual([
-          "account",
-          "session",
-          "user",
-          "verification",
-        ]);
-        const bloodSide =
-          s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
-        if (bloodSide !== null) {
-          const summary = (await bloodSide.direct("registry.inventory", {})) as {
-            features: string[];
-            operations: Array<{ id: string; path: string }>;
-          };
-          expect(summary.features).not.toContain("oauth_popup");
-          expect(summary.features).not.toContain("oauth_proxy");
-          expect(
-            summary.operations.some(
-              (op) =>
-                op.path.includes("oauth-popup") ||
-                op.path.includes("oauth-proxy"),
-            ),
-          ).toBe(false);
-        }
       } else if (profile.id === "redirects-popup-only") {
         expect(popup.status).toBe(302);
         expect(completion.status).toBe(404);
@@ -1465,6 +1764,8 @@ it("redirects proxy request origin trust and vendor env", { timeout: 600_000 }, 
 
   const savedAws = process.env.AWS_LAMBDA_FUNCTION_NAME;
   const savedVercel = process.env.VERCEL_URL;
+  const savedNetlify = process.env.NETLIFY_URL;
+  const savedRender = process.env.RENDER_URL;
   try {
     process.env.AWS_LAMBDA_FUNCTION_NAME = "my-lambda-function";
     delete process.env.VERCEL_URL;
@@ -1510,12 +1811,336 @@ it("redirects proxy request origin trust and vendor env", { timeout: 600_000 }, 
         "https://preview-vercel.example.test",
       );
     });
+
+    process.env.VERCEL_URL = "https://preview-vercel.example.test/path?x=1";
+    await runPair(redirectsProxyRequestOriginProfile, async (s) => {
+      await clearTables(s);
+      const raw = await rawProxySignIn(s, "untrusted.example");
+      const body = JSON.parse(raw.body) as { url?: string };
+      const url = new URL(body.url!);
+      const statePackage = JSON.parse(
+        (await s.a.direct("openPurpose", {
+          purpose: "oauth-proxy-package",
+          value: url.searchParams.get("state") ?? "",
+        })) as string,
+      ) as { stateCookie: string };
+      const stateData = JSON.parse(
+        (await s.a.direct("openPurpose", {
+          purpose: "oauth-proxy-state",
+          value: statePackage.stateCookie,
+        })) as string,
+      ) as { callbackURL: string };
+      // Pinned upstream always prefixes `https://`, so a scheme-bearing
+      // VERCEL_URL parses with host `https`; Blood matches that behavior.
+      expect(new URL(stateData.callbackURL).origin).toBe("https://https");
+    });
+
+    delete process.env.VERCEL_URL;
+    process.env.NETLIFY_URL = "not-a-url";
+    process.env.RENDER_URL = "ftp://preview.example.test";
+    await runPair(redirectsProxyRequestOriginProfile, async (s) => {
+      await clearTables(s);
+      const raw = await rawProxySignIn(s, "untrusted.example");
+      const body = JSON.parse(raw.body) as { url?: string };
+      const url = new URL(body.url!);
+      const statePackage = JSON.parse(
+        (await s.a.direct("openPurpose", {
+          purpose: "oauth-proxy-package",
+          value: url.searchParams.get("state") ?? "",
+        })) as string,
+      ) as { stateCookie: string };
+      const stateData = JSON.parse(
+        (await s.a.direct("openPurpose", {
+          purpose: "oauth-proxy-state",
+          value: statePackage.stateCookie,
+        })) as string,
+      ) as { callbackURL: string };
+      expect(new URL(stateData.callbackURL).origin).toBe(s.profile.origin);
+    });
   } finally {
     if (savedAws === undefined) delete process.env.AWS_LAMBDA_FUNCTION_NAME;
     else process.env.AWS_LAMBDA_FUNCTION_NAME = savedAws;
     if (savedVercel === undefined) delete process.env.VERCEL_URL;
     else process.env.VERCEL_URL = savedVercel;
+    if (savedNetlify === undefined) delete process.env.NETLIFY_URL;
+    else process.env.NETLIFY_URL = savedNetlify;
+    if (savedRender === undefined) delete process.env.RENDER_URL;
+    else process.env.RENDER_URL = savedRender;
   }
+});
+
+it("redirects same-origin proxy handoff skips after hooks", { timeout: 600_000 }, async () => {
+  await runPair(redirectsProxyFallbackProfile, async (s) => {
+    const githubPeer = requirePeer();
+    githubPeer.reset();
+    await clearTables(s);
+    const raw = await rawProxySignIn(s, "untrusted.example");
+    expect(raw.status).toBe(200);
+    const rawBody = JSON.parse(raw.body) as { url?: string };
+    const rawProviderUrl = new URL(rawBody.url!);
+    expect(rawProviderUrl.searchParams.get("redirect_uri")).toBe(
+      `${s.profile.origin}${s.profile.basePath}/callback/github`,
+    );
+    const rawAuth = githubPeer.authorizeFromUrl(rawBody.url!);
+    const production = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(rawAuth.code)}&state=${encodeURIComponent(rawAuth.state)}`,
+      { method: "GET", credentials: "omit" },
+    );
+    expect(production.status).toBe(302);
+    const handoffLocation = production.headers.get("location") ?? "";
+    expect(
+      handoffLocation.startsWith(
+        `${s.profile.origin}${s.profile.basePath}/callback/github/oauth-proxy?`,
+      ),
+    ).toBe(true);
+    expect(handoffLocation).toContain("profile=");
+    expect(production.headers.get("x-bloody-before-hook-short-circuit")).toBeNull();
+    expect(
+      production.headers
+        .getSetCookie()
+        .some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(false);
+    const completion = await s.a.get(
+      relativeAuthPath(handoffLocation, s.profile.basePath),
+    );
+    expect(completion.status).toBe(302);
+    expect(completion.headers.get("location")).toBe("/done");
+    expect(
+      setCookieValues(completion).some((cookie) =>
+        cookie.startsWith("better-auth.session_token="),
+      ),
+    ).toBe(true);
+    expect((await s.db.query('SELECT id FROM "public"."user"')).rows).toHaveLength(1);
+    expect(await (await s.a.get("/get-session")).json()).not.toBeNull();
+
+    // Stale popup marker must not replace or mutate the before-hook handoff.
+    await clearTables(s);
+    githubPeer.reset();
+    const staleMarker = signedCookieValue(
+      JSON.stringify({ popupOrigin: s.profile.origin, popupNonce: "stale" }),
+      s.profile.keys.secret,
+    );
+    const staleStart = await rawProxySignIn(s, "untrusted.example");
+    const staleBody = JSON.parse(staleStart.body) as { url?: string };
+    const staleAuth = githubPeer.authorizeFromUrl(staleBody.url!);
+    const staleHandoff = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(staleAuth.code)}&state=${encodeURIComponent(staleAuth.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: `better-auth.oauth_popup=${staleMarker}` },
+      },
+    );
+    expect(staleHandoff.status).toBe(302);
+    expect(
+      (staleHandoff.headers.get("location") ?? "").startsWith(
+        `${s.profile.origin}${s.profile.basePath}/callback/github/oauth-proxy?`,
+      ),
+    ).toBe(true);
+    expect(staleHandoff.headers.get("content-type")).not.toContain("text/html");
+    expect(
+      staleHandoff.headers
+        .getSetCookie()
+        .some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(false);
+
+    // Stale popup marker must not replace an error handoff with a completion page.
+    await clearTables(s);
+    githubPeer.reset();
+    const errorStart = await rawProxySignIn(s, "untrusted.example");
+    const errorBody = JSON.parse(errorStart.body) as { url?: string };
+    const errorPackageState =
+      new URL(errorBody.url!).searchParams.get("state") ?? "";
+    const errorHandoff = await s.b.request(
+      `/callback/github?error=access_denied&state=${encodeURIComponent(errorPackageState)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: `better-auth.oauth_popup=${staleMarker}` },
+      },
+    );
+    expect(errorHandoff.status).toBe(302);
+    expect(errorHandoff.headers.get("location")).toContain("error=access_denied");
+    expect(errorHandoff.headers.get("content-type")).not.toContain("text/html");
+    expect(
+      errorHandoff.headers
+        .getSetCookie()
+        .some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(false);
+
+    // Normal popup callback after-hook behavior remains intact.
+    await clearTables(s);
+    githubPeer.reset();
+    const popupStart = await popupStartRaw(s.a, {
+      provider: "github",
+      popupOrigin: s.profile.origin,
+      popupNonce: "fallback-popup",
+      callbackURL: "/dashboard",
+    });
+    expect(popupStart.status).toBe(302);
+    const popupAuth = githubPeer.authorizeFromUrl(
+      popupStart.headers.get("location") ?? "",
+    );
+    const popupCallback = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(popupAuth.code)}&state=${encodeURIComponent(popupAuth.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: cookieHeaderFromResponse(popupStart) },
+      },
+    );
+    expect(popupCallback.status).toBe(200);
+    const popupData = popupDataFromHtml(await popupCallback.text());
+    expect(popupData.nonce).toBe("fallback-popup");
+    expect(
+      popupCallback.headers
+        .getSetCookie()
+        .some((cookie) => cookie.startsWith("better-auth.oauth_popup=;")),
+    ).toBe(true);
+
+    // Same-origin link-social handoff completes linking instead of unwrapping.
+    await clearTables(s);
+    githubPeer.reset();
+    const linkEmail = "octocat@example.test";
+    const linkPassword = "synthetic-pass-12345";
+    expect(
+      (
+        await postJson(s.a, s.profile.origin, "/sign-up/email", {
+          name: "Link User",
+          email: linkEmail,
+          password: linkPassword,
+        })
+      ).status,
+    ).toBe(200);
+    const signIn = await postJson(s.a, s.profile.origin, "/sign-in/email", {
+      email: linkEmail,
+      password: linkPassword,
+    });
+    expect(signIn.status).toBe(200);
+    const sessionCookie = signIn.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith("better-auth.session_token="))!
+      .split(";")[0]!;
+    const sessionsBefore = await s.db.query('SELECT id FROM "public"."session" ORDER BY id');
+    const rawLink = await rawProxyRequest(
+      s,
+      "untrusted.example",
+      "POST",
+      "/link-social",
+      { provider: "github", callbackURL: "/settings", disableRedirect: true },
+      { cookie: sessionCookie },
+    );
+    expect(rawLink.status).toBe(200);
+    const rawLinkBody = JSON.parse(rawLink.body) as { url?: string };
+    const linkAuth = githubPeer.authorizeFromUrl(rawLinkBody.url!);
+    const linkProduction = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(linkAuth.code)}&state=${encodeURIComponent(linkAuth.state)}`,
+      { method: "GET", credentials: "omit" },
+    );
+    expect(linkProduction.status).toBe(302);
+    const linkHandoff = linkProduction.headers.get("location") ?? "";
+    expect(
+      linkHandoff.startsWith(
+        `${s.profile.origin}${s.profile.basePath}/callback/github/oauth-proxy?`,
+      ),
+    ).toBe(true);
+    const linkCompletion = await s.a.request(
+      relativeAuthPath(linkHandoff, s.profile.basePath),
+      { method: "GET", credentials: "omit" },
+    );
+    expect(linkCompletion.status).toBe(302);
+    expect(linkCompletion.headers.get("location")).toBe("/settings");
+    const sessionsAfter = await s.db.query('SELECT id FROM "public"."session" ORDER BY id');
+    expect(sessionsAfter.rows.map((row) => row.id)).toEqual(
+      sessionsBefore.rows.map((row) => row.id),
+    );
+    expect(
+      (
+        await s.db.query(
+          'SELECT "providerId" FROM "public"."account" WHERE "providerId" = $1',
+          ["github"],
+        )
+      ).rows,
+    ).toHaveLength(1);
+  });
+});
+
+it("redirects popup custom marker cookie configuration", { timeout: 600_000 }, async () => {
+  await runPair(redirectsPopupCookieProfile, async (s) => {
+    const githubPeer = requirePeer();
+    githubPeer.reset();
+    await clearTables(s);
+    const start = await popupStartRaw(s.a, {
+      provider: "github",
+      popupOrigin: s.profile.origin,
+      popupNonce: "n-custom-cookie",
+      callbackURL: "/dashboard",
+    });
+    expect(start.status).toBe(302);
+    const startCookies = start.headers.getSetCookie();
+    const marker = startCookies.find((cookie) =>
+      cookie.startsWith("custom.oauth_popup="),
+    );
+    expect(marker).toBeDefined();
+    expect(marker).toMatch(/Max-Age=120/i);
+    expect(marker).toMatch(/Path=\/auth/i);
+    expect(marker).toMatch(/SameSite=Strict/i);
+    expect(
+      startCookies.some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(false);
+    const auth = githubPeer.authorizeFromUrl(start.headers.get("location") ?? "");
+    const callback = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: cookieHeaderFromResponse(start) },
+      },
+    );
+    expect(callback.status).toBe(200);
+    const data = popupDataFromHtml(await callback.text());
+    expect(data.nonce).toBe("n-custom-cookie");
+    expect(typeof data.token).toBe("string");
+    const expired = callback.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith("custom.oauth_popup=;"));
+    expect(expired).toBeDefined();
+    expect(expired).toMatch(/Max-Age=0/i);
+    expect(expired).toMatch(/Path=\/auth/i);
+    expect(expired).toMatch(/SameSite=Strict/i);
+  });
+});
+
+it("redirects popup provider start failure", { timeout: 600_000 }, async () => {
+  await runPair(redirectsPopupFailureProfile, async (s) => {
+    requirePeer().reset();
+    await clearTables(s);
+    const start = await popupStartRaw(s.a, {
+      provider: "broken",
+      popupOrigin: s.profile.origin,
+      popupNonce: "n-start-fail",
+    });
+    expect(start.status).toBe(200);
+    expect(start.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    const data = popupDataFromHtml(await start.text());
+    expect(data.nonce).toBe("n-start-fail");
+    expect(data.error).toEqual({
+      code: "popup_sign_in_failed",
+      description: "Failed to start the OAuth flow.",
+    });
+    const cookies = start.headers.getSetCookie();
+    expect(cookies.some((cookie) => cookie.startsWith("better-auth.state="))).toBe(
+      true,
+    );
+    expect(
+      cookies.some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(true);
+    const rows = await s.db.query(
+      'SELECT identifier FROM "public"."verification" WHERE identifier LIKE $1',
+      ["auth-state:%"],
+    );
+    expect(rows.rows).toHaveLength(1);
+  });
 });
 
 describe("redirects configuration", () => {
@@ -1558,13 +2183,26 @@ describe("redirects configuration", () => {
     expect(() => referenceProfile(callbackPopup as never)).toThrow(/Unsupported callback/i);
     expect(() => renderBloodHostConfig(callbackPopup as never)).toThrow(/Unsupported callback/i);
 
-    for (const badUrl of [
+    for (const validUrl of [
       "ftp://preview.example.test",
       "http://preview.example.test/path",
       "http://preview.example.test?x=1",
+      "http://preview.example.test/path?x=1#fragment",
       "http://user:pass@preview.example.test",
-      "not a url",
+      "HTTP://PREVIEW.EXAMPLE.TEST",
+      "HTTPS://preview.example.test/prefix",
+      "https://preview.example.test",
     ]) {
+      const goodCurrent = cloneProfile();
+      goodCurrent.oauthProxy.currentURL = validUrl;
+      expect(() => referenceProfile(goodCurrent as never), validUrl).not.toThrow();
+      expect(() => renderBloodHostConfig(goodCurrent as never), validUrl).not.toThrow();
+      const goodProduction = cloneProfile();
+      goodProduction.oauthProxy.productionURL = validUrl;
+      expect(() => referenceProfile(goodProduction as never), validUrl).not.toThrow();
+      expect(() => renderBloodHostConfig(goodProduction as never), validUrl).not.toThrow();
+    }
+    for (const badUrl of ["not a url", "http://[::1", ""]) {
       const badCurrent = cloneProfile();
       badCurrent.oauthProxy.currentURL = badUrl;
       expect(() => referenceProfile(badCurrent as never), badUrl).toThrow(/currentURL/i);
@@ -1574,7 +2212,13 @@ describe("redirects configuration", () => {
       expect(() => referenceProfile(badProduction as never), badUrl).toThrow(/productionURL/i);
       expect(() => renderBloodHostConfig(badProduction as never), badUrl).toThrow(/productionURL/i);
     }
-    for (const badMaxAge of [0, -1, 86_401, 1.5]) {
+    for (const validMaxAge of [0, -1, 86_401, 1.5]) {
+      const goodAge = cloneProfile();
+      goodAge.oauthProxy.maxAge = validMaxAge;
+      expect(() => referenceProfile(goodAge as never), String(validMaxAge)).not.toThrow();
+      expect(() => renderBloodHostConfig(goodAge as never), String(validMaxAge)).not.toThrow();
+    }
+    for (const badMaxAge of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       const badAge = cloneProfile();
       badAge.oauthProxy.maxAge = badMaxAge;
       expect(() => referenceProfile(badAge as never), String(badMaxAge)).toThrow(/maxAge/i);
@@ -1586,10 +2230,21 @@ describe("redirects configuration", () => {
     expect(() => referenceProfile(bothSecrets as never)).toThrow(/cannot both be set/i);
     expect(() => renderBloodHostConfig(bothSecrets as never)).toThrow(/cannot both be set/i);
 
+    const secretAndSecrets = cloneProfile();
+    secretAndSecrets.oauthProxy.secret = "synthetic-secret";
+    secretAndSecrets.oauthProxy.secretsEnv = REDIRECTS_PROXY_SECRETS_ENV;
+    expect(() => referenceProfile(secretAndSecrets as never)).toThrow(/cannot both be set/i);
+    expect(() => renderBloodHostConfig(secretAndSecrets as never)).toThrow(/cannot both be set/i);
+
     const badSecretEnv = cloneProfile();
     badSecretEnv.oauthProxy.secretEnv = "not valid!";
     expect(() => referenceProfile(badSecretEnv as never)).toThrow(/secretEnv/i);
     expect(() => renderBloodHostConfig(badSecretEnv as never)).toThrow(/secretEnv/i);
+
+    const badSecretsEnv = cloneProfile();
+    badSecretsEnv.oauthProxy.secretsEnv = "not valid!";
+    expect(() => referenceProfile(badSecretsEnv as never)).toThrow(/secretsEnv/i);
+    expect(() => renderBloodHostConfig(badSecretsEnv as never)).toThrow(/secretsEnv/i);
 
     const disabledWithOptions = cloneProfile();
     disabledWithOptions.oauthProxy.enabled = false;
@@ -1620,6 +2275,28 @@ describe("redirects configuration", () => {
       `secret_env = "${REDIRECTS_PROXY_SECRET_ENV}"`,
     );
     expect(secretEnvRendered).not.toContain(REDIRECTS_PROXY_SECRET);
+
+    const secretsEnvRendered = renderBloodHostConfig(
+      cloneProfile(redirectsProxySecretsProfile) as never,
+    );
+    expect(secretsEnvRendered).toContain(
+      `secrets_env = "${REDIRECTS_PROXY_SECRETS_ENV}"`,
+    );
+    expect(secretsEnvRendered).not.toContain(REDIRECTS_PROXY_SECRETS);
+
+    const popupCookieRendered = renderBloodHostConfig(
+      cloneProfile(redirectsPopupCookieProfile) as never,
+    );
+    expect(popupCookieRendered).toContain(
+      'oauth_popup_name = "custom.oauth_popup"',
+    );
+    expect(popupCookieRendered).toContain("[auth.cookies.oauth_popup]");
+    expect(popupCookieRendered).toContain('path = "/auth"');
+    expect(popupCookieRendered).toContain('same_site = "strict"');
+    expect(popupCookieRendered).toContain("max_age = 120");
+    expect(() =>
+      referenceProfile(cloneProfile(redirectsPopupCookieProfile) as never),
+    ).not.toThrow();
 
     const disabledRendered = renderBloodHostConfig(
       cloneProfile(redirectsDisabledProfile) as never,
@@ -1731,21 +2408,41 @@ describe("redirects configuration", () => {
         {
           label: "proxy-max-age-zero",
           toml: `${withFeature("oauth_proxy", true)}${proxyTable(["max_age = 0"])}`,
-          code: "invalid_config",
+          code: "schema_unavailable",
+        },
+        {
+          label: "proxy-max-age-negative",
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(["max_age = -1"])}`,
+          code: "schema_unavailable",
+        },
+        {
+          label: "proxy-max-age-fractional",
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(["max_age = 1.5"])}`,
+          code: "schema_unavailable",
         },
         {
           label: "proxy-max-age-too-high",
           toml: `${withFeature("oauth_proxy", true)}${proxyTable(["max_age = 86401"])}`,
-          code: "invalid_config",
+          code: "schema_unavailable",
+        },
+        {
+          label: "proxy-current-url-arbitrary",
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['current_url = "ftp://user:pass@preview.example.test/path?x=1#frag"'])}`,
+          code: "schema_unavailable",
+        },
+        {
+          label: "proxy-production-url-arbitrary",
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['production_url = "HTTP://preview.example.test/prefix?x=1#frag"'])}`,
+          code: "schema_unavailable",
         },
         {
           label: "proxy-current-url-invalid",
-          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['current_url = "ftp://preview.example.test"'])}`,
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['current_url = "not a url"'])}`,
           code: "invalid_config",
         },
         {
           label: "proxy-production-url-invalid",
-          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['production_url = "http://preview.example.test/path"'])}`,
+          toml: `${withFeature("oauth_proxy", true)}${proxyTable(['production_url = "http://[::1"'])}`,
           code: "invalid_config",
         },
         {
@@ -1792,6 +2489,37 @@ describe("redirects configuration", () => {
           ),
           code: "schema_unavailable",
           env: { [REDIRECTS_PROXY_SECRET_ENV]: REDIRECTS_PROXY_SECRET },
+        },
+        {
+          label: "valid-secrets-env-profile-passes-config-validation",
+          toml: renderBloodHostConfig(
+            withOrigin(redirectsProxySecretsProfile, resolvedOrigin),
+          ),
+          code: "schema_unavailable",
+          env: { [REDIRECTS_PROXY_SECRETS_ENV]: REDIRECTS_PROXY_SECRETS },
+        },
+        {
+          label: "valid-vercel-url-with-scheme-passes-config-validation",
+          toml: renderBloodHostConfig(
+            withOrigin(redirectsProxyRequestOriginProfile, resolvedOrigin),
+          ),
+          code: "schema_unavailable",
+          env: {
+            VERCEL_URL: "https://preview-vercel.example.test",
+            AWS_LAMBDA_FUNCTION_NAME: "my-lambda-function",
+          },
+        },
+        {
+          label: "invalid-vendor-env-urls-are-ignored",
+          toml: renderBloodHostConfig(
+            withOrigin(redirectsProxyRequestOriginProfile, resolvedOrigin),
+          ),
+          code: "schema_unavailable",
+          env: {
+            VERCEL_URL: "not a url",
+            NETLIFY_URL: "not-a-url",
+            RENDER_URL: "ftp://preview.example.test",
+          },
         },
       ];
       try {
