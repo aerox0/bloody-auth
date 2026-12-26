@@ -201,6 +201,118 @@ export type ProfileOneTapConfig = {
   disableSignUp?: boolean;
 };
 
+export type ProfileGenericOAuthPresetName =
+  | "auth0"
+  | "gumroad"
+  | "hubspot"
+  | "keycloak"
+  | "line"
+  | "microsoftEntraId"
+  | "okta"
+  | "patreon"
+  | "slack"
+  | "yandex";
+
+export type ProfileGenericOAuthTokenFixture = {
+  accessToken?: string;
+  refreshToken?: string;
+  idToken?: string;
+  tokenType?: string;
+  expiresIn?: number;
+  scopes?: string[];
+  fail?: boolean;
+  effect?: string;
+};
+
+export type ProfileGenericOAuthUserInfoFixture = {
+  profile: Record<string, unknown>;
+  nullResult?: boolean;
+  effect?: string;
+};
+
+export type ProfileGenericOAuthMapFixture = {
+  name?: string;
+  email?: string;
+  image?: string;
+  emailVerified?: boolean;
+  fields?: Record<string, unknown>;
+  effect?: string;
+};
+
+export type ProfileGenericOAuthAccountSubject = {
+  source: "default" | "id" | "sub" | "field";
+  field?: string;
+  effect?: string;
+};
+
+export type ProfileGenericOAuthRefreshParamsFixture = {
+  kind: "static" | "header_scope" | "none" | "fail";
+  params?: Record<string, string>;
+  header?: string;
+  prefix?: string;
+  param?: string;
+  effect?: string;
+};
+
+export type ProfileGenericOAuthClientAssertion =
+  | { kind: "static"; assertion: string }
+  | { kind: "rs256_jwk"; privateKeyJwkEnv: string; kid?: string };
+
+export type ProfileGenericOAuthProvider = {
+  providerId: string;
+  preset?: ProfileGenericOAuthPresetName;
+  name?: string;
+  domain?: string;
+  issuer?: string;
+  tenantId?: string;
+  clientIdEnv: string;
+  clientSecretEnv?: string;
+  discoveryUrlEnv?: string;
+  authorizationUrlEnv?: string;
+  tokenUrlEnv?: string;
+  userInfoUrlEnv?: string;
+  endSessionEndpointEnv?: string;
+  postLogoutRedirectURI?: string;
+  disableProviderLogout?: boolean;
+  requireIdTokenVerification?: boolean;
+  scopes?: string[];
+  redirectURI?: string;
+  responseType?: string;
+  responseMode?: "query" | "form_post";
+  prompt?: string;
+  pkce?: boolean;
+  accessType?: string;
+  accessTokenExpiresIn?: number;
+  authorizationUrlParams?: Record<string, string>;
+  tokenUrlParams?: Record<string, string>;
+  refreshTokenParams?:
+    | Record<string, string>
+    | ProfileGenericOAuthRefreshParamsFixture;
+  disableImplicitSignUp?: boolean;
+  disableSignUp?: boolean;
+  authentication?: "basic" | "post";
+  discoveryHeaders?: Record<string, string>;
+  authorizationHeaders?: Record<string, string>;
+  overrideUserInfo?: boolean;
+  requireEmailVerification?: boolean;
+  allowIdpInitiated?: boolean;
+  disableIdTokenNonceBinding?: boolean;
+  tokenEndpointAuth?:
+    | "none"
+    | "client_secret_basic"
+    | "client_secret_post"
+    | "private_key_jwt";
+  clientAssertion?: ProfileGenericOAuthClientAssertion;
+  accountSubject?: ProfileGenericOAuthAccountSubject;
+  getToken?: ProfileGenericOAuthTokenFixture;
+  getUserInfo?: ProfileGenericOAuthUserInfoFixture;
+  mapProfileToUser?: ProfileGenericOAuthMapFixture;
+};
+
+export type ProfileGenericOAuthConfig = {
+  providers: ProfileGenericOAuthProvider[];
+};
+
 export type ProfileTwoFactorTotpConfig = {
   digits?: 6 | 8;
   period?: number;
@@ -325,6 +437,7 @@ export type Profile = {
   delivery?: ProfileDeliveryConfig;
   oauth?: ProfileOAuthConfig;
   oneTap?: ProfileOneTapConfig;
+  genericOAuth?: ProfileGenericOAuthConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   effects?: ProfileEffects;
@@ -360,6 +473,7 @@ const PROFILE_KEYS = new Set([
   "delivery",
   "oauth",
   "oneTap",
+  "genericOAuth",
   "twoFactor",
   "organization",
   "effects",
@@ -377,6 +491,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "delivery",
   "oauth",
   "oneTap",
+  "genericOAuth",
   "twoFactor",
   "organization",
   "effects",
@@ -3347,6 +3462,667 @@ function parseProfileOAuthProvider(
   return provider;
 }
 
+const GENERIC_OAUTH_PRESETS = new Set<string>([
+  "auth0",
+  "gumroad",
+  "hubspot",
+  "keycloak",
+  "line",
+  "microsoftEntraId",
+  "okta",
+  "patreon",
+  "slack",
+  "yandex",
+]);
+
+const GENERIC_OAUTH_PROVIDER_KEYS = new Set([
+  "providerId",
+  "preset",
+  "name",
+  "domain",
+  "issuer",
+  "tenantId",
+  "clientIdEnv",
+  "clientSecretEnv",
+  "discoveryUrlEnv",
+  "authorizationUrlEnv",
+  "tokenUrlEnv",
+  "userInfoUrlEnv",
+  "endSessionEndpointEnv",
+  "postLogoutRedirectURI",
+  "disableProviderLogout",
+  "requireIdTokenVerification",
+  "scopes",
+  "redirectURI",
+  "responseType",
+  "responseMode",
+  "prompt",
+  "pkce",
+  "accessType",
+  "accessTokenExpiresIn",
+  "authorizationUrlParams",
+  "tokenUrlParams",
+  "refreshTokenParams",
+  "disableImplicitSignUp",
+  "disableSignUp",
+  "authentication",
+  "discoveryHeaders",
+  "authorizationHeaders",
+  "overrideUserInfo",
+  "requireEmailVerification",
+  "allowIdpInitiated",
+  "disableIdTokenNonceBinding",
+  "tokenEndpointAuth",
+  "clientAssertion",
+  "accountSubject",
+  "getToken",
+  "getUserInfo",
+  "mapProfileToUser",
+]);
+
+function genericOAuthEffect(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 128 ||
+    hasControlCharacter(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded effect name`);
+  }
+  return value;
+}
+
+function genericOAuthStringMap(
+  value: unknown,
+  label: string,
+  kind: "params" | "headers",
+): Record<string, string> {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      key.length === 0 ||
+      key.length > 256 ||
+      hasControlCharacter(key)
+    ) {
+      throw new TypeError(`${label} keys must be bounded strings`);
+    }
+    if (kind === "headers" && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) {
+      throw new TypeError(`${label} header name is invalid`);
+    }
+    if (typeof entry !== "string" || entry.length > 1024 || hasControlCharacter(entry)) {
+      throw new TypeError(`${label}.${key} must be a bounded string`);
+    }
+    out[key] = entry;
+  }
+  return out;
+}
+
+function genericOAuthEnvName(value: unknown, label: string): string {
+  if (typeof value !== "string" || !DELIVERY_ENV_NAME.test(value)) {
+    throw new TypeError(`${label} must be an environment variable name`);
+  }
+  return value;
+}
+
+function genericOAuthOptionalString(
+  value: unknown,
+  label: string,
+  max = 2048,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > max ||
+    hasControlCharacter(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded non-empty string`);
+  }
+  return value;
+}
+
+function genericOAuthOptionalBool(
+  value: unknown,
+  label: string,
+): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new TypeError(`${label} must be a boolean`);
+  }
+  return value;
+}
+
+function genericOAuthScopeList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be a string array`);
+  }
+  return value.map((entry, index) => {
+    if (
+      typeof entry !== "string" ||
+      entry.length === 0 ||
+      entry.length > 256 ||
+      /[\s\u0000-\u001f\u007f]/.test(entry)
+    ) {
+      throw new TypeError(`${label}[${index}] must be a non-empty scope token`);
+    }
+    return entry;
+  });
+}
+
+function genericOAuthJsonObject(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  const cloned = cloneSerializable(value, label, new Set());
+  if (!isPlainRecord(cloned)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  return cloned;
+}
+
+function parseGenericOAuthProvider(
+  value: unknown,
+  index: number,
+): ProfileGenericOAuthProvider {
+  const label = `genericOAuth.providers[${index}]`;
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(value, GENERIC_OAUTH_PROVIDER_KEYS, label);
+  for (const callback of [
+    "getToken",
+    "getUserInfo",
+    "mapProfileToUser",
+    "accountSubject",
+    "clientAssertion",
+    "refreshTokenParams",
+  ]) {
+    if (typeof value[callback] === "function") {
+      throw new TypeError(
+        `Unsupported callback ${label}.${callback}; use typed mappings and host services`,
+      );
+    }
+  }
+  const providerId = value.providerId;
+  if (
+    typeof providerId !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(providerId)
+  ) {
+    throw new TypeError(`${label}.providerId must be a route-safe identifier`);
+  }
+  const provider: ProfileGenericOAuthProvider = { providerId, clientIdEnv: "" };
+  if (value.preset !== undefined) {
+    if (typeof value.preset !== "string" || !GENERIC_OAUTH_PRESETS.has(value.preset)) {
+      throw new TypeError(`${label}.preset is not supported`);
+    }
+    provider.preset = value.preset as ProfileGenericOAuthPresetName;
+  }
+  const name = genericOAuthOptionalString(value.name, `${label}.name`, 256);
+  if (name !== undefined) provider.name = name;
+  const domain = genericOAuthOptionalString(value.domain, `${label}.domain`, 512);
+  if (domain !== undefined) provider.domain = domain;
+  if (value.issuer !== undefined) {
+    if (typeof value.issuer !== "string" || value.issuer.length === 0) {
+      throw new TypeError(`${label}.issuer must be a non-empty URL`);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(value.issuer);
+    } catch {
+      throw new TypeError(`${label}.issuer must be a valid URL`);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new TypeError(`${label}.issuer must be an http(s) URL`);
+    }
+    provider.issuer = value.issuer;
+  }
+  if (value.tenantId !== undefined) {
+    if (
+      typeof value.tenantId !== "string" ||
+      !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+        value.tenantId,
+      )
+    ) {
+      throw new TypeError(
+        `${label}.tenantId must be a concrete Microsoft Entra tenant GUID`,
+      );
+    }
+    provider.tenantId = value.tenantId;
+  }
+  provider.clientIdEnv = genericOAuthEnvName(value.clientIdEnv, `${label}.clientIdEnv`);
+  if (value.clientSecretEnv !== undefined) {
+    provider.clientSecretEnv = genericOAuthEnvName(
+      value.clientSecretEnv,
+      `${label}.clientSecretEnv`,
+    );
+  }
+  for (const key of [
+    "discoveryUrlEnv",
+    "authorizationUrlEnv",
+    "tokenUrlEnv",
+    "userInfoUrlEnv",
+    "endSessionEndpointEnv",
+  ] as const) {
+    if (value[key] !== undefined) {
+      provider[key] = genericOAuthEnvName(value[key], `${label}.${key}`);
+    }
+  }
+  const postLogout = genericOAuthOptionalString(
+    value.postLogoutRedirectURI,
+    `${label}.postLogoutRedirectURI`,
+  );
+  if (postLogout !== undefined) provider.postLogoutRedirectURI = postLogout;
+  for (const key of [
+    "disableProviderLogout",
+    "requireIdTokenVerification",
+    "disableImplicitSignUp",
+    "disableSignUp",
+    "overrideUserInfo",
+    "requireEmailVerification",
+    "allowIdpInitiated",
+    "disableIdTokenNonceBinding",
+    "pkce",
+  ] as const) {
+    const parsed = genericOAuthOptionalBool(value[key], `${label}.${key}`);
+    if (parsed !== undefined) provider[key] = parsed;
+  }
+  if (value.scopes !== undefined) {
+    provider.scopes = genericOAuthScopeList(value.scopes, `${label}.scopes`);
+  }
+  const redirectURI = genericOAuthOptionalString(value.redirectURI, `${label}.redirectURI`);
+  if (redirectURI !== undefined) provider.redirectURI = redirectURI;
+  const responseType = genericOAuthOptionalString(value.responseType, `${label}.responseType`, 128);
+  if (responseType !== undefined) provider.responseType = responseType;
+  if (value.responseMode !== undefined) {
+    if (value.responseMode !== "query" && value.responseMode !== "form_post") {
+      throw new TypeError(`${label}.responseMode is not supported`);
+    }
+    provider.responseMode = value.responseMode;
+  }
+  if (value.prompt !== undefined) {
+    if (
+      typeof value.prompt !== "string" ||
+      ![
+        "none",
+        "login",
+        "create",
+        "consent",
+        "select_account",
+        "select_account consent",
+        "login consent",
+      ].includes(value.prompt)
+    ) {
+      throw new TypeError(`${label}.prompt is not supported`);
+    }
+    provider.prompt = value.prompt;
+  }
+  const accessType = genericOAuthOptionalString(value.accessType, `${label}.accessType`, 128);
+  if (accessType !== undefined) provider.accessType = accessType;
+  if (value.accessTokenExpiresIn !== undefined) {
+    if (
+      typeof value.accessTokenExpiresIn !== "number" ||
+      !Number.isInteger(value.accessTokenExpiresIn) ||
+      value.accessTokenExpiresIn <= 0 ||
+      value.accessTokenExpiresIn > 315_576_000
+    ) {
+      throw new TypeError(`${label}.accessTokenExpiresIn must be a positive integer`);
+    }
+    provider.accessTokenExpiresIn = value.accessTokenExpiresIn;
+  }
+  for (const key of [
+    "authorizationUrlParams",
+    "tokenUrlParams",
+    "discoveryHeaders",
+    "authorizationHeaders",
+  ] as const) {
+    if (value[key] !== undefined) {
+      provider[key] = genericOAuthStringMap(
+        value[key],
+        `${label}.${key}`,
+        key.endsWith("Headers") ? "headers" : "params",
+      );
+    }
+  }
+  if (value.refreshTokenParams !== undefined) {
+    if (!isPlainRecord(value.refreshTokenParams)) {
+      throw new TypeError(`${label}.refreshTokenParams must be an object`);
+    }
+    if ("kind" in value.refreshTokenParams) {
+      const fixture = value.refreshTokenParams;
+      assertKnownKeys(
+        fixture,
+        new Set(["kind", "params", "header", "prefix", "param", "effect"]),
+        `${label}.refreshTokenParams`,
+      );
+      if (
+        fixture.kind !== "static" &&
+        fixture.kind !== "header_scope" &&
+        fixture.kind !== "none" &&
+        fixture.kind !== "fail"
+      ) {
+        throw new TypeError(`${label}.refreshTokenParams.kind is not supported`);
+      }
+      const parsed: ProfileGenericOAuthRefreshParamsFixture = {
+        kind: fixture.kind,
+      };
+      if (fixture.params !== undefined) {
+        parsed.params = genericOAuthStringMap(
+          fixture.params,
+          `${label}.refreshTokenParams.params`,
+          "params",
+        );
+      }
+      if (fixture.header !== undefined) {
+        if (
+          typeof fixture.header !== "string" ||
+          !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(fixture.header)
+        ) {
+          throw new TypeError(`${label}.refreshTokenParams.header is invalid`);
+        }
+        parsed.header = fixture.header;
+      }
+      const prefix = genericOAuthOptionalString(
+        fixture.prefix,
+        `${label}.refreshTokenParams.prefix`,
+        512,
+      );
+      if (prefix !== undefined) parsed.prefix = prefix;
+      const param = genericOAuthOptionalString(
+        fixture.param,
+        `${label}.refreshTokenParams.param`,
+        128,
+      );
+      if (param !== undefined) parsed.param = param;
+      const effect = genericOAuthEffect(
+        fixture.effect,
+        `${label}.refreshTokenParams.effect`,
+      );
+      if (effect !== undefined) parsed.effect = effect;
+      provider.refreshTokenParams = parsed;
+    } else {
+      provider.refreshTokenParams = genericOAuthStringMap(
+        value.refreshTokenParams,
+        `${label}.refreshTokenParams`,
+        "params",
+      );
+    }
+  }
+  if (value.authentication !== undefined) {
+    if (value.authentication !== "basic" && value.authentication !== "post") {
+      throw new TypeError(`${label}.authentication is not supported`);
+    }
+    provider.authentication = value.authentication;
+  }
+  if (value.tokenEndpointAuth !== undefined) {
+    if (
+      typeof value.tokenEndpointAuth !== "string" ||
+      ![
+        "none",
+        "client_secret_basic",
+        "client_secret_post",
+        "private_key_jwt",
+      ].includes(value.tokenEndpointAuth)
+    ) {
+      throw new TypeError(`${label}.tokenEndpointAuth is not supported`);
+    }
+    provider.tokenEndpointAuth = value.tokenEndpointAuth as NonNullable<
+      ProfileGenericOAuthProvider["tokenEndpointAuth"]
+    >;
+  }
+  const secretless =
+    provider.tokenEndpointAuth === "none" ||
+    provider.tokenEndpointAuth === "private_key_jwt";
+  const secretBased =
+    provider.tokenEndpointAuth === "client_secret_basic" ||
+    provider.tokenEndpointAuth === "client_secret_post";
+  if (secretless && provider.clientSecretEnv !== undefined) {
+    throw new TypeError(
+      `${label}.tokenEndpointAuth ${provider.tokenEndpointAuth} cannot be combined with clientSecretEnv`,
+    );
+  }
+  if (secretBased && provider.clientSecretEnv === undefined) {
+    throw new TypeError(
+      `${label}.tokenEndpointAuth ${provider.tokenEndpointAuth} requires clientSecretEnv`,
+    );
+  }
+  if (
+    provider.authentication === "basic" &&
+    provider.tokenEndpointAuth === undefined &&
+    provider.clientSecretEnv === undefined
+  ) {
+    throw new TypeError(`${label}.authentication basic requires clientSecretEnv`);
+  }
+  if (provider.tokenEndpointAuth === "private_key_jwt") {
+    if (!isPlainRecord(value.clientAssertion)) {
+      throw new TypeError(`${label}.clientAssertion is required for private_key_jwt`);
+    }
+    const assertion = value.clientAssertion;
+    if (assertion.kind === "static") {
+      assertKnownKeys(assertion, new Set(["kind", "assertion"]), `${label}.clientAssertion`);
+      if (
+        typeof assertion.assertion !== "string" ||
+        assertion.assertion.length === 0 ||
+        assertion.assertion.length > 8192 ||
+        hasControlCharacter(assertion.assertion)
+      ) {
+        throw new TypeError(`${label}.clientAssertion.assertion must be a bounded string`);
+      }
+      provider.clientAssertion = {
+        kind: "static",
+        assertion: assertion.assertion,
+      };
+    } else if (assertion.kind === "rs256_jwk") {
+      assertKnownKeys(
+        assertion,
+        new Set(["kind", "privateKeyJwkEnv", "kid"]),
+        `${label}.clientAssertion`,
+      );
+      const privateKeyJwkEnv = genericOAuthEnvName(
+        assertion.privateKeyJwkEnv,
+        `${label}.clientAssertion.privateKeyJwkEnv`,
+      );
+      const kid = genericOAuthOptionalString(
+        assertion.kid,
+        `${label}.clientAssertion.kid`,
+        128,
+      );
+      provider.clientAssertion = {
+        kind: "rs256_jwk",
+        privateKeyJwkEnv,
+        ...(kid !== undefined ? { kid } : {}),
+      };
+    } else {
+      throw new TypeError(`${label}.clientAssertion.kind is not supported`);
+    }
+  } else if (value.clientAssertion !== undefined) {
+    throw new TypeError(`${label}.clientAssertion requires tokenEndpointAuth private_key_jwt`);
+  }
+  if (value.accountSubject !== undefined) {
+    if (!isPlainRecord(value.accountSubject)) {
+      throw new TypeError(`${label}.accountSubject must be a plain object`);
+    }
+    const subject = value.accountSubject;
+    assertKnownKeys(subject, new Set(["source", "field", "effect"]), `${label}.accountSubject`);
+    if (
+      subject.source !== "default" &&
+      subject.source !== "id" &&
+      subject.source !== "sub" &&
+      subject.source !== "field"
+    ) {
+      throw new TypeError(`${label}.accountSubject.source is not supported`);
+    }
+    const parsed: ProfileGenericOAuthAccountSubject = {
+      source: subject.source,
+    };
+    if (subject.source === "field") {
+      const field = genericOAuthOptionalString(
+        subject.field,
+        `${label}.accountSubject.field`,
+        128,
+      );
+      if (field === undefined || /[\s\u0000-\u001f\u007f]/.test(field)) {
+        throw new TypeError(`${label}.accountSubject.field is required`);
+      }
+      parsed.field = field;
+    } else if (subject.field !== undefined) {
+      throw new TypeError(`${label}.accountSubject.field requires source field`);
+    }
+    const effect = genericOAuthEffect(subject.effect, `${label}.accountSubject.effect`);
+    if (effect !== undefined) parsed.effect = effect;
+    provider.accountSubject = parsed;
+  }
+  if (value.getToken !== undefined) {
+    if (!isPlainRecord(value.getToken)) {
+      throw new TypeError(`${label}.getToken must be a plain object fixture`);
+    }
+    const fixture = value.getToken;
+    assertKnownKeys(
+      fixture,
+      new Set([
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "tokenType",
+        "expiresIn",
+        "scopes",
+        "fail",
+        "effect",
+      ]),
+      `${label}.getToken`,
+    );
+    const parsed: ProfileGenericOAuthTokenFixture = {};
+    for (const key of ["accessToken", "refreshToken", "idToken", "tokenType"] as const) {
+      const text = genericOAuthOptionalString(fixture[key], `${label}.getToken.${key}`, 4096);
+      if (text !== undefined) parsed[key] = text;
+    }
+    if (fixture.expiresIn !== undefined) {
+      if (
+        typeof fixture.expiresIn !== "number" ||
+        !Number.isInteger(fixture.expiresIn) ||
+        fixture.expiresIn < 0
+      ) {
+        throw new TypeError(`${label}.getToken.expiresIn must be a non-negative integer`);
+      }
+      parsed.expiresIn = fixture.expiresIn;
+    }
+    if (fixture.scopes !== undefined) {
+      parsed.scopes = genericOAuthScopeList(fixture.scopes, `${label}.getToken.scopes`);
+    }
+    const fail = genericOAuthOptionalBool(fixture.fail, `${label}.getToken.fail`);
+    if (fail !== undefined) parsed.fail = fail;
+    const effect = genericOAuthEffect(fixture.effect, `${label}.getToken.effect`);
+    if (effect !== undefined) parsed.effect = effect;
+    provider.getToken = parsed;
+  }
+  if (value.getUserInfo !== undefined) {
+    if (!isPlainRecord(value.getUserInfo)) {
+      throw new TypeError(`${label}.getUserInfo must be a plain object fixture`);
+    }
+    const fixture = value.getUserInfo;
+    assertKnownKeys(
+      fixture,
+      new Set(["profile", "nullResult", "effect"]),
+      `${label}.getUserInfo`,
+    );
+    if (fixture.profile === undefined) {
+      throw new TypeError(`${label}.getUserInfo.profile is required`);
+    }
+    const parsed: ProfileGenericOAuthUserInfoFixture = {
+      profile: genericOAuthJsonObject(fixture.profile, `${label}.getUserInfo.profile`),
+    };
+    const nullResult = genericOAuthOptionalBool(
+      fixture.nullResult,
+      `${label}.getUserInfo.nullResult`,
+    );
+    if (nullResult !== undefined) parsed.nullResult = nullResult;
+    const effect = genericOAuthEffect(fixture.effect, `${label}.getUserInfo.effect`);
+    if (effect !== undefined) parsed.effect = effect;
+    provider.getUserInfo = parsed;
+  }
+  if (value.mapProfileToUser !== undefined) {
+    if (!isPlainRecord(value.mapProfileToUser)) {
+      throw new TypeError(`${label}.mapProfileToUser must be a plain object fixture`);
+    }
+    const fixture = value.mapProfileToUser;
+    assertKnownKeys(
+      fixture,
+      new Set(["name", "email", "image", "emailVerified", "fields", "effect"]),
+      `${label}.mapProfileToUser`,
+    );
+    const parsed: ProfileGenericOAuthMapFixture = {};
+    for (const key of ["name", "email", "image"] as const) {
+      const text = genericOAuthOptionalString(
+        fixture[key],
+        `${label}.mapProfileToUser.${key}`,
+        1024,
+      );
+      if (text !== undefined) parsed[key] = text;
+    }
+    const emailVerified = genericOAuthOptionalBool(
+      fixture.emailVerified,
+      `${label}.mapProfileToUser.emailVerified`,
+    );
+    if (emailVerified !== undefined) parsed.emailVerified = emailVerified;
+    if (fixture.fields !== undefined) {
+      parsed.fields = genericOAuthJsonObject(
+        fixture.fields,
+        `${label}.mapProfileToUser.fields`,
+      );
+    }
+    const effect = genericOAuthEffect(
+      fixture.effect,
+      `${label}.mapProfileToUser.effect`,
+    );
+    if (effect !== undefined) parsed.effect = effect;
+    provider.mapProfileToUser = parsed;
+  }
+  if (provider.preset === "auth0" && (provider.domain === undefined || provider.domain.length === 0)) {
+    throw new TypeError(`${label}.domain is required for auth0`);
+  }
+  if (
+    (provider.preset === "keycloak" || provider.preset === "okta") &&
+    provider.issuer === undefined
+  ) {
+    throw new TypeError(`${label}.issuer is required for ${provider.preset}`);
+  }
+  if (provider.preset === "microsoftEntraId" && provider.tenantId === undefined) {
+    throw new TypeError(`${label}.tenantId is required for microsoftEntraId`);
+  }
+  const hasDiscovery =
+    provider.discoveryUrlEnv !== undefined ||
+    provider.preset === "auth0" ||
+    provider.preset === "keycloak" ||
+    provider.preset === "okta" ||
+    provider.preset === "microsoftEntraId";
+  if (provider.requireIdTokenVerification === true && !hasDiscovery) {
+    throw new TypeError(
+      `${label}.requireIdTokenVerification requires a discovery provider`,
+    );
+  }
+  return provider;
+}
+
+export function parseGenericOAuthConfig(
+  value: unknown,
+): ProfileGenericOAuthConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile genericOAuth must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["providers"]), "genericOAuth");
+  if (!Array.isArray(value.providers) || value.providers.length === 0) {
+    throw new TypeError("genericOAuth.providers must be a non-empty array");
+  }
+  return {
+    providers: value.providers.map((entry, index) =>
+      parseGenericOAuthProvider(entry, index),
+    ),
+  };
+}
+
 export function referenceProfile(profile: Profile): ReferenceProfile {
   if (!isPlainRecord(profile)) {
     throw new TypeError("Profile must be a plain object");
@@ -3381,6 +4157,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oneTap !== undefined) {
     reference.oneTap = parseOneTapConfig(profile.oneTap);
   }
+  if (profile.genericOAuth !== undefined) {
+    reference.genericOAuth = parseGenericOAuthConfig(profile.genericOAuth);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -3409,6 +4188,7 @@ export function validateReferenceProfile(
     value.delivery !== undefined ? parseDeliveryConfig(value.delivery) : undefined;
   if (value.oauth !== undefined) parseOAuthConfig(value.oauth);
   if (value.oneTap !== undefined) parseOneTapConfig(value.oneTap);
+  if (value.genericOAuth !== undefined) parseGenericOAuthConfig(value.genericOAuth);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, hkdfSync } from "node:crypto";
+import { createHash, createPrivateKey, createSign, hkdfSync, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -729,6 +729,353 @@ function referenceSocialRewrites(
   // Match longer pinned URLs first so /user/emails wins over /user.
   expanded.sort((a, b) => b[0].length - a[0].length);
   return expanded;
+}
+
+function referenceGenericTokenEndpointAuth(
+  provider: Record<string, any>,
+  envValue: WorkerEnvValue,
+): unknown {
+  const method = provider.tokenEndpointAuth;
+  if (method === undefined) return undefined;
+  if (method !== "private_key_jwt") return { method };
+  const assertion = provider.clientAssertion;
+  if (!isRecord(assertion)) {
+    throw new Error("Reference generic OAuth private_key_jwt requires clientAssertion");
+  }
+  if (assertion.kind === "static") {
+    return {
+      method: "private_key_jwt",
+      getClientAssertion: async () => assertion.assertion as string,
+    };
+  }
+  if (assertion.kind !== "rs256_jwk") {
+    throw new Error("Unsupported reference generic OAuth clientAssertion");
+  }
+  const raw = envValue(
+    assertion.privateKeyJwkEnv as string,
+    "generic OAuth client assertion JWK",
+  );
+  let jwk: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) throw new Error("not object");
+    jwk = parsed;
+  } catch {
+    throw new Error("Invalid generic OAuth client assertion JWK");
+  }
+  const key = createPrivateKey({ key: jwk as never, format: "jwk" });
+  const kid =
+    typeof assertion.kid === "string"
+      ? assertion.kid
+      : typeof jwk.kid === "string"
+        ? jwk.kid
+        : undefined;
+  return {
+    method: "private_key_jwt",
+    getClientAssertion: async ({
+      clientId,
+      tokenEndpoint,
+    }: {
+      clientId: string;
+      tokenEndpoint: string;
+    }) => {
+      const header: Record<string, unknown> = { alg: "RS256", typ: "JWT" };
+      if (kid) header.kid = kid;
+      const now = Math.floor(Date.now() / 1000);
+      const payload = {
+        iss: clientId,
+        sub: clientId,
+        aud: tokenEndpoint,
+        iat: now,
+        exp: now + 120,
+        jti: randomUUID(),
+      };
+      const encodedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
+      const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
+      const input = `${encodedHeader}.${encodedPayload}`;
+      const signer = createSign("RSA-SHA256");
+      signer.update(input);
+      signer.end();
+      return `${input}.${signer.sign(key).toString("base64url")}`;
+    },
+  };
+}
+
+async function referenceGenericOAuthBuild(
+  cloneRequire: ReturnType<typeof createRequire>,
+  config: Record<string, unknown>,
+  envValue: WorkerEnvValue,
+  send: (message: unknown) => void,
+): Promise<{ factory: (options: Record<string, unknown>) => unknown; configs: Record<string, unknown>[]; rewrites: Array<[string, string]> }> {
+  const entry = cloneRequire.resolve("better-auth/plugins/generic-oauth");
+  const loaded = (await import(pathToFileURL(entry).href)) as Record<string, unknown> & {
+    default?: Record<string, unknown>;
+  };
+  const factory =
+    (typeof loaded.genericOAuth === "function"
+      ? (loaded.genericOAuth as (options: Record<string, unknown>) => unknown)
+      : undefined) ??
+    (isRecord(loaded.default) && typeof loaded.default.genericOAuth === "function"
+      ? (loaded.default.genericOAuth as (options: Record<string, unknown>) => unknown)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference generic OAuth plugin is unavailable");
+  }
+  const providers = Array.isArray(config.providers) ? config.providers : [];
+  const configs: Record<string, unknown>[] = [];
+  const rewrites: Array<[string, string]> = [];
+  for (const rawProvider of providers) {
+    if (!isRecord(rawProvider)) continue;
+    const provider = rawProvider as Record<string, any>;
+    const clientId = envValue(provider.clientIdEnv, `${provider.providerId} client id`);
+    const clientSecret = provider.clientSecretEnv
+      ? envValue(provider.clientSecretEnv, `${provider.providerId} client secret`)
+      : undefined;
+    const tokenEndpointAuth = referenceGenericTokenEndpointAuth(provider, envValue);
+    const baseOptions: Record<string, unknown> = {
+      clientId,
+      ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(tokenEndpointAuth !== undefined ? { tokenEndpointAuth } : {}),
+      ...(provider.scopes !== undefined ? { scopes: provider.scopes } : {}),
+      ...(provider.redirectURI !== undefined ? { redirectURI: provider.redirectURI } : {}),
+      ...(provider.postLogoutRedirectURI !== undefined
+        ? { postLogoutRedirectURI: provider.postLogoutRedirectURI }
+        : {}),
+      ...(provider.disableProviderLogout !== undefined
+        ? { disableProviderLogout: provider.disableProviderLogout }
+        : {}),
+      ...(provider.pkce !== undefined ? { pkce: provider.pkce } : {}),
+      ...(provider.disableImplicitSignUp !== undefined
+        ? { disableImplicitSignUp: provider.disableImplicitSignUp }
+        : {}),
+      ...(provider.disableSignUp !== undefined
+        ? { disableSignUp: provider.disableSignUp }
+        : {}),
+      ...(provider.overrideUserInfo !== undefined
+        ? { overrideUserInfo: provider.overrideUserInfo }
+        : {}),
+    };
+    let built: Record<string, unknown>;
+    const preset = provider.preset;
+    if (typeof preset === "string" && preset.length > 0) {
+      const helper = loaded[preset];
+      if (typeof helper !== "function") {
+        throw new Error(`Reference generic OAuth preset ${preset} is unavailable`);
+      }
+      const presetArgs: Record<string, unknown> = { ...baseOptions };
+      if (preset === "auth0") presetArgs.domain = provider.domain;
+      else if (preset === "keycloak" || preset === "okta") presetArgs.issuer = provider.issuer;
+      else if (preset === "microsoftEntraId") presetArgs.tenantId = provider.tenantId;
+      else if (preset === "line" && provider.providerId) presetArgs.providerId = provider.providerId;
+      built = (helper as (options: Record<string, unknown>) => Record<string, unknown>)(
+        presetArgs,
+      );
+    } else {
+      built = {
+        providerId: provider.providerId,
+        ...baseOptions,
+      };
+    }
+    const pinnedSnapshot: Record<string, unknown> = { ...built };
+    const addRewrite = (from: unknown, envName: unknown, label: string) => {
+      if (typeof from !== "string" || from.length === 0 || typeof envName !== "string") return;
+      const to = envValue(envName, label);
+      if (to !== from) rewrites.push([from, to]);
+    };
+    addRewrite(pinnedSnapshot.discoveryUrl, provider.discoveryUrlEnv, "discovery URL");
+    addRewrite(pinnedSnapshot.authorizationUrl, provider.authorizationUrlEnv, "authorization URL");
+    addRewrite(pinnedSnapshot.tokenUrl, provider.tokenUrlEnv, "token URL");
+    addRewrite(pinnedSnapshot.userInfoUrl, provider.userInfoUrlEnv, "userinfo URL");
+    addRewrite(pinnedSnapshot.endSessionEndpoint, provider.endSessionEndpointEnv, "end session endpoint");
+    // Direct overrides: env-backed endpoints and explicit typed options.
+    built.providerId = provider.providerId;
+    if (provider.name !== undefined) built.name = provider.name;
+    if (provider.discoveryUrlEnv !== undefined) {
+      built.discoveryUrl = envValue(provider.discoveryUrlEnv, "discovery URL");
+    }
+    if (provider.authorizationUrlEnv !== undefined) {
+      built.authorizationUrl = envValue(provider.authorizationUrlEnv, "authorization URL");
+    }
+    if (provider.tokenUrlEnv !== undefined) {
+      built.tokenUrl = envValue(provider.tokenUrlEnv, "token URL");
+    }
+    if (provider.userInfoUrlEnv !== undefined) {
+      built.userInfoUrl = envValue(provider.userInfoUrlEnv, "userinfo URL");
+    }
+    if (provider.endSessionEndpointEnv !== undefined) {
+      built.endSessionEndpoint = envValue(provider.endSessionEndpointEnv, "end session endpoint");
+    }
+    if (provider.requireIdTokenVerification !== undefined) {
+      built.requireIdTokenVerification = provider.requireIdTokenVerification;
+    }
+    if (provider.scopes !== undefined) built.scopes = provider.scopes;
+    if (provider.redirectURI !== undefined) built.redirectURI = provider.redirectURI;
+    if (provider.responseType !== undefined) built.responseType = provider.responseType;
+    if (provider.responseMode !== undefined) built.responseMode = provider.responseMode;
+    if (provider.prompt !== undefined) built.prompt = provider.prompt;
+    if (provider.pkce !== undefined) built.pkce = provider.pkce;
+    if (provider.accessType !== undefined) built.accessType = provider.accessType;
+    if (provider.accessTokenExpiresIn !== undefined) {
+      built.accessTokenExpiresIn = provider.accessTokenExpiresIn;
+    }
+    if (provider.authorizationUrlParams !== undefined) {
+      built.authorizationUrlParams = provider.authorizationUrlParams;
+    }
+    if (provider.tokenUrlParams !== undefined) built.tokenUrlParams = provider.tokenUrlParams;
+    if (provider.disableImplicitSignUp !== undefined) {
+      built.disableImplicitSignUp = provider.disableImplicitSignUp;
+    }
+    if (provider.disableSignUp !== undefined) built.disableSignUp = provider.disableSignUp;
+    if (provider.authentication !== undefined) built.authentication = provider.authentication;
+    if (provider.discoveryHeaders !== undefined) built.discoveryHeaders = provider.discoveryHeaders;
+    if (provider.authorizationHeaders !== undefined) {
+      built.authorizationHeaders = provider.authorizationHeaders;
+    }
+    if (provider.overrideUserInfo !== undefined) built.overrideUserInfo = provider.overrideUserInfo;
+    if (provider.requireEmailVerification !== undefined) {
+      built.requireEmailVerification = provider.requireEmailVerification;
+    }
+    if (provider.allowIdpInitiated !== undefined) built.allowIdpInitiated = provider.allowIdpInitiated;
+    if (provider.disableIdTokenNonceBinding !== undefined) {
+      built.disableIdTokenNonceBinding = provider.disableIdTokenNonceBinding;
+    }
+    if (tokenEndpointAuth !== undefined) built.tokenEndpointAuth = tokenEndpointAuth;
+    if (provider.postLogoutRedirectURI !== undefined) {
+      built.postLogoutRedirectURI = provider.postLogoutRedirectURI;
+    }
+    if (provider.disableProviderLogout !== undefined) {
+      built.disableProviderLogout = provider.disableProviderLogout;
+    }
+    const emitEffect = (callback: string, effect: unknown) => {
+      if (typeof effect !== "string" || effect.length === 0) return;
+      send({
+        type: "effect",
+        effect: {
+          kind: "hook",
+          name: effect,
+          data: { providerId: provider.providerId, callback },
+        },
+      });
+    };
+    if (isRecord(provider.accountSubject)) {
+      const subject = provider.accountSubject;
+      if (subject.source !== "default") {
+        built.accountSubject = ({ profile: rawProfile }: { profile: Record<string, unknown> }) => {
+          emitEffect("accountSubject", subject.effect);
+          if (subject.source === "field") {
+            return (rawProfile[subject.field as string] ?? "") as string;
+          }
+          return (rawProfile[subject.source as string] ?? "") as string;
+        };
+      } else if (typeof subject.effect === "string") {
+        built.accountSubject = ({ profile: rawProfile }: { profile: Record<string, unknown> }) => {
+          emitEffect("accountSubject", subject.effect);
+          return (rawProfile.sub ?? rawProfile.id ?? "") as string;
+        };
+      }
+    }
+    if (isRecord(provider.refreshTokenParams)) {
+      const params = provider.refreshTokenParams;
+      if ("kind" in params) {
+        const kind = params.kind;
+        if (kind === "static") {
+          built.refreshTokenParams = params.params ?? {};
+        } else if (kind === "none") {
+          built.refreshTokenParams = async () => {
+            emitEffect("refreshTokenParams", params.effect);
+            return undefined;
+          };
+        } else if (kind === "fail") {
+          built.refreshTokenParams = async () => {
+            emitEffect("refreshTokenParams", params.effect);
+            throw new Error("refresh token params failed");
+          };
+        } else if (kind === "header_scope") {
+          built.refreshTokenParams = async (ctx?: { headers?: Headers }) => {
+            emitEffect("refreshTokenParams", params.effect);
+            const wanted = typeof params.header === "string" ? params.header : "x-active-org";
+            const value = ctx?.headers?.get(wanted) ?? null;
+            if (!value) return undefined;
+            const param = typeof params.param === "string" ? params.param : "scope";
+            const prefix = typeof params.prefix === "string" ? params.prefix : "";
+            return { [param]: `${prefix}${value}` };
+          };
+        }
+      } else {
+        built.refreshTokenParams = params;
+      }
+    }
+    if (isRecord(provider.getToken)) {
+      const fixture = provider.getToken;
+      built.getToken = async () => {
+        emitEffect("getToken", fixture.effect);
+        if (fixture.fail === true) {
+          throw new Error("Custom getToken failed");
+        }
+        const tokens: Record<string, unknown> = { raw: {} };
+        if (fixture.accessToken !== undefined) tokens.accessToken = fixture.accessToken;
+        if (fixture.refreshToken !== undefined) tokens.refreshToken = fixture.refreshToken;
+        if (fixture.idToken !== undefined) tokens.idToken = fixture.idToken;
+        if (fixture.tokenType !== undefined) tokens.tokenType = fixture.tokenType;
+        if (fixture.scopes !== undefined) tokens.scopes = fixture.scopes;
+        if (typeof fixture.expiresIn === "number") {
+          tokens.accessTokenExpiresAt = new Date(Date.now() + fixture.expiresIn * 1000);
+        }
+        return tokens;
+      };
+    }
+    if (isRecord(provider.getUserInfo)) {
+      const fixture = provider.getUserInfo;
+      built.getUserInfo = async () => {
+        emitEffect("getUserInfo", fixture.effect);
+        if (fixture.nullResult === true) return null;
+        return structuredClone(fixture.profile);
+      };
+    }
+    if (isRecord(provider.mapProfileToUser)) {
+      const fixture = provider.mapProfileToUser;
+      built.mapProfileToUser = async () => {
+        emitEffect("mapProfileToUser", fixture.effect);
+        const mapped: Record<string, unknown> = {};
+        if (fixture.name !== undefined) mapped.name = fixture.name;
+        if (fixture.email !== undefined) mapped.email = fixture.email;
+        if (fixture.image !== undefined) mapped.image = fixture.image;
+        if (fixture.emailVerified !== undefined) mapped.emailVerified = fixture.emailVerified;
+        if (isRecord(fixture.fields)) {
+          for (const [key, value] of Object.entries(fixture.fields)) {
+            mapped[key] = value;
+          }
+        }
+        return mapped;
+      };
+    }
+    if (typeof provider.preset === "string") {
+      const userInfoEnv = provider.userInfoUrlEnv;
+      if (typeof userInfoEnv === "string") {
+        const target = envValue(userInfoEnv, "userinfo URL");
+        const pinnedCallbacks: Record<string, string> = {
+          gumroad: "https://api.gumroad.com/v2/user",
+          hubspot: "https://api.hubapi.com/oauth/v1/access-tokens",
+          line: "https://api.line.me/oauth2/v2.1/userinfo",
+          microsoftEntraId: "https://graph.microsoft.com/oidc/userinfo",
+          slack: "https://slack.com/api/openid.connect.userInfo",
+          patreon: "https://www.patreon.com/api/oauth2/v2/identity",
+          yandex: "https://login.yandex.ru/info",
+        };
+        const pinned = pinnedCallbacks[provider.preset];
+        if (pinned) rewrites.push([pinned, target]);
+      }
+    }
+    configs.push(built);
+  }
+  const expanded: Array<[string, string]> = [];
+  for (const [from, to] of rewrites) {
+    expanded.push([from, to]);
+    const encoded = from.replace(/@/g, "%40").replace(/\$/g, "%24");
+    if (encoded !== from) expanded.push([encoded, to]);
+  }
+  expanded.sort((a, b) => b[0].length - a[0].length);
+  return { factory, configs, rewrites: expanded };
 }
 
 export async function startReference(
@@ -3902,17 +4249,17 @@ async function runReferenceWorker(): Promise<void> {
             }
             options.emailAndPassword = emailAndPassword;
           }
+          const envValue = (name: string, label: string): string => {
+            const value = process.env[name];
+            if (!value || value.length === 0) {
+              throw new Error(`Missing environment variable for ${label}`);
+            }
+            return value;
+          };
+          const rewrites: Array<[string, string]> = [];
           const oauthConfig = workerConfig.profile.oauth;
           if (oauthConfig) {
-            const envValue = (name: string, label: string): string => {
-              const value = process.env[name];
-              if (!value || value.length === 0) {
-                throw new Error(`Missing environment variable for ${label}`);
-              }
-              return value;
-            };
             const socialProviders: Record<string, Record<string, unknown>> = {};
-            const rewrites: Array<[string, string]> = [];
             if (oauthConfig.github) {
               socialProviders.github = referenceSocialProviderOptions(
                 "github",
@@ -3950,37 +4297,6 @@ async function runReferenceWorker(): Promise<void> {
                   : {}),
                 ...socialProviders,
               };
-            }
-            // Test-only fetch routing: keep pinned provider sources and
-            // behavior while directing requests to the controlled peer.
-            if (rewrites.length > 0) {
-              const originalFetch = globalThis.fetch.bind(globalThis);
-              globalThis.fetch = ((
-                input: string | URL | Request,
-                init?: RequestInit,
-              ): Promise<Response> => {
-                const rawUrl =
-                  typeof input === "string"
-                    ? input
-                    : input instanceof URL
-                      ? input.href
-                      : input.url;
-                let target = rawUrl;
-                for (const [from, to] of rewrites) {
-                  if (
-                    rawUrl === from ||
-                    rawUrl.startsWith(`${from}?`) ||
-                    rawUrl.startsWith(`${from}/`)
-                  ) {
-                    target = `${to}${rawUrl.slice(from.length)}`;
-                    break;
-                  }
-                }
-                if (target !== rawUrl) {
-                  return originalFetch(target, init);
-                }
-                return originalFetch(input, init);
-              }) as typeof fetch;
             }
             const apiEntry = resolve(
               dirname(cloneRequire.resolve("better-auth")),
@@ -4082,6 +4398,54 @@ async function runReferenceWorker(): Promise<void> {
                 ),
               ),
             ];
+          }
+          const genericOAuthConfig = workerConfig.profile.genericOAuth;
+          if (genericOAuthConfig) {
+            const built = await referenceGenericOAuthBuild(
+              cloneRequire,
+              genericOAuthConfig as unknown as Record<string, unknown>,
+              envValue,
+              send,
+            );
+            rewrites.push(...built.rewrites);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              built.factory({ config: built.configs }),
+            ];
+          }
+          // Test-only fetch routing: keep pinned provider sources and
+          // behavior while directing requests to the controlled peer.
+          if (rewrites.length > 0) {
+            const originalFetch = globalThis.fetch.bind(globalThis);
+            globalThis.fetch = ((
+              input: string | URL | Request,
+              init?: RequestInit,
+            ): Promise<Response> => {
+              const rawUrl =
+                typeof input === "string"
+                  ? input
+                  : input instanceof URL
+                    ? input.href
+                    : input.url;
+              let target = rawUrl;
+              for (const [from, to] of rewrites) {
+                if (
+                  rawUrl === from ||
+                  rawUrl.startsWith(`${from}?`) ||
+                  rawUrl.startsWith(`${from}/`)
+                ) {
+                  target = `${to}${rawUrl.slice(from.length)}`;
+                  break;
+                }
+              }
+              if (target !== rawUrl) {
+                return originalFetch(target, init);
+              }
+              return originalFetch(input, init);
+            }) as typeof fetch;
           }
           const auth = betterAuth(options);
           authApi = auth.api;

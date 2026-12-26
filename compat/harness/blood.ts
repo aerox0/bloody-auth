@@ -17,6 +17,7 @@ import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
   parseDeliveryConfig,
   parseOAuthConfig,
+  parseGenericOAuthConfig,
   parseOneTapConfig,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -2402,6 +2403,10 @@ function hostConfigToml(
     profile.organization !== undefined
       ? parseOrganizationConfig(profile.organization)
       : undefined;
+  const genericOAuthConfig =
+    profile.genericOAuth !== undefined
+      ? parseGenericOAuthConfig(profile.genericOAuth)
+      : undefined;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2739,6 +2744,7 @@ function hostConfigToml(
     `session_cache = ${sessionCache ? "true" : "false"}`,
     `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
     `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
+    `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -2980,6 +2986,231 @@ function hostConfigToml(
                 return lines;
               })
             : []),
+        ]
+      : []),
+    ...(genericOAuthConfig !== undefined
+      ? [
+          "",
+          "[auth.generic_oauth]",
+          "enabled = true",
+          ...genericOAuthConfig.providers.flatMap((provider) => {
+            const lines: string[] = [
+              "",
+              "[[auth.generic_oauth.providers]]",
+              `provider_id = ${tomlString(provider.providerId)}`,
+            ];
+            if (provider.preset !== undefined) {
+              lines.push(`preset = ${tomlString(provider.preset)}`);
+            }
+            if (provider.name !== undefined) {
+              lines.push(`name = ${tomlString(provider.name)}`);
+            }
+            if (provider.domain !== undefined) {
+              lines.push(`domain = ${tomlString(provider.domain)}`);
+            }
+            if (provider.issuer !== undefined) {
+              lines.push(`issuer = ${tomlString(provider.issuer)}`);
+            }
+            if (provider.tenantId !== undefined) {
+              lines.push(`tenant_id = ${tomlString(provider.tenantId)}`);
+            }
+            lines.push(`client_id_env = ${tomlString(provider.clientIdEnv)}`);
+            if (provider.clientSecretEnv !== undefined) {
+              lines.push(`client_secret_env = ${tomlString(provider.clientSecretEnv)}`);
+            }
+            for (const [key, tomlKey] of [
+              ["discoveryUrlEnv", "discovery_url_env"],
+              ["authorizationUrlEnv", "authorization_url_env"],
+              ["tokenUrlEnv", "token_url_env"],
+              ["userInfoUrlEnv", "user_info_url_env"],
+              ["endSessionEndpointEnv", "end_session_endpoint_env"],
+            ] as const) {
+              const value = provider[key];
+              if (value !== undefined) {
+                lines.push(`${tomlKey} = ${tomlString(value)}`);
+              }
+            }
+            if (provider.postLogoutRedirectURI !== undefined) {
+              lines.push(`post_logout_redirect_uri = ${tomlString(provider.postLogoutRedirectURI)}`);
+            }
+            for (const [key, tomlKey] of [
+              ["disableProviderLogout", "disable_provider_logout"],
+              ["requireIdTokenVerification", "require_id_token_verification"],
+              ["disableImplicitSignUp", "disable_implicit_sign_up"],
+              ["disableSignUp", "disable_sign_up"],
+              ["overrideUserInfo", "override_user_info"],
+              ["requireEmailVerification", "require_email_verification"],
+              ["allowIdpInitiated", "allow_idp_initiated"],
+              ["disableIdTokenNonceBinding", "disable_id_token_nonce_binding"],
+              ["pkce", "pkce"],
+            ] as const) {
+              const value = provider[key];
+              if (value !== undefined) {
+                lines.push(`${tomlKey} = ${value ? "true" : "false"}`);
+              }
+            }
+            if (provider.scopes !== undefined) {
+              lines.push(`scope = ${JSON.stringify(provider.scopes)}`);
+            }
+            if (provider.redirectURI !== undefined) {
+              lines.push(`redirect_uri = ${tomlString(provider.redirectURI)}`);
+            }
+            if (provider.responseType !== undefined) {
+              lines.push(`response_type = ${tomlString(provider.responseType)}`);
+            }
+            if (provider.responseMode !== undefined) {
+              lines.push(`response_mode = ${tomlString(provider.responseMode)}`);
+            }
+            if (provider.prompt !== undefined) {
+              lines.push(`prompt = ${tomlString(provider.prompt)}`);
+            }
+            if (provider.accessType !== undefined) {
+              lines.push(`access_type = ${tomlString(provider.accessType)}`);
+            }
+            if (provider.accessTokenExpiresIn !== undefined) {
+              lines.push(`access_token_expires_in = ${provider.accessTokenExpiresIn}`);
+            }
+            if (provider.authentication !== undefined) {
+              lines.push(`authentication = ${tomlString(provider.authentication)}`);
+            }
+            if (provider.tokenEndpointAuth !== undefined) {
+              lines.push(`token_endpoint_auth = ${tomlString(provider.tokenEndpointAuth)}`);
+            }
+            if (provider.clientAssertion !== undefined) {
+              if (provider.clientAssertion.kind === "static") {
+                lines.push(`client_assertion_static = ${tomlString(provider.clientAssertion.assertion)}`);
+              } else {
+                lines.push(
+                  `client_assertion_private_key_jwk_env = ${tomlString(provider.clientAssertion.privateKeyJwkEnv)}`,
+                );
+                if (provider.clientAssertion.kid !== undefined) {
+                  lines.push(`client_assertion_kid = ${tomlString(provider.clientAssertion.kid)}`);
+                }
+              }
+            }
+            if (provider.accountSubject !== undefined) {
+              lines.push(`account_subject_source = ${tomlString(provider.accountSubject.source)}`);
+              if (provider.accountSubject.field !== undefined) {
+                lines.push(`account_subject_field = ${tomlString(provider.accountSubject.field)}`);
+              }
+              if (
+                includeProbeFixtures &&
+                provider.accountSubject.effect !== undefined
+              ) {
+                lines.push(
+                  `account_subject_effect = ${tomlString(provider.accountSubject.effect)}`,
+                );
+              }
+            }
+            lines.push(`timeout_ms = ${oauthOptions?.timeoutMs ?? 5000}`);
+            lines.push(`max_response_bytes = ${oauthOptions?.maxResponseBytes ?? 65536}`);
+            for (const [key, tomlKey] of [
+              ["discoveryHeaders", "discovery_headers"],
+              ["authorizationHeaders", "authorization_headers"],
+              ["authorizationUrlParams", "authorization_url_params"],
+              ["tokenUrlParams", "token_url_params"],
+            ] as const) {
+              const map = provider[key];
+              if (map !== undefined && Object.keys(map).length > 0) {
+                lines.push("", `[auth.generic_oauth.providers.${tomlKey}]`);
+                for (const [entryKey, entryValue] of Object.entries(map)) {
+                  lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                }
+              }
+            }
+            if (provider.refreshTokenParams !== undefined) {
+              if ("kind" in provider.refreshTokenParams) {
+                const fixture = provider.refreshTokenParams;
+                lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture]");
+                lines.push(`kind = ${tomlString(fixture.kind)}`);
+                if (fixture.header !== undefined) {
+                  lines.push(`header = ${tomlString(fixture.header)}`);
+                }
+                if (fixture.prefix !== undefined) {
+                  lines.push(`prefix = ${tomlString(fixture.prefix)}`);
+                }
+                if (fixture.param !== undefined) {
+                  lines.push(`param = ${tomlString(fixture.param)}`);
+                }
+                if (includeProbeFixtures && fixture.effect !== undefined) {
+                  lines.push(`effect = ${tomlString(fixture.effect)}`);
+                }
+                if (fixture.params !== undefined && Object.keys(fixture.params).length > 0) {
+                  lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture.params]");
+                  for (const [entryKey, entryValue] of Object.entries(fixture.params)) {
+                    lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                  }
+                }
+              } else if (Object.keys(provider.refreshTokenParams).length > 0) {
+                lines.push("", "[auth.generic_oauth.providers.refresh_token_params]");
+                for (const [entryKey, entryValue] of Object.entries(provider.refreshTokenParams)) {
+                  lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                }
+              }
+            }
+            if (provider.getToken !== undefined) {
+              const fixture = provider.getToken;
+              lines.push("", "[auth.generic_oauth.providers.get_token]");
+              if (fixture.accessToken !== undefined) {
+                lines.push(`access_token = ${tomlString(fixture.accessToken)}`);
+              }
+              if (fixture.refreshToken !== undefined) {
+                lines.push(`refresh_token = ${tomlString(fixture.refreshToken)}`);
+              }
+              if (fixture.idToken !== undefined) {
+                lines.push(`id_token = ${tomlString(fixture.idToken)}`);
+              }
+              if (fixture.tokenType !== undefined) {
+                lines.push(`token_type = ${tomlString(fixture.tokenType)}`);
+              }
+              if (fixture.expiresIn !== undefined) {
+                lines.push(`expires_in = ${fixture.expiresIn}`);
+              }
+              if (fixture.scopes !== undefined) {
+                lines.push(`scope = ${JSON.stringify(fixture.scopes)}`);
+              }
+              if (fixture.fail !== undefined) {
+                lines.push(`fail = ${fixture.fail ? "true" : "false"}`);
+              }
+              if (includeProbeFixtures && fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            if (provider.getUserInfo !== undefined) {
+              const fixture = provider.getUserInfo;
+              lines.push("", "[auth.generic_oauth.providers.get_user_info]");
+              lines.push(`profile_json = ${tomlString(JSON.stringify(fixture.profile))}`);
+              if (fixture.nullResult !== undefined) {
+                lines.push(`null_result = ${fixture.nullResult ? "true" : "false"}`);
+              }
+              if (includeProbeFixtures && fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            if (provider.mapProfileToUser !== undefined) {
+              const fixture = provider.mapProfileToUser;
+              lines.push("", "[auth.generic_oauth.providers.map_profile_to_user]");
+              if (fixture.name !== undefined) {
+                lines.push(`name = ${tomlString(fixture.name)}`);
+              }
+              if (fixture.email !== undefined) {
+                lines.push(`email = ${tomlString(fixture.email)}`);
+              }
+              if (fixture.image !== undefined) {
+                lines.push(`image = ${tomlString(fixture.image)}`);
+              }
+              if (fixture.emailVerified !== undefined) {
+                lines.push(`email_verified = ${fixture.emailVerified ? "true" : "false"}`);
+              }
+              if (fixture.fields !== undefined) {
+                lines.push(`fields_json = ${tomlString(JSON.stringify(fixture.fields))}`);
+              }
+              if (includeProbeFixtures && fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            return lines;
+          }),
         ]
       : []),
     ...(oneTapConfig !== undefined

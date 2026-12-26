@@ -559,3 +559,131 @@ pub fn jose_verify(
         JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS,
     )?
 }
+
+priv fn rs256_bigint_to_bytes_padded(
+    value: std.bigint.BigInt,
+    len: u64,
+) -> Option<Vec<u8>> {
+    if value.is_neg() || len == 0u64 {
+        return Option.None
+    }
+    let hex: str = std.bigint.BigInt.to_str_radix(value, 16u32)
+    let padded: str = ""
+    let needed: u64 = len * 2u64
+    if hex.len > needed {
+        return Option.None
+    }
+    let zeros: u64 = needed - hex.len
+    let i: u64 = 0u64
+    while i < zeros {
+        padded.push("0")
+        i += 1u64
+    }
+    padded.push(hex)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.hex_decode_vec(padded.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+/// Pure Blood RSASSA-PKCS1-v1_5 SHA-256 (RS256) JWS signing with a private JWK
+/// containing `n` and `d` (base64url) and optional `kid` in the header JSON.
+/// Functional interoperability only; not an audited production crypto claim.
+pub fn jose_rs256_sign_jwk(
+    header_json: str,
+    payload_json: str,
+    jwk_json: str,
+) -> str fails { AuthError } {
+    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail rs256_invalid_keys(),
+    };
+    let n_text: Option<str> = rs256_json_str(root.clone(), "n".clone())
+    let d_text: Option<str> = rs256_json_str(root, "d".clone())
+    let n_b64: str = match n_text {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let d_b64: str = match d_text {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let n_bytes: Vec<u8> = match rs256_b64url_decode(n_b64) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let d_bytes: Vec<u8> = match rs256_b64url_decode(d_b64) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let n_int: std.bigint.BigInt = match rs256_bigint_from_bytes(n_bytes.view_of()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let d_int: std.bigint.BigInt = match rs256_bigint_from_bytes(d_bytes.view_of()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    if n_int.is_zero() || n_int.is_neg() || d_int.is_zero() || d_int.is_neg() {
+        fail rs256_invalid_keys()
+    }
+    let bit_len: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+    if bit_len < 1024u64 {
+        fail rs256_invalid_keys()
+    }
+    let k: u64 = (bit_len + 7u64) / 8u64
+    if k < 62u64 {
+        fail rs256_invalid_keys()
+    }
+    let header_b64: str = std.enc.base64_str(
+        std.bytes.of_str(header_json.clone()).view_of(),
+        std.enc.Base64.UrlNoPad,
+    )
+    let payload_b64: str = std.enc.base64_str(
+        std.bytes.of_str(payload_json.clone()).view_of(),
+        std.enc.Base64.UrlNoPad,
+    )
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let digest: [u8; 32] = std.crypto.sha256(
+        std.bytes.of_str(signing_input.clone()).view_of(),
+    )
+    let encoded: Vec<u8> = Vec.with_capacity<u8>(k)
+    encoded.push(0x00u8)
+    encoded.push(0x01u8)
+    let ps_len: u64 = k - 3u64 - 19u64 - 32u64
+    let i: u64 = 0u64
+    while i < ps_len {
+        encoded.push(0xffu8)
+        i += 1u64
+    }
+    encoded.push(0x00u8)
+    let p: u64 = 0u64
+    while p < 19u64 {
+        encoded.push(SHA256_DIGEST_INFO_PREFIX[p])
+        p += 1u64
+    }
+    let h: u64 = 0u64
+    while h < 32u64 {
+        encoded.push(digest[h])
+        h += 1u64
+    }
+    let m: std.bigint.BigInt = match rs256_bigint_from_bytes(encoded.view_of()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let s: std.bigint.BigInt = match rs256_modpow(m, d_int, n_int.clone()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let signature: Vec<u8> = match rs256_bigint_to_bytes_padded(s, k) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
+    };
+    let signature_b64: str = std.enc.base64_str(
+        signature.view_of(),
+        std.enc.Base64.UrlNoPad,
+    )
+    "${signing_input}.${signature_b64}"
+}

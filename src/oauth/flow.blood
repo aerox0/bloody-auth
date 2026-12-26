@@ -2801,6 +2801,20 @@ pub fn oauth_begin(call: Call) -> Reply needs {
         let profile: Profile = match verified {
             .Ok(value) => value,
             .Err(err) => {
+                if err.code == "oauth_provider_unavailable" {
+                    return credential_error(
+                        404u16,
+                        "PROVIDER_NOT_FOUND".clone(),
+                        "Provider not found".clone(),
+                    )
+                }
+                if err.code == "oauth_id_token_unsupported" {
+                    return credential_error(
+                        404u16,
+                        "ID_TOKEN_NOT_SUPPORTED".clone(),
+                        "id_token not supported".clone(),
+                    )
+                }
                 if err.code == "oauth_user_info_failed" || err.code == "oauth_subject_invalid" {
                     return credential_error(
                         401u16,
@@ -3002,7 +3016,15 @@ pub fn oauth_begin(call: Call) -> Reply needs {
     };
     let url: str = match url_result {
         .Ok(value) => value,
-        .Err(err) => return error_reply(err),
+        .Err(err) => if err.code == "oauth_provider_unavailable" {
+            return credential_error(
+                404u16,
+                "PROVIDER_NOT_FOUND".clone(),
+                "Provider not found".clone(),
+            )
+        } else {
+            return error_reply(err)
+        },
     };
     let body: str = std.json.encode(OAuthUrlResponse {
         url: url.clone(),
@@ -3568,6 +3590,60 @@ pub fn oauth_finish(call: Call) -> Reply needs {
     let device_id: Option<str> =
         oauth_callback_map_value(query_map.clone(), "device_id".clone())
     let state_value: str = state.clone() ?? "".clone()
+    if state is Option.None && code is Option.Some { .. }
+        && !(code.clone() ?? "").is_empty()
+    {
+        match configured_provider(config.clone(), provider_id.clone()) {
+            .Some(idp_provider) => if idp_provider.options.allow_idp_initiated {
+                let idp_nonce: Option<str> = if idp_provider.options.requires_id_token_nonce {
+                    match oauth_random_string(32u64) {
+                        .Ok(value) => Option.Some(value),
+                        .Err(err) => return error_reply(err),
+                    }
+                } else {
+                    Option.None
+                };
+                let idp_state_options: StateGenerateOptions = StateGenerateOptions {
+                    callback_url: config.origin.clone(),
+                    code_verifier: Option.None,
+                    additional_data_json: Option.None,
+                    error_url: Option.None,
+                    new_user_url: Option.None,
+                    link: Option.None,
+                    request_sign_up: Option.None,
+                    id_token_nonce: idp_nonce.clone(),
+                };
+                let idp_generated: StateGenerated = match oauth_generate_state(
+                    config.clone(),
+                    idp_state_options,
+                ) {
+                    .Ok(value) => value,
+                    .Err(_) => return Reply.empty(500u16),
+                };
+                let idp_authorization: Authorization = Authorization {
+                    state: idp_generated.state.clone(),
+                    code_verifier: idp_generated.code_verifier.clone(),
+                    scopes: Vec.new<str>(),
+                    redirect_uri: "${auth_base_url(config.clone())}/callback/${idp_provider.id}",
+                    login_hint: Option.None,
+                    additional_params: Vec.new<KeyValue>(),
+                    id_token_nonce: idp_nonce.clone(),
+                    display: Option.None,
+                };
+                let idp_url_result: Result<str, AuthError> = try {
+                    Result.Ok(idp_provider.authorize(idp_authorization)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                let idp_url: str = match idp_url_result {
+                    .Ok(value) => value,
+                    .Err(err) => return error_reply(err),
+                };
+                return oauth_redirect_reply(idp_url, idp_generated.headers)
+            },
+            .None => (),
+        }
+    }
     if state_value.is_empty() {
         return oauth_error_redirect_reply(
             config.clone(),
@@ -3634,7 +3710,12 @@ pub fn oauth_finish(call: Call) -> Reply needs {
         },
     };
     if iss is Option.Some { .. } && !(iss.clone() ?? "").is_empty() {
-        match provider.options.issuer.clone() {
+        let expected_issuer: Option<str> = try {
+            provider.expected_issuer()?
+        } catch {
+            _ => Option.None,
+        };
+        match expected_issuer {
             .Some(expected) => if (iss ?? "") != expected {
                 return oauth_error_redirect_reply(
                     config.clone(),
@@ -3670,11 +3751,16 @@ pub fn oauth_finish(call: Call) -> Reply needs {
     };
     let tokens: Tokens = match exchange_result {
         .Ok(value) => value,
-        .Err(_) => {
+        .Err(err) => {
+            let exchange_code: str = if err.code == "oauth_provider_unavailable" {
+                "oauth_provider_not_found".clone()
+            } else {
+                "invalid_code".clone()
+            };
             return oauth_error_redirect_reply(
                 config.clone(),
                 error_url,
-                "invalid_code".clone(),
+                exchange_code,
                 Option.None,
                 state_headers,
             )

@@ -1,0 +1,2346 @@
+namespace bloody_auth
+
+/// Generic OAuth provider feature. Providers are configured as typed
+/// `GenericOAuthProviderConfig` entries and resolved through the shared OAuth
+/// provider selection used by `/sign-in/social`, `/callback/:id`, account
+/// routes and sign-out. No synthetic HTTP routes or schema tables are added.
+pub fn generic_oauth_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.generic_oauth
+        || !config.generic_oauth.enabled
+        || config.generic_oauth.providers.len() == 0u64
+    {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "generic_oauth feature is not enabled".clone(),
+        )
+    }
+    Feature {
+        name: "generic_oauth".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        ..Feature.new("generic_oauth")
+    }
+}
+
+pub fn generic_oauth_handle(_call: Call) -> Reply fails { AuthError } {
+    Reply.empty(404u16)
+}
+
+pub fn generic_oauth_preset_known(name: str) -> bool {
+    name == "auth0"
+        || name == "gumroad"
+        || name == "hubspot"
+        || name == "keycloak"
+        || name == "line"
+        || name == "microsoftEntraId"
+        || name == "okta"
+        || name == "patreon"
+        || name == "slack"
+        || name == "yandex"
+}
+
+pub fn generic_oauth_preset_names() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("auth0".clone())
+    out.push("gumroad".clone())
+    out.push("hubspot".clone())
+    out.push("keycloak".clone())
+    out.push("line".clone())
+    out.push("microsoftEntraId".clone())
+    out.push("okta".clone())
+    out.push("patreon".clone())
+    out.push("slack".clone())
+    out.push("yandex".clone())
+    out
+}
+
+pub fn generic_oauth_preset_default_scopes(preset: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if preset == "auth0" || preset == "keycloak" || preset == "okta"
+        || preset == "line" || preset == "microsoftEntraId" || preset == "slack"
+    {
+        out.push("openid".clone())
+        out.push("profile".clone())
+        out.push("email".clone())
+    } else if preset == "gumroad" {
+        out.push("view_profile".clone())
+    } else if preset == "hubspot" {
+        out.push("oauth".clone())
+    } else if preset == "patreon" {
+        out.push("identity[email]".clone())
+    } else if preset == "yandex" {
+        out.push("login:info".clone())
+        out.push("login:email".clone())
+        out.push("login:avatar".clone())
+    }
+    out
+}
+
+priv fn generic_preset_trim_slashes(text: str) -> str {
+    let out: str = text.clone()
+    while out.len > 0u64 && out.byte(out.len - 1u64) == 47u8 {
+        out = out[0u64..out.len - 1u64].clone()
+    }
+    out
+}
+
+priv fn generic_preset_host(domain: str) -> str {
+    let text: str = domain.trim().clone()
+    let after_scheme: str = if text.starts_with("https://") {
+        text[8u64..text.len].clone()
+    } else if text.starts_with("http://") {
+        text[7u64..text.len].clone()
+    } else {
+        text
+    }
+    let end: u64 = try {
+        after_scheme.find("/")?
+    } catch {
+        _ => after_scheme.len,
+    };
+    let host: str = after_scheme[0u64..end].clone()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < host.len {
+        let b: u8 = host.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+pub fn generic_oauth_tenant_guid_valid(text: str) -> bool {
+    if text.len != 36u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            let digit: bool = b >= 48u8 && b <= 57u8
+            let hex: bool = (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+            if !digit && !hex {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn generic_oauth_set_default(
+    current: Option<str>,
+    fallback: str,
+) -> Option<str> {
+    match current {
+        .Some(_) => current,
+        .None => Option.Some(fallback.clone()),
+    }
+}
+
+/// Expand pinned Better Auth generic-oauth provider presets. Explicit endpoint
+/// overrides are preserved; missing pinned fields are filled from the preset.
+pub fn generic_oauth_apply_preset(
+    cfg: GenericOAuthProviderConfig,
+) -> GenericOAuthProviderConfig {
+    let out: GenericOAuthProviderConfig = cfg.clone()
+    let preset: str = out.preset.clone()
+    if preset.is_empty() {
+        return out
+    }
+    if preset == "auth0" {
+        match out.domain.clone() {
+            .Some(domain) => {
+                let host: str = generic_preset_host(domain.clone())
+                if !host.is_empty() {
+                    out.discovery_url = generic_oauth_set_default(
+                        out.discovery_url.clone(),
+                        "https://${host}/.well-known/openid-configuration".clone(),
+                    )
+                }
+            },
+            .None => (),
+        }
+    } else if preset == "keycloak" || preset == "okta" {
+        match out.issuer.clone() {
+            .Some(issuer) => {
+                let base: str = generic_preset_trim_slashes(issuer.clone())
+                if !base.is_empty() {
+                    out.discovery_url = generic_oauth_set_default(
+                        out.discovery_url.clone(),
+                        "${base}/.well-known/openid-configuration".clone(),
+                    )
+                }
+            },
+            .None => (),
+        }
+    } else if preset == "microsoftEntraId" {
+        let raw: str = out.tenant_id.clone() ?? "".clone()
+        let tenant: str = ""
+        let i: u64 = 0u64
+        while i < raw.len {
+            let b: u8 = raw.byte(i)
+            let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            std.text.push_byte(mut tenant, lower)
+            i += 1u64
+        }
+        if generic_oauth_tenant_guid_valid(tenant.clone()) {
+            out.authorization_url = generic_oauth_set_default(
+                out.authorization_url.clone(),
+                "https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize".clone(),
+            )
+            out.token_url = generic_oauth_set_default(
+                out.token_url.clone(),
+                "https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token".clone(),
+            )
+            out.discovery_url = generic_oauth_set_default(
+                out.discovery_url.clone(),
+                "https://login.microsoftonline.com/${tenant}/v2.0/.well-known/openid-configuration".clone(),
+            )
+            out.user_info_url = generic_oauth_set_default(
+                out.user_info_url.clone(),
+                "https://graph.microsoft.com/oidc/userinfo".clone(),
+            )
+        }
+        out.require_id_token_verification = true
+    } else if preset == "line" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://access.line.me/oauth2/v2.1/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://api.line.me/oauth2/v2.1/token".clone(),
+        )
+        out.user_info_url = generic_oauth_set_default(
+            out.user_info_url.clone(),
+            "https://api.line.me/oauth2/v2.1/userinfo".clone(),
+        )
+    } else if preset == "gumroad" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://gumroad.com/oauth/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://api.gumroad.com/oauth/token".clone(),
+        )
+    } else if preset == "hubspot" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://app.hubspot.com/oauth/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://api.hubapi.com/oauth/v1/token".clone(),
+        )
+        out.authentication = Option.Some("post".clone())
+    } else if preset == "patreon" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://www.patreon.com/oauth2/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://www.patreon.com/api/oauth2/token".clone(),
+        )
+        out.user_info_url = generic_oauth_set_default(
+            out.user_info_url.clone(),
+            "https://www.patreon.com/api/oauth2/v2/identity?fields[user]=email,full_name,image_url,is_email_verified".clone(),
+        )
+    } else if preset == "slack" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://slack.com/openid/connect/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://slack.com/api/openid.connect.token".clone(),
+        )
+        out.user_info_url = generic_oauth_set_default(
+            out.user_info_url.clone(),
+            "https://slack.com/api/openid.connect.userInfo".clone(),
+        )
+    } else if preset == "yandex" {
+        out.authorization_url = generic_oauth_set_default(
+            out.authorization_url.clone(),
+            "https://oauth.yandex.com/authorize".clone(),
+        )
+        out.token_url = generic_oauth_set_default(
+            out.token_url.clone(),
+            "https://oauth.yandex.com/token".clone(),
+        )
+        out.user_info_url = generic_oauth_set_default(
+            out.user_info_url.clone(),
+            "https://login.yandex.ru/info?format=json".clone(),
+        )
+    }
+    if out.name.is_empty() {
+        out.name = out.provider_id.clone()
+    }
+    out
+}
+
+/// Resolve one configured generic OAuth provider into the shared typed
+/// `Provider` representation. Unknown or disabled providers fail.
+pub fn generic_provider(config: Config, id: str) -> Provider fails { AuthError } {
+    if !config.features.generic_oauth || !config.generic_oauth.enabled {
+        fail AuthError.new(
+            .Unsupported,
+            400u16,
+            "unsupported_provider".clone(),
+            "unsupported OAuth provider".clone(),
+        )
+    }
+    let raw: GenericOAuthProviderConfig = match config.generic_oauth.provider(id.clone()) {
+        .Some(value) => value,
+        .None => fail AuthError.new(
+            .Unsupported,
+            400u16,
+            "unsupported_provider".clone(),
+            "unsupported OAuth provider".clone(),
+        ),
+    };
+    let cfg: GenericOAuthProviderConfig = generic_oauth_apply_preset(raw)
+    let name: str = if cfg.name.is_empty() {
+        cfg.provider_id.clone()
+    } else {
+        cfg.name.clone()
+    }
+    let requires_nonce: bool =
+        cfg.discovery_url is Option.Some { .. } && !cfg.disable_id_token_nonce_binding
+    let supports_id_token: bool = cfg.discovery_url is Option.Some { .. }
+    let options: ProviderOptions = ProviderOptions {
+        client_id: cfg.client_id.clone(),
+        client_secret: cfg.client_secret.clone(),
+        scopes: cfg.scopes.clone(),
+        disable_default_scope: true,
+        redirect_uri: cfg.redirect_uri.clone(),
+        authorization_endpoint: cfg.authorization_url.clone(),
+        token_endpoint: cfg.token_url.clone(),
+        user_endpoint: cfg.user_info_url.clone(),
+        emails_endpoint: Option.None,
+        prompt: cfg.prompt.clone(),
+        disable_implicit_sign_up: cfg.disable_implicit_sign_up,
+        disable_sign_up: cfg.disable_sign_up,
+        require_email_verification: cfg.require_email_verification,
+        override_user_info_on_sign_in: cfg.override_user_info,
+        issuer: cfg.issuer.clone(),
+        requires_id_token_nonce: requires_nonce,
+        supports_id_token: supports_id_token,
+        supports_refresh: true,
+        supports_user_info: true,
+        user_field_mappings: Vec.new<OAuthFieldMapping>(),
+        account_field_mappings: Vec.new<OAuthFieldMapping>(),
+        timeout_ms: cfg.timeout_ms,
+        max_response_bytes: cfg.max_response_bytes,
+        pkce: cfg.pkce,
+        access_type: cfg.access_type.clone(),
+        token_endpoint_auth: cfg.token_endpoint_auth.clone(),
+        allow_idp_initiated: cfg.allow_idp_initiated,
+        ..ProviderOptions.default()
+    }
+    Provider {
+        id: cfg.provider_id.clone(),
+        name: name,
+        kind: .Generic,
+        options: options,
+        generic: Option.Some(cfg),
+    }
+}
+
+pub fn generic_oauth_effect_line(
+    effect_name: str,
+    provider_id: str,
+    callback: str,
+) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":"
+    out.push(json_quote(effect_name))
+    out.push(",\"data\":{\"providerId\":")
+    out.push(json_quote(provider_id))
+    out.push(",\"callback\":")
+    out.push(json_quote(callback))
+    out.push("}}}")
+    out
+}
+
+priv fn generic_emit_effect(
+    provider_id: str,
+    callback: str,
+    effect: Option<str>,
+) -> () needs { EmailEvents } {
+    match effect {
+        .Some(name) => if !name.is_empty() {
+            EmailEvents.emit(generic_oauth_effect_line(
+                name.clone(),
+                provider_id.clone(),
+                callback.clone(),
+            ))
+        },
+        .None => (),
+    }
+}
+
+priv fn generic_invalid_config() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "INVALID_OAUTH_CONFIGURATION".clone(),
+        "Invalid OAuth configuration".clone(),
+    )
+}
+
+priv fn generic_token_url_not_found() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "TOKEN_URL_NOT_FOUND".clone(),
+        "Invalid OAuth configuration. Token URL not found.".clone(),
+    )
+}
+
+priv fn generic_provider_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "oauth_provider_unavailable".clone(),
+        "OAuth provider discovery is unavailable".clone(),
+    )
+}
+
+priv fn generic_oauth_config(provider: Provider) -> GenericOAuthProviderConfig {
+    match provider.generic.clone() {
+        .Some(value) => value,
+        .None => GenericOAuthProviderConfig.default(),
+    }
+}
+
+priv fn generic_origin_of(url: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let origin: str = value.origin()
+            if origin == "null" {
+                Option.None
+            } else {
+                Option.Some(origin)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn generic_path_segment_encode(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if alpha || digit || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(b.to_u64() >> 4u64) & 127u8)
+            std.text.push_byte(mut out, std.enc.hex_digit_upper(b.to_u64() & 15u64) & 127u8)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn generic_pairs_contains(pairs: Vec<KeyValue>, key: str) -> bool {
+    for pair in pairs {
+        if pair.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn generic_pairs_set(
+    pairs: Vec<KeyValue>,
+    key: str,
+    value: str,
+) -> Vec<KeyValue> {
+    social_params_set(pairs, key, value)
+}
+
+priv fn generic_pairs_remove(pairs: Vec<KeyValue>, key: str) -> Vec<KeyValue> {
+    let out: Vec<KeyValue> = Vec.new<KeyValue>()
+    for pair in pairs {
+        if pair.key != key {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+priv fn generic_first_some(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(value) => Option.Some(value.clone()),
+        .None => b,
+    }
+}
+
+priv fn generic_empty_json_object() -> std.json.Value {
+    match social_parse_json("{}".clone()) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn generic_json_scalar_string(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Number { .. }) => match value {
+            .Some(inner) => inner.encode(),
+            .None => "".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
+priv fn generic_json_str_or_empty(obj: std.json.Value, key: str) -> str {
+    social_json_str(obj, key).unwrap_or("".clone())
+}
+
+priv fn generic_json_set_opt_string(
+    obj: std.json.Value,
+    key: str,
+    value: Option<str>,
+) -> std.json.Value {
+    match value {
+        .Some(text) => social_json_set_string(obj, key, text),
+        .None => obj,
+    }
+}
+
+priv fn generic_now_seconds() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns >= 0i64 {
+        ns / 1_000_000_000i64
+    } else {
+        -((-ns + 999_999_999i64) / 1_000_000_000i64)
+    }
+}
+
+@derive(Eq)
+priv struct GenericEndpoints {
+    pub authorization_url: Option<str>,
+    pub token_url: Option<str>,
+    pub user_info_url: Option<str>,
+    pub end_session_endpoint: Option<str>,
+    pub issuer: Option<str>,
+    pub is_oidc: bool,
+    pub jwks_url: Option<str>,
+    pub signing_algs: Vec<str>,
+}
+
+priv fn generic_discovery_document(
+    provider: Provider,
+    url: str,
+    headers: Vec<KeyValue>,
+    timeout_ms: u64,
+) -> Option<std.json.Value> needs { http.Client } {
+    let temp_provider: Provider = Provider {
+        options: ProviderOptions {
+            timeout_ms: timeout_ms,
+            ..provider.options.clone()
+        },
+        ..provider.clone()
+    }
+    let source_origin: Option<str> = generic_origin_of(url.clone())
+    let mut_current: str = url.clone()
+    let mut_hop: u64 = 0u64
+    while true {
+        let response_result: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(
+                temp_provider.clone(),
+                mut_current.clone(),
+                headers.clone(),
+            )?)
+        } catch {
+            _ => Result.Err(generic_provider_unavailable()),
+        };
+        let response: http.ClientResponse = match response_result {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        if response.status >= 300u16 && response.status < 400u16 {
+            let location: Option<str> = response.header("location".clone())
+            match location {
+                .Some(target) => if target.is_empty() {
+                    return Option.None
+                } else {
+                    let next: Option<std.url.Url> = try {
+                        Option.Some(std.url.resolve(mut_current.clone(), target.clone())?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    let resolved: std.url.Url = match next {
+                        .Some(value) => value,
+                        .None => return Option.None,
+                    };
+                    let next_href: str = resolved.href()
+                    if headers.len() > 0u64 {
+                        let next_origin: Option<str> = generic_origin_of(next_href.clone())
+                        match source_origin.clone() {
+                            .Some(expected) => match next_origin.clone() {
+                                .Some(actual) => if actual != expected {
+                                    return Option.None
+                                },
+                                .None => return Option.None,
+                            },
+                            .None => return Option.None,
+                        }
+                    }
+                    if mut_hop >= 5u64 {
+                        return Option.None
+                    }
+                    mut_hop = mut_hop + 1u64
+                    mut_current = next_href
+                    continue
+                },
+                .None => return Option.None,
+            }
+        }
+        if response.status < 200u16 || response.status >= 300u16 {
+            return Option.None
+        }
+        let text: str = match social_response_text(response) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let parsed: Option<std.json.Value> = social_parse_json(text)
+        let doc: std.json.Value = match parsed {
+            .Some(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        match social_json_get(doc.clone(), "issuer".clone()) {
+            .Some(.Str { value }) => {
+                let valid: bool = try {
+                    let _ = std.url.parse(value.clone())?
+                    true
+                } catch {
+                    _ => false,
+                };
+                if !valid {
+                    return Option.None
+                }
+            },
+            .Some(_) => return Option.None,
+            .None => (),
+        }
+        return Option.Some(doc)
+    }
+    Option.None
+}
+
+priv fn generic_resolve_endpoints(
+    provider: Provider,
+) -> Result<GenericEndpoints, AuthError> needs { http.Client } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let mut_endpoints: GenericEndpoints = GenericEndpoints {
+        authorization_url: cfg.authorization_url.clone(),
+        token_url: cfg.token_url.clone(),
+        user_info_url: cfg.user_info_url.clone(),
+        end_session_endpoint: cfg.end_session_endpoint.clone(),
+        issuer: cfg.issuer.clone(),
+        is_oidc: false,
+        jwks_url: Option.None,
+        signing_algs: Vec.new<str>(),
+    }
+    match cfg.discovery_url.clone() {
+        .Some(discovery_url) => {
+            let discovered: Option<std.json.Value> = generic_discovery_document(
+                provider.clone(),
+                discovery_url.clone(),
+                cfg.discovery_headers.clone(),
+                cfg.timeout_ms,
+            )
+            if discovered is Option.None {
+                return Result.Err(generic_provider_unavailable())
+            }
+            let doc: std.json.Value = discovered ?? .Null
+            let discovered_auth: Option<str> =
+                social_json_str(doc.clone(), "authorization_endpoint".clone())
+            let discovered_token: Option<str> =
+                social_json_str(doc.clone(), "token_endpoint".clone())
+            let discovered_user: Option<str> =
+                social_json_str(doc.clone(), "userinfo_endpoint".clone())
+            let discovered_end: Option<str> =
+                social_json_str(doc.clone(), "end_session_endpoint".clone())
+            if mut_endpoints.authorization_url is Option.None {
+                mut_endpoints.authorization_url = discovered_auth.clone()
+            }
+            if mut_endpoints.token_url is Option.None {
+                mut_endpoints.token_url = discovered_token.clone()
+            }
+            if mut_endpoints.user_info_url is Option.None {
+                mut_endpoints.user_info_url = discovered_user.clone()
+            }
+            if mut_endpoints.end_session_endpoint is Option.None {
+                mut_endpoints.end_session_endpoint = discovered_end.clone()
+            }
+            let discovered_issuer: Option<str> =
+                social_json_str(doc.clone(), "issuer".clone())
+            mut_endpoints.issuer = discovered_issuer.clone()
+            let algs: Vec<str> = match social_json_array(
+                doc.clone(),
+                "id_token_signing_alg_values_supported".clone(),
+            ) {
+                .Some(items) => {
+                    let list: Vec<str> = social_json_str_array(items)
+                    if list.len() > 0u64 {
+                        mut_endpoints.is_oidc = true
+                    }
+                    list
+                },
+                .None => Vec.new<str>(),
+            }
+            if mut_endpoints.is_oidc {
+                mut_endpoints.signing_algs = algs.clone()
+            }
+            let jwks_raw: Option<str> = social_json_str(doc.clone(), "jwks_uri".clone())
+            match jwks_raw.clone() {
+                .Some(jwks_text) => match discovered_issuer.clone() {
+                    .Some(_) => {
+                        let jwks_resolved: Option<std.url.Url> = try {
+                            Option.Some(std.url.resolve(discovery_url.clone(), jwks_text.clone())?)
+                        } catch {
+                            _ => Option.None,
+                        };
+                        let jwks_url: std.url.Url = match jwks_resolved {
+                            .Some(value) => value,
+                            .None => return Result.Err(generic_provider_unavailable()),
+                        };
+                        mut_endpoints.jwks_url = Option.Some(jwks_url.href())
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            let has_usable_auth: bool = mut_endpoints.authorization_url is Option.Some { .. }
+            let has_usable_token: bool = mut_endpoints.token_url is Option.Some { .. }
+                || cfg.get_token is Option.Some { .. }
+            if !has_usable_auth || !has_usable_token {
+                return Result.Err(generic_provider_unavailable())
+            }
+            if cfg.require_id_token_verification && mut_endpoints.jwks_url is Option.None {
+                return Result.Err(generic_provider_unavailable())
+            }
+        },
+        .None => {
+            if cfg.require_id_token_verification {
+                return Result.Err(generic_provider_unavailable())
+            }
+        },
+    }
+    Result.Ok(mut_endpoints)
+}
+
+priv fn generic_authorize_url(
+    endpoint: str,
+    pairs_in: Vec<KeyValue>,
+) -> str {
+    social_merge_query(endpoint, pairs_in)
+}
+
+pub fn generic_authorize(
+    provider: Provider,
+    input: Authorization,
+) -> str needs { http.Client } fails { AuthError } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let endpoint: str = match endpoints.authorization_url.clone() {
+        .Some(value) => if value.is_empty() { fail generic_invalid_config() } else { value },
+        .None => fail generic_invalid_config(),
+    }
+    if cfg.client_id.is_empty() {
+        fail generic_invalid_config()
+    }
+    let scopes: Vec<str> = Vec.new<str>()
+    for scope in input.scopes.clone() {
+        scopes.push(scope.clone())
+    }
+    for scope in cfg.scopes.clone() {
+        scopes.push(scope.clone())
+    }
+    if endpoints.is_oidc && !scopes.contains("openid".clone()) {
+        let prefixed: Vec<str> = Vec.new<str>()
+        prefixed.push("openid".clone())
+        for scope in scopes {
+            prefixed.push(scope.clone())
+        }
+        scopes = prefixed
+    }
+    let redirect_uri: str = match cfg.redirect_uri.clone() {
+        .Some(value) => value,
+        .None => input.redirect_uri.clone(),
+    }
+    let response_type: str = match cfg.response_type.clone() {
+        .Some(value) => if value.is_empty() { "code".clone() } else { value },
+        .None => "code".clone(),
+    }
+    let mut_params: Vec<KeyValue> = Vec.new<KeyValue>()
+    mut_params.push(KeyValue { key: "response_type".clone(), value: response_type })
+    mut_params.push(KeyValue { key: "client_id".clone(), value: cfg.client_id.clone() })
+    mut_params.push(KeyValue { key: "state".clone(), value: input.state.clone() })
+    if scopes.len() > 0u64 {
+        mut_params.push(KeyValue {
+            key: "scope".clone(),
+            value: std.text.join(scopes, " ".clone()),
+        })
+    }
+    mut_params.push(KeyValue { key: "redirect_uri".clone(), value: redirect_uri })
+    match cfg.prompt.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_params.push(KeyValue { key: "prompt".clone(), value: value })
+        },
+        .None => (),
+    }
+    match cfg.access_type.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_params.push(KeyValue { key: "access_type".clone(), value: value })
+        },
+        .None => (),
+    }
+    match cfg.response_mode.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_params.push(KeyValue { key: "response_mode".clone(), value: value })
+        },
+        .None => (),
+    }
+    match input.id_token_nonce.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_params.push(KeyValue { key: "nonce".clone(), value: value })
+        },
+        .None => (),
+    }
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_params.push(KeyValue { key: "login_hint".clone(), value: value })
+        },
+        .None => (),
+    }
+    if cfg.pkce && !input.code_verifier.is_empty() {
+        mut_params.push(KeyValue {
+            key: "code_challenge_method".clone(),
+            value: "S256".clone(),
+        })
+        mut_params.push(KeyValue {
+            key: "code_challenge".clone(),
+            value: pkce_s256_challenge(input.code_verifier.clone()),
+        })
+    }
+    let combined: Vec<KeyValue> = Vec.new<KeyValue>()
+    for pair in cfg.authorization_url_params.clone() {
+        combined.push(pair.clone())
+    }
+    for pair in input.additional_params.clone() {
+        combined.push(pair.clone())
+    }
+    for pair in combined {
+        if social_reserved_authorization_param(pair.key.clone()) {
+            continue
+        }
+        mut_params = generic_pairs_set(mut_params, pair.key.clone(), pair.value.clone())
+    }
+    generic_authorize_url(endpoint, mut_params)
+}
+
+priv fn generic_apply_default_expiry(
+    tokens: Tokens,
+    access_token_expires_in: Option<u64>,
+) -> Tokens needs { std.sys.Clock } {
+    if tokens.access_token_expires_at is Option.Some { .. } {
+        return tokens.clone()
+    }
+    match access_token_expires_in {
+        .Some(seconds) => if seconds > 0u64 {
+            let expires: Option<str> = social_expiry_from_seconds(seconds.to_i64())
+            Tokens {
+                access_token_expires_at: expires,
+                ..tokens.clone()
+            }
+        } else {
+            tokens
+        },
+        .None => tokens.clone(),
+    }
+}
+
+priv fn generic_tokens_from_fixture(
+    fixture: GenericOAuthTokenFixture,
+) -> Tokens needs { std.sys.Clock } {
+    let expires_at: Option<str> = match fixture.expires_in.clone() {
+        .Some(seconds) => social_expiry_from_seconds(seconds),
+        .None => Option.None,
+    }
+    Tokens {
+        token_type: fixture.token_type.clone(),
+        access_token: fixture.access_token.clone(),
+        refresh_token: fixture.refresh_token.clone(),
+        access_token_expires_at: expires_at,
+        refresh_token_expires_at: Option.None,
+        scopes: fixture.scopes.clone(),
+        id_token: fixture.id_token.clone(),
+        raw_json: "{}".clone(),
+    }
+}
+
+priv fn generic_client_assertion(
+    cfg: GenericOAuthProviderConfig,
+    token_endpoint: str,
+    grant_type: str,
+) -> Result<str, AuthError> needs { std.sys.Clock, std.sys.Random } {
+    match cfg.client_assertion_static.clone() {
+        .Some(value) => if !value.is_empty() {
+            return Result.Ok(value)
+        },
+        .None => (),
+    }
+    match cfg.client_assertion_private_key_jwk.clone() {
+        .Some(jwk) => {
+            let now: i64 = generic_now_seconds()
+            let exp: i64 = now + 120i64
+            let nonce: Result<str, AuthError> = oauth_random_string(16u64)
+            let jti: str = match nonce {
+                .Ok(value) => value,
+                .Err(err) => return Result.Err(err),
+            }
+            let mut_header: str = "{\"alg\":\"RS256\",\"typ\":\"JWT\""
+            match cfg.client_assertion_kid.clone() {
+                .Some(kid) => if !kid.is_empty() {
+                    mut_header.push(",\"kid\":")
+                    mut_header.push(json_quote(kid.clone()))
+                },
+                .None => (),
+            }
+            mut_header.push("}")
+            let mut_payload: str = "{\"iss\":"
+            mut_payload.push(json_quote(cfg.client_id.clone()))
+            mut_payload.push(",\"sub\":")
+            mut_payload.push(json_quote(cfg.client_id.clone()))
+            mut_payload.push(",\"aud\":")
+            mut_payload.push(json_quote(token_endpoint.clone()))
+            mut_payload.push(",\"iat\":")
+            mut_payload.push(std.text.show(now))
+            mut_payload.push(",\"exp\":")
+            mut_payload.push(std.text.show(exp))
+            mut_payload.push(",\"jti\":")
+            mut_payload.push(json_quote(jti))
+            mut_payload.push("}")
+            let _ = grant_type
+            let signed: Result<str, AuthError> = try {
+                Result.Ok(jose_rs256_sign_jwk(mut_header, mut_payload, jwk)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return signed
+        },
+        .None => (),
+    }
+    Result.Err(generic_invalid_config())
+}
+
+priv fn generic_apply_client_auth(
+    cfg: GenericOAuthProviderConfig,
+    token_endpoint: str,
+    grant_type: str,
+    pairs: Vec<KeyValue>,
+    headers: Vec<KeyValue>,
+) -> Result<(Vec<KeyValue>, Vec<KeyValue>), AuthError> needs { std.sys.Clock, std.sys.Random } {
+    let method: str = match cfg.token_endpoint_auth.clone() {
+        .Some(value) => value,
+        .None => {
+            if cfg.authentication == Option.Some("basic".clone()) {
+                "client_secret_basic".clone()
+            } else if !cfg.client_secret.is_empty() {
+                "client_secret_post".clone()
+            } else {
+                "none".clone()
+            }
+        },
+    }
+    let mut_pairs: Vec<KeyValue> = pairs.clone()
+    let mut_headers: Vec<KeyValue> = headers.clone()
+    if method == "client_secret_basic" {
+        if cfg.client_secret.is_empty() || cfg.client_id.is_empty() {
+            return Result.Err(generic_invalid_config())
+        }
+        if generic_pairs_contains(mut_pairs.clone(), "client_secret".clone()) {
+            return Result.Err(generic_invalid_config())
+        }
+        let auth: str = social_basic_authorization(
+            cfg.client_id.clone(),
+            cfg.client_secret.clone(),
+        )
+        mut_headers = generic_pairs_set(mut_headers, "authorization".clone(), auth)
+    } else if method == "client_secret_post" {
+        if cfg.client_secret.is_empty() || cfg.client_id.is_empty() {
+            return Result.Err(generic_invalid_config())
+        }
+        mut_pairs = generic_pairs_set(mut_pairs, "client_id".clone(), cfg.client_id.clone())
+        mut_pairs = generic_pairs_set(
+            mut_pairs,
+            "client_secret".clone(),
+            cfg.client_secret.clone(),
+        )
+    } else if method == "none" {
+        if !cfg.client_secret.is_empty() {
+            return Result.Err(generic_invalid_config())
+        }
+        mut_pairs = generic_pairs_set(mut_pairs, "client_id".clone(), cfg.client_id.clone())
+    } else if method == "private_key_jwt" {
+        if !cfg.client_secret.is_empty() || cfg.client_id.is_empty() || token_endpoint.is_empty() {
+            return Result.Err(generic_invalid_config())
+        }
+        let assertion: str = match generic_client_assertion(
+            cfg.clone(),
+            token_endpoint.clone(),
+            grant_type.clone(),
+        ) {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        }
+        mut_pairs = generic_pairs_set(mut_pairs, "client_id".clone(), cfg.client_id.clone())
+        mut_pairs = generic_pairs_set(
+            mut_pairs,
+            "client_assertion_type".clone(),
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".clone(),
+        )
+        mut_pairs = generic_pairs_set(mut_pairs, "client_assertion".clone(), assertion)
+    } else {
+        return Result.Err(generic_invalid_config())
+    }
+    Result.Ok((mut_pairs, mut_headers))
+}
+
+pub fn generic_exchange(
+    provider: Provider,
+    input: Exchange,
+) -> Tokens needs { http.Client, std.sys.Clock, std.sys.Random, EmailEvents } fails { AuthError } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    match cfg.get_token.clone() {
+        .Some(fixture) => {
+            generic_emit_effect(
+                cfg.provider_id.clone(),
+                "getToken".clone(),
+                fixture.effect.clone(),
+            )
+            if fixture.fail {
+                fail social_exchange_failed()
+            }
+            let tokens: Tokens = generic_tokens_from_fixture(fixture.clone())
+            return generic_apply_default_expiry(tokens, cfg.access_token_expires_in)
+        },
+        .None => (),
+    }
+    let endpoint: str = match endpoints.token_url.clone() {
+        .Some(value) => if value.is_empty() { fail generic_token_url_not_found() } else { value },
+        .None => fail generic_token_url_not_found(),
+    }
+    let redirect_uri: str = match cfg.redirect_uri.clone() {
+        .Some(value) => value,
+        .None => input.redirect_uri.clone(),
+    }
+    let mut_pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    mut_pairs.push(KeyValue { key: "grant_type".clone(), value: "authorization_code".clone() })
+    mut_pairs.push(KeyValue { key: "code".clone(), value: input.code.clone() })
+    if cfg.pkce {
+        match input.code_verifier.clone() {
+            .Some(value) => if !value.is_empty() {
+                mut_pairs.push(KeyValue { key: "code_verifier".clone(), value: value })
+            },
+            .None => (),
+        }
+    }
+    mut_pairs.push(KeyValue { key: "redirect_uri".clone(), value: redirect_uri })
+    for param in cfg.token_url_params.clone() {
+        if !generic_pairs_contains(mut_pairs.clone(), param.key.clone()) {
+            mut_pairs.push(param.clone())
+        }
+    }
+    let auth: (Vec<KeyValue>, Vec<KeyValue>) = match generic_apply_client_auth(
+        cfg.clone(),
+        endpoint.clone(),
+        "authorization_code".clone(),
+        mut_pairs.clone(),
+        cfg.authorization_headers.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let response: http.ClientResponse = social_http_post_form(
+        provider.clone(),
+        endpoint.clone(),
+        auth.0,
+        auth.1,
+    )?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    let tokens: Tokens = match social_tokens_from_object(obj, text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    generic_apply_default_expiry(tokens, cfg.access_token_expires_in)
+}
+
+pub fn generic_refresh(
+    provider: Provider,
+    token: str,
+) -> Tokens needs { http.Client, std.sys.Clock, std.sys.Random, EmailEvents } fails { AuthError } {
+    generic_refresh_inner(provider, token, Vec.new<KeyValue>())?
+}
+
+pub fn generic_refresh_with_headers(
+    provider: Provider,
+    token: str,
+    ctx_headers: Vec<KeyValue>,
+) -> Tokens needs { http.Client, std.sys.Clock, std.sys.Random, EmailEvents } fails { AuthError } {
+    generic_refresh_inner(provider, token, ctx_headers)?
+}
+
+priv fn generic_refresh_params(
+    cfg: GenericOAuthProviderConfig,
+    ctx_headers: Vec<KeyValue>,
+) -> Result<Vec<KeyValue>, AuthError> needs { EmailEvents } {
+    match cfg.refresh_token_params_fixture.clone() {
+        .Some(fixture) => {
+            generic_emit_effect(
+                cfg.provider_id.clone(),
+                "refreshTokenParams".clone(),
+                fixture.effect.clone(),
+            )
+            if fixture.kind == "fail" {
+                return Result.Err(social_exchange_failed())
+            }
+            if fixture.kind == "none" {
+                return Result.Ok(Vec.new<KeyValue>())
+            }
+            if fixture.kind == "static" {
+                return Result.Ok(fixture.params.clone())
+            }
+            let wanted: str = fixture.header.clone() ?? "x-active-org".clone()
+            let found: Option<str> = .None
+            for header in ctx_headers.clone() {
+                if header.key.eq_ignore_ascii_case(wanted.clone()) {
+                    found = Option.Some(header.value.clone())
+                }
+            }
+            match found {
+                .Some(value) => if value.is_empty() {
+                    return Result.Ok(Vec.new<KeyValue>())
+                } else {
+                    let prefix: str = fixture.prefix.clone() ?? "".clone()
+                    let param: str = fixture.param.clone() ?? "scope".clone()
+                    let out: Vec<KeyValue> = Vec.new<KeyValue>()
+                    out.push(KeyValue {
+                        key: param,
+                        value: "${prefix}${value}".clone(),
+                    })
+                    return Result.Ok(out)
+                },
+                .None => return Result.Ok(Vec.new<KeyValue>()),
+            }
+        },
+        .None => Result.Ok(cfg.refresh_token_params.clone()),
+    }
+}
+
+priv fn generic_refresh_inner(
+    provider: Provider,
+    token: str,
+    ctx_headers: Vec<KeyValue>,
+) -> Tokens needs { http.Client, std.sys.Clock, std.sys.Random, EmailEvents } fails { AuthError } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let endpoint: str = match endpoints.token_url.clone() {
+        .Some(value) => if value.is_empty() { fail generic_token_url_not_found() } else { value },
+        .None => fail generic_token_url_not_found(),
+    }
+    let extra: Vec<KeyValue> = match generic_refresh_params(cfg.clone(), ctx_headers) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let mut_pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    mut_pairs.push(KeyValue { key: "grant_type".clone(), value: "refresh_token".clone() })
+    mut_pairs.push(KeyValue { key: "refresh_token".clone(), value: token.clone() })
+    for param in extra {
+        if param.key == "grant_type" || param.key == "refresh_token"
+            || param.key == "__proto__" || param.key == "constructor"
+            || param.key == "prototype"
+        {
+            continue
+        }
+        mut_pairs = generic_pairs_set(mut_pairs, param.key.clone(), param.value.clone())
+    }
+    let auth: (Vec<KeyValue>, Vec<KeyValue>) = match generic_apply_client_auth(
+        cfg.clone(),
+        endpoint.clone(),
+        "refresh_token".clone(),
+        mut_pairs.clone(),
+        cfg.authorization_headers.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let response: http.ClientResponse = social_http_post_form(
+        provider.clone(),
+        endpoint.clone(),
+        auth.0,
+        auth.1,
+    )?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    let tokens: Tokens = match social_tokens_from_object(obj, text) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail social_exchange_failed()
+        },
+        .None => fail social_exchange_failed(),
+    }
+    generic_apply_default_expiry(tokens, cfg.access_token_expires_in)
+}
+
+priv fn generic_fetch_jwks(
+    provider: Provider,
+    jwks_url: str,
+    headers: Vec<KeyValue>,
+) -> Result<str, AuthError> needs { http.Client } {
+    let fetched: Result<http.ClientResponse, AuthError> = try {
+        Result.Ok(social_http_get(provider.clone(), jwks_url, headers)?)
+    } catch {
+        _ => Result.Err(social_id_token_invalid()),
+    };
+    let response: http.ClientResponse = match fetched {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    if response.status >= 300u16 && response.status < 400u16 {
+        return Result.Err(social_id_token_invalid())
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        return Result.Err(social_id_token_invalid())
+    }
+    match social_response_text(response) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(social_id_token_invalid()),
+    }
+}
+
+priv fn generic_verify_id_token(
+    provider: Provider,
+    cfg: GenericOAuthProviderConfig,
+    endpoints: GenericEndpoints,
+    token: str,
+    expected_nonce: Option<str>,
+) -> Result<str, AuthError> needs { http.Client, std.sys.Clock } {
+    let jwks_url: str = match endpoints.jwks_url.clone() {
+        .Some(value) => value,
+        .None => return Result.Err(social_id_token_invalid()),
+    };
+    let issuer: str = match endpoints.issuer.clone() {
+        .Some(value) => value,
+        .None => return Result.Err(social_id_token_invalid()),
+    };
+    if issuer.is_empty() || cfg.client_id.is_empty() {
+        return Result.Err(social_id_token_invalid())
+    }
+    if endpoints.is_oidc && endpoints.signing_algs.len() > 0u64
+        && !endpoints.signing_algs.contains(JOSE_RS256.clone())
+    {
+        return Result.Err(social_id_token_invalid())
+    }
+    let mut_headers: Vec<KeyValue> = Vec.new<KeyValue>()
+    if cfg.discovery_headers.len() > 0u64 {
+        let discovery_origin: Option<str> = match cfg.discovery_url.clone() {
+            .Some(url) => generic_origin_of(url),
+            .None => Option.None,
+        };
+        let jwks_origin: Option<str> = generic_origin_of(jwks_url.clone())
+        match discovery_origin.clone() {
+            .Some(expected) => match jwks_origin.clone() {
+                .Some(actual) => if actual == expected {
+                    for header in cfg.discovery_headers.clone() {
+                        mut_headers.push(header.clone())
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let keys: str = match generic_fetch_jwks(provider.clone(), jwks_url.clone(), mut_headers) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let verified: Result<str, AuthError> = try {
+        Result.Ok(jose_verify_full(
+            token.clone(),
+            keys.clone(),
+            issuer.clone(),
+            cfg.client_id.clone(),
+            JOSE_RS256.clone(),
+            0i64,
+            JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let claims_json: str = match verified {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(social_id_token_invalid()),
+    };
+    match expected_nonce.clone() {
+        .Some(wanted) => if !wanted.is_empty() {
+            let claims: Option<std.json.Value> = social_parse_json(claims_json.clone())
+            let actual: Option<str> = match claims {
+                .Some(value) => social_json_str(value, "nonce".clone()),
+                .None => Option.None,
+            };
+            match actual {
+                .Some(found) => if found != wanted {
+                    return Result.Err(social_id_token_invalid())
+                },
+                .None => return Result.Err(social_id_token_invalid()),
+            }
+        },
+        .None => (),
+    }
+    Result.Ok(claims_json)
+}
+
+priv fn generic_ms_profile_name(profile: std.json.Value) -> Option<str> {
+    match social_json_get(profile.clone(), "name".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => {
+            let given: str = generic_first_some(
+                social_json_str(profile.clone(), "given_name".clone()),
+                social_json_str(profile.clone(), "givenname".clone()),
+            ).unwrap_or("".clone())
+            let family: str = generic_first_some(
+                social_json_str(profile.clone(), "family_name".clone()),
+                social_json_str(profile.clone(), "familyname".clone()),
+            ).unwrap_or("".clone())
+            let combined: str = "${given} ${family}".trim().clone()
+            if combined.is_empty() {
+                Option.None
+            } else {
+                Option.Some(combined)
+            }
+        },
+    }
+}
+
+priv fn generic_preset_user_info(
+    provider: Provider,
+    cfg: GenericOAuthProviderConfig,
+    endpoints: GenericEndpoints,
+    tokens: Tokens,
+    id_claims: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { http.Client } {
+    let preset: str = cfg.preset.clone()
+    let access: Option<str> = match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        .None => Option.None,
+    };
+    let user_endpoint: Option<str> = endpoints.user_info_url.clone()
+    if preset == "gumroad" {
+        let token: str = match access {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let url: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://api.gumroad.com/v2/user".clone(),
+        };
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(
+                provider.clone(),
+                url,
+                social_bearer_headers(token),
+            )?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let success: bool = social_parse_bool_field(data.clone(), "success".clone()).unwrap_or(false)
+        if !success {
+            return Option.None
+        }
+        let profile: std.json.Value = match social_json_object_value(data, "user".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let user_id: Option<str> = social_json_str(profile.clone(), "user_id".clone())
+        let name: str = social_json_str(profile.clone(), "name".clone()).unwrap_or("".clone())
+        let email: Option<str> = social_json_str(profile.clone(), "email".clone())
+        let image: Option<str> = social_json_str(profile.clone(), "profile_url".clone())
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "name".clone(), name)
+        let out: std.json.Value = generic_json_set_opt_string(out, "email".clone(), email)
+        let out: std.json.Value = generic_json_set_opt_string(out, "image".clone(), image)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: false },
+        )
+        return match user_id {
+            .Some(value) => Option.Some(social_json_set_string(out, "id".clone(), value)),
+            .None => Option.None,
+        }
+    }
+    if preset == "hubspot" {
+        let token: str = match access {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let base: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://api.hubapi.com/oauth/v1/access-tokens".clone(),
+        };
+        let url: str = "${base}/${generic_path_segment_encode(token)}".clone()
+        let headers: Vec<KeyValue> = Vec.new<KeyValue>()
+        headers.push(KeyValue { key: "content-type".clone(), value: "application/json".clone() })
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(provider.clone(), url, headers)?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let user: Option<str> = social_json_str(data.clone(), "user".clone())
+        let id: Option<str> = match social_json_str(data.clone(), "user_id".clone()) {
+            .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+            .None => match social_json_object_value(data, "signed_access_token".clone()) {
+                .Some(signed) => social_json_str(signed, "userId".clone()),
+                .None => Option.None,
+            },
+        };
+        let id_value: str = match id {
+            .Some(value) => if value.is_empty() { return Option.None } else { value },
+            .None => return Option.None,
+        };
+        let email: str = match user {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "id".clone(), id_value)
+        let out: std.json.Value = social_json_set_string(out, "name".clone(), email.clone())
+        let out: std.json.Value = social_json_set_string(out, "email".clone(), email)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: false },
+        )
+        return Option.Some(out)
+    }
+    if preset == "line" {
+        let mut_profile: Option<std.json.Value> = Option.None
+        match tokens.id_token.clone() {
+            .Some(id_token) => if !id_token.is_empty() {
+                match social_jwt_decode_payload(id_token) {
+                    .Some(claims) => mut_profile = Option.Some(claims),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        if mut_profile is Option.None {
+            let token: str = match access {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            let url: str = match user_endpoint {
+                .Some(value) => value,
+                .None => "https://api.line.me/oauth2/v2.1/userinfo".clone(),
+            };
+            let response: Result<http.ClientResponse, AuthError> = try {
+                Result.Ok(social_http_get(
+                    provider.clone(),
+                    url,
+                    social_bearer_headers(token),
+                )?)
+            } catch {
+                _ => Result.Err(social_user_info_failed()),
+            };
+            let resp: http.ClientResponse = match response {
+                .Ok(value) => value,
+                .Err(_) => return Option.None,
+            };
+            let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+                .Ok(value) if value is .Object { .. } => value,
+                _ => return Option.None,
+            };
+            mut_profile = Option.Some(data)
+        }
+        let profile: std.json.Value = match mut_profile {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let sub: Option<str> = social_json_str(profile.clone(), "sub".clone())
+        let name: str = social_json_str(profile.clone(), "name".clone()).unwrap_or("".clone())
+        let email: Option<str> = social_json_str(profile.clone(), "email".clone())
+        let image: Option<str> = social_json_str(profile.clone(), "picture".clone())
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "name".clone(), name)
+        let out: std.json.Value = generic_json_set_opt_string(out, "email".clone(), email)
+        let out: std.json.Value = generic_json_set_opt_string(out, "image".clone(), image)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: false },
+        )
+        return match sub {
+            .Some(value) => Option.Some(social_json_set_string(out, "sub".clone(), value)),
+            .None => Option.None,
+        }
+    }
+    if preset == "slack" {
+        let token: str = match access {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let url: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://slack.com/api/openid.connect.userInfo".clone(),
+        };
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(
+                provider.clone(),
+                url,
+                social_bearer_headers(token),
+            )?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let sub: Option<str> = social_json_str(data.clone(), "sub".clone())
+        let name: str = social_json_str(data.clone(), "name".clone()).unwrap_or("".clone())
+        let email: Option<str> = social_json_str(data.clone(), "email".clone())
+        let image: Option<str> = match social_json_str(data.clone(), "picture".clone()) {
+            .Some(value) => Option.Some(value),
+            .None => social_json_str(data.clone(), "https://slack.com/user_image_512".clone()),
+        };
+        let verified: bool = social_parse_bool_field(data, "email_verified".clone()).unwrap_or(false)
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "name".clone(), name)
+        let out: std.json.Value = generic_json_set_opt_string(out, "email".clone(), email)
+        let out: std.json.Value = generic_json_set_opt_string(out, "image".clone(), image)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: verified },
+        )
+        return match sub {
+            .Some(value) => Option.Some(social_json_set_string(out, "sub".clone(), value)),
+            .None => Option.None,
+        }
+    }
+    if preset == "patreon" {
+        let token: str = match access {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let url: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://www.patreon.com/api/oauth2/v2/identity?fields[user]=email,full_name,image_url,is_email_verified".clone(),
+        };
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(
+                provider.clone(),
+                url,
+                social_bearer_headers(token),
+            )?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let profile: std.json.Value = match social_json_object_value(data, "data".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let attributes: std.json.Value = match social_json_object_value(profile.clone(), "attributes".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let id: Option<str> = social_json_str(profile, "id".clone())
+        let name: str = social_json_str(attributes.clone(), "full_name".clone()).unwrap_or("".clone())
+        let email: Option<str> = social_json_str(attributes.clone(), "email".clone())
+        let image: Option<str> = social_json_str(attributes.clone(), "image_url".clone())
+        let verified: bool = social_parse_bool_field(attributes, "is_email_verified".clone()).unwrap_or(false)
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "name".clone(), name)
+        let out: std.json.Value = generic_json_set_opt_string(out, "email".clone(), email)
+        let out: std.json.Value = generic_json_set_opt_string(out, "image".clone(), image)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: verified },
+        )
+        return match id {
+            .Some(value) => Option.Some(social_json_set_string(out, "id".clone(), value)),
+            .None => Option.None,
+        }
+    }
+    if preset == "yandex" {
+        let token: str = match access {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let url: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://login.yandex.ru/info?format=json".clone(),
+        };
+        let headers: Vec<KeyValue> = Vec.new<KeyValue>()
+        headers.push(KeyValue { key: "authorization".clone(), value: "OAuth ${token}".clone() })
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(provider.clone(), url, headers)?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let email: Option<str> = match social_json_str(data.clone(), "default_email".clone()) {
+            .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+            .None => match social_json_array(data.clone(), "emails".clone()) {
+                .Some(items) => {
+                    let list: Vec<str> = social_json_str_array(items)
+                    if list.len() > 0u64 { Option.Some(list[0u64].clone()) } else { Option.None }
+                },
+                .None => Option.None,
+            },
+        };
+        let email_value: str = match email {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let id: Option<str> = social_json_str(data.clone(), "id".clone())
+        let login: str = social_json_str(data.clone(), "login".clone()).unwrap_or("".clone())
+        let name: str = generic_first_some(
+            social_json_str(data.clone(), "display_name".clone()),
+            generic_first_some(
+                social_json_str(data.clone(), "real_name".clone()),
+                social_json_str(data.clone(), "first_name".clone()),
+            ),
+        ).unwrap_or(login)
+        let avatar_empty: bool = social_parse_bool_field(data.clone(), "is_avatar_empty".clone()).unwrap_or(false)
+        let avatar_id: Option<str> = social_json_str(data, "default_avatar_id".clone())
+        let image: Option<str> = if !avatar_empty {
+            match avatar_id {
+                .Some(value) => if !value.is_empty() {
+                    Option.Some("https://avatars.yandex.net/get-yapic/${value}/islands-200".clone())
+                } else { Option.None },
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        };
+        let raw: std.json.Value = generic_empty_json_object()
+        let out: std.json.Value = social_json_set_string(raw, "name".clone(), name)
+        let out: std.json.Value = social_json_set_string(out, "email".clone(), email_value)
+        let out: std.json.Value = generic_json_set_opt_string(out, "image".clone(), image)
+        let out: std.json.Value = social_json_set_value(
+            out,
+            "emailVerified".clone(),
+            .Bool { value: false },
+        )
+        return match id {
+            .Some(value) => Option.Some(social_json_set_string(out, "id".clone(), value)),
+            .None => Option.None,
+        }
+    }
+    if preset == "microsoftEntraId" {
+        let id_token: str = match tokens.id_token.clone() {
+            .Some(value) => if value.is_empty() { return Option.None } else { value },
+            .None => return Option.None,
+        };
+        let token_profile: std.json.Value = match social_jwt_decode_payload(id_token) {
+            .Some(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+        let oid: str = match social_json_str(token_profile.clone(), "oid".clone()) {
+            .Some(value) => value.trim().clone(),
+            .None => "".clone(),
+        };
+        if oid.is_empty() {
+            return Option.None
+        }
+        let token_email: Option<str> = social_json_str(token_profile.clone(), "email".clone())
+        let placeholder: Option<str> = try {
+            Option.Some(social_placeholder_email(
+                oid.clone(),
+                "microsoft-entra-id".clone(),
+            )?)
+        } catch {
+            _ => Option.None,
+        }
+        let placeholder_email: str = match placeholder {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let email_value: str = match token_email.clone() {
+            .Some(value) => value,
+            .None => placeholder_email.clone(),
+        }
+        let token_name: Option<str> = generic_ms_profile_name(token_profile.clone())
+        let picture: Option<str> = social_json_str(token_profile.clone(), "picture".clone())
+        let mut_token_info: std.json.Value = token_profile.clone()
+        mut_token_info = generic_json_set_opt_string(
+            mut_token_info,
+            "name".clone(),
+            token_name.clone(),
+        )
+        mut_token_info = social_json_set_string(
+            mut_token_info,
+            "email".clone(),
+            email_value.clone(),
+        )
+        mut_token_info = generic_json_set_opt_string(
+            mut_token_info,
+            "image".clone(),
+            picture.clone(),
+        )
+        let token_verified: bool = match token_email.clone() {
+            .Some(_) => social_parse_bool_field(token_profile.clone(), "email_verified".clone()).unwrap_or(false),
+            .None => false,
+        }
+        mut_token_info = social_json_set_value(
+            mut_token_info,
+            "emailVerified".clone(),
+            .Bool { value: token_verified },
+        )
+        let access_token: Option<str> = match tokens.access_token.clone() {
+            .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+            .None => Option.None,
+        };
+        let token: str = match access_token {
+            .Some(value) => value,
+            .None => return Option.Some(mut_token_info),
+        };
+        let url: str = match user_endpoint {
+            .Some(value) => value,
+            .None => "https://graph.microsoft.com/oidc/userinfo".clone(),
+        };
+        let response: Result<http.ClientResponse, AuthError> = try {
+            Result.Ok(social_http_get(
+                provider.clone(),
+                url,
+                social_bearer_headers(token),
+            )?)
+        } catch {
+            _ => Result.Err(social_user_info_failed()),
+        };
+        let resp: http.ClientResponse = match response {
+            .Ok(value) => value,
+            .Err(_) => return Option.Some(mut_token_info),
+        };
+        let profile: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+            .Ok(value) if value is .Object { .. } => value,
+            _ => return Option.Some(mut_token_info),
+        };
+        let token_sub: Option<str> = social_json_str(token_profile.clone(), "sub".clone())
+        let graph_sub: Option<str> = social_json_str(profile.clone(), "sub".clone())
+        let sub_matches: bool = match token_sub.clone() {
+            .Some(wanted) => match graph_sub {
+                .Some(found) => found == wanted,
+                .None => false,
+            },
+            .None => false,
+        };
+        if !sub_matches {
+            return Option.Some(mut_token_info)
+        }
+        let email_claim: Option<str> = match token_email.clone() {
+            .Some(value) => Option.Some(value),
+            .None => social_json_str(profile.clone(), "email".clone()),
+        };
+        let final_email: str = match email_claim.clone() {
+            .Some(value) => value,
+            .None => placeholder_email.clone(),
+        }
+        let final_name: Option<str> = match token_name.clone() {
+            .Some(value) => Option.Some(value),
+            .None => generic_ms_profile_name(profile.clone()),
+        }
+        let final_image: Option<str> = match picture.clone() {
+            .Some(value) => Option.Some(value),
+            .None => social_json_str(profile.clone(), "picture".clone()),
+        }
+        let final_verified: bool = match email_claim.clone() {
+            .Some(_) => {
+                let from_token: Option<bool> = social_parse_bool_field(token_profile.clone(), "email_verified".clone())
+                match from_token {
+                    .Some(value) => value,
+                    .None => social_parse_bool_field(profile.clone(), "email_verified".clone()).unwrap_or(false),
+                }
+            },
+            .None => false,
+        }
+        let mut_merged: std.json.Value = profile.clone()
+        match token_profile {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    mut_merged = social_json_set_value(mut_merged, keys[i].clone(), values[i].clone())
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+        mut_merged = generic_json_set_opt_string(mut_merged, "name".clone(), final_name)
+        mut_merged = social_json_set_string(mut_merged, "email".clone(), final_email)
+        mut_merged = generic_json_set_opt_string(mut_merged, "image".clone(), final_image)
+        mut_merged = social_json_set_value(
+            mut_merged,
+            "emailVerified".clone(),
+            .Bool { value: final_verified },
+        )
+        return Option.Some(mut_merged)
+    }
+    let _ = id_claims
+    Option.None
+}
+
+priv fn generic_fetch_userinfo(
+    provider: Provider,
+    cfg: GenericOAuthProviderConfig,
+    endpoints: GenericEndpoints,
+    tokens: Tokens,
+    id_claims: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { http.Client } {
+    match tokens.id_token.clone() {
+        .Some(id_token) => if !id_token.is_empty() {
+            let decoded: Option<std.json.Value> = match id_claims.clone() {
+                .Some(value) => Option.Some(value),
+                .None => social_jwt_decode_payload(id_token),
+            };
+            match decoded {
+                .Some(claims) => {
+                    let sub: str = social_json_str(claims.clone(), "sub".clone()).unwrap_or("".clone())
+                    let email: str = social_json_str(claims.clone(), "email".clone()).unwrap_or("".clone())
+                    if !sub.is_empty() && !email.is_empty() {
+                        let verified: bool = social_parse_bool_field(
+                            claims.clone(),
+                            "email_verified".clone(),
+                        ).unwrap_or(false)
+                        let picture: Option<str> = social_json_str(claims.clone(), "picture".clone())
+                        let mut_raw: std.json.Value = claims.clone()
+                        mut_raw = social_json_set_string(mut_raw, "id".clone(), sub)
+                        mut_raw = social_json_set_value(
+                            mut_raw,
+                            "emailVerified".clone(),
+                            .Bool { value: verified },
+                        )
+                        mut_raw = generic_json_set_opt_string(mut_raw, "image".clone(), picture)
+                        return Option.Some(mut_raw)
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let access_token: str = match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() { return Option.None } else { value },
+        .None => return Option.None,
+    };
+    let url: str = match endpoints.user_info_url.clone() {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let response: Result<http.ClientResponse, AuthError> = try {
+        Result.Ok(social_http_get(
+            provider.clone(),
+            url,
+            social_bearer_headers(access_token),
+        )?)
+    } catch {
+        _ => Result.Err(social_user_info_failed()),
+    };
+    let resp: http.ClientResponse = match response {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let data: std.json.Value = match social_response_json(resp, "oauth_user_info_failed".clone()) {
+        .Ok(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    let _ = cfg
+    let mut_raw: std.json.Value = data.clone()
+    let email: Option<str> = social_json_str(data.clone(), "email".clone())
+    let name: Option<str> = social_json_str(data.clone(), "name".clone())
+    let picture: Option<str> = social_json_str(data.clone(), "picture".clone())
+    let verified: bool = social_parse_bool_field(data, "email_verified".clone()).unwrap_or(false)
+    mut_raw = generic_json_set_opt_string(mut_raw, "email".clone(), email)
+    mut_raw = generic_json_set_opt_string(mut_raw, "name".clone(), name)
+    mut_raw = generic_json_set_opt_string(mut_raw, "image".clone(), picture)
+    mut_raw = social_json_set_value(
+        mut_raw,
+        "emailVerified".clone(),
+        .Bool { value: verified },
+    )
+    Option.Some(mut_raw)
+}
+
+priv fn generic_account_subject(
+    cfg: GenericOAuthProviderConfig,
+    endpoints: GenericEndpoints,
+    tokens: Tokens,
+    raw: std.json.Value,
+    id_claims: Option<std.json.Value>,
+) -> str needs { EmailEvents } {
+    generic_emit_effect(
+        cfg.provider_id.clone(),
+        "accountSubject".clone(),
+        cfg.account_subject_effect.clone(),
+    )
+    let source: str = cfg.account_subject_source.clone()
+    if source == "id" {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "id".clone()))
+    }
+    if source == "sub" {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "sub".clone()))
+    }
+    if source == "field" {
+        let field: str = cfg.account_subject_field.clone() ?? "".clone()
+        return generic_json_scalar_string(social_json_get(raw.clone(), field))
+    }
+    let preset: str = cfg.preset.clone()
+    if preset == "line" || preset == "slack" {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "sub".clone()))
+    }
+    if preset == "microsoftEntraId" {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "oid".clone()))
+    }
+    if preset == "gumroad" || preset == "hubspot" || preset == "patreon" || preset == "yandex" {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "id".clone()))
+    }
+    if !endpoints.is_oidc {
+        return generic_json_scalar_string(social_json_get(raw.clone(), "id".clone()))
+    }
+    if endpoints.jwks_url is Option.Some { .. } {
+        match tokens.id_token.clone() {
+            .Some(id_token) => if !id_token.is_empty() {
+                let claims: Option<std.json.Value> = match id_claims.clone() {
+                    .Some(value) => Option.Some(value),
+                    .None => social_jwt_decode_payload(id_token),
+                };
+                match claims {
+                    .Some(value) => {
+                        let sub: str = generic_json_scalar_string(
+                            social_json_get(value, "sub".clone()),
+                        )
+                        return sub
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    generic_json_scalar_string(social_json_get(raw.clone(), "sub".clone()))
+}
+
+priv fn generic_preset_has_custom_userinfo(preset: str) -> bool {
+    preset == "gumroad"
+        || preset == "hubspot"
+        || preset == "line"
+        || preset == "slack"
+        || preset == "patreon"
+        || preset == "yandex"
+        || preset == "microsoftEntraId"
+}
+
+priv fn generic_resolve_user_info(
+    provider: Provider,
+    cfg: GenericOAuthProviderConfig,
+    endpoints: GenericEndpoints,
+    tokens: Tokens,
+    id_claims: Option<std.json.Value>,
+) -> Profile needs { http.Client, EmailEvents } fails { AuthError } {
+    let has_preset_callback: bool = generic_preset_has_custom_userinfo(cfg.preset.clone())
+    let has_custom: bool = cfg.get_user_info is Option.Some { .. } || has_preset_callback
+    let raw_opt: Option<std.json.Value> = if has_preset_callback {
+        generic_preset_user_info(
+            provider.clone(),
+            cfg.clone(),
+            endpoints.clone(),
+            tokens.clone(),
+            id_claims.clone(),
+        )
+    } else {
+        match cfg.get_user_info.clone() {
+            .Some(fixture) => {
+                generic_emit_effect(
+                    cfg.provider_id.clone(),
+                    "getUserInfo".clone(),
+                    fixture.effect.clone(),
+                )
+                if fixture.null_result {
+                    Option.None
+                } else {
+                    social_parse_json(fixture.profile_json.clone())
+                }
+            },
+            .None => generic_fetch_userinfo(
+                provider.clone(),
+                cfg.clone(),
+                endpoints.clone(),
+                tokens.clone(),
+                id_claims.clone(),
+            ),
+        }
+    };
+    let raw: std.json.Value = match raw_opt {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_user_info_failed(),
+    };
+    let raw_sub_value: Option<std.json.Value> = social_json_get(raw.clone(), "sub".clone())
+    let raw_sub_present: bool = match raw_sub_value.clone() {
+        .Some(.Null) | .None => false,
+        .Some(_) => true,
+    };
+    match id_claims.clone() {
+        .Some(claims) => {
+            let claims_sub: Option<str> = social_json_str(claims, "sub".clone())
+            match claims_sub {
+                .Some(wanted) => if (!has_custom || raw_sub_present)
+                    && generic_json_scalar_string(raw_sub_value.clone()) != wanted
+                {
+                    fail social_user_info_failed()
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let mut_name: str = social_js_string(social_json_get(raw.clone(), "name".clone()))
+    let mut_email: Option<str> = match social_json_get(raw.clone(), "email".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    };
+    let mut_image: Option<str> = match social_json_get(raw.clone(), "image".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => match social_json_get(raw.clone(), "picture".clone()) {
+            .Some(.Str { value }) => Option.Some(value),
+            _ => Option.None,
+        },
+    };
+    let mut_verified: bool = match social_json_get(raw.clone(), "emailVerified".clone()) {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => value == "true",
+        _ => social_parse_bool_field(raw.clone(), "email_verified".clone()).unwrap_or(false),
+    };
+    let mut_fields_json: str = "{}".clone()
+    match cfg.map_profile_to_user.clone() {
+        .Some(fixture) => {
+            generic_emit_effect(
+                cfg.provider_id.clone(),
+                "mapProfileToUser".clone(),
+                fixture.effect.clone(),
+            )
+            match fixture.name.clone() {
+                .Some(value) => mut_name = value,
+                .None => (),
+            }
+            match fixture.email.clone() {
+                .Some(value) => mut_email = Option.Some(value),
+                .None => (),
+            }
+            match fixture.image.clone() {
+                .Some(value) => mut_image = Option.Some(value),
+                .None => (),
+            }
+            match fixture.email_verified.clone() {
+                .Some(value) => mut_verified = value,
+                .None => (),
+            }
+            if !fixture.fields_json.is_empty() {
+                mut_fields_json = fixture.fields_json.clone()
+            }
+        },
+        .None => (),
+    }
+    let subject: str = generic_account_subject(
+        cfg.clone(),
+        endpoints.clone(),
+        tokens.clone(),
+        raw.clone(),
+        id_claims.clone(),
+    )
+    if !github_valid_subject(subject.clone()) {
+        fail social_subject_invalid()
+    }
+    let data_json: str = raw.encode()
+    Profile {
+        name: mut_name,
+        email: mut_email,
+        image: mut_image,
+        email_verified: mut_verified,
+        data_json: data_json,
+        account_subject: subject,
+        user_fields_json: mut_fields_json,
+        account_fields_json: "{}".clone(),
+    }
+}
+
+pub fn generic_profile(
+    provider: Provider,
+    tokens: Tokens,
+) -> Profile needs { http.Client, std.sys.Clock, EmailEvents } fails { AuthError } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let mut_id_claims: Option<std.json.Value> = Option.None
+    if endpoints.jwks_url is Option.Some { .. } {
+        match tokens.id_token.clone() {
+            .Some(id_token) => if !id_token.is_empty() {
+                let claims_json: str = match generic_verify_id_token(
+                    provider.clone(),
+                    cfg.clone(),
+                    endpoints.clone(),
+                    id_token,
+                    tokens.expected_id_token_nonce.clone(),
+                ) {
+                    .Ok(value) => value,
+                    .Err(err) => fail err,
+                };
+                mut_id_claims = social_parse_json(claims_json)
+            },
+            .None => (),
+        }
+    }
+    generic_resolve_user_info(
+        provider.clone(),
+        cfg,
+        endpoints,
+        tokens,
+        mut_id_claims,
+    )?
+}
+
+pub fn generic_user_info(
+    provider: Provider,
+    tokens: Tokens,
+) -> Profile needs { http.Client, std.sys.Clock, EmailEvents } fails { AuthError } {
+    generic_profile(provider, tokens)?
+}
+
+pub fn generic_verify_id(
+    provider: Provider,
+    input: IdToken,
+) -> Profile needs { http.Client, std.sys.Clock, EmailEvents } fails { AuthError } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    if endpoints.jwks_url is Option.None {
+        fail AuthError.new(
+            .Unsupported,
+            404u16,
+            "oauth_id_token_unsupported".clone(),
+            "id_token not supported".clone(),
+        )
+    }
+    let claims_json: str = match generic_verify_id_token(
+        provider.clone(),
+        cfg.clone(),
+        endpoints.clone(),
+        input.token.clone(),
+        input.nonce.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let claims: Option<std.json.Value> = social_parse_json(claims_json)
+    let tokens: Tokens = Tokens {
+        token_type: Option.None,
+        access_token: Option.None,
+        refresh_token: Option.None,
+        access_token_expires_at: Option.None,
+        refresh_token_expires_at: Option.None,
+        scopes: Vec.new<str>(),
+        id_token: Option.Some(input.token.clone()),
+        raw_json: "{}".clone(),
+        expected_id_token_nonce: input.nonce.clone(),
+    };
+    generic_resolve_user_info(provider.clone(), cfg, endpoints, tokens, claims)?
+}
+
+pub fn generic_expected_issuer(
+    provider: Provider,
+) -> Option<str> needs { http.Client } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    if cfg.issuer is Option.Some { .. } {
+        return cfg.issuer.clone()
+    }
+    match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value.issuer,
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn generic_logout_url(
+    provider: Provider,
+    input: EndSessionRequest,
+) -> Option<str> needs { http.Client } {
+    let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
+    if cfg.disable_provider_logout {
+        return Option.None
+    }
+    let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let endpoint: str = match endpoints.end_session_endpoint.clone() {
+        .Some(value) => if value.is_empty() { return Option.None } else { value },
+        .None => return Option.None,
+    };
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(endpoint.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    if parsed is Option.None {
+        return Option.None
+    }
+    let id_token_present: bool = match input.id_token.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    let mut_pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    if id_token_present {
+        mut_pairs.push(KeyValue {
+            key: "id_token_hint".clone(),
+            value: input.id_token.clone() ?? "".clone(),
+        })
+    }
+    let configured_redirect: Option<str> = match input.post_logout_redirect_uri.clone() {
+        .Some(value) => if value.is_empty() { cfg.post_logout_redirect_uri.clone() } else { Option.Some(value) },
+        .None => cfg.post_logout_redirect_uri.clone(),
+    };
+    match configured_redirect {
+        .Some(value) => {
+            let resolved: Option<std.url.Url> = try {
+                Option.Some(std.url.resolve(input.base_url.clone(), value.clone())?)
+            } catch {
+                _ => Option.None,
+            };
+            let redirect_uri: str = match resolved {
+                .Some(url) => url.href(),
+                .None => return Option.None,
+            };
+            mut_pairs.push(KeyValue {
+                key: "post_logout_redirect_uri".clone(),
+                value: redirect_uri,
+            })
+            mut_pairs.push(KeyValue {
+                key: "client_id".clone(),
+                value: cfg.client_id.clone(),
+            })
+            match input.state.clone() {
+                .Some(state) => if !state.is_empty() {
+                    mut_pairs.push(KeyValue { key: "state".clone(), value: state })
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            if !id_token_present {
+                mut_pairs.push(KeyValue {
+                    key: "client_id".clone(),
+                    value: cfg.client_id.clone(),
+                })
+            }
+        },
+    }
+    Option.Some(social_merge_query(endpoint, mut_pairs))
+}

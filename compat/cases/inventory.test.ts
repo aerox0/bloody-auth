@@ -148,7 +148,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(84);
+    expect(coveredNonCore).toHaveLength(94);
     const twoFactorCoveredOperations = new Set([
       "disableTwoFactor",
       "enableTwoFactor",
@@ -170,7 +170,8 @@ describe("versioned contract inventory", () => {
             twoFactorCoveredOperations.has(row.operation)) ||
           (row.feature === "organization" &&
             (row.mode === "http" || row.mode === "library") &&
-            organizationCoveredOperations.has(row.operation)),
+            organizationCoveredOperations.has(row.operation)) ||
+          (row.feature === "generic-oauth" && row.mode === "preset"),
       ),
     ).toBe(true);
     expect(
@@ -191,7 +192,8 @@ describe("versioned contract inventory", () => {
               row.feature === "organization" &&
               (row.mode === "http" || row.mode === "library") &&
               organizationCoveredOperations.has(row.operation)
-            ),
+            ) &&
+            !(row.feature === "generic-oauth" && row.mode === "preset"),
         )
         .every((row) => row.status === "uncovered"),
     ).toBe(true);
@@ -213,6 +215,7 @@ describe("versioned contract inventory", () => {
         scope: string;
         socialProviderModes: string;
         organization?: string;
+        genericOAuth?: string;
       };
       summary: {
         totalRows: number;
@@ -260,6 +263,10 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.organization).toMatch(/single-winner|single winner/i);
     expect(matrix.claimBoundary.organization).toMatch(/teams|dynamic/i);
     expect(matrix.claimBoundary.organization).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/10 generic-oauth/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/plugin-export|JS package exports/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/not.*production|no production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -273,8 +280,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(117);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 117);
+    expect(matrix.summary.coveredRows).toBe(127);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 127);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -433,6 +440,30 @@ describe("versioned contract inventory", () => {
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const genericOAuthRows = matrix.rows.filter(
+      (row) => row.feature === "generic-oauth",
+    );
+    expect(genericOAuthRows).toHaveLength(21);
+    for (const row of genericOAuthRows) {
+      if (row.mode === "preset") {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("generic_oauth");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/generic_oauth.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.5/);
+        expect(row.notes, row.operation).toMatch(/fixture-only/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
     const accessRows = matrix.rows.filter((row) => row.feature === "access");

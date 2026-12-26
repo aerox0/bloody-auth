@@ -112,6 +112,7 @@ pub enum ProviderKind {
     Vk,
     Wechat,
     Zoom,
+    Generic,
     Custom,
 }
 
@@ -176,6 +177,7 @@ pub struct ProviderOptions {
     pub photo_endpoint: Option<str> = Option.None,
     pub debug_token_endpoint: Option<str> = Option.None,
     pub refresh_endpoint: Option<str> = Option.None,
+    pub allow_idp_initiated: bool = false,
 }
 
 pub fn ProviderOptions.default() -> ProviderOptions {
@@ -237,6 +239,7 @@ pub fn ProviderOptions.default() -> ProviderOptions {
         photo_endpoint: Option.None,
         debug_token_endpoint: Option.None,
         refresh_endpoint: Option.None,
+        allow_idp_initiated: false,
     }
 }
 
@@ -248,6 +251,21 @@ pub struct Provider {
     pub name: str,
     pub kind: ProviderKind,
     pub options: ProviderOptions,
+    pub generic: Option<GenericOAuthProviderConfig> = Option.None,
+}
+
+/// Input for OpenID Connect RP-Initiated Logout URL construction.
+@derive(Eq)
+pub struct RefreshContext {
+    pub headers: Vec<KeyValue>,
+}
+
+@derive(Eq)
+pub struct EndSessionRequest {
+    pub id_token: Option<str>,
+    pub post_logout_redirect_uri: Option<str>,
+    pub state: Option<str>,
+    pub base_url: str,
 }
 
 /// Host runtime settings for outbound OAuth HTTP and protected server context.
@@ -274,6 +292,9 @@ pub service OAuthProviderService {
     fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError };
     fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError };
     fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError };
+    fn expected_issuer(provider: Provider) -> Option<str> fails { AuthError };
+    fn logout_url(provider: Provider, input: EndSessionRequest) -> Option<str> fails { AuthError };
+    fn refresh_with_context(provider: Provider, token: str, ctx: RefreshContext) -> Tokens fails { AuthError };
 }
 
 /// Host-supplied custom provider behavior. Production hosts provide
@@ -308,7 +329,53 @@ priv fn unsupported_provider() -> AuthError {
 
 /// Default layer: built-in GitHub dispatch; custom providers dispatch to the
 /// host-supplied `OAuthCustomProvider` service.
-pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client, std.sys.Clock, OAuthCustomProvider } {
+priv fn provider_refresh_default(
+    provider: Provider,
+    token: str,
+) -> Tokens needs { http.Client, std.sys.Clock, std.sys.Random, EmailEvents, OAuthCustomProvider } fails { AuthError } {
+        match provider.kind {
+            .GitHub => github_refresh(provider, token)?,
+            .Apple => apple_refresh(provider, token)?,
+            .Atlassian => atlassian_refresh(provider, token)?,
+            .Cloudflare => cloudflare_refresh(provider, token)?,
+            .Cognito => cognito_refresh(provider, token)?,
+            .Discord => discord_refresh(provider, token)?,
+            .Dropbox => dropbox_refresh(provider, token)?,
+            .Facebook => facebook_refresh(provider, token)?,
+            .Figma => figma_refresh(provider, token)?,
+            .Gitlab => gitlab_refresh(provider, token)?,
+            .Google => google_refresh(provider, token)?,
+            .Huggingface => huggingface_refresh(provider, token)?,
+            .Kakao => kakao_refresh(provider, token)?,
+            .Kick => kick_refresh(provider, token)?,
+            .Line => line_refresh(provider, token)?,
+            .Linear => linear_refresh(provider, token)?,
+            .Linkedin => linkedin_refresh(provider, token)?,
+            .Microsoft => microsoft_refresh(provider, token)?,
+            .Naver => naver_refresh(provider, token)?,
+            .Notion => notion_refresh(provider, token)?,
+            .Paybin => paybin_refresh(provider, token)?,
+            .Paypal => paypal_refresh(provider, token)?,
+            .Polar => polar_refresh(provider, token)?,
+            .Railway => railway_refresh(provider, token)?,
+            .Reddit => reddit_refresh(provider, token)?,
+            .Roblox => roblox_refresh(provider, token)?,
+            .Salesforce => salesforce_refresh(provider, token)?,
+            .Slack => slack_refresh(provider, token)?,
+            .Spotify => spotify_refresh(provider, token)?,
+            .Tiktok => tiktok_refresh(provider, token)?,
+            .Twitch => twitch_refresh(provider, token)?,
+            .Twitter => twitter_refresh(provider, token)?,
+            .Vercel => vercel_refresh(provider, token)?,
+            .Vk => vk_refresh(provider, token)?,
+            .Wechat => wechat_refresh(provider, token)?,
+            .Zoom => zoom_refresh(provider, token)?,
+            .Generic => generic_refresh(provider, token)?,
+            .Custom => OAuthCustomProvider.refresh(provider, token)?,
+        }
+}
+
+pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client, std.sys.Clock, std.sys.Random, OAuthCustomProvider, EmailEvents } {
     fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
         match provider.kind {
             .GitHub => github_authorize(provider, input)?,
@@ -347,6 +414,7 @@ pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client
             .Vk => vk_authorize(provider, input)?,
             .Wechat => wechat_authorize(provider, input)?,
             .Zoom => zoom_authorize(provider, input)?,
+            .Generic => generic_authorize(provider, input)?,
             .Custom => OAuthCustomProvider.authorize(provider, input)?,
         }
     }
@@ -389,6 +457,7 @@ pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client
             .Vk => vk_exchange(provider, input)?,
             .Wechat => wechat_exchange(provider, input)?,
             .Zoom => zoom_exchange(provider, input)?,
+            .Generic => generic_exchange(provider, input)?,
             .Custom => OAuthCustomProvider.exchange(provider, input)?,
         }
     }
@@ -431,50 +500,13 @@ pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client
             .Vk => vk_profile(provider, tokens)?,
             .Wechat => wechat_profile(provider, tokens)?,
             .Zoom => zoom_profile(provider, tokens)?,
+            .Generic => generic_profile(provider, tokens)?,
             .Custom => OAuthCustomProvider.profile(provider, tokens)?,
         }
     }
 
     fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError } {
-        match provider.kind {
-            .GitHub => github_refresh(provider, token)?,
-            .Apple => apple_refresh(provider, token)?,
-            .Atlassian => atlassian_refresh(provider, token)?,
-            .Cloudflare => cloudflare_refresh(provider, token)?,
-            .Cognito => cognito_refresh(provider, token)?,
-            .Discord => discord_refresh(provider, token)?,
-            .Dropbox => dropbox_refresh(provider, token)?,
-            .Facebook => facebook_refresh(provider, token)?,
-            .Figma => figma_refresh(provider, token)?,
-            .Gitlab => gitlab_refresh(provider, token)?,
-            .Google => google_refresh(provider, token)?,
-            .Huggingface => huggingface_refresh(provider, token)?,
-            .Kakao => kakao_refresh(provider, token)?,
-            .Kick => kick_refresh(provider, token)?,
-            .Line => line_refresh(provider, token)?,
-            .Linear => linear_refresh(provider, token)?,
-            .Linkedin => linkedin_refresh(provider, token)?,
-            .Microsoft => microsoft_refresh(provider, token)?,
-            .Naver => naver_refresh(provider, token)?,
-            .Notion => notion_refresh(provider, token)?,
-            .Paybin => paybin_refresh(provider, token)?,
-            .Paypal => paypal_refresh(provider, token)?,
-            .Polar => polar_refresh(provider, token)?,
-            .Railway => railway_refresh(provider, token)?,
-            .Reddit => reddit_refresh(provider, token)?,
-            .Roblox => roblox_refresh(provider, token)?,
-            .Salesforce => salesforce_refresh(provider, token)?,
-            .Slack => slack_refresh(provider, token)?,
-            .Spotify => spotify_refresh(provider, token)?,
-            .Tiktok => tiktok_refresh(provider, token)?,
-            .Twitch => twitch_refresh(provider, token)?,
-            .Twitter => twitter_refresh(provider, token)?,
-            .Vercel => vercel_refresh(provider, token)?,
-            .Vk => vk_refresh(provider, token)?,
-            .Wechat => wechat_refresh(provider, token)?,
-            .Zoom => zoom_refresh(provider, token)?,
-            .Custom => OAuthCustomProvider.refresh(provider, token)?,
-        }
+        provider_refresh_default(provider, token)?
     }
 
     fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError } {
@@ -515,6 +547,7 @@ pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client
             .Vk => vk_verify_id(provider, input)?,
             .Wechat => wechat_verify_id(provider, input)?,
             .Zoom => zoom_verify_id(provider, input)?,
+            .Generic => generic_verify_id(provider, input)?,
             .Custom => OAuthCustomProvider.verify_id(provider, input)?,
         }
     }
@@ -557,7 +590,29 @@ pub layer OAuthProviderService.Default: OAuthProviderService needs { http.Client
             .Vk => vk_user_info(provider, tokens)?,
             .Wechat => wechat_user_info(provider, tokens)?,
             .Zoom => zoom_user_info(provider, tokens)?,
+            .Generic => generic_user_info(provider, tokens)?,
             .Custom => OAuthCustomProvider.user_info(provider, tokens)?,
+        }
+    }
+
+    fn expected_issuer(provider: Provider) -> Option<str> fails { AuthError } {
+        match provider.kind {
+            .Generic => generic_expected_issuer(provider),
+            _ => provider.options.issuer.clone(),
+        }
+    }
+
+    fn logout_url(provider: Provider, input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        match provider.kind {
+            .Generic => generic_logout_url(provider, input),
+            _ => Option.None,
+        }
+    }
+
+    fn refresh_with_context(provider: Provider, token: str, ctx: RefreshContext) -> Tokens fails { AuthError } {
+        match provider.kind {
+            .Generic => generic_refresh_with_headers(provider, token, ctx.headers)?,
+            _ => provider_refresh_default(provider, token)?,
         }
     }
 }
@@ -585,6 +640,18 @@ pub layer OAuthProviderService.None: OAuthProviderService {
     }
 
     fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail provider_unavailable()
+    }
+
+    fn expected_issuer(_provider: Provider) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn logout_url(_provider: Provider, _input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn refresh_with_context(_provider: Provider, _token: str, _ctx: RefreshContext) -> Tokens fails { AuthError } {
         fail provider_unavailable()
     }
 }
@@ -658,6 +725,27 @@ pub fn Provider.user_info(
     OAuthProviderService.user_info(provider, tokens)?
 }
 
+pub fn Provider.expected_issuer(
+    provider: Provider,
+) -> Option<str> needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.expected_issuer(provider)?
+}
+
+pub fn Provider.logout_url(
+    provider: Provider,
+    input: EndSessionRequest,
+) -> Option<str> needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.logout_url(provider, input)?
+}
+
+pub fn Provider.refresh_with_context(
+    provider: Provider,
+    token: str,
+    ctx: RefreshContext,
+) -> Tokens needs { OAuthProviderService } fails { AuthError } {
+    OAuthProviderService.refresh_with_context(provider, token, ctx)?
+}
+
 /// Build the configured provider list. Production configuration only ever
 /// resolves `github`; probe direct operations may install a typed fixture
 /// provider on a local config copy.
@@ -703,6 +791,19 @@ priv fn configured_social_provider(config: Config, id: str) -> Provider fails { 
 }
 
 pub fn configured_provider(config: Config, id: str) -> Option<Provider> {
+    if config.features.generic_oauth && config.generic_oauth.enabled {
+        if config.generic_oauth.provider(id.clone()) is Option.Some { .. } {
+            let built: Result<Provider, AuthError> = try {
+                Result.Ok(generic_provider(config.clone(), id.clone())?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match built {
+                .Ok(value) => Option.Some(value),
+                .Err(_) => Option.None,
+            }
+        }
+    }
     if id == "github" && config.oauth.github is Option.Some { .. } {
         return Option.Some(github(config))
     }
