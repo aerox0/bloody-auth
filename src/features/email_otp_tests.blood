@@ -1,0 +1,173 @@
+namespace bloody_auth
+
+priv fn email_otp_test_base() -> Config {
+    let secret: str = "synthetic-email-otp-test-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn email_otp_test_config(settings: EmailOtpSettings) -> Config {
+    Config {
+        features: Features {
+            email_otp: settings.enabled,
+            ..Features.default()
+        },
+        email_otp: settings.clone(),
+        ..email_otp_test_base()
+    }
+}
+
+test "email_otp_store_modes_round_trip" {
+    provide { std.sys.Random.Fixed } {
+        let modes: Vec<EmailOtpStoreMode> = [
+            .Plain,
+            .Hashed,
+            .Encrypted,
+            .CustomHashSha256Hex,
+            .CustomEncrypted,
+        ]
+        for mode in modes {
+            let config: Config = email_otp_test_config(EmailOtpSettings {
+                enabled: true,
+                store_otp: mode,
+                ..EmailOtpSettings.default()
+            })
+            let stored: Result<str, AuthError> =
+                email_otp_store_value(config.clone(), "123456".clone())
+            let value: str = match stored {
+                .Ok(text) => text,
+                .Err(_) => {
+                    assert false
+                    ""
+                },
+            }
+            if !(mode is EmailOtpStoreMode.Plain) {
+                assert value != "123456"
+            }
+            let verified: Result<bool, AuthError> =
+                email_otp_verify_stored(config.clone(), value.clone(), "123456".clone())
+            assert match verified {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+            let wrong: Result<bool, AuthError> =
+                email_otp_verify_stored(config.clone(), value, "654321".clone())
+            assert match wrong {
+                .Ok(ok) => !ok,
+                .Err(_) => false,
+            }
+        }
+        let plain: Config = email_otp_test_config(EmailOtpSettings {
+            enabled: true,
+            store_otp: .Plain,
+            ..EmailOtpSettings.default()
+        })
+        assert match email_otp_store_value(plain, "123456".clone()) {
+            .Ok(value) => value == "123456",
+            .Err(_) => false,
+        }
+        let hashed: Config = email_otp_test_config(EmailOtpSettings {
+            enabled: true,
+            store_otp: .Hashed,
+            ..EmailOtpSettings.default()
+        })
+        assert match email_otp_store_value(hashed, "123456".clone()) {
+            .Ok(value) => value == email_otp_default_hash("123456".clone()),
+            .Err(_) => false,
+        }
+        let custom_hash: Config = email_otp_test_config(EmailOtpSettings {
+            enabled: true,
+            store_otp: .CustomHashSha256Hex,
+            ..EmailOtpSettings.default()
+        })
+        assert match email_otp_store_value(custom_hash, "123456".clone()) {
+            .Ok(value) => value == email_otp_custom_hash("123456".clone()),
+            .Err(_) => false,
+        }
+        let custom_encrypted: Config = email_otp_test_config(EmailOtpSettings {
+            enabled: true,
+            store_otp: .CustomEncrypted,
+            ..EmailOtpSettings.default()
+        })
+        assert match email_otp_store_value(custom_encrypted, "123456".clone()) {
+            .Ok(value) => value == "custom:MTIzNDU2",
+            .Err(_) => false,
+        }
+    }
+}
+
+test "email_otp_identifiers_and_config_bounds" {
+    assert email_otp_identifier("sign-in".clone(), "a@example.test".clone())
+        == "sign-in-otp-a@example.test"
+    assert email_otp_identifier("email-verification".clone(), "a@example.test".clone())
+        == "email-verification-otp-a@example.test"
+    assert email_otp_identifier("forget-password".clone(), "a@example.test".clone())
+        == "forget-password-otp-a@example.test"
+    assert email_otp_identifier("change-email".clone(), "u1:new@example.test".clone())
+        == "change-email-otp-u1:new@example.test"
+
+    let large: Config = email_otp_test_config(EmailOtpSettings {
+        enabled: true,
+        otp_length: 17u64,
+        expires_in_seconds: 400_000_000u64,
+        allowed_attempts: 1001u64,
+        rate_limit_window_seconds: 90_000u64,
+        rate_limit_max_requests: 200_000u64,
+        generate_kind: .Suffix,
+        generate_value: "99".clone(),
+        ..EmailOtpSettings.default()
+    })
+    validate_config(large.clone())?
+    let zero: Config = email_otp_test_config(EmailOtpSettings {
+        enabled: true,
+        otp_length: 0u64,
+        expires_in_seconds: 0u64,
+        ..EmailOtpSettings.default()
+    })
+    validate_config(zero)?
+    let default_with_value: Config = email_otp_test_config(EmailOtpSettings {
+        enabled: true,
+        generate_kind: .Default,
+        generate_value: "123".clone(),
+        ..EmailOtpSettings.default()
+    })
+    let rejected_default: bool = try {
+        validate_config(default_with_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_default
+    let fixed_without_value: Config = email_otp_test_config(EmailOtpSettings {
+        enabled: true,
+        generate_kind: .Fixed,
+        generate_value: "".clone(),
+        ..EmailOtpSettings.default()
+    })
+    let rejected_fixed: bool = try {
+        validate_config(fixed_without_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_fixed
+    let suffix_without_value: Config = email_otp_test_config(EmailOtpSettings {
+        enabled: true,
+        generate_kind: .Suffix,
+        generate_value: "".clone(),
+        ..EmailOtpSettings.default()
+    })
+    let rejected_suffix: bool = try {
+        validate_config(suffix_without_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_suffix
+}

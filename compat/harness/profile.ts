@@ -522,7 +522,7 @@ export type ProfileOtpDeliveryConfig = {
 };
 
 export type ProfileEmailOtpGeneratorConfig = {
-  kind: "default" | "fixed" | "prefix";
+  kind: "default" | "fixed" | "prefix" | "suffix";
   value?: string;
 };
 
@@ -3043,10 +3043,30 @@ function profileNonNegativeInteger(value: unknown, label: string): number {
   if (
     typeof value !== "number" ||
     !Number.isFinite(value) ||
-    !Number.isInteger(value) ||
+    !Number.isSafeInteger(value) ||
     value < 0
   ) {
     throw new TypeError(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function profileOptionText(
+  value: unknown,
+  label: string,
+  maxBytes: number,
+): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${label} must be a string`);
+  }
+  if (Buffer.byteLength(value, "utf8") > maxBytes) {
+    throw new TypeError(`${label} exceeds ${maxBytes} bytes`);
+  }
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code === 0x7f || (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)) {
+      throw new TypeError(`${label} contains control characters`);
+    }
   }
   return value;
 }
@@ -3104,16 +3124,16 @@ export function parseEmailOtpConfig(value: unknown): ProfileEmailOtpConfig {
   rejectCallbackValue(value, "emailOtp");
   const config: ProfileEmailOtpConfig = {};
   if (value.otpLength !== undefined) {
-    const parsed = profileNonNegativeInteger(value.otpLength, "emailOtp.otpLength");
-    if (parsed < 1 || parsed > 16) {
-      throw new TypeError("emailOtp.otpLength must be between 1 and 16");
-    }
-    config.otpLength = parsed;
+    config.otpLength = profileNonNegativeInteger(
+      value.otpLength,
+      "emailOtp.otpLength",
+    );
   }
   if (value.expiresIn !== undefined) {
-    const parsed = profileNonNegativeInteger(value.expiresIn, "emailOtp.expiresIn");
-    if (parsed < 1) throw new TypeError("emailOtp.expiresIn must be positive");
-    config.expiresIn = parsed;
+    config.expiresIn = profileNonNegativeInteger(
+      value.expiresIn,
+      "emailOtp.expiresIn",
+    );
   }
   if (value.sendVerificationOTP !== undefined) {
     config.sendVerificationOTP = parseProfileOtpDelivery(
@@ -3127,16 +3147,33 @@ export function parseEmailOtpConfig(value: unknown): ProfileEmailOtpConfig {
     }
     assertKnownKeys(value.generateOTP, new Set(["kind", "value"]), "emailOtp.generateOTP");
     const kind = value.generateOTP.kind;
-    if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
+    if (
+      kind !== "default" &&
+      kind !== "fixed" &&
+      kind !== "prefix" &&
+      kind !== "suffix"
+    ) {
       throw new TypeError("emailOtp.generateOTP.kind is not supported");
     }
-    const parsed: ProfileEmailOtpGeneratorConfig = { kind };
+    let generatorValue: string | undefined;
     if (value.generateOTP.value !== undefined) {
-      if (typeof value.generateOTP.value !== "string" || value.generateOTP.value.length > 1024) {
-        throw new TypeError("emailOtp.generateOTP.value must be a bounded string");
-      }
-      parsed.value = value.generateOTP.value;
+      generatorValue = profileOptionText(
+        value.generateOTP.value,
+        "emailOtp.generateOTP.value",
+        1024,
+      );
     }
+    if (kind === "default") {
+      if (generatorValue !== undefined && generatorValue.length > 0) {
+        throw new TypeError("emailOtp.generateOTP.value must be empty for default kind");
+      }
+    } else if (generatorValue === undefined || generatorValue.length === 0) {
+      throw new TypeError("emailOtp.generateOTP.value is required for this kind");
+    }
+    const parsed: ProfileEmailOtpGeneratorConfig = {
+      kind,
+      ...(generatorValue !== undefined ? { value: generatorValue } : {}),
+    };
     config.generateOTP = parsed;
   }
   for (const key of [
@@ -3152,9 +3189,10 @@ export function parseEmailOtpConfig(value: unknown): ProfileEmailOtpConfig {
     }
   }
   if (value.allowedAttempts !== undefined) {
-    const parsed = profileNonNegativeInteger(value.allowedAttempts, "emailOtp.allowedAttempts");
-    if (parsed > 1000) throw new TypeError("emailOtp.allowedAttempts exceeds bound");
-    config.allowedAttempts = parsed;
+    config.allowedAttempts = profileNonNegativeInteger(
+      value.allowedAttempts,
+      "emailOtp.allowedAttempts",
+    );
   }
   if (value.storeOTP !== undefined) {
     if (
@@ -3234,21 +3272,22 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
   rejectCallbackValue(value, "phoneNumber");
   const config: ProfilePhoneNumberConfig = {};
   if (value.otpLength !== undefined) {
-    const parsed = profileNonNegativeInteger(value.otpLength, "phoneNumber.otpLength");
-    if (parsed < 1 || parsed > 16) {
-      throw new TypeError("phoneNumber.otpLength must be between 1 and 16");
-    }
-    config.otpLength = parsed;
+    config.otpLength = profileNonNegativeInteger(
+      value.otpLength,
+      "phoneNumber.otpLength",
+    );
   }
   if (value.expiresIn !== undefined) {
-    const parsed = profileNonNegativeInteger(value.expiresIn, "phoneNumber.expiresIn");
-    if (parsed < 1) throw new TypeError("phoneNumber.expiresIn must be positive");
-    config.expiresIn = parsed;
+    config.expiresIn = profileNonNegativeInteger(
+      value.expiresIn,
+      "phoneNumber.expiresIn",
+    );
   }
   if (value.allowedAttempts !== undefined) {
-    const parsed = profileNonNegativeInteger(value.allowedAttempts, "phoneNumber.allowedAttempts");
-    if (parsed > 1000) throw new TypeError("phoneNumber.allowedAttempts exceeds bound");
-    config.allowedAttempts = parsed;
+    config.allowedAttempts = profileNonNegativeInteger(
+      value.allowedAttempts,
+      "phoneNumber.allowedAttempts",
+    );
   }
   if (value.sendOTP !== undefined) {
     config.sendOTP = parseProfileOtpDelivery(value.sendOTP, "phoneNumber.sendOTP");
@@ -3268,13 +3307,25 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
     if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
       throw new TypeError("phoneNumber.verifyOTP.kind is not supported");
     }
-    const parsed: ProfilePhoneVerifyOtpConfig = { kind };
+    let verifyValue: string | undefined;
     if (value.verifyOTP.value !== undefined) {
-      if (typeof value.verifyOTP.value !== "string" || value.verifyOTP.value.length > 1024) {
-        throw new TypeError("phoneNumber.verifyOTP.value must be a bounded string");
-      }
-      parsed.value = value.verifyOTP.value;
+      verifyValue = profileOptionText(
+        value.verifyOTP.value,
+        "phoneNumber.verifyOTP.value",
+        1024,
+      );
     }
+    if (kind === "default") {
+      if (verifyValue !== undefined && verifyValue.length > 0) {
+        throw new TypeError("phoneNumber.verifyOTP.value must be empty for default kind");
+      }
+    } else if (verifyValue === undefined || verifyValue.length === 0) {
+      throw new TypeError("phoneNumber.verifyOTP.value is required for this kind");
+    }
+    const parsed: ProfilePhoneVerifyOtpConfig = {
+      kind,
+      ...(verifyValue !== undefined ? { value: verifyValue } : {}),
+    };
     config.verifyOTP = parsed;
   }
   if (value.phoneNumberValidator !== undefined) {
@@ -3299,16 +3350,51 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
     ) {
       throw new TypeError("phoneNumber.phoneNumberValidator.kind is not supported");
     }
-    const parsed: ProfilePhoneValidatorConfig = { kind };
+    let validatorValue: string | undefined;
     if (value.phoneNumberValidator.value !== undefined) {
-      if (
-        typeof value.phoneNumberValidator.value !== "string" ||
-        value.phoneNumberValidator.value.length > 512
-      ) {
-        throw new TypeError("phoneNumber.phoneNumberValidator.value must be a bounded string");
+      if (typeof value.phoneNumberValidator.value !== "string") {
+        throw new TypeError("phoneNumber.phoneNumberValidator.value must be a string");
       }
-      parsed.value = value.phoneNumberValidator.value;
+      validatorValue = value.phoneNumberValidator.value;
     }
+    if (kind === "any" || kind === "e164" || kind === "digits") {
+      if (validatorValue !== undefined && validatorValue.length > 0) {
+        throw new TypeError(
+          "phoneNumber.phoneNumberValidator.value must be empty for this kind",
+        );
+      }
+    } else if (
+      kind === "prefix" ||
+      kind === "suffix" ||
+      kind === "exact" ||
+      kind === "chars"
+    ) {
+      if (validatorValue === undefined || validatorValue.length === 0) {
+        throw new TypeError(
+          "phoneNumber.phoneNumberValidator.value is required for this kind",
+        );
+      }
+      validatorValue = profileOptionText(
+        validatorValue,
+        "phoneNumber.phoneNumberValidator.value",
+        256,
+      );
+    } else {
+      if (validatorValue === undefined || validatorValue.length === 0) {
+        throw new TypeError(
+          "phoneNumber.phoneNumberValidator.value is required for this kind",
+        );
+      }
+      validatorValue = profileOptionText(
+        validatorValue,
+        "phoneNumber.phoneNumberValidator.value",
+        512,
+      );
+    }
+    const parsed: ProfilePhoneValidatorConfig = {
+      kind,
+      ...(validatorValue !== undefined ? { value: validatorValue } : {}),
+    };
     config.phoneNumberValidator = parsed;
   }
   if (value.requireVerification !== undefined) {
@@ -3330,6 +3416,7 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
       raw: unknown,
       label: string,
       allowDefault: boolean,
+      valueRule: "email" | "name",
     ): ProfilePhoneGeneratorConfig => {
       if (!isPlainRecord(raw)) {
         throw new TypeError(`${label} must be a plain object`);
@@ -3344,20 +3431,36 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
       ) {
         throw new TypeError(`${label}.kind is not supported`);
       }
-      const parsed: ProfilePhoneGeneratorConfig = { kind };
+      const maxBytes =
+        valueRule === "email"
+          ? kind === "fixed"
+            ? 320
+            : 256
+          : 1024;
+      let generatorValue: string | undefined;
       if (raw.value !== undefined) {
-        if (typeof raw.value !== "string" || raw.value.length > 1024) {
-          throw new TypeError(`${label}.value must be a bounded string`);
-        }
-        parsed.value = raw.value;
+        generatorValue = profileOptionText(raw.value, `${label}.value`, maxBytes);
       }
-      return parsed;
+      if (kind === "default") {
+        if (generatorValue !== undefined && generatorValue.length > 0) {
+          throw new TypeError(`${label}.value must be empty for default kind`);
+        }
+      } else if (kind === "fixed") {
+        if (generatorValue === undefined || generatorValue.length === 0) {
+          throw new TypeError(`${label}.value is required for fixed kind`);
+        }
+      }
+      return {
+        kind,
+        ...(generatorValue !== undefined ? { value: generatorValue } : {}),
+      };
     };
     const parsed: NonNullable<ProfilePhoneNumberConfig["signUpOnVerification"]> = {
       getTempEmail: parseGenerator(
         value.signUpOnVerification.getTempEmail,
         "phoneNumber.signUpOnVerification.getTempEmail",
         false,
+        "email",
       ),
     };
     if (value.signUpOnVerification.getTempName !== undefined) {
@@ -3365,6 +3468,7 @@ export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig
         value.signUpOnVerification.getTempName,
         "phoneNumber.signUpOnVerification.getTempName",
         true,
+        "name",
       );
     }
     config.signUpOnVerification = parsed;

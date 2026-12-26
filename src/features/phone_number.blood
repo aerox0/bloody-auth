@@ -159,13 +159,44 @@ priv fn phone_pairs_json(keys: Vec<str>, values: Vec<std.json.Value>) -> str {
 // before hook
 // ---------------------------------------------------------------------------
 
+/// Whether a JSON value is truthy in JavaScript's `ctx.body.phoneNumber`
+/// sense. Empty strings, zero, false and null are falsy; non-empty strings,
+/// non-zero numbers, true, arrays and objects are truthy.
+priv fn phone_json_truthy(value: std.json.Value) -> bool {
+    match value.clone() {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => match value.as_f64() {
+            .Some(number) => number != 0.0,
+            .None => true,
+        },
+        _ => true,
+    }
+}
+
+/// Inspect a raw JSON request-body object for a truthy top-level
+/// `phoneNumber` member, mirroring upstream's `ctx?.body?.phoneNumber` check
+/// in the phone-number user.create.before database hook.
+pub fn phone_number_body_has_phone_json(body_json: str) -> bool {
+    let (keys, values) = match phone_parse_object(body_json) {
+        .Some(pair) => pair,
+        .None => return false,
+    };
+    match phone_pairs_find(keys, values, "phoneNumber".clone()) {
+        .Some(value) => phone_json_truthy(value),
+        .None => false,
+    }
+}
+
 /// Apply the phone-number user.create.before hook to a canonical user JSON
-/// object before projection and insert. A caller-supplied unverified number is
-/// rejected; an empty string is normalized to null/false; the plugin's own
-/// verified create path passes through.
+/// object before projection and insert. A truthy request-body phoneNumber on
+/// an unverified create is rejected; a non-body unverified number is stripped
+/// to null/false; the plugin's own verified create path passes through.
 pub fn phone_number_create_fields(
     config: Config,
     user_json: str,
+    reject_body_phone: bool,
 ) -> Result<str, AuthError> {
     if !config.features.phone_number || !config.phone_number.enabled {
         return Result.Ok(user_json.clone())
@@ -191,21 +222,16 @@ pub fn phone_number_create_fields(
     if verified {
         return Result.Ok(user_json.clone())
     }
-    match phone_value {
-        .Some(.Str { value }) => if !value.is_empty() {
-            return Result.Err(phone_auth_error(
-                400u16,
-                "PHONE_NUMBER_CANNOT_BE_SET".clone(),
-                "Phone number can only be set by verifying it".clone(),
-            ))
-        },
-        _ => {
-            return Result.Err(phone_auth_error(
-                400u16,
-                "PHONE_NUMBER_CANNOT_BE_SET".clone(),
-                "Phone number can only be set by verifying it".clone(),
-            ))
-        },
+    let truthy: bool = match phone_value {
+        .Some(value) => phone_json_truthy(value),
+        .None => false,
+    };
+    if reject_body_phone && truthy {
+        return Result.Err(phone_auth_error(
+            400u16,
+            "PHONE_NUMBER_CANNOT_BE_SET".clone(),
+            "Phone number can only be set by verifying it".clone(),
+        ))
     }
     let (out_keys, out_values) = phone_pairs_set(
         keys.clone(),
@@ -687,7 +713,13 @@ pub fn phone_number_reset_identifier(phone: str) -> str {
 
 priv fn phone_generate_otp(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
     if length == 0u64 {
-        return Result.Ok("".clone())
+        // Upstream generateRandomString(0) throws "Length must be a positive
+        // integer." instead of issuing an empty OTP.
+        return Result.Err(phone_auth_error(
+            500u16,
+            "INTERNAL_SERVER_ERROR".clone(),
+            "Internal Server Error".clone(),
+        ))
     }
     let outcome: Result<str, AuthError> = try {
         Result.Ok(two_factor_random_string(length, .Digits)?)
@@ -1205,6 +1237,7 @@ priv fn phone_session_headers(
     session: Session,
     user: User,
     remember: bool,
+    honor_marker: bool,
 ) -> Result<Vec<Header>, AuthError> needs {
     CacheSigner,
     sql.Db,
@@ -1215,10 +1248,19 @@ priv fn phone_session_headers(
         call.clone(),
         config.cookies.clone(),
     )
+    // Phone verify passes no explicit remember choice upstream, so an existing
+    // signed dont_remember marker forces session-only cookies/cache. Phone
+    // sign-in passes `rememberMe === false` explicitly and therefore ignores
+    // the marker.
+    let effective_remember: bool = if honor_marker && had_marker {
+        false
+    } else {
+        remember
+    }
     let headers: Vec<Header> = session_headers_with_marker(
         session.token.clone(),
         config.cookies.clone(),
-        remember,
+        effective_remember,
         had_marker,
     )
     let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
@@ -1228,7 +1270,7 @@ priv fn phone_session_headers(
         session,
         user,
         now_ms,
-        !remember,
+        !effective_remember,
         headers.clone(),
     )?
     let out: Vec<Header> = headers
@@ -1882,6 +1924,23 @@ pub fn phone_sign_in(call: Call) -> Reply needs {
         },
         .Err(_) => return Reply.empty(500u16),
     }
+    // Upstream creates the session inside the sign-in handler before the
+    // two-factor after-hook turns it into a challenge; the admin session-create
+    // hook therefore rejects a banned user before any 2FA challenge is issued.
+    if config.features.admin && config.admin.enabled {
+        let ban_result: Result<(), AuthError> = try {
+            Result.Ok(admin_check_session_creation_allowed(
+                config.clone(),
+                user.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match ban_result {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
     let mut_gate_headers: Vec<Header> = Vec.new<Header>()
     if config.features.two_factor && config.two_factor.enabled {
         let gate_result: Result<TwoFactorSignInOutcome, AuthError> = try {
@@ -1928,6 +1987,7 @@ pub fn phone_sign_in(call: Call) -> Reply needs {
         session.clone(),
         user.clone(),
         remember,
+        false,
     );
     let headers: Vec<Header> = match header_result {
         .Ok(value) => value,
@@ -2051,7 +2111,9 @@ pub fn phone_verify(call: Call) -> Reply needs {
                     session_headers,
                 )
             },
-            .Err(_) => return phone_prepend_headers(Reply.empty(500u16), session_headers),
+            .Err(err) => {
+                return phone_prepend_headers(error_reply(err), session_headers)
+            },
         };
         phone_number_emit_callback(config.clone(), phone.clone(), updated_user.clone());
         let user_json_result: Result<str, AuthError> = try {
@@ -2100,7 +2162,7 @@ pub fn phone_verify(call: Call) -> Reply needs {
                         "Failed to update user".clone(),
                     ))
                 },
-                .Err(_) => return Reply.empty(500u16),
+                .Err(err) => return error_reply(err),
             }
         },
         .None => {
@@ -2182,6 +2244,7 @@ pub fn phone_verify(call: Call) -> Reply needs {
                     candidate,
                     fields_json,
                     Option.None,
+                    false,
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -2235,6 +2298,7 @@ pub fn phone_verify(call: Call) -> Reply needs {
         session.clone(),
         user.clone(),
         true,
+        true,
     );
     let headers: Vec<Header> = match header_result {
         .Ok(value) => value,
@@ -2287,11 +2351,11 @@ pub fn phone_request_password_reset(call: Call) -> Reply needs {
     };
     let code_opt: Option<str> = match issued {
         .Ok(value) => value,
-        .Err(_) => Option.None,
+        .Err(_) => return Reply.empty(500u16),
     };
     let user: Option<User> = match user_opt {
         .Ok(value) => value,
-        .Err(_) => Option.None,
+        .Err(_) => return Reply.empty(500u16),
     };
     let hidden: bool = match user.clone() {
         .None => true,

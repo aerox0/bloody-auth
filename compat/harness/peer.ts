@@ -342,6 +342,11 @@ function referenceEmailOtpPluginOptions(
     const length = config.otpLength ?? 6;
     if (generator.kind === "fixed") {
       options.generateOTP = () => value;
+    } else if (generator.kind === "suffix") {
+      options.generateOTP = () => {
+        const remaining = Math.max(0, length - value.length);
+        return `${referenceRandomDigits(remaining)}${value}`;
+      };
     } else {
       options.generateOTP = () => {
         const remaining = Math.max(0, length - value.length);
@@ -4751,8 +4756,8 @@ async function runReferenceWorker(): Promise<void> {
                   if (isRecord(verification)) {
                     for (const fixture of createBefore) {
                       if (
-                        "vetoValue" in fixture &&
-                        fixture.vetoValue !== undefined &&
+                        !("vetoValue" in fixture) ||
+                        fixture.vetoValue === undefined ||
                         verification.value === fixture.vetoValue
                       ) {
                         return false;
@@ -4795,8 +4800,8 @@ async function runReferenceWorker(): Promise<void> {
                   if (isRecord(verification)) {
                     for (const fixture of deleteBefore) {
                       if (
-                        "vetoValue" in fixture &&
-                        fixture.vetoValue !== undefined &&
+                        !("vetoValue" in fixture) ||
+                        fixture.vetoValue === undefined ||
                         verification.value === fixture.vetoValue
                       ) {
                         return false;

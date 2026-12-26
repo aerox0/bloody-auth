@@ -14,7 +14,7 @@ import {
 } from "../harness/delivery-sink.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
-import { referenceProfile } from "../harness/profile.js";
+import { referenceProfile, type Profile } from "../harness/profile.js";
 import { record } from "../harness/trace.js";
 import {
   CODES_ENV,
@@ -26,19 +26,27 @@ import {
   codesDisabledProfile,
   codesEmailOtpOnlyProfile,
   codesEmailOtpOptionsProfile,
+  codesEmailPrefixProfile,
+  codesEmailSuffixProfile,
   codesFailureProfile,
+  codesFailureRequireProfile,
   codesGenerateFixedProfile,
   codesHooksProfile,
+  codesLargeNumericProfile,
   codesMappedProfile,
+  codesNoSendChangeProfile,
   codesNoSendProfile,
   codesOriginProfile,
+  codesOverrideNoSendProfile,
   codesOverrideVerificationProfile,
   codesPhoneCallbackProfile,
   codesPhoneCustomVerifyProfile,
   codesPhoneNoSignUpProfile,
   codesPhoneOnlyProfile,
+  codesPhonePrefixVerifyProfile,
   codesPhoneRequireVerificationProfile,
   codesPhoneSignUpOptionsProfile,
+  codesPhoneTwoFactorAdminProfile,
   codesPhoneTwoFactorProfile,
   codesPhoneValidatorProfile,
   codesProfile,
@@ -48,7 +56,10 @@ import {
   codesStoreCustomHashProfile,
   codesStoreEncryptedProfile,
   codesStoreHashedProfile,
+  codesValidateProfile,
+  codesVetoProfile,
   codesZeroAttemptsProfile,
+  codesZeroOtpLengthProfile,
 } from "../profiles/codes.js";
 
 let certs: DeliveryCertificates | null = null;
@@ -147,7 +158,7 @@ async function latestEmailOtp(
     ) {
       continue;
     }
-    const match = /(\d{6,16})/.exec(receipt.body);
+    const match = /(\d{6,64})/.exec(receipt.body);
     if (match) return match[1]!;
   }
   throw new Error(`email OTP delivery receipt missing for ${recipient}`);
@@ -168,7 +179,7 @@ async function latestSmsOtp(
     ) {
       continue;
     }
-    const match = /(\d{6,16})/.exec(receipt.body);
+    const match = /(\d{6,64})/.exec(receipt.body);
     if (match) return match[1]!;
   }
   throw new Error(`sms OTP delivery receipt missing for ${recipient}`);
@@ -210,6 +221,31 @@ function setCookieValues(response: Response): Map<string, string> {
 
 function cookieHeaderFromValues(values: Map<string, string>): string {
   return [...values.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
+function sideEmitsEffects(s: Pair, side: Side): boolean {
+  const label = side === s.a ? "a" : "b";
+  const kind = label === "a" ? s.pairing.a : s.pairing.b;
+  return !(kind === "blood" && s.pairing.bloodMode === "standalone");
+}
+
+function signedCookieValue(value: string, secret: string): string {
+  const signature = createHmac("sha256", secret).update(value).digest("base64");
+  return encodeURIComponent(`${value}.${signature}`);
+}
+
+function assertSessionOnlyWithMarker(response: Response, label: string): void {
+  const entries = response.headers.getSetCookie();
+  const token = entries.find((entry) =>
+    entry.startsWith("better-auth.session_token="),
+  );
+  expect(token, `${label} session_token`).toBeDefined();
+  expect(token?.toLowerCase()).not.toContain("max-age");
+  const marker = entries.find((entry) =>
+    entry.startsWith("better-auth.dont_remember="),
+  );
+  expect(marker, `${label} dont_remember marker`).toBeDefined();
+  expect(marker?.toLowerCase()).not.toContain("max-age=0");
 }
 
 async function signUp(
@@ -1223,6 +1259,73 @@ it("codes email change verify-current-email and disabled change", { timeout: 600
     });
     expect(sendPhone.status).toBe(501);
     expect((await sendPhone.json() as any).code).toBe("SEND_OTP_NOT_IMPLEMENTED");
+
+    // Unconfigured delivery for existing-account reset/forget endpoints
+    // surfaces an empty 500 after the user/veto checks; unknown accounts still
+    // return the non-enumerating success.
+    const resetExisting = await postJson(
+      s.a,
+      origin,
+      "/email-otp/request-password-reset",
+      { email },
+      undefined,
+    );
+    expect(resetExisting.status).toBe(500);
+    const forgetExisting = await postJson(
+      s.a,
+      origin,
+      "/forget-password/email-otp",
+      { email },
+      undefined,
+    );
+    expect(forgetExisting.status).toBe(500);
+    const resetUnknown = await postJson(
+      s.a,
+      origin,
+      "/email-otp/request-password-reset",
+      { email: uniqueEmail("no-send-unknown") },
+      undefined,
+    );
+    expect(resetUnknown.status).toBe(200);
+    expect((await resetUnknown.json() as any).success).toBe(true);
+  });
+
+  await runPair(codesNoSendChangeProfile, async (s) => {
+    const origin = s.profile.origin;
+    const email = uniqueEmail("no-send-change");
+    const cookie = await signUpWithCookie(s, s.a, email, syntheticPassword());
+    const change = await postJson(
+      s.a,
+      origin,
+      "/email-otp/request-email-change",
+      { newEmail: uniqueEmail("no-send-change-new") },
+      cookie,
+    );
+    expect(change.status).toBe(500);
+    const otherEmail = uniqueEmail("no-send-change-existing");
+    await signUpWithCookie(s, s.a, otherEmail, syntheticPassword());
+    const existingChange = await postJson(
+      s.a,
+      origin,
+      "/email-otp/request-email-change",
+      { newEmail: otherEmail },
+      cookie,
+    );
+    expect(existingChange.status).toBe(200);
+    expect((await existingChange.json() as any).success).toBe(true);
+  });
+
+  await runPair(codesOverrideNoSendProfile, async (s) => {
+    const email = uniqueEmail("override-no-send");
+    const signup = await signUp(s, s.a, email, syntheticPassword());
+    expect(signup.status).toBe(200);
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'email-verification-otp-${email}'`,
+      ),
+    ).toHaveLength(0);
   });
 });
 
@@ -1401,18 +1504,29 @@ scenario("codes phone flows", async (s) => {
       code: takenCode,
     })).status,
   ).toBe(200);
+  const duplicateBefore = receiptStart();
+  expect(
+    (await s.a.post("/phone-number/send-otp", { phoneNumber: takenPhone }))
+      .status,
+  ).toBe(200);
+  const duplicateCode = await latestSmsOtp(
+    takenPhone,
+    CODES_PHONE_TEMPLATE,
+    duplicateBefore,
+  );
   const duplicate = await postJson(
     s.a,
     origin,
     "/phone-number/verify",
     {
       phoneNumber: takenPhone,
-      code: takenCode,
+      code: duplicateCode,
       updatePhoneNumber: true,
     },
     cookie,
   );
   expect(duplicate.status).toBe(400);
+  expect((await duplicate.json() as any).code).toBe("PHONE_NUMBER_EXIST");
 
   // disableSession creates/updates without issuing a session cookie.
   const noSessionPhone = uniquePhone();
@@ -1519,6 +1633,86 @@ scenario("codes phone flows", async (s) => {
   });
   expect(unknownReset.status).toBe(200);
   expect((await unknownReset.json() as any).status).toBe(true);
+
+  // /update-user rejects non-null phoneNumber and allows null disassociation.
+  const updateEmail = uniqueEmail("update-phone");
+  const updatePassword = syntheticPassword();
+  const updateCookie = await signUpWithCookie(s, s.a, updateEmail, updatePassword);
+  const rejectedUpdate = await postJson(
+    s.a,
+    origin,
+    "/update-user",
+    { phoneNumber: uniquePhone() },
+    updateCookie,
+  );
+  expect(rejectedUpdate.status).toBe(400);
+  expect((await rejectedUpdate.json() as any).code).toBe(
+    "PHONE_NUMBER_CANNOT_BE_UPDATED",
+  );
+  const clearedUpdate = await postJson(
+    s.a,
+    origin,
+    "/update-user",
+    { phoneNumber: null },
+    updateCookie,
+  );
+  expect(clearedUpdate.status).toBe(200);
+
+  // A truthy sign-up body phoneNumber is rejected by the create hook; an
+  // empty string is falsy and is stripped to null/false.
+  const bodyPhone = uniquePhone();
+  const signupWithPhone = await postJson(
+    s.a,
+    origin,
+    "/sign-up/email",
+    {
+      name: "Body Phone",
+      email: uniqueEmail("body-phone"),
+      password: syntheticPassword(),
+      phoneNumber: bodyPhone,
+    },
+    undefined,
+  );
+  expect(signupWithPhone.status).toBe(400);
+  expect((await signupWithPhone.json() as any).code).toBe(
+    "PHONE_NUMBER_CANNOT_BE_SET",
+  );
+  const emptyPhoneEmail = uniqueEmail("empty-phone");
+  const signupEmptyPhone = await postJson(
+    s.a,
+    origin,
+    "/sign-up/email",
+    {
+      name: "Empty Phone",
+      email: emptyPhoneEmail,
+      password: syntheticPassword(),
+      phoneNumber: "",
+    },
+    undefined,
+  );
+  expect(signupEmptyPhone.status).toBe(200);
+  const emptyPhoneRows = await rowsFor(
+    s,
+    "user",
+    `"email" = '${emptyPhoneEmail}'`,
+  );
+  expect(emptyPhoneRows).toHaveLength(1);
+  expect(emptyPhoneRows[0]!.phoneNumber).toBeNull();
+  expect(emptyPhoneRows[0]!.phoneNumberVerified).toBe(false);
+
+  // Enabled phone fields create a unique index on phoneNumber.
+  const indexes = await s.db.query(
+    `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'user'`,
+  );
+  const indexDefs = (indexes.rows as Array<{ indexdef: string }>).map(
+    (row) => row.indexdef,
+  );
+  expect(
+    indexDefs.some(
+      (definition) =>
+        /unique/i.test(definition) && definition.includes('"phoneNumber"'),
+    ),
+  ).toBe(true);
 });
 
 it("codes phone options and verification policy", { timeout: 600_000 }, async () => {
@@ -1714,16 +1908,23 @@ it("codes phone callback on verification", { timeout: 600_000 }, async () => {
   const sideA = s.pairing.a === "upstream" || s.pairing.bloodMode === "embedded";
   if (sideA) {
     const deadline = Date.now() + 3000;
-    let count = 0;
+    let hooks: Array<{ name: string; data?: unknown }> = [];
     while (Date.now() <= deadline) {
       const trace = await record(s);
-      count = trace.effects.hooks.filter(
+      hooks = trace.effects.hooks.filter(
         (hook) => hook.name === "phone.verified",
-      ).length;
-      if (count >= 1) break;
+      );
+      if (hooks.length >= 1) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    expect(count).toBeGreaterThanOrEqual(1);
+    expect(hooks.length).toBeGreaterThanOrEqual(1);
+    const payload = hooks[0]!.data as {
+      phoneNumber?: string;
+      user?: { phoneNumber?: string; phoneNumberVerified?: boolean };
+    };
+    expect(payload.phoneNumber).toBe(phone);
+    expect(payload.user?.phoneNumber).toBe(phone);
+    expect(payload.user?.phoneNumberVerified).toBe(true);
   }
   });
 });
@@ -1847,6 +2048,61 @@ it("codes delivery failure keeps stored OTP and reports server error", { timeout
     });
     expect(verified.status).toBe(200);
     expect((await verified.json() as any).user.phoneNumberVerified).toBe(true);
+
+    // Existing-user email password-reset delivery failures are swallowed too.
+    const resetEmail = uniqueEmail("delivery-fail-reset");
+    await signUpWithCookie(s, s.a, resetEmail, syntheticPassword());
+    const resetRequest = await s.a.post("/email-otp/request-password-reset", {
+      email: resetEmail,
+    });
+    expect(resetRequest.status).toBe(200);
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'forget-password-otp-${resetEmail}'`,
+      ),
+    ).toHaveLength(1);
+  });
+
+  await runPair(codesFailureRequireProfile, async (s) => {
+    const email = uniqueEmail("delivery-fail-require");
+    const password = syntheticPassword();
+    await signUpWithCookie(s, s.a, email, password);
+    const phone = uniquePhone();
+    await s.db.query(
+      `UPDATE "user" SET "phoneNumber" = $1, "phoneNumberVerified" = false WHERE "email" = $2`,
+      [phone, email],
+    );
+    const signIn = await s.a.post("/sign-in/phone-number", {
+      phoneNumber: phone,
+      password,
+    });
+    expect(signIn.status).toBe(401);
+    expect((await signIn.json() as any).code).toBe("PHONE_NUMBER_NOT_VERIFIED");
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'phone-number-otp-${phone}'`,
+      ),
+    ).toHaveLength(1);
+    await s.db.query(
+      `UPDATE "user" SET "phoneNumberVerified" = true WHERE "email" = $1`,
+      [email],
+    );
+    const resetRequest = await s.a.post("/phone-number/request-password-reset", {
+      phoneNumber: phone,
+    });
+    expect(resetRequest.status).toBe(200);
+    expect((await resetRequest.json() as any).status).toBe(true);
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'phone-number-reset-${phone}'`,
+      ),
+    ).toHaveLength(1);
   });
 });
 
@@ -2083,10 +2339,19 @@ it("codes config, TOML rendering and startup validation", { timeout: 600_000 }, 
       ...codesProfile,
       emailOtp: {
         ...codesProfile.emailOtp!,
-        otpLength: 0,
+        otpLength: -1,
       },
     } as never),
   ).toThrow(/otpLength/i);
+  expect(
+    renderBloodHostConfig({
+      ...codesProfile,
+      emailOtp: {
+        ...codesProfile.emailOtp!,
+        otpLength: 0,
+      },
+    } as never),
+  ).toContain("otp_length = 0");
   expect(() =>
     renderBloodHostConfig({
       ...codesProfile,
@@ -2681,30 +2946,127 @@ it("codes profile validation rejects malformed options", () => {
   const profile = referenceProfile(codesProfile);
   expect(profile.emailOtp?.otpLength).toBe(6);
   expect(profile.phoneNumber?.sendOTP?.template).toBe(CODES_PHONE_TEMPLATE);
-  expect(() =>
-    referenceProfile({
+  const expectBothReject = (candidate: Profile, pattern?: RegExp): void => {
+    if (pattern) {
+      expect(() => referenceProfile(candidate)).toThrow(pattern);
+      expect(() => renderBloodHostConfig(candidate)).toThrow(pattern);
+    } else {
+      expect(() => referenceProfile(candidate)).toThrow();
+      expect(() => renderBloodHostConfig(candidate)).toThrow();
+    }
+  };
+  const expectBothAccept = (candidate: Profile): string => {
+    expect(() => referenceProfile(candidate)).not.toThrow();
+    return renderBloodHostConfig(candidate);
+  };
+
+  // Pinned numeric and generator options accepted by upstream are accepted
+  // by both the profile parser and Blood config rendering/validation.
+  const zeroLength = expectBothAccept({
+    ...codesProfile,
+    emailOtp: { otpLength: 0 },
+  });
+  expect(zeroLength).toContain("otp_length = 0");
+  const largeNumeric = expectBothAccept({
+    ...codesProfile,
+    emailOtp: {
+      ...codesProfile.emailOtp!,
+      otpLength: 17,
+      expiresIn: 400_000_000,
+      allowedAttempts: 1001,
+      rateLimit: { window: 90_000, max: 200_000 },
+    },
+    phoneNumber: {
+      ...codesProfile.phoneNumber!,
+      otpLength: 17,
+      expiresIn: 400_000_000,
+      allowedAttempts: 1001,
+    },
+  });
+  expect(largeNumeric).toContain("otp_length = 17");
+  expect(largeNumeric).toContain("expires_in = 400000000");
+  expect(largeNumeric).toContain("allowed_attempts = 1001");
+  expect(largeNumeric).toContain("rate_limit_window = 90000");
+  expect(largeNumeric).toContain("rate_limit_max = 200000");
+  const suffixRendered = expectBothAccept({
+    ...codesProfile,
+    emailOtp: {
+      ...codesProfile.emailOtp!,
+      generateOTP: { kind: "suffix", value: "99" },
+    },
+  });
+  expect(suffixRendered).toContain('generate_kind = "suffix"');
+  expect(suffixRendered).toContain('generate_value = "99"');
+
+  // Fractional/negative numbers and malformed typed options are rejected
+  // consistently by both profile validation and Blood config validation.
+  for (const candidate of [
+    { ...codesProfile, emailOtp: { otpLength: -1 } },
+    { ...codesProfile, emailOtp: { otpLength: 1.5 } },
+    { ...codesProfile, emailOtp: { expiresIn: -1 } },
+    { ...codesProfile, emailOtp: { expiresIn: 2.5 } },
+    { ...codesProfile, emailOtp: { allowedAttempts: -1 } },
+    {
       ...codesProfile,
-      emailOtp: { otpLength: 0 },
-    }),
-  ).toThrow(/otpLength/i);
-  expect(() =>
-    referenceProfile({
+      emailOtp: { generateOTP: { kind: "fixed" as const } },
+    },
+    {
+      ...codesProfile,
+      emailOtp: {
+        generateOTP: { kind: "default" as const, value: "123" },
+      },
+    },
+    {
       ...codesProfile,
       phoneNumber: { phoneNumberValidator: { kind: "callback" as never } },
-    }),
-  ).toThrow(/kind/i);
-  expect(() =>
-    referenceProfile({
+    },
+    {
+      ...codesProfile,
+      phoneNumber: {
+        phoneNumberValidator: { kind: "any" as const, value: "x" },
+      },
+    },
+    {
+      ...codesProfile,
+      phoneNumber: {
+        phoneNumberValidator: { kind: "prefix" as const },
+      },
+    },
+    {
+      ...codesProfile,
+      phoneNumber: { verifyOTP: { kind: "fixed" as const } },
+    },
+    {
+      ...codesProfile,
+      phoneNumber: {
+        verifyOTP: { kind: "default" as const, value: "654321" },
+      },
+    },
+    {
+      ...codesProfile,
+      phoneNumber: {
+        signUpOnVerification: {
+          getTempEmail: { kind: "fixed" as const },
+        },
+      },
+    },
+  ] as Profile[]) {
+    expectBothReject(candidate);
+  }
+  expectBothReject(
+    {
       ...codesProfile,
       emailOtp: { sendVerificationOTP: { template: "missing.template" } },
-    }),
-  ).toThrow(/not configured/i);
-  expect(() =>
-    referenceProfile({
+    },
+    /not configured/i,
+  );
+  expectBothReject(
+    {
       ...codesProfile,
       phoneNumber: { sendOTP: { template: CODES_EMAIL_TEMPLATE } },
-    }),
-  ).toThrow(/sms template/i);
+    },
+    /sms template|channel/i,
+  );
 });
 
 it("codes phone two-factor login challenge", { timeout: 600_000 }, async () => {
@@ -2781,6 +3143,606 @@ it("codes phone two-factor login challenge", { timeout: 600_000 }, async () => {
   });
 });
 
+it("codes verification create-before veto preserves pinned error codes", { timeout: 600_000 }, async () => {
+  await runPair(codesVetoProfile, async (s) => {
+    const email = uniqueEmail("veto-email");
+    const emits = sideEmitsEffects(s, s.a);
+    if (emits) {
+      const send = await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      });
+      expect(send.status).toBe(500);
+      const sendBody = (await send.json() as any) as {
+        code?: string;
+        message?: string;
+      };
+      expect(sendBody.code).toBe("FAILED_TO_CREATE_VERIFICATION");
+      expect(sendBody.message).toBe("Unable to create verification");
+    } else {
+      // Standalone production hosts withhold probe-only verification hooks.
+      const send = await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      });
+      expect(send.status).toBe(200);
+    }
+
+    // Direct probe calls always run through the full probe config, including
+    // the create.before veto on standalone hosts.
+    const direct = (await s.a.direct(
+      "emailOtp.facade.createVerificationOTP",
+      { body: { email, type: "sign-in" } },
+    )) as {
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    expect(direct.ok).toBe(false);
+    expect(direct.status).toBe(500);
+    expect(direct.code).toBe("FAILED_TO_CREATE_VERIFICATION");
+    expect(direct.message).toBe("Unable to create verification");
+
+    const phone = uniquePhone();
+    const phoneSend = await s.a.post("/phone-number/send-otp", {
+      phoneNumber: phone,
+    });
+    if (emits) {
+      expect(phoneSend.status).toBe(500);
+      const phoneBody = (await phoneSend.json() as any) as {
+        code?: string;
+        message?: string;
+      };
+      expect(phoneBody.code).toBe("FAILED_TO_CREATE_VERIFICATION");
+      expect(phoneBody.message).toBe("Unable to create verification");
+    } else {
+      expect(phoneSend.status).toBe(200);
+    }
+
+    const resetEmail = uniqueEmail("veto-reset");
+    await signUpWithCookie(s, s.a, resetEmail, syntheticPassword());
+    const resetBefore = receiptStart();
+    const reset = await s.a.post("/email-otp/request-password-reset", {
+      email: resetEmail,
+    });
+    expect(reset.status).toBe(200);
+    expect((await reset.json() as any).success).toBe(true);
+    if (emits) {
+      expect(
+        (sink?.receipts ?? [])
+          .slice(resetBefore)
+          .filter((receipt) => receipt.recipient === resetEmail).length,
+      ).toBe(0);
+    }
+
+    const requireEmail = uniqueEmail("veto-require");
+    const requirePassword = syntheticPassword();
+    await signUpWithCookie(s, s.a, requireEmail, requirePassword);
+    const requirePhone = uniquePhone();
+    await s.db.query(
+      `UPDATE "user" SET "phoneNumber" = $1, "phoneNumberVerified" = false WHERE "email" = $2`,
+      [requirePhone, requireEmail],
+    );
+    const signIn = await s.a.post("/sign-in/phone-number", {
+      phoneNumber: requirePhone,
+      password: requirePassword,
+    });
+    if (emits) {
+      expect(signIn.status).toBe(500);
+      const signInBody = (await signIn.json() as any) as {
+        code?: string;
+        message?: string;
+      };
+      expect(signInBody.code).toBe("FAILED_TO_CREATE_VERIFICATION");
+      expect(signInBody.message).toBe("Unable to create verification");
+    } else {
+      expect(signIn.status).toBe(401);
+      expect((await signIn.json() as any).code).toBe("PHONE_NUMBER_NOT_VERIFIED");
+    }
+  });
+});
+
+it("codes pinned numeric option values and zero otp length semantics", { timeout: 600_000 }, async () => {
+  await runPair(codesLargeNumericProfile, async (s) => {
+    const email = uniqueEmail("large-numeric");
+    const emailBefore = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, emailBefore);
+    expect(otp).toMatch(/^\d{17}$/);
+    const emailRows = await rowsFor(
+      s,
+      "verification",
+      `identifier = 'sign-in-otp-${email}'`,
+    );
+    expect(emailRows).toHaveLength(1);
+    expect(
+      Date.parse(String(emailRows[0]!.expiresAt)) > Date.now() + 10 * 365 * 24 * 3600 * 1000,
+    ).toBe(true);
+    const signedIn = await s.b.post("/sign-in/email-otp", { email, otp });
+    expect(signedIn.status).toBe(200);
+
+    const phone = uniquePhone();
+    const phoneBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    const code = await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, phoneBefore);
+    expect(code).toMatch(/^\d{17}$/);
+    const phoneRows = await rowsFor(
+      s,
+      "verification",
+      `identifier = 'phone-number-otp-${phone}'`,
+    );
+    expect(phoneRows).toHaveLength(1);
+    expect(
+      Date.parse(String(phoneRows[0]!.expiresAt)) > Date.now() + 10 * 365 * 24 * 3600 * 1000,
+    ).toBe(true);
+    const verified = await s.b.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code,
+    });
+    expect(verified.status).toBe(200);
+  });
+
+  await runPair(codesZeroOtpLengthProfile, async (s) => {
+    const email = uniqueEmail("zero-length");
+    const emailSend = await s.a.post("/email-otp/send-verification-otp", {
+      email,
+      type: "sign-in",
+    });
+    expect(emailSend.status).toBe(500);
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'sign-in-otp-${email}'`,
+      ),
+    ).toHaveLength(0);
+    const phone = uniquePhone();
+    const phoneSend = await s.a.post("/phone-number/send-otp", {
+      phoneNumber: phone,
+    });
+    expect(phoneSend.status).toBe(500);
+    expect(
+      await rowsFor(
+        s,
+        "verification",
+        `identifier = 'phone-number-otp-${phone}'`,
+      ),
+    ).toHaveLength(0);
+  });
+});
+
+it("codes email generator prefix and suffix kinds", { timeout: 600_000 }, async () => {
+  await runPair(codesEmailPrefixProfile, async (s) => {
+    const email = uniqueEmail("prefix-gen");
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    expect(otp).toMatch(/^12\d{6}$/);
+    expect((await s.b.post("/sign-in/email-otp", { email, otp })).status).toBe(200);
+  });
+  await runPair(codesEmailSuffixProfile, async (s) => {
+    const email = uniqueEmail("suffix-gen");
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    expect(otp).toMatch(/^\d{6}99$/);
+    expect((await s.b.post("/sign-in/email-otp", { email, otp })).status).toBe(200);
+  });
+});
+
+it("codes validateUserInfo gates email-OTP and phone sign-up", { timeout: 600_000 }, async () => {
+  await runPair(codesValidateProfile, async (s) => {
+    const email = uniqueEmail("validate-email");
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    const emailSignUp = await s.a.post("/sign-in/email-otp", { email, otp });
+    expect(emailSignUp.status).toBe(403);
+    const emailBody = (await emailSignUp.json() as any) as {
+      code?: string;
+      message?: string;
+    };
+    expect(emailBody.code).toBe("codes_signup_blocked");
+    expect(emailBody.message).toBe("Codes signup blocked");
+    expect(await rowsFor(s, "user", `"email" = '${email}'`)).toHaveLength(0);
+
+    const phone = uniquePhone();
+    const phoneBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    const code = await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, phoneBefore);
+    const phoneSignUp = await s.a.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code,
+    });
+    expect(phoneSignUp.status).toBe(403);
+    const phoneBody = (await phoneSignUp.json() as any) as {
+      code?: string;
+      message?: string;
+    };
+    expect(phoneBody.code).toBe("codes_signup_blocked");
+    expect(phoneBody.message).toBe("Codes signup blocked");
+    expect(await rowsFor(s, "user", `"phoneNumber" = '${phone}'`)).toHaveLength(0);
+  });
+});
+
+it("codes phone prefix verifyOTP mode", { timeout: 600_000 }, async () => {
+  await runPair(codesPhonePrefixVerifyProfile, async (s) => {
+    const phone = uniquePhone();
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, before);
+    const wrong = await s.a.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code: "123456",
+    });
+    expect(wrong.status).toBe(400);
+    expect((await wrong.json() as any).code).toBe("INVALID_OTP");
+    const verified = await s.a.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code: "654999",
+    });
+    expect(verified.status).toBe(200);
+    expect((await verified.json() as any).user.phoneNumberVerified).toBe(true);
+  });
+});
+
+it("codes dont_remember marker honored by email-OTP and phone session issuance", { timeout: 600_000 }, async () => {
+  await runPair(codesProfile, async (s) => {
+    const origin = s.profile.origin;
+    const marker = `better-auth.dont_remember=${signedCookieValue(
+      "true",
+      s.profile.keys.secret,
+    )}`;
+    const email = uniqueEmail("marker-signin");
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    const signedIn = await postJson(
+      s.a,
+      origin,
+      "/sign-in/email-otp",
+      { email, otp },
+      marker,
+    );
+    expect(signedIn.status).toBe(200);
+    assertSessionOnlyWithMarker(signedIn, "email-otp sign-in");
+    const signInCookies = setCookieValues(signedIn);
+    const sessionCookie = `better-auth.session_token=${signInCookies.get("better-auth.session_token")}`;
+
+    // change-email reissues the session cookie honoring the marker.
+    const newEmail = uniqueEmail("marker-change");
+    const changeRequest = await postJson(
+      s.a,
+      origin,
+      "/email-otp/request-email-change",
+      { newEmail },
+      `${sessionCookie}; ${marker}`,
+    );
+    expect(changeRequest.status).toBe(200);
+    const changeOtp = await latestEmailOtp(
+      newEmail,
+      CODES_EMAIL_TEMPLATE,
+      before,
+    );
+    const changed = await postJson(
+      s.a,
+      origin,
+      "/email-otp/change-email",
+      { newEmail, otp: changeOtp },
+      `${sessionCookie}; ${marker}`,
+    );
+    expect(changed.status).toBe(200);
+    assertSessionOnlyWithMarker(changed, "email-otp change-email");
+
+    // Phone verify session issuance honors the marker.
+    const phone = uniquePhone();
+    const phoneBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    const code = await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, phoneBefore);
+    const verified = await postJson(
+      s.a,
+      origin,
+      "/phone-number/verify",
+      { phoneNumber: phone, code },
+      marker,
+    );
+    expect(verified.status).toBe(200);
+    assertSessionOnlyWithMarker(verified, "phone verify");
+  });
+
+  await runPair(codesOverrideVerificationProfile, async (s) => {
+    const origin = s.profile.origin;
+    const marker = `better-auth.dont_remember=${signedCookieValue(
+      "true",
+      s.profile.keys.secret,
+    )}`;
+    const email = uniqueEmail("marker-verify");
+    const signupBefore = receiptStart();
+    await signUpWithCookie(s, s.a, email, syntheticPassword());
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "email-verification",
+      })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    expect(signupBefore).toBeLessThanOrEqual(before);
+    const verified = await postJson(
+      s.a,
+      origin,
+      "/email-otp/verify-email",
+      { email, otp },
+      marker,
+    );
+    expect(verified.status).toBe(200);
+    const body = (await verified.json() as any) as { token?: string | null };
+    expect(typeof body.token).toBe("string");
+    expect(body.token?.length).toBeGreaterThan(0);
+    assertSessionOnlyWithMarker(verified, "email-otp verify-email auto sign-in");
+  });
+});
+
+it("codes reset password rollback keeps OTP usable", { timeout: 600_000 }, async () => {
+  await runPair(codesProfile, async (s) => {
+    const origin = s.profile.origin;
+    const email = uniqueEmail("rollback-email");
+    const password = syntheticPassword();
+    await signUpWithCookie(s, s.a, email, password);
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/request-password-reset", { email })).status,
+    ).toBe(200);
+    const otp = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    const newPassword = syntheticPassword();
+    await s.db.query(
+      `CREATE OR REPLACE FUNCTION codes_fail_account_update() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected account update failure'; END; $$ LANGUAGE plpgsql`,
+    );
+    await s.db.query(
+      `DROP TRIGGER IF EXISTS codes_fail_account_update ON "account"`,
+    );
+    await s.db.query(
+      `CREATE TRIGGER codes_fail_account_update BEFORE UPDATE ON "account" FOR EACH ROW EXECUTE FUNCTION codes_fail_account_update()`,
+    );
+    try {
+      const failed = await s.a.post("/email-otp/reset-password", {
+        email,
+        otp,
+        password: newPassword,
+      });
+      expect(failed.status).toBe(500);
+      expect(
+        await rowsFor(
+          s,
+          "verification",
+          `identifier = 'forget-password-otp-${email}'`,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await s.db.query(
+        `DROP TRIGGER IF EXISTS codes_fail_account_update ON "account"`,
+      );
+    }
+    const retried = await s.a.post("/email-otp/reset-password", {
+      email,
+      otp,
+      password: newPassword,
+    });
+    expect(retried.status).toBe(200);
+    const signedIn = await postJson(s.a, origin, "/sign-in/email", {
+      email,
+      password: newPassword,
+    });
+    expect(signedIn.status).toBe(200);
+
+    const phone = uniquePhone();
+    const phoneBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    const code = await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, phoneBefore);
+    const verified = await s.a.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code,
+    });
+    expect(verified.status).toBe(200);
+    const phoneCookie = cookieHeaderFromValues(setCookieValues(verified));
+    expect(
+      ((await s.a.direct("setPassword", {
+        newPassword: password,
+        cookie: phoneCookie,
+      })) as { status?: boolean }).status,
+    ).toBe(true);
+    const resetBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/request-password-reset", {
+        phoneNumber: phone,
+      })).status,
+    ).toBe(200);
+    const resetOtp = await latestSmsOtp(
+      phone,
+      CODES_PHONE_RESET_TEMPLATE,
+      resetBefore,
+    );
+    const phoneNewPassword = syntheticPassword();
+    await s.db.query(
+      `CREATE TRIGGER codes_fail_account_update BEFORE UPDATE ON "account" FOR EACH ROW EXECUTE FUNCTION codes_fail_account_update()`,
+    );
+    try {
+      const failed = await s.a.post("/phone-number/reset-password", {
+        phoneNumber: phone,
+        otp: resetOtp,
+        newPassword: phoneNewPassword,
+      });
+      expect(failed.status).toBe(500);
+      expect(
+        await rowsFor(
+          s,
+          "verification",
+          `identifier = 'phone-number-reset-${phone}'`,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await s.db.query(
+        `DROP TRIGGER IF EXISTS codes_fail_account_update ON "account"`,
+      );
+    }
+    const retriedPhone = await s.a.post("/phone-number/reset-password", {
+      phoneNumber: phone,
+      otp: resetOtp,
+      newPassword: phoneNewPassword,
+    });
+    expect(retriedPhone.status).toBe(200);
+  });
+});
+
+it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_000 }, async () => {
+  await runPair(codesPhoneTwoFactorAdminProfile, async (s) => {
+    const origin = s.profile.origin;
+    const adminEmail = uniqueEmail("phone-admin");
+    const adminPassword = syntheticPassword();
+    await signUpWithCookie(s, s.a, adminEmail, adminPassword);
+    await s.db.query(
+      `UPDATE "user" SET "role" = 'admin' WHERE "email" = $1`,
+      [adminEmail],
+    );
+    const adminSignIn = await postJson(s.a, origin, "/sign-in/email", {
+      email: adminEmail,
+      password: adminPassword,
+    });
+    expect(adminSignIn.status).toBe(200);
+    const adminCookie = cookieHeaderFromValues(setCookieValues(adminSignIn));
+    const createdEmail = uniqueEmail("admin-created-phone");
+    const droppedPhone = uniquePhone();
+    const created = await postJson(
+      s.a,
+      origin,
+      "/admin/create-user",
+      {
+        name: "Admin Created",
+        email: createdEmail,
+        password: syntheticPassword(),
+        data: { phoneNumber: droppedPhone },
+      },
+      adminCookie,
+    );
+    expect(created.status).toBe(200);
+    const createdBody = (await created.json() as any) as {
+      user: { phoneNumber?: string | null; phoneNumberVerified?: boolean };
+    };
+    expect(createdBody.user.phoneNumber ?? null).toBeNull();
+    expect(createdBody.user.phoneNumberVerified ?? false).toBe(false);
+    const createdRows = await rowsFor(
+      s,
+      "user",
+      `"email" = '${createdEmail}'`,
+    );
+    expect(createdRows).toHaveLength(1);
+    expect(createdRows[0]!.phoneNumber).toBeNull();
+    expect(createdRows[0]!.phoneNumberVerified).toBe(false);
+
+    // Banned user with 2FA enabled gets BANNED_USER before any 2FA challenge.
+    const phone = uniquePhone();
+    const phoneBefore = receiptStart();
+    expect(
+      (await s.a.post("/phone-number/send-otp", { phoneNumber: phone })).status,
+    ).toBe(200);
+    const code = await latestSmsOtp(phone, CODES_PHONE_TEMPLATE, phoneBefore);
+    const verified = await s.a.post("/phone-number/verify", {
+      phoneNumber: phone,
+      code,
+    });
+    expect(verified.status).toBe(200);
+    const verifiedBody = (await verified.json() as any) as {
+      user: { id: string };
+    };
+    const phoneCookie = cookieHeaderFromValues(setCookieValues(verified));
+    const password = syntheticPassword();
+    expect(
+      ((await s.a.direct("setPassword", {
+        newPassword: password,
+        cookie: phoneCookie,
+      })) as { status?: boolean }).status,
+    ).toBe(true);
+    const enable = await postJson(
+      s.a,
+      origin,
+      "/two-factor/enable",
+      { password, method: "totp" },
+      phoneCookie,
+    );
+    expect(enable.status).toBe(200);
+    const enrollment = (await enable.json() as any) as { totpURI?: string };
+    expect(typeof enrollment.totpURI).toBe("string");
+    const confirm = await postJson(
+      s.a,
+      origin,
+      "/two-factor/verify-totp",
+      { code: totpFromUri(enrollment.totpURI!) },
+      phoneCookie,
+    );
+    expect(confirm.status).toBe(200);
+    await s.db.query(
+      `UPDATE "user" SET "banned" = true WHERE "id" = $1`,
+      [verifiedBody.user.id],
+    );
+    const banned = await postJson(
+      s.a,
+      origin,
+      "/sign-in/phone-number",
+      { phoneNumber: phone, password },
+      undefined,
+    );
+    expect(banned.status).toBe(403);
+    expect((await banned.json() as any).code).toBe("BANNED_USER");
+    const bannedCookies = banned.headers.getSetCookie();
+    expect(
+      bannedCookies.some((entry) =>
+        entry.startsWith("better-auth.two_factor="),
+      ),
+    ).toBe(false);
+    expect(
+      bannedCookies.some((entry) =>
+        entry.startsWith("better-auth.session_token="),
+      ),
+    ).toBe(false);
+  });
+});
+
 it("codes email verification and password-reset hook effects", { timeout: 600_000 }, async () => {
   await runPair(codesHooksProfile, async (s) => {
     const origin = s.profile.origin;
@@ -2835,6 +3797,35 @@ it("codes email verification and password-reset hook effects", { timeout: 600_00
       const names = new Set(trace.effects.hooks.map((hook) => hook.name));
       for (const name of expected) {
         expect(names.has(name), name).toBe(true);
+      }
+      for (const name of [
+        "email.verification.before",
+        "email.verification.after",
+        "password.reset",
+      ]) {
+        const hook = trace.effects.hooks.find((entry) => entry.name === name);
+        const payload = hook?.data as { user?: { email?: string; emailVerified?: boolean } };
+        expect(payload.user?.email).toBe(email);
+      }
+      const verifiedHook = trace.effects.hooks.find(
+        (entry) => entry.name === "email.verification.after",
+      );
+      expect(
+        (verifiedHook?.data as { user?: { emailVerified?: boolean } }).user
+          ?.emailVerified,
+      ).toBe(true);
+      for (const name of [
+        "verification.create.after",
+        "verification.delete.after",
+      ]) {
+        const hook = trace.effects.hooks.find((entry) => entry.name === name);
+        const verification = (hook?.data as {
+          verification?: { id?: string; expiresAt?: string; createdAt?: string };
+        })?.verification;
+        expect(typeof verification?.id).toBe("string");
+        expect(verification?.id?.length).toBeGreaterThan(0);
+        expect(Number.isNaN(Date.parse(String(verification?.expiresAt)))).toBe(false);
+        expect(Number.isNaN(Date.parse(String(verification?.createdAt)))).toBe(false);
       }
     }
     expect(origin).toBeTruthy();

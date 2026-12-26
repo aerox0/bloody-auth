@@ -283,6 +283,14 @@ priv fn email_otp_generate_otp(
     let _ = otp_type
     match config.email_otp.generate_kind {
         .Default => {
+            if config.email_otp.otp_length == 0u64 {
+                // Upstream generateRandomString(0) throws "Length must be a
+                // positive integer." instead of issuing an empty OTP.
+                return Result.Err(email_otp_auth_error(
+                    500u16,
+                    "Internal Server Error".clone(),
+                ))
+            }
             let outcome: Result<str, AuthError> = try {
                 Result.Ok(two_factor_random_string(
                     config.email_otp.otp_length,
@@ -301,6 +309,9 @@ priv fn email_otp_generate_otp(
             } else {
                 config.email_otp.otp_length - prefix.len
             };
+            if remaining == 0u64 {
+                return Result.Ok(prefix)
+            }
             let suffix: Result<str, AuthError> = try {
                 Result.Ok(two_factor_random_string(remaining, .Digits)?)
             } catch {
@@ -312,15 +323,24 @@ priv fn email_otp_generate_otp(
             }
         },
         .Suffix => {
-            let outcome: Result<str, AuthError> = try {
-                Result.Ok(two_factor_random_string(
-                    config.email_otp.otp_length,
-                    .Digits,
-                )?)
+            let suffix: str = config.email_otp.generate_value.clone()
+            let remaining: u64 = if suffix.len >= config.email_otp.otp_length {
+                0u64
+            } else {
+                config.email_otp.otp_length - suffix.len
+            };
+            if remaining == 0u64 {
+                return Result.Ok(suffix)
+            }
+            let prefix: Result<str, AuthError> = try {
+                Result.Ok(two_factor_random_string(remaining, .Digits)?)
             } catch {
                 err => Result.Err(err)
             };
-            outcome
+            match prefix {
+                .Ok(value) => Result.Ok("${value}${suffix}"),
+                .Err(err) => Result.Err(err),
+            }
         },
     }
 }
@@ -702,6 +722,15 @@ priv fn email_otp_auth_error(status: u16, message: str) -> AuthError {
     AuthError.new(cause, status, "EMAIL_OTP_ERROR".clone(), message)
 }
 
+priv fn email_otp_failed_to_create_verification() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "FAILED_TO_CREATE_VERIFICATION".clone(),
+        "Unable to create verification".clone(),
+    )
+}
+
 priv fn email_otp_run_hooks(
     config: Config,
     kind: str,
@@ -792,10 +821,7 @@ pub fn email_otp_send_verification_action(
             if !should_send {
                 return Result.Ok(())
             }
-            return Result.Err(email_otp_auth_error(
-                500u16,
-                "Unable to create verification".clone(),
-            ))
+            return Result.Err(email_otp_failed_to_create_verification())
         },
     };
     let recipient: str = match user.clone() {
@@ -858,11 +884,16 @@ pub fn email_otp_override_send_verification(
     std.sys.Random,
     EmailServices,
 } {
-    email_otp_send_verification_action(
+    // Upstream wraps the overridden verification send in
+    // `runInBackgroundOrAwait`, which logs and swallows action/delivery errors
+    // so the surrounding verification request still succeeds.
+    let outcome: Result<(), AuthError> = email_otp_send_verification_action(
         config,
         email,
         "email-verification".clone(),
-    )
+    );
+    let _ = outcome
+    Result.Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -992,10 +1023,14 @@ priv fn email_otp_session_headers(
         call.clone(),
         config.cookies.clone(),
     )
+    // Upstream setSessionCookie receives no explicit remember choice from
+    // email-otp routes, so an existing signed dont_remember marker forces a
+    // session-only cookie/cache and is re-set rather than cleared.
+    let effective_remember: bool = remember && !had_marker
     let headers: Vec<Header> = session_headers_with_marker(
         session.token.clone(),
         config.cookies.clone(),
-        remember,
+        effective_remember,
         had_marker,
     )
     let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
@@ -1005,7 +1040,7 @@ priv fn email_otp_session_headers(
         session,
         user,
         now_ms,
-        !remember,
+        !effective_remember,
         headers.clone(),
     )?
     let out: Vec<Header> = headers
@@ -1049,8 +1084,16 @@ pub fn email_otp_feature(config: Config) -> Feature fails { AuthError } {
             "email-otp feature is not enabled".clone(),
         )
     }
-    let limit_window: u64 = config.email_otp.rate_limit_window_seconds
-    let limit_max: u64 = config.email_otp.rate_limit_max_requests
+    let limit_window: u64 = if config.email_otp.rate_limit_window_seconds == 0u64 {
+        DEFAULT_EMAIL_OTP_RATE_LIMIT_WINDOW_SECONDS
+    } else {
+        config.email_otp.rate_limit_window_seconds
+    }
+    let limit_max: u64 = if config.email_otp.rate_limit_max_requests == 0u64 {
+        DEFAULT_EMAIL_OTP_RATE_LIMIT_MAX_REQUESTS
+    } else {
+        config.email_otp.rate_limit_max_requests
+    }
     let mut_ops: Vec<Operation> = Vec.new<Operation>()
     mut_ops.push(Operation {
         id: "sendVerificationOTP".clone(),
@@ -1513,12 +1556,7 @@ pub fn email_otp_send_verification(call: Call) -> Reply needs {
         email_otp_send_verification_action(config.clone(), email, otp_type);
     match outcome {
         .Ok(()) => Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
-        .Err(err) => {
-            if err.code == "EMAIL_OTP_DELIVERY_FAILED" {
-                return Reply.empty(500u16)
-            }
-            error_reply(err)
-        },
+        .Err(err) => error_reply(err),
     }
 }
 
@@ -1944,12 +1982,11 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                             "Invalid OTP".clone(),
                         )
                     },
-                    .Err(_) => {
-                        return credential_error(
-                            400u16,
-                            "INVALID_OTP".clone(),
-                            "Invalid OTP".clone(),
-                        )
+                    .Err(err) => {
+                        if err.status >= 500u16 {
+                            return Reply.empty(500u16)
+                        }
+                        return error_reply(err)
                     },
                 }
             }
@@ -1968,6 +2005,7 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                 .Ok(value) => value,
                 .Err(err) => return error_reply(err),
             };
+            let reject_phone: bool = phone_number_body_has_phone_json(extra_raw.clone());
             let projected_result: Result<str, AuthError> = try {
                 Result.Ok(project_additional_input(
                     extra_raw,
@@ -1997,6 +2035,7 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                     candidate,
                     fields_json,
                     Option.None,
+                    reject_phone,
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -2116,6 +2155,11 @@ pub fn email_otp_request_password_reset(call: Call) -> Reply needs {
         .Some(value) => value,
         .None => return Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
     };
+    if !config.email_otp.send_otp_configured {
+        // Upstream calls an undefined sendVerificationOTP callback here, which
+        // surfaces as an empty 500 after the user/veto checks above.
+        return Reply.empty(500u16)
+    }
     let delivered: Result<(), AuthError> = email_otp_deliver(
         config.clone(),
         target_user.email.clone(),
@@ -2124,12 +2168,7 @@ pub fn email_otp_request_password_reset(call: Call) -> Reply needs {
     );
     match delivered {
         .Ok(()) => Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
-        .Err(err) => {
-            if err.code == "EMAIL_OTP_DELIVERY_FAILED" {
-                return Reply.empty(500u16)
-            }
-            error_reply(err)
-        },
+        .Err(err) => error_reply(err),
     }
 }
 
@@ -2360,13 +2399,7 @@ pub fn email_otp_request_email_change(call: Call) -> Reply needs {
     };
     let reply: Reply = match outcome {
         .Ok(value) => value,
-        .Err(err) => {
-            if err.code == "EMAIL_OTP_DELIVERY_FAILED" {
-                Reply.empty(500u16)
-            } else {
-                error_reply(err)
-            }
-        },
+        .Err(err) => error_reply(err),
     };
     email_otp_prepend_headers(reply, session_headers)
 }
@@ -2448,6 +2481,11 @@ priv fn email_otp_request_email_change_inner(
             let otp: str = match otp_opt {
                 .Some(value) => value,
                 .None => return Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+            }
+            if !config.email_otp.send_otp_configured {
+                // Upstream calls an undefined sendVerificationOTP callback here,
+                // which surfaces as an empty 500 after the user/veto checks.
+                return Reply.empty(500u16)
             }
             email_otp_deliver(
                 config.clone(),

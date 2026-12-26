@@ -455,4 +455,151 @@ export const codesFailureProfile: Profile = codesProfileFor({
   phoneNumber: defaultPhoneNumber(),
 });
 
+export const codesFailureRequireProfile: Profile = codesProfileFor({
+  id: "codes-failure-require",
+  deliveryEnv: CODES_FAIL_ENV,
+  emailOtp: defaultEmailOtp(),
+  phoneNumber: {
+    ...defaultPhoneNumber(),
+    requireVerification: true,
+  },
+});
+
+export const codesVetoProfile: Profile = codesProfileFor({
+  id: "codes-veto",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    generateOTP: { kind: "fixed", value: "123456" },
+  },
+  phoneNumber: {
+    ...defaultPhoneNumber(),
+    requireVerification: true,
+  },
+  effects: {
+    hooks: [
+      { hook: "verification.create.before", name: "verification.create.before" },
+    ],
+  },
+});
+
+export const codesLargeNumericProfile: Profile = codesProfileFor({
+  id: "codes-large-numeric",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    otpLength: 17,
+    expiresIn: 400_000_000,
+    allowedAttempts: 1001,
+    rateLimit: { window: 90_000, max: 200_000 },
+  },
+  phoneNumber: {
+    ...defaultPhoneNumber(),
+    otpLength: 17,
+    expiresIn: 400_000_000,
+    allowedAttempts: 1001,
+  },
+});
+
+export const codesZeroOtpLengthProfile: Profile = codesProfileFor({
+  id: "codes-zero-otp-length",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    otpLength: 0,
+  },
+  phoneNumber: {
+    ...defaultPhoneNumber(),
+    otpLength: 0,
+  },
+});
+
+export const codesEmailPrefixProfile: Profile = codesProfileFor({
+  id: "codes-email-prefix",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    otpLength: 8,
+    generateOTP: { kind: "prefix", value: "12" },
+  },
+  phoneNumber: defaultPhoneNumber(),
+});
+
+export const codesEmailSuffixProfile: Profile = codesProfileFor({
+  id: "codes-email-suffix",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    otpLength: 8,
+    generateOTP: { kind: "suffix", value: "99" },
+  },
+  phoneNumber: defaultPhoneNumber(),
+});
+
+export const codesValidateProfile: Profile = codesProfileFor({
+  id: "codes-validate",
+  emailOtp: {
+    ...defaultEmailOtp(),
+    generateOTP: { kind: "fixed", value: "123456" },
+  },
+  phoneNumber: defaultPhoneNumber(),
+  options: {
+    user: {
+      validateUserInfo: {
+        action: "create-user",
+        providerId: "",
+        errorCode: "codes_signup_blocked",
+        errorDescription: "Codes signup blocked",
+      },
+    },
+  },
+});
+
+export const codesPhonePrefixVerifyProfile: Profile = codesProfileFor({
+  id: "codes-phone-prefix-verify",
+  emailOtp: defaultEmailOtp(),
+  phoneNumber: {
+    ...defaultPhoneNumber(),
+    verifyOTP: { kind: "prefix", value: "654" },
+  },
+});
+
+export const codesNoSendChangeProfile: Profile = codesProfileFor({
+  id: "codes-no-send-change",
+  emailOtp: {
+    otpLength: 6,
+    expiresIn: 300,
+    allowedAttempts: 3,
+    storeOTP: "plain",
+    changeEmail: { enabled: true },
+  },
+});
+
+export const codesOverrideNoSendProfile: Profile = codesProfileFor({
+  id: "codes-override-no-send",
+  emailOtp: {
+    otpLength: 6,
+    expiresIn: 300,
+    allowedAttempts: 3,
+    storeOTP: "plain",
+    overrideDefaultEmailVerification: true,
+    sendVerificationOnSignUp: true,
+  },
+  options: {
+    emailVerification: {
+      enabled: true,
+      sendOnSignUp: true,
+    },
+  },
+});
+
+export const codesPhoneTwoFactorAdminProfile: Profile = codesProfileFor({
+  id: "codes-phone-two-factor-admin",
+  emailOtp: defaultEmailOtp(),
+  phoneNumber: defaultPhoneNumber(),
+  base: {
+    ...defaultProfile,
+    twoFactor: {
+      totp: { digits: 6, period: 30 },
+      backupCodes: { storeBackupCodes: "encrypted", amount: 10, length: 10 },
+    },
+    admin: { defaultRole: "user" },
+  },
+});
+
 export default codesProfile;
