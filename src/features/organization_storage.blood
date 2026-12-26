@@ -944,32 +944,6 @@ pub fn org_list_output_json(
     out
 }
 
-pub fn org_list_output_json_all(
-    config: Config,
-    model: str,
-) -> Vec<str> needs { sql.Db } fails { AuthError } {
-    let columns: str = physical_select_list(config.clone(), model.clone(), false)
-    let table: str = qualified_table(config.clone(), model.clone())
-    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table}) t"
-    let result: Result<Vec<RowJson>, sql.Error> = try {
-        Result.Ok(sql.query_as<RowJson>(statement, [])?)
-    } catch {
-        err => Result.Err(err),
-    };
-    let rows: Vec<RowJson> = match result {
-        .Ok(value) => value,
-        .Err(_) => fail org_storage_error(),
-    };
-    let out: Vec<str> = Vec.new<str>()
-    for row in rows {
-        match org_output_json(config.clone(), model.clone(), row.row_json) {
-            .Some(value) => out.push(value),
-            .None => fail org_storage_error(),
-        }
-    }
-    out
-}
-
 pub fn org_count_output_where(
     config: Config,
     model: str,
@@ -1226,4 +1200,53 @@ pub fn org_transition_invitation_output_json(
         .Some(value) => org_output_json(config, "invitation".clone(), value.row_json),
         .None => Option.None,
     }
+}
+
+@derive(Eq)
+pub struct OrgTeamFullView {
+    pub json: str,
+    pub member_count_json: str,
+}
+
+/// Team rows joined by getFullOrganization include the raw `memberCount`
+/// column like upstream `findFullOrganization`, unlike list/create team output.
+pub fn org_team_full_views(
+    config: Config,
+    organization_id: str,
+) -> Vec<OrgTeamFullView> needs { sql.Db } fails { AuthError } {
+    let columns: str = physical_select_list(config.clone(), "team".clone(), false)
+    let table: str = qualified_table(config.clone(), "team".clone())
+    let org_col_name: str = org_col(config.clone(), "team".clone(), "organizationId".clone(), "organizationId".clone())
+    let count_col: str = org_col(config.clone(), "team".clone(), "memberCount".clone(), "memberCount".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "team".clone(), "organizationId".clone(), organization_id)?
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(org_col_name)} = ?) t"
+    let result: Result<Vec<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_as<RowJson>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let rows: Vec<RowJson> = match result {
+        .Ok(value) => value,
+        .Err(_) => fail org_storage_error(),
+    };
+    let out: Vec<OrgTeamFullView> = Vec.new<OrgTeamFullView>()
+    for row in rows {
+        let projected: str = match org_output_json(config.clone(), "team".clone(), row.row_json.clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let raw_root: std.json.Value = match org_parse_json(row.row_json) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let count_value: std.json.Value = match org_json_field(raw_root, count_col.clone()) {
+            .Some(value) => value,
+            .None => std.json.Value.Number { value: std.json.Number { text: "0".clone() } },
+        };
+        out.push(OrgTeamFullView {
+            json: projected,
+            member_count_json: count_value.encode(),
+        })
+    }
+    out
 }

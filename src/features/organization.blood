@@ -884,7 +884,7 @@ pub fn org_without_creator_role_invitations(
     out
 }
 
-priv fn org_merge_permission_statements(
+pub fn org_merge_permission_statements(
     base: Vec<AccessStatement>,
     permission: std.json.Value,
 ) -> Vec<AccessStatement> {
@@ -1252,7 +1252,6 @@ pub fn organization_public_types() -> Vec<PublicType> {
             PublicField { name: "expiresAt".clone(), type_name: "str".clone(), optional: false },
             PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
             PublicField { name: "inviterId".clone(), type_name: "str".clone(), optional: false },
-            PublicField { name: "teamId".clone(), type_name: "str".clone(), optional: true },
         ],
     })
     types.push(PublicType {
@@ -1663,6 +1662,35 @@ pub fn organization_extension_validators(config: Config) -> Vec<ValidatorSpec> {
     specs
 }
 
+pub fn organization_public_types_for(config: Config) -> Vec<PublicType> {
+    let mut_types: Vec<PublicType> = organization_public_types()
+    if config.organization.teams_enabled {
+        let ti: u64 = 0u64
+        while ti < mut_types.len() {
+            if mut_types[ti].name == "Invitation" {
+                let mut_fields: Vec<PublicField> = Vec.new<PublicField>()
+                for field in mut_types[ti].fields.clone() {
+                    mut_fields.push(field.clone())
+                }
+                mut_fields.push(PublicField {
+                    name: "teamId".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                })
+                mut_types[ti] = PublicType {
+                    fields: mut_fields,
+                    ..mut_types[ti].clone()
+                }
+            }
+            ti += 1u64
+        }
+    }
+    for entry in organization_extension_public_types(config.clone()) {
+        mut_types.push(entry.clone())
+    }
+    mut_types
+}
+
 pub fn organization_feature(config: Config) -> Feature fails { AuthError } {
     if !config.features.organization || !config.organization.enabled {
         fail org_auth_error(
@@ -2013,12 +2041,9 @@ pub fn organization_feature(config: Config) -> Feature fails { AuthError } {
         mut_operations.push(org_op("deleteOrgRole".clone(), .Post, "/organization/delete-role".clone(), .Public, .Stored, "OrganizationDeleteRoleInput".clone(), "OrganizationDeleteRoleOutput".clone(), Option.Some("organization_deleteOrgRole_json".clone()), delete_role_codes))
         mut_operations.push(org_op("listOrgRoles".clone(), .Get, "/organization/list-roles".clone(), .Public, .Stored, "OrganizationListRolesInput".clone(), "OrganizationRole".clone(), Option.None, list_roles_codes))
         mut_operations.push(org_op("getOrgRole".clone(), .Get, "/organization/get-role".clone(), .Public, .Stored, "OrganizationGetRoleInput".clone(), "OrganizationRole".clone(), Option.None, get_role_codes))
-        mut_operations.push(org_op("updateOrgRole".clone(), .Post, "/organization/update-role".clone(), .Public, .Stored, "OrganizationUpdateRoleInput".clone(), "OrganizationUpdateRoleOutput".clone(), Option.None, update_role_codes))
+        mut_operations.push(org_op("updateOrgRole".clone(), .Post, "/organization/update-role".clone(), .Public, .Stored, "OrganizationUpdateRoleInput".clone(), "OrganizationUpdateRoleOutput".clone(), Option.Some("organization_updateOrgRole_json".clone()), update_role_codes))
     }
-    let mut_types: Vec<PublicType> = organization_public_types()
-    for entry in organization_extension_public_types(config.clone()) {
-        mut_types.push(entry.clone())
-    }
+    let mut_types: Vec<PublicType> = organization_public_types_for(config.clone())
     if config.organization.teams_enabled {
         mut_types.push(PublicType {
             name: "OrganizationTeamMessageOutput".clone(),
@@ -3075,12 +3100,18 @@ priv fn org_get_full_organization_inner(call: Call, session_ctx: SessionContext)
     let with_invitations: str = org_merge_object_one(with_members, "invitations".clone(), org_array_json(invitations_json))
     let mut_full: str = with_invitations.clone()
     if config.organization.teams_enabled {
-        let team_items: Vec<str> = org_list_output_json(
+        let team_views: Vec<OrgTeamFullView> = org_team_full_views(
             config.clone(),
-            "team".clone(),
-            "organizationId".clone(),
             organization.id.clone(),
         )?
+        let team_items: Vec<str> = Vec.new<str>()
+        for view in team_views {
+            team_items.push(org_object_set_key(
+                view.json.clone(),
+                "memberCount".clone(),
+                view.member_count_json.clone(),
+            ))
+        }
         mut_full = org_merge_object_one(mut_full, "teams".clone(), org_array_json(team_items))
     }
     org_json_text_reply(200u16, mut_full)
@@ -4522,8 +4553,20 @@ priv fn org_remove_member_inner(call: Call, session_ctx: SessionContext) -> Repl
     };
     let before_payload: str = "{\"member\":${target_out},\"user\":${org_user_public_json(removed_user.clone())},\"organization\":${org_organization_hook_json(config.clone(), organization.clone())?}}".clone()
     organization_before_hooks(config.clone(), "beforeRemoveMember".clone(), before_payload)?
-    let _ = org_delete_by_id(config.clone(), "member".clone(), target.id.clone())?
-    org_cleanup_member_teams(config.clone(), organization_id.clone(), target.user_id.clone())?
+    let cleanup_outcome: Result<(), AuthError> = try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = org_delete_by_id(config.clone(), "member".clone(), target.id.clone())?
+                org_cleanup_member_teams(config.clone(), organization_id.clone(), target.user_id.clone())?
+                ()
+            }
+        })?;
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+        _ => Result.Err(org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    cleanup_outcome?
     if session_ctx.user.id == target.user_id && org_session_active_organization(session_ctx.clone()) == Option.Some(organization_id.clone()) {
         let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
     }
@@ -4759,8 +4802,20 @@ priv fn org_leave_inner(call: Call, session_ctx: SessionContext) -> Reply needs 
         }
     }
     let member_out: str = org_member_payload_json(config.clone(), member.clone())?
-    let _ = org_delete_by_id(config.clone(), "member".clone(), member.id.clone())?
-    org_cleanup_member_teams(config.clone(), organization_id.clone(), session_ctx.user.id.clone())?
+    let cleanup_outcome: Result<(), AuthError> = try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = org_delete_by_id(config.clone(), "member".clone(), member.id.clone())?
+                org_cleanup_member_teams(config.clone(), organization_id.clone(), session_ctx.user.id.clone())?
+                ()
+            }
+        })?;
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+        _ => Result.Err(org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    cleanup_outcome?
     if org_session_active_organization(session_ctx.clone()) == Option.Some(organization_id.clone()) {
         let _ = org_set_session_active_org(config.clone(), session_ctx.session.token.clone(), Option.None)?
     }
@@ -5049,15 +5104,6 @@ priv fn org_role_output_parsed(config: Config, id: str) -> Option<str> needs { s
     ))
 }
 
-priv fn org_role_by_id_json(config: Config, id: str) -> Option<str> needs { sql.Db } fails { AuthError } {
-    org_find_output_json(
-        config,
-        "organizationRole".clone(),
-        "id".clone(),
-        id,
-    )?
-}
-
 priv fn org_normalize_role_name(role: str) -> str fails { AuthError } {
     let lowered: str = credential_ascii_lower(role.trim().clone())
     let list: Vec<str> = parse_role_list(lowered.clone())
@@ -5194,6 +5240,19 @@ priv fn org_role_missing_reply(action: str, missing: Vec<str>) -> Reply {
 
 priv fn org_role_output_with_permission(role_json: str, permission: std.json.Value) -> str {
     org_object_set_key(role_json, "permission".clone(), permission.encode())
+}
+
+priv fn org_role_parse_stored_permission(
+    permission_text: str,
+    allow_empty: bool,
+) -> std.json.Value fails { AuthError } {
+    if allow_empty && permission_text.is_empty() {
+        return std.json.Value.Null
+    }
+    match org_parse_json(permission_text) {
+        .Some(value) => value,
+        .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
+    }
 }
 
 priv fn org_role_parse_permission(permission_text: str) -> Option<std.json.Value> {
@@ -5447,20 +5506,6 @@ priv fn org_team_org_id_for_team(
     }
 }
 
-priv fn org_team_id_from_json(team_json: str) -> Option<str> {
-    match org_parse_json(team_json) {
-        .Some(root) => org_json_str(root, "id".clone()),
-        .None => Option.None,
-    }
-}
-
-priv fn org_team_name_from_json(team_json: str) -> Option<str> {
-    match org_parse_json(team_json) {
-        .Some(root) => org_json_str(root, "name".clone()),
-        .None => Option.None,
-    }
-}
-
 priv fn org_team_join_comma(ids: Vec<str>) -> str {
     let out: str = ""
     let i: u64 = 0u64
@@ -5539,7 +5584,7 @@ priv fn org_create_team_inner(
     };
     let errors: Vec<str> = Vec.new<str>()
     let name_field: Option<str> = org_require_string(keys.clone(), values.clone(), "name".clone(), mut errors)
-    let org_id_field: Option<Option<str>> = org_optional_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    let org_id_field: Option<Option<str>> = org_optional_strict_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
     if errors.len() > 0u64 {
         return org_validation_reply(errors)
     }
@@ -5673,7 +5718,7 @@ priv fn org_remove_team_inner(
     };
     let errors: Vec<str> = Vec.new<str>()
     let team_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "teamId".clone(), mut errors)
-    let org_id_field: Option<Option<str>> = org_optional_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    let org_id_field: Option<Option<str>> = org_optional_strict_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
     if errors.len() > 0u64 {
         return org_validation_reply(errors)
     }
@@ -6303,7 +6348,7 @@ priv fn org_add_team_member_inner(call: Call, session_ctx: SessionContext) -> Re
     let errors: Vec<str> = Vec.new<str>()
     let team_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "teamId".clone(), mut errors)
     let user_id_field: Option<str> = org_coerce_string_field(keys.clone(), values.clone(), "userId".clone(), mut errors)
-    let org_id_field: Option<Option<str>> = org_optional_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    let org_id_field: Option<Option<str>> = org_optional_strict_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
     if errors.len() > 0u64 {
         return org_validation_reply(errors)
     }
@@ -6406,7 +6451,7 @@ priv fn org_remove_team_member_inner(call: Call, session_ctx: SessionContext) ->
     let errors: Vec<str> = Vec.new<str>()
     let team_id_field: Option<str> = org_require_string(keys.clone(), values.clone(), "teamId".clone(), mut errors)
     let user_id_field: Option<str> = org_coerce_string_field(keys.clone(), values.clone(), "userId".clone(), mut errors)
-    let org_id_field: Option<Option<str>> = org_optional_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
+    let org_id_field: Option<Option<str>> = org_optional_strict_string(keys.clone(), values.clone(), "organizationId".clone(), mut errors)
     if errors.len() > 0u64 {
         return org_validation_reply(errors)
     }
@@ -6786,10 +6831,15 @@ priv fn org_delete_org_role_inner(call: Call, session_ctx: SessionContext) -> Re
         .Some(value) => value,
         .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), org_code_message("INTERNAL_SERVER_ERROR".clone())),
     };
-    let role_to_delete: str = match org_json_str(existing_root, "role".clone()) {
+    let role_to_delete: str = match org_json_str(existing_root.clone(), "role".clone()) {
         .Some(value) => value,
         .None => "".clone(),
     };
+    let existing_permission_text: str = match org_json_str(existing_root, "permission".clone()) {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let _ = org_role_parse_stored_permission(existing_permission_text, false)?
     let members: Vec<MemberRow> = org_list_members_rows(config.clone(), organization_id.clone())?
     for row in members {
         if parse_role_list(row.role.clone()).contains(role_to_delete.clone()) {
@@ -6870,12 +6920,9 @@ priv fn org_list_org_roles_inner(call: Call, session_ctx: SessionContext) -> Rep
         };
         let permission_text: str = match org_json_str(root, "permission".clone()) {
             .Some(value) => value,
-            .None => "{}".clone(),
+            .None => "".clone(),
         };
-        let permission: std.json.Value = match org_parse_json(permission_text) {
-            .Some(value) => value,
-            .None => std.json.Value.Null,
-        };
+        let permission: std.json.Value = org_role_parse_stored_permission(permission_text, false)?
         out.push(org_role_output_with_permission(row, permission))
     }
     org_json_text_reply(200u16, org_array_json(out))
@@ -6972,12 +7019,9 @@ priv fn org_get_org_role_inner(call: Call, session_ctx: SessionContext) -> Reply
     };
     let permission_text: str = match org_json_str(root, "permission".clone()) {
         .Some(value) => value,
-        .None => "{}".clone(),
+        .None => "".clone(),
     };
-    let permission: std.json.Value = match org_parse_json(permission_text) {
-        .Some(value) => value,
-        .None => std.json.Value.Null,
-    };
+    let permission: std.json.Value = org_role_parse_stored_permission(permission_text, false)?
     org_json_text_reply(200u16, org_role_output_with_permission(role_json, permission))
 }
 
@@ -7150,10 +7194,14 @@ priv fn org_update_org_role_inner(call: Call, session_ctx: SessionContext) -> Re
     } else {
         match org_parse_json(old_permission_text) {
             .Some(value) => value,
-            .None => std.json.Value.Null,
+            .None => fail org_auth_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
         }
     };
-    let mut_response: str = existing_role_json.clone()
+    let mut_response: str = org_object_set_key(
+        existing_role_json.clone(),
+        "permission".clone(),
+        old_permission.encode(),
+    )
     let mut_update: str = "{".clone()
     let mut_update_first: bool = true
     let mut_has_update: bool = false

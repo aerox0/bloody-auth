@@ -256,8 +256,11 @@ scenario("teams", async (s) => {
   expect(sessionRows[0]!.activeTeamId).toBe(defaultTeamId);
   const fullOrg = await getJson(s.a, origin, `/organization/get-full-organization?organizationId=${organizationId}`, owner.cookie);
   expect(fullOrg.status).toBe(200);
-  const fullBody = (await fullOrg.json()) as { teams?: Array<{ id: string; name: string }> };
+  const fullBody = (await fullOrg.json()) as {
+    teams?: Array<{ id: string; name: string; memberCount?: number }>;
+  };
   expect(fullBody.teams?.map((t) => t.id)).toContain(defaultTeamId);
+  expect(fullBody.teams?.find((t) => t.id === defaultTeamId)?.memberCount).toBe(1);
 
   // Direct/facade probes for team and role operations.
   const facadeTeams = envelopeValue(
@@ -430,6 +433,15 @@ scenario("teams", async (s) => {
   );
   expect(editorCreate.status).toBe(200);
   const editorId = String(((await editorCreate.json()) as { roleData?: { id?: string } }).roleData?.id);
+  const malformedUpdateRole = await s.a.request("/organization/update-role", {
+    method: "POST",
+    credentials: "omit",
+    headers: { "content-type": "application/json", origin },
+    body: "{",
+  });
+  expect(malformedUpdateRole.status).toBe(400);
+  const malformedUpdateRoleBody = (await malformedUpdateRole.json()) as { code?: string };
+  expect(["invalid_input", "BAD_REQUEST"]).toContain(malformedUpdateRoleBody.code);
   const listRoles = await getJson(s.a, origin, `/organization/list-roles?organizationId=${organizationId}`, admin.cookie);
   expect(listRoles.status).toBe(200);
   const listedRoles = (await listRoles.json()) as Array<{ id: string; role: string; permission?: unknown }>;
@@ -453,11 +465,24 @@ scenario("teams", async (s) => {
   expect(updateRoleBody.success).toBe(true);
   expect(updateRoleBody.roleData?.role).toBe("ops-editor");
   expect(updateRoleBody.roleData?.permission).toEqual({ project: ["read", "update"] });
+  const renameOnly = await postJson(
+    s.a,
+    origin,
+    "/organization/update-role",
+    { organizationId, roleId: editorId, data: { roleName: "ops-editor-2" } },
+    owner.cookie,
+  );
+  expect(renameOnly.status).toBe(200);
+  const renameOnlyBody = (await renameOnly.json()) as {
+    roleData?: { role?: string; permission?: unknown };
+  };
+  expect(renameOnlyBody.roleData?.role).toBe("ops-editor-2");
+  expect(renameOnlyBody.roleData?.permission).toEqual({ project: ["read", "update"] });
   const deleteRole = await postJson(
     s.a,
     origin,
     "/organization/delete-role",
-    { organizationId, roleName: "ops-editor" },
+    { organizationId, roleName: "ops-editor-2" },
     owner.cookie,
   );
   expect(deleteRole.status).toBe(200);
@@ -481,29 +506,6 @@ scenario("teams", async (s) => {
   expect(deletePredefined.status).toBe(400);
   expect(((await deletePredefined.json()) as { code?: string }).code).toBe("CANNOT_DELETE_A_PRE_DEFINED_ROLE");
 
-  // Dynamic role permissions merge with pre-defined role statements per request.
-  const ownerExtraId = `owner-extra-${randomBytes(6).toString("hex")}`;
-  await s.db.query(
-    'INSERT INTO "organizationRole" ("id", "organizationId", "role", "permission", "createdAt") VALUES ($1, $2, $3, $4, now())',
-    [ownerExtraId, organizationId, "owner", JSON.stringify({ sales: ["delete"] })],
-  );
-  const mergedSales = await postJson(
-    s.a,
-    origin,
-    "/organization/has-permission",
-    { organizationId, permissions: { sales: ["delete"] } },
-    owner.cookie,
-  );
-  expect(((await mergedSales.json()) as { success?: boolean }).success).toBe(true);
-  const mergedBuiltin = await postJson(
-    s.a,
-    origin,
-    "/organization/has-permission",
-    { organizationId, permissions: { organization: ["delete"] } },
-    owner.cookie,
-  );
-  expect(((await mergedBuiltin.json()) as { success?: boolean }).success).toBe(true);
-  await s.db.query('DELETE FROM "organizationRole" WHERE "id" = $1', [ownerExtraId]);
   const facadeRoles = envelopeValue(
     await s.a.direct("organization.facade.listOrgRoles", {
       cookie: owner.cookie,
@@ -543,6 +545,29 @@ scenario("teams", async (s) => {
   expect(setActiveTeamRes.headers.getSetCookie().some((entry) => entry.startsWith("better-auth.session_data="))).toBe(true);
   const bSession = await s.b.get("/get-session");
   expect(((await bSession.json()) as { session?: { activeTeamId?: string } }).session?.activeTeamId).toBe(inviteTeamId);
+  const acceptSessionRows = await rowsFor(s, "session", `"userId" = '${b.userId}'`);
+  expect(acceptSessionRows[0]!.activeTeamId).toBe(inviteTeamId);
+  expect(accept.headers.getSetCookie().some((entry) => entry.startsWith("better-auth.session_token="))).toBe(true);
+
+  // Dynamic role permissions merge with pre-defined member role statements per request.
+  const memberExtraId = `member-extra-${randomBytes(6).toString("hex")}`;
+  await s.db.query(
+    'INSERT INTO "organizationRole" ("id", "organizationId", "role", "permission", "createdAt") VALUES ($1, $2, $3, $4, now())',
+    [memberExtraId, organizationId, "member", JSON.stringify({ team: ["create"] })],
+  );
+  const mergedPermission = await s.b.post("/organization/has-permission", {
+    permissions: { team: ["create"] },
+  });
+  expect(((await mergedPermission.json()) as { success?: boolean }).success).toBe(true);
+  const mergedBuiltin = await s.b.post("/organization/has-permission", {
+    permissions: { ac: ["read"] },
+  });
+  expect(((await mergedBuiltin.json()) as { success?: boolean }).success).toBe(true);
+  await s.db.query('DELETE FROM "organizationRole" WHERE "id" = $1', [memberExtraId]);
+  const mergedRemoved = await s.b.post("/organization/has-permission", {
+    permissions: { team: ["create"] },
+  });
+  expect(((await mergedRemoved.json()) as { success?: boolean }).success).toBe(false);
 
   // Grant dynamic role to B, confirm initial access, then demote via owner on A.
   const bMemberRows = await rowsFor(
@@ -603,6 +628,31 @@ scenario("teams", async (s) => {
     owner.cookie,
   );
   expect(brokenPermission.status).toBe(500);
+  const brokenList = await getJson(s.a, origin, `/organization/list-roles?organizationId=${organizationId}`, owner.cookie);
+  expect(brokenList.status).toBe(500);
+  const brokenGet = await getJson(
+    s.a,
+    origin,
+    `/organization/get-role?organizationId=${organizationId}&roleName=broken-role`,
+    owner.cookie,
+  );
+  expect(brokenGet.status).toBe(500);
+  const brokenUpdate = await postJson(
+    s.a,
+    origin,
+    "/organization/update-role",
+    { organizationId, roleName: "broken-role", data: { roleName: "renamed-broken" } },
+    owner.cookie,
+  );
+  expect(brokenUpdate.status).toBe(500);
+  const brokenDelete = await postJson(
+    s.a,
+    origin,
+    "/organization/delete-role",
+    { organizationId, roleName: "broken-role" },
+    owner.cookie,
+  );
+  expect(brokenDelete.status).toBe(500);
   await s.db.query('DELETE FROM "organizationRole" WHERE "id" = $1', [brokenRoleId]);
   const ownerOtherTeams = await getJson(s.a, origin, `/organization/list-user-teams?userId=${admin.userId}`, owner.cookie);
   expect(ownerOtherTeams.status).toBe(200);
@@ -1095,23 +1145,29 @@ it("teams hooks effects, veto and allow removing all teams", { timeout: 600_000 
           (hook) => hook.peer === "a" && hook.name === TEAMS_AFTER_DELETE_HOOK,
         ),
       );
-      const names = trace.effects.hooks
-        .filter((hook) => hook.peer === "a")
-        .map((hook) => hook.name);
-      expect(names).toEqual(
-        expect.arrayContaining([
-          TEAMS_BEFORE_CREATE_HOOK,
-          TEAMS_AFTER_CREATE_HOOK,
-          TEAMS_BEFORE_UPDATE_HOOK,
-          TEAMS_AFTER_UPDATE_HOOK,
-          TEAMS_BEFORE_ADD_MEMBER_HOOK,
-          TEAMS_AFTER_ADD_MEMBER_HOOK,
-          TEAMS_BEFORE_REMOVE_MEMBER_HOOK,
-          TEAMS_AFTER_REMOVE_MEMBER_HOOK,
-          TEAMS_BEFORE_DELETE_HOOK,
-          TEAMS_AFTER_DELETE_HOOK,
-        ]),
-      );
+      const hooks = trace.effects.hooks.filter((hook) => hook.peer === "a");
+      expect(hooks.map((hook) => hook.name)).toEqual([
+        TEAMS_BEFORE_CREATE_HOOK,
+        TEAMS_AFTER_CREATE_HOOK,
+        TEAMS_BEFORE_CREATE_HOOK,
+        TEAMS_AFTER_CREATE_HOOK,
+        TEAMS_BEFORE_UPDATE_HOOK,
+        TEAMS_AFTER_UPDATE_HOOK,
+        TEAMS_BEFORE_ADD_MEMBER_HOOK,
+        TEAMS_AFTER_ADD_MEMBER_HOOK,
+        TEAMS_BEFORE_REMOVE_MEMBER_HOOK,
+        TEAMS_AFTER_REMOVE_MEMBER_HOOK,
+        TEAMS_BEFORE_DELETE_HOOK,
+        TEAMS_AFTER_DELETE_HOOK,
+        TEAMS_BEFORE_DELETE_HOOK,
+        TEAMS_AFTER_DELETE_HOOK,
+      ]);
+      const afterCreates = hooks.filter((hook) => hook.name === TEAMS_AFTER_CREATE_HOOK);
+      expect(JSON.stringify(afterCreates[1]?.data)).toContain("Hooks Team");
+      const beforeUpdate = hooks.find((hook) => hook.name === TEAMS_BEFORE_UPDATE_HOOK);
+      expect(JSON.stringify(beforeUpdate?.data)).toContain("Hooks Team 2");
+      const beforeAdd = hooks.find((hook) => hook.name === TEAMS_BEFORE_ADD_MEMBER_HOOK);
+      expect(JSON.stringify(beforeAdd?.data)).toContain(member.email);
     }
   });
   await runPair(teamsVetoProfile, async (s) => {
@@ -1326,6 +1382,22 @@ it("teams mapped schema, additional fields, ID strategies and schema CLI parity"
     expect(roleRows[0]!.role_name).toBe("mapped-role");
     expect(roleRows[0]!.role_color).toBe("#fff");
     expect(String(roleRows[0]!.role_permission)).toContain("team");
+    const mappedRoleId = String(roleBody.roleData?.id);
+    const updateRoleAdditional = await postJson(
+      s.a,
+      origin,
+      "/organization/update-role",
+      { organizationId, roleId: mappedRoleId, data: { color: "#000" } },
+      owner.cookie,
+    );
+    expect(updateRoleAdditional.status).toBe(200);
+    const updateRoleAdditionalBody = (await updateRoleAdditional.json()) as {
+      roleData?: { color?: string; permission?: unknown };
+    };
+    expect(updateRoleAdditionalBody.roleData?.color).toBe("#000");
+    expect(updateRoleAdditionalBody.roleData?.permission).toEqual({ team: ["create"] });
+    const roleRowsAfter = await rowsFor(s, "app_organization_role", `"role_org_id" = '${organizationId}'`, "auth_alt");
+    expect(roleRowsAfter[0]!.role_color).toBe("#000");
     // Unknown columns are preserved on updates.
     await s.db.query('ALTER TABLE "auth_alt"."app_team" ADD COLUMN "app_unknown" text DEFAULT \'keep\'');
     const updateTeam = await postJson(

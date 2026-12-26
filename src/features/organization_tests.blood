@@ -2046,17 +2046,97 @@ test "organization_teams_and_dynamic_config_schema_metadata" {
             assert op.policy is Policy.Stored
             assert op.validator == Option.Some("organization_createOrgRole_json".clone())
         }
+        if op.id == "updateOrgRole" {
+            assert op.validator == Option.Some("organization_updateOrgRole_json".clone())
+        }
+        if op.method is http.Method.Post && op.visibility is Visibility.Public {
+            assert op.validator is Option.Some { .. }
+        }
     }
     assert mut_both_team && mut_both_role_op
     let mut_types: Vec<str> = Vec.new<str>()
+    let mut_invitation_team_field: bool = false
+    let mut_base_invitation_team_field: bool = false
     for t in both_feature.public_types {
         mut_types.push(t.name.clone())
+        if t.name == "Invitation" {
+            for f in t.fields {
+                if f.name == "teamId" {
+                    mut_invitation_team_field = true
+                }
+            }
+        }
+    }
+    for t in organization_public_types() {
+        if t.name == "Invitation" {
+            for f in t.fields {
+                if f.name == "teamId" {
+                    mut_base_invitation_team_field = true
+                }
+            }
+        }
     }
     assert mut_types.contains("Team".clone())
     assert mut_types.contains("TeamMember".clone())
     assert mut_types.contains("OrganizationRole".clone())
     assert mut_types.contains("OrganizationCreateTeamInput".clone())
     assert mut_types.contains("OrganizationUpdateRoleOutput".clone())
+    assert mut_invitation_team_field && !mut_base_invitation_team_field
+
+    // Direct merge helper dedupes actions and preserves base role statements.
+    let mut_base_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    mut_base_statements.push(AccessStatement { resource: "team".clone(), actions: ["update".clone()] })
+    let merged_permission: std.json.Value = std.json.Value.parse("{\"team\":[\"create\",\"update\",\"create\"],\"project\":[\"read\",\"read\"]}".clone())?
+    let merged_statements: Vec<AccessStatement> = org_merge_permission_statements(mut_base_statements, merged_permission)
+    assert merged_statements.len() == 2u64
+    for stmt in merged_statements {
+        if stmt.resource == "team" {
+            assert stmt.actions.len() == 2u64
+            assert stmt.actions.contains("update".clone())
+            assert stmt.actions.contains("create".clone())
+        } else if stmt.resource == "project" {
+            assert stmt.actions.len() == 1u64
+            assert stmt.actions[0u64] == "read"
+        } else {
+            assert false
+        }
+    }
+
+    // Dispatch JSON validator rejects malformed update-role input before session resolution.
+    let auth: Auth = configure(both_config.clone())?
+    let malformed: Result<Reply, AuthError> = try {
+        provide {
+            CustomOperations.None,
+            OrgTestDb,
+            IdentityHooks.None,
+            VerificationHooks.None,
+            VerificationCleanup.Default,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            CacheSigner.Default,
+            EmailServices.None,
+            OAuthProviderService.None,
+            OAuthContext.None,
+            OrganizationServices.None,
+        } {
+            Result.Ok(invoke(
+                auth.clone(),
+                TrustedContext.library(),
+                "updateOrgRole".clone(),
+                "{".clone(),
+            )?)
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match malformed {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == "invalid_input"
+        },
+        .Ok(_) => assert false,
+    }
 
     // Invalid combinations reject at startup.
     let rejected_team_options: bool = try {
