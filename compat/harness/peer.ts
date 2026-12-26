@@ -333,6 +333,37 @@ async function referenceOrganizationPluginOptions(
   if (config.disableOrganizationDeletion !== undefined) {
     options.disableOrganizationDeletion = config.disableOrganizationDeletion;
   }
+  if (config.teams !== undefined) {
+    const teams: Record<string, unknown> = {
+      enabled: config.teams.enabled,
+    };
+    if (config.teams.defaultTeam !== undefined) {
+      teams.defaultTeam = {
+        enabled: config.teams.defaultTeam.enabled ?? true,
+      };
+    }
+    if (config.teams.maximumTeams !== undefined) {
+      teams.maximumTeams = config.teams.maximumTeams;
+    }
+    if (config.teams.maximumMembersPerTeam !== undefined) {
+      teams.maximumMembersPerTeam = config.teams.maximumMembersPerTeam;
+    }
+    if (config.teams.allowRemovingAllTeams !== undefined) {
+      teams.allowRemovingAllTeams = config.teams.allowRemovingAllTeams;
+    }
+    options.teams = teams;
+  }
+  if (config.dynamicAccessControl !== undefined) {
+    options.dynamicAccessControl = {
+      enabled: config.dynamicAccessControl.enabled,
+      ...(config.dynamicAccessControl.maximumRolesPerOrganization !== undefined
+        ? {
+            maximumRolesPerOrganization:
+              config.dynamicAccessControl.maximumRolesPerOrganization,
+          }
+        : {}),
+    };
+  }
   if (config.schema !== undefined) options.schema = config.schema;
   if (config.statements !== undefined || config.roles !== undefined) {
     const access = await loadReferenceAccessModule(cloneRequire);
@@ -2799,6 +2830,26 @@ async function runReferenceOrganizationDirect(
     listMembers: "listMembers",
     getActiveMemberRole: "getActiveMemberRole",
     hasPermission: "hasPermission",
+    createTeam: "createTeam",
+    removeTeam: "removeTeam",
+    updateTeam: "updateTeam",
+    listOrganizationTeams: "listOrganizationTeams",
+    listTeams: "listOrganizationTeams",
+    setActiveTeam: "setActiveTeam",
+    listUserTeams: "listUserTeams",
+    listTeamMembers: "listTeamMembers",
+    addTeamMember: "addTeamMember",
+    removeTeamMember: "removeTeamMember",
+    createOrgRole: "createOrgRole",
+    createRole: "createOrgRole",
+    deleteOrgRole: "deleteOrgRole",
+    deleteRole: "deleteOrgRole",
+    listOrgRoles: "listOrgRoles",
+    listRoles: "listOrgRoles",
+    getOrgRole: "getOrgRole",
+    getRole: "getOrgRole",
+    updateOrgRole: "updateOrgRole",
+    updateRole: "updateOrgRole",
   };
   const methodName = methodBySuffix[suffix];
   if (!methodName) {
@@ -2823,6 +2874,11 @@ async function runReferenceOrganizationDirect(
     "getActiveMember",
     "listMembers",
     "getActiveMemberRole",
+    "listOrganizationTeams",
+    "listUserTeams",
+    "listTeamMembers",
+    "listOrgRoles",
+    "getOrgRole",
   ]);
   const body = isRecord(input.body) ? input.body : {};
   const query = isRecord(input.query) ? input.query : {};
@@ -4135,9 +4191,18 @@ async function runReferenceWorker(): Promise<void> {
               }
             }
             if (activeProfile?.organization !== undefined) {
+              const org = activeProfile.organization;
               for (const model of ["organization", "member", "invitation"] as const) {
+                tableNames.add(org.schema?.[model]?.modelName ?? model);
+              }
+              if (org.teams?.enabled) {
+                for (const model of ["team", "teamMember"] as const) {
+                  tableNames.add(org.schema?.[model]?.modelName ?? model);
+                }
+              }
+              if (org.dynamicAccessControl?.enabled) {
                 tableNames.add(
-                  activeProfile.organization.schema?.[model]?.modelName ?? model,
+                  org.schema?.organizationRole?.modelName ?? "organizationRole",
                 );
               }
             }

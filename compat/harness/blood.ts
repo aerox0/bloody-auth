@@ -747,6 +747,16 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "expiresAt",
     "createdAt",
     "inviterId",
+    "teamId",
+  ],
+  team: ["name", "memberCount", "organizationId", "createdAt", "updatedAt"],
+  teamMember: ["teamId", "userId", "membershipKey", "createdAt"],
+  organizationRole: [
+    "organizationId",
+    "role",
+    "permission",
+    "createdAt",
+    "updatedAt",
   ],
 };
 
@@ -1051,7 +1061,9 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
   const organizationSchema = profile.organization?.schema;
   const activeOrgColumn =
     organizationSchema?.session?.fields?.activeOrganizationId;
-  if (activeOrgColumn !== undefined) {
+  const activeTeamColumn =
+    organizationSchema?.session?.fields?.activeTeamId;
+  if (activeOrgColumn !== undefined || activeTeamColumn !== undefined) {
     let sessionMapping = mappings.find((mapping) => mapping.model === "session");
     if (!sessionMapping) {
       sessionMapping = {
@@ -1063,6 +1075,7 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push(sessionMapping);
     }
     if (
+      activeOrgColumn !== undefined &&
       !sessionMapping.additionalFields.some(
         (field) => field.name === "activeOrganizationId",
       )
@@ -1079,8 +1092,33 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         bigint: false,
       });
     }
+    if (
+      activeTeamColumn !== undefined &&
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "activeTeamId",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "activeTeamId",
+        column: activeTeamColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
   }
-  for (const model of ["organization", "member", "invitation"] as const) {
+  for (const model of [
+    "organization",
+    "member",
+    "invitation",
+    "team",
+    "teamMember",
+    "organizationRole",
+  ] as const) {
     const modelSchema = organizationSchema?.[model];
     if (!modelSchema) continue;
     const fields =
@@ -3098,6 +3136,32 @@ function hostConfigToml(
                 )}`,
               ]
             : [`invitation_template = ""`, `invitation_effects = []`]),
+          ...(organizationConfig.teams !== undefined
+            ? [
+                `teams_enabled = ${organizationConfig.teams.enabled ? "true" : "false"}`,
+                `teams_default_team_enabled = ${(organizationConfig.teams.defaultTeam?.enabled ?? true) ? "true" : "false"}`,
+                ...(organizationConfig.teams.maximumTeams !== undefined
+                  ? [`teams_maximum_teams = ${organizationConfig.teams.maximumTeams}`]
+                  : []),
+                ...(organizationConfig.teams.maximumMembersPerTeam !== undefined
+                  ? [
+                      `teams_maximum_members_per_team = ${organizationConfig.teams.maximumMembersPerTeam}`,
+                    ]
+                  : []),
+                `teams_allow_removing_all_teams = ${organizationConfig.teams.allowRemovingAllTeams ? "true" : "false"}`,
+              ]
+            : []),
+          ...(organizationConfig.dynamicAccessControl !== undefined
+            ? [
+                `dynamic_access_control_enabled = ${organizationConfig.dynamicAccessControl.enabled ? "true" : "false"}`,
+                ...(organizationConfig.dynamicAccessControl
+                  .maximumRolesPerOrganization !== undefined
+                  ? [
+                      `dynamic_maximum_roles_per_organization = ${organizationConfig.dynamicAccessControl.maximumRolesPerOrganization}`,
+                    ]
+                  : []),
+              ]
+            : []),
           ...(organizationConfig.statements !== undefined
             ? Object.entries(organizationConfig.statements).flatMap(
                 ([resource, actions]) => [

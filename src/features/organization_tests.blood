@@ -1562,7 +1562,7 @@ test "organization_config_validation_rejects_bad_configurations" {
     }
     assert rejected_missing_models
 
-    let rejected_teams: bool = try {
+    let rejected_teams_missing_models: bool = try {
         validate_config(Config {
             organization: OrganizationSettings {
                 enabled: true,
@@ -1573,23 +1573,25 @@ test "organization_config_validation_rejects_bad_configurations" {
         })?
         false
     } catch {
-        e => e.code == "unsupported_feature"
+        e => e.code == "invalid_config"
     }
-    assert rejected_teams
-    let rejected_dynamic: bool = try {
+    assert rejected_teams_missing_models
+    let rejected_dynamic_missing_models: bool = try {
         validate_config(Config {
             organization: OrganizationSettings {
                 enabled: true,
                 dynamic_access_control_enabled: true,
+                statements: access_default_statements(),
+                roles: access_default_role_definitions(),
                 ..OrganizationSettings.default()
             },
             ..config.clone()
         })?
         false
     } catch {
-        e => e.code == "unsupported_feature"
+        e => e.code == "invalid_config"
     }
-    assert rejected_dynamic
+    assert rejected_dynamic_missing_models
 
     for settings in [
         OrganizationSettings {
@@ -1875,4 +1877,335 @@ test "organization_api_facade_inputs_encode_team_and_null_active" {
     let set_json: str = std.json.encode(set)
     assert set_json.contains("\"organizationId\":\"org-2\"")
     assert set_json.contains("\"organizationSlug\":\"org-slug\"")
+}
+
+priv fn org_teams_test_config(config: Config, dynamic: bool) -> Config {
+    let statements: Vec<AccessStatement> = access_default_statements()
+    let roles: Vec<AccessRoleDefinition> = access_default_role_definitions()
+    let settings: OrganizationSettings = OrganizationSettings {
+        enabled: true,
+        teams_enabled: true,
+        teams_default_team_enabled: true,
+        dynamic_access_control_enabled: dynamic,
+        statements: if dynamic { statements } else { Vec.new<AccessStatement>() },
+        roles: if dynamic { roles } else { Vec.new<AccessRoleDefinition>() },
+        ..OrganizationSettings.default()
+    };
+    apply_organization_models(Config {
+        organization: settings,
+        ..config.clone()
+    })
+}
+
+test "organization_teams_and_dynamic_config_schema_metadata" {
+    let base: Config = org_test_config()
+    let teams_config: Config = org_teams_test_config(base.clone(), false)
+    validate_config(teams_config.clone())?
+    let teams_schema: Schema = provide { OrgTestDb } {
+        schema(teams_config.clone())?
+    }
+    let mut_has_team: bool = false
+    let mut_has_team_member: bool = false
+    let mut_has_org_role: bool = false
+    let mut_has_invite_team: bool = false
+    let mut_has_session_team: bool = false
+    for table in teams_schema.tables {
+        let mut_names: Vec<str> = Vec.new<str>()
+        for col in table.columns {
+            mut_names.push(col.name.clone())
+        }
+        if table.name == "team" {
+            mut_has_team = true
+            assert mut_names.contains("name".clone())
+            assert mut_names.contains("memberCount".clone())
+            assert mut_names.contains("organizationId".clone())
+            assert mut_names.contains("createdAt".clone())
+            assert mut_names.contains("updatedAt".clone())
+            let mut_fk_org: bool = false
+            for fk in table.foreign_keys {
+                if fk.column == "organizationId" && fk.ref_table == "organization" {
+                    mut_fk_org = true
+                }
+            }
+            assert mut_fk_org
+        } else if table.name == "teamMember" {
+            mut_has_team_member = true
+            assert mut_names.contains("teamId".clone())
+            assert mut_names.contains("userId".clone())
+            assert mut_names.contains("membershipKey".clone())
+            assert mut_names.contains("createdAt".clone())
+            let mut_unique_key: bool = false
+            for idx in table.indexes {
+                if idx.unique && idx.columns.len() == 1u64 && idx.columns[0u64] == "membershipKey" {
+                    mut_unique_key = true
+                }
+            }
+            assert mut_unique_key
+            let mut_fk_team: bool = false
+            let mut_fk_user: bool = false
+            for fk in table.foreign_keys {
+                if fk.column == "teamId" && fk.ref_table == "team" {
+                    mut_fk_team = true
+                }
+                if fk.column == "userId" && fk.ref_table == "user" {
+                    mut_fk_user = true
+                }
+            }
+            assert mut_fk_team && mut_fk_user
+        } else if table.name == "organizationRole" {
+            mut_has_org_role = true
+        } else if table.name == "invitation" {
+            mut_has_invite_team = mut_names.contains("teamId".clone())
+        } else if table.name == "session" {
+            mut_has_session_team = mut_names.contains("activeTeamId".clone())
+        }
+    }
+    assert mut_has_team && mut_has_team_member
+    assert !mut_has_org_role
+    assert mut_has_invite_team && mut_has_session_team
+
+    // Base schema remains free of conditional tables/fields.
+    let base_schema: Schema = provide { OrgTestDb } {
+        schema(base.clone())?
+    }
+    for table in base_schema.tables {
+        assert table.name != "team"
+        assert table.name != "teamMember"
+        assert table.name != "organizationRole"
+        for col in table.columns {
+            if table.name == "invitation" {
+                assert col.name != "teamId"
+            }
+            if table.name == "session" {
+                assert col.name != "activeTeamId"
+            }
+        }
+    }
+
+    let both_config: Config = org_teams_test_config(base.clone(), true)
+    validate_config(both_config.clone())?
+    let both_schema: Schema = provide { OrgTestDb } {
+        schema(both_config.clone())?
+    }
+    let mut_both_role: bool = false
+    for table in both_schema.tables {
+        if table.name == "organizationRole" {
+            mut_both_role = true
+            let mut_names: Vec<str> = Vec.new<str>()
+            for col in table.columns {
+                mut_names.push(col.name.clone())
+            }
+            assert mut_names.contains("organizationId".clone())
+            assert mut_names.contains("role".clone())
+            assert mut_names.contains("permission".clone())
+            assert mut_names.contains("createdAt".clone())
+            assert mut_names.contains("updatedAt".clone())
+        }
+    }
+    assert mut_both_role
+
+    // Feature metadata only registers extension operations when enabled.
+    let base_feature: Feature = organization_feature(base.clone())?
+    assert base_feature.operations.len() == 23u64
+    assert base_feature.validators.len() == 14u64
+    for op in base_feature.operations.clone() {
+        assert op.path != "/organization/create-team"
+        assert op.path != "/organization/create-role"
+    }
+    let teams_feature: Feature = organization_feature(teams_config.clone())?
+    assert teams_feature.operations.len() == 32u64
+    assert teams_feature.validators.len() == 20u64
+    let mut_team_op: bool = false
+    let mut_role_op: bool = false
+    for op in teams_feature.operations {
+        if op.id == "createTeam" {
+            mut_team_op = true
+            assert op.path == "/organization/create-team"
+            assert op.method is http.Method.Post
+            assert op.visibility is Visibility.Public
+            assert op.policy is Policy.Public
+            assert op.validator == Option.Some("organization_createTeam_json".clone())
+        }
+        if op.id == "createOrgRole" {
+            mut_role_op = true
+        }
+    }
+    assert mut_team_op && !mut_role_op
+    let both_feature: Feature = organization_feature(both_config.clone())?
+    assert both_feature.operations.len() == 37u64
+    assert both_feature.validators.len() == 23u64
+    let mut_both_team: bool = false
+    let mut_both_role_op: bool = false
+    for op in both_feature.operations {
+        if op.id == "createTeam" {
+            mut_both_team = true
+        }
+        if op.id == "createOrgRole" {
+            mut_both_role_op = true
+            assert op.path == "/organization/create-role"
+            assert op.policy is Policy.Stored
+            assert op.validator == Option.Some("organization_createOrgRole_json".clone())
+        }
+    }
+    assert mut_both_team && mut_both_role_op
+    let mut_types: Vec<str> = Vec.new<str>()
+    for t in both_feature.public_types {
+        mut_types.push(t.name.clone())
+    }
+    assert mut_types.contains("Team".clone())
+    assert mut_types.contains("TeamMember".clone())
+    assert mut_types.contains("OrganizationRole".clone())
+    assert mut_types.contains("OrganizationCreateTeamInput".clone())
+    assert mut_types.contains("OrganizationUpdateRoleOutput".clone())
+
+    // Invalid combinations reject at startup.
+    let rejected_team_options: bool = try {
+        validate_config(apply_organization_models(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                teams_maximum_teams: Option.Some(2u64),
+                ..OrganizationSettings.default()
+            },
+            ..base.clone()
+        }))?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_team_options
+    let rejected_dynamic_limit: bool = try {
+        validate_config(apply_organization_models(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                dynamic_maximum_roles_per_organization: Option.Some(2u64),
+                ..OrganizationSettings.default()
+            },
+            ..base.clone()
+        }))?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_dynamic_limit
+    let rejected_dynamic_no_ac: bool = try {
+        validate_config(apply_organization_models(Config {
+            organization: OrganizationSettings {
+                enabled: true,
+                dynamic_access_control_enabled: true,
+                ..OrganizationSettings.default()
+            },
+            ..base.clone()
+        }))?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_dynamic_no_ac
+
+    let teams_models: Vec<ModelConfig> = teams_config.models.clone()
+    let mut_bad_models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in teams_models {
+        if entry.model == "teamMember" {
+            let mut_fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            for field in entry.additional_fields.clone() {
+                mut_fields.push(field.clone())
+            }
+            mut_fields.push(AdditionalField {
+                name: "extra".clone(),
+                column: "extra_col".clone(),
+                field_type: .String,
+                required: false,
+                has_default: false,
+                default_json: "".clone(),
+                input: true,
+                returned: true,
+                unique: false,
+                index: false,
+                validator: Option.None,
+                transform: Option.None,
+            })
+            mut_bad_models.push(ModelConfig {
+                additional_fields: mut_fields,
+                ..entry.clone()
+            })
+        } else {
+            mut_bad_models.push(entry.clone())
+        }
+    }
+    let rejected_team_member_fields: bool = try {
+        validate_config(Config {
+            models: mut_bad_models,
+            ..teams_config.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_team_member_fields
+
+    let mut_disabled_models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in base.models.clone() {
+        if entry.model == "invitation" {
+            let mut_fields: Vec<FieldMapping> = Vec.new<FieldMapping>()
+            for mapping in entry.fields.clone() {
+                mut_fields.push(mapping.clone())
+            }
+            mut_fields.push(FieldMapping {
+                canonical: "teamId".clone(),
+                column: "team_id".clone(),
+            })
+            mut_disabled_models.push(ModelConfig {
+                fields: mut_fields,
+                ..entry.clone()
+            })
+        } else {
+            mut_disabled_models.push(entry.clone())
+        }
+    }
+    let rejected_disabled_team_mapping: bool = try {
+        validate_config(Config {
+            models: mut_disabled_models,
+            ..base.clone()
+        })?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_disabled_team_mapping
+
+    // Team hook kinds validate; unknown kinds still reject.
+    let hook_settings: OrganizationSettings = OrganizationSettings {
+        enabled: true,
+        teams_enabled: true,
+        hooks: [
+            OrganizationHookEffect { kind: "beforeCreateTeam".clone(), name: "org.beforeCreateTeam".clone(), veto_value: Option.None },
+            OrganizationHookEffect { kind: "afterDeleteTeam".clone(), name: "org.afterDeleteTeam".clone(), veto_value: Option.None },
+            OrganizationHookEffect { kind: "beforeAddTeamMember".clone(), name: "org.beforeAddTeamMember".clone(), veto_value: Option.None },
+            OrganizationHookEffect { kind: "afterRemoveTeamMember".clone(), name: "org.afterRemoveTeamMember".clone(), veto_value: Option.None },
+        ],
+        ..OrganizationSettings.default()
+    };
+    validate_config(apply_organization_models(Config {
+        organization: hook_settings.clone(),
+        ..base.clone()
+    }))?
+    let bad_hook_settings: OrganizationSettings = OrganizationSettings {
+        hooks: [
+            OrganizationHookEffect { kind: "beforeUnknownTeam".clone(), name: "org.hook".clone(), veto_value: Option.None },
+        ],
+        ..hook_settings
+    };
+    let rejected_bad_hook: bool = try {
+        validate_config(apply_organization_models(Config {
+            organization: bad_hook_settings,
+            ..base.clone()
+        }))?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_bad_hook
+
+    // Team membership key matches upstream SHA-256 base64url vector.
+    assert org_team_membership_key("team-1".clone(), "user-1".clone()) == "q2l3Rfjg7lVPxWsiTmz4MdMdWfSfMMgiwE_nXwdpNRc"
 }

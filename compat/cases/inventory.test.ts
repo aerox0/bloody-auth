@@ -17,6 +17,20 @@ const cloneRoot = "../../better-auth";
 
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
+  "addTeamMember",
+  "createOrgRole",
+  "createTeam",
+  "deleteOrgRole",
+  "getOrgRole",
+  "listOrgRoles",
+  "listOrganizationTeams",
+  "listTeamMembers",
+  "listUserTeams",
+  "removeTeam",
+  "removeTeamMember",
+  "setActiveTeam",
+  "updateOrgRole",
+  "updateTeam",
   "addMember",
   "cancelInvitation",
   "checkOrganizationSlug",
@@ -134,7 +148,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(70);
+    expect(coveredNonCore).toHaveLength(84);
     const twoFactorCoveredOperations = new Set([
       "disableTwoFactor",
       "enableTwoFactor",
@@ -242,8 +256,9 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/clientAssertion/i);
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/private_key_jwt/i);
     expect(matrix.claimBoundary.socialProviderModes).toMatch(/not covered|withheld/i);
-    expect(matrix.claimBoundary.organization).toMatch(/23 organization/i);
+    expect(matrix.claimBoundary.organization).toMatch(/37 organization/i);
     expect(matrix.claimBoundary.organization).toMatch(/single-winner|single winner/i);
+    expect(matrix.claimBoundary.organization).toMatch(/teams|dynamic/i);
     expect(matrix.claimBoundary.organization).toMatch(/uncovered/i);
     const allPairings = [
       "upstream/upstream",
@@ -258,8 +273,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(103);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 103);
+    expect(matrix.summary.coveredRows).toBe(117);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 117);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -369,11 +384,39 @@ describe("versioned contract inventory", () => {
       (row) => row.feature === "organization",
     );
     expect(organizationRows).toHaveLength(45);
+    const organizationTask44Operations = new Set([
+      "addTeamMember",
+      "createOrgRole",
+      "createTeam",
+      "deleteOrgRole",
+      "getOrgRole",
+      "listOrgRoles",
+      "listOrganizationTeams",
+      "listTeamMembers",
+      "listUserTeams",
+      "removeTeam",
+      "removeTeamMember",
+      "setActiveTeam",
+      "updateOrgRole",
+      "updateTeam",
+    ]);
     for (const row of organizationRows) {
-      const baseOperation =
+      const operationRow =
         (row.mode === "http" || row.mode === "library") &&
         organizationCoveredOperations.has(row.operation);
-      if (baseOperation) {
+      if (operationRow && organizationTask44Operations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("teams");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/teams.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.4/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else if (operationRow) {
         expect(row.status, row.operation).toBe("covered");
         expect(row.planGate, row.operation).toBe("04");
         expect(row.configs, row.operation).toContain("organization");

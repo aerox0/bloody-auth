@@ -270,7 +270,25 @@ export type ProfileOrganizationSchemaConfig = {
   organization?: ProfileOrganizationSchemaModel;
   member?: ProfileOrganizationSchemaModel;
   invitation?: ProfileOrganizationSchemaModel;
-  session?: { fields?: { activeOrganizationId?: string } };
+  team?: ProfileOrganizationSchemaModel;
+  teamMember?: ProfileOrganizationSchemaModel;
+  organizationRole?: ProfileOrganizationSchemaModel;
+  session?: {
+    fields?: { activeOrganizationId?: string; activeTeamId?: string };
+  };
+};
+
+export type ProfileOrganizationTeamsConfig = {
+  enabled: boolean;
+  defaultTeam?: { enabled?: boolean };
+  maximumTeams?: number;
+  maximumMembersPerTeam?: number;
+  allowRemovingAllTeams?: boolean;
+};
+
+export type ProfileOrganizationDynamicAccessControlConfig = {
+  enabled: boolean;
+  maximumRolesPerOrganization?: number;
 };
 
 export type ProfileOrganizationInvitationEmail = {
@@ -292,6 +310,8 @@ export type ProfileOrganizationConfig = {
   statements?: Record<string, string[]>;
   roles?: Record<string, Record<string, string[]>>;
   hooks?: ProfileOrganizationHookFixture[];
+  teams?: ProfileOrganizationTeamsConfig;
+  dynamicAccessControl?: ProfileOrganizationDynamicAccessControlConfig;
   schema?: ProfileOrganizationSchemaConfig;
 };
 
@@ -2230,6 +2250,16 @@ const ORGANIZATION_HOOKS = new Set([
   "afterRejectInvitation",
   "beforeCancelInvitation",
   "afterCancelInvitation",
+  "beforeCreateTeam",
+  "afterCreateTeam",
+  "beforeUpdateTeam",
+  "afterUpdateTeam",
+  "beforeDeleteTeam",
+  "afterDeleteTeam",
+  "beforeAddTeamMember",
+  "afterAddTeamMember",
+  "beforeRemoveTeamMember",
+  "afterRemoveTeamMember",
 ]);
 
 const ORGANIZATION_MODEL_FIELDS: Record<string, readonly string[]> = {
@@ -2243,6 +2273,16 @@ const ORGANIZATION_MODEL_FIELDS: Record<string, readonly string[]> = {
     "expiresAt",
     "createdAt",
     "inviterId",
+    "teamId",
+  ],
+  team: ["name", "memberCount", "organizationId", "createdAt", "updatedAt"],
+  teamMember: ["teamId", "userId", "membershipKey", "createdAt"],
+  organizationRole: [
+    "organizationId",
+    "role",
+    "permission",
+    "createdAt",
+    "updatedAt",
   ],
 };
 
@@ -2306,6 +2346,8 @@ export function parseOrganizationConfig(
       "statements",
       "roles",
       "hooks",
+      "teams",
+      "dynamicAccessControl",
       "schema",
     ]),
     "organization",
@@ -2482,17 +2524,162 @@ export function parseOrganizationConfig(
       return { hook: hook.hook as string, name: hook.name };
     });
   }
+  if (value.teams !== undefined) {
+    if (!isPlainRecord(value.teams)) {
+      throw new TypeError("organization.teams must be a plain object");
+    }
+    assertKnownKeys(
+      value.teams,
+      new Set([
+        "enabled",
+        "defaultTeam",
+        "maximumTeams",
+        "maximumMembersPerTeam",
+        "allowRemovingAllTeams",
+      ]),
+      "organization.teams",
+    );
+    if (typeof value.teams.enabled !== "boolean") {
+      throw new TypeError("organization.teams.enabled must be a boolean");
+    }
+    const teams: ProfileOrganizationTeamsConfig = {
+      enabled: value.teams.enabled,
+    };
+    if (value.teams.defaultTeam !== undefined) {
+      if (!isPlainRecord(value.teams.defaultTeam)) {
+        throw new TypeError("organization.teams.defaultTeam must be a plain object");
+      }
+      assertKnownKeys(
+        value.teams.defaultTeam,
+        new Set(["enabled"]),
+        "organization.teams.defaultTeam",
+      );
+      if (
+        value.teams.defaultTeam.enabled !== undefined &&
+        typeof value.teams.defaultTeam.enabled !== "boolean"
+      ) {
+        throw new TypeError(
+          "organization.teams.defaultTeam.enabled must be a boolean",
+        );
+      }
+      teams.defaultTeam = {
+        ...(value.teams.defaultTeam.enabled !== undefined
+          ? { enabled: value.teams.defaultTeam.enabled }
+          : {}),
+      };
+    }
+    for (const key of ["maximumTeams", "maximumMembersPerTeam"] as const) {
+      if (value.teams[key] !== undefined) {
+        const entry = value.teams[key];
+        if (
+          typeof entry !== "number" ||
+          !Number.isInteger(entry) ||
+          entry < 0 ||
+          entry > 1_000_000
+        ) {
+          throw new TypeError(`organization.teams.${key} is out of range`);
+        }
+        teams[key] = entry;
+      }
+    }
+    if (value.teams.allowRemovingAllTeams !== undefined) {
+      if (typeof value.teams.allowRemovingAllTeams !== "boolean") {
+        throw new TypeError(
+          "organization.teams.allowRemovingAllTeams must be a boolean",
+        );
+      }
+      teams.allowRemovingAllTeams = value.teams.allowRemovingAllTeams;
+    }
+    if (
+      !teams.enabled &&
+      (teams.defaultTeam !== undefined ||
+        teams.maximumTeams !== undefined ||
+        teams.maximumMembersPerTeam !== undefined ||
+        teams.allowRemovingAllTeams !== undefined)
+    ) {
+      throw new TypeError(
+        "organization.teams options require teams.enabled true",
+      );
+    }
+    config.teams = teams;
+  }
+  if (value.dynamicAccessControl !== undefined) {
+    if (!isPlainRecord(value.dynamicAccessControl)) {
+      throw new TypeError(
+        "organization.dynamicAccessControl must be a plain object",
+      );
+    }
+    assertKnownKeys(
+      value.dynamicAccessControl,
+      new Set(["enabled", "maximumRolesPerOrganization"]),
+      "organization.dynamicAccessControl",
+    );
+    if (typeof value.dynamicAccessControl.enabled !== "boolean") {
+      throw new TypeError(
+        "organization.dynamicAccessControl.enabled must be a boolean",
+      );
+    }
+    const dynamic: ProfileOrganizationDynamicAccessControlConfig = {
+      enabled: value.dynamicAccessControl.enabled,
+    };
+    if (value.dynamicAccessControl.maximumRolesPerOrganization !== undefined) {
+      const limit = value.dynamicAccessControl.maximumRolesPerOrganization;
+      if (
+        typeof limit !== "number" ||
+        !Number.isInteger(limit) ||
+        limit < 0 ||
+        limit > 1_000_000
+      ) {
+        throw new TypeError(
+          "organization.dynamicAccessControl.maximumRolesPerOrganization is out of range",
+        );
+      }
+      dynamic.maximumRolesPerOrganization = limit;
+    }
+    if (
+      !dynamic.enabled &&
+      dynamic.maximumRolesPerOrganization !== undefined
+    ) {
+      throw new TypeError(
+        "organization.dynamicAccessControl options require enabled true",
+      );
+    }
+    if (
+      dynamic.enabled &&
+      (config.statements === undefined || config.roles === undefined)
+    ) {
+      throw new TypeError(
+        "organization.dynamicAccessControl requires statements and roles",
+      );
+    }
+    config.dynamicAccessControl = dynamic;
+  }
   if (value.schema !== undefined) {
     if (!isPlainRecord(value.schema)) {
       throw new TypeError("organization.schema must be a plain object");
     }
     assertKnownKeys(
       value.schema,
-      new Set(["organization", "member", "invitation", "session"]),
+      new Set([
+        "organization",
+        "member",
+        "invitation",
+        "team",
+        "teamMember",
+        "organizationRole",
+        "session",
+      ]),
       "organization.schema",
     );
     const schema: ProfileOrganizationSchemaConfig = {};
-    for (const model of ["organization", "member", "invitation"] as const) {
+    for (const model of [
+      "organization",
+      "member",
+      "invitation",
+      "team",
+      "teamMember",
+      "organizationRole",
+    ] as const) {
       const raw = value.schema[model];
       if (raw === undefined) continue;
       if (!isPlainRecord(raw)) {
@@ -2500,7 +2687,9 @@ export function parseOrganizationConfig(
       }
       assertKnownKeys(
         raw,
-        new Set(["modelName", "fields", "additionalFields"]),
+        model === "teamMember"
+          ? new Set(["modelName", "fields"])
+          : new Set(["modelName", "fields", "additionalFields"]),
         `organization.schema.${model}`,
       );
       const parsedModel: ProfileOrganizationSchemaModel = {};
@@ -2561,23 +2750,52 @@ export function parseOrganizationConfig(
         }
         assertKnownKeys(
           rawFields,
-          new Set(["activeOrganizationId"]),
+          new Set(["activeOrganizationId", "activeTeamId"]),
           "organization.schema.session.fields",
         );
-        if (rawFields.activeOrganizationId !== undefined) {
-          if (
-            typeof rawFields.activeOrganizationId !== "string" ||
-            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(rawFields.activeOrganizationId)
-          ) {
-            throw new TypeError(
-              "organization.schema.session.fields.activeOrganizationId must be a column name",
-            );
+        const parsedSessionFields: {
+          activeOrganizationId?: string;
+          activeTeamId?: string;
+        } = {};
+        for (const fieldName of [
+          "activeOrganizationId",
+          "activeTeamId",
+        ] as const) {
+          if (rawFields[fieldName] !== undefined) {
+            if (
+              typeof rawFields[fieldName] !== "string" ||
+              !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(rawFields[fieldName] as string)
+            ) {
+              throw new TypeError(
+                `organization.schema.session.fields.${fieldName} must be a column name`,
+              );
+            }
+            parsedSessionFields[fieldName] = rawFields[fieldName] as string;
           }
-          schema.session = {
-            fields: { activeOrganizationId: rawFields.activeOrganizationId },
-          };
+        }
+        if (Object.keys(parsedSessionFields).length > 0) {
+          schema.session = { fields: parsedSessionFields };
         }
       }
+    }
+    if (
+      !config.teams?.enabled &&
+      (schema.team !== undefined ||
+        schema.teamMember !== undefined ||
+        schema.session?.fields?.activeTeamId !== undefined ||
+        schema.invitation?.fields?.teamId !== undefined)
+    ) {
+      throw new TypeError(
+        "organization.schema team fields require teams.enabled true",
+      );
+    }
+    if (
+      !config.dynamicAccessControl?.enabled &&
+      schema.organizationRole !== undefined
+    ) {
+      throw new TypeError(
+        "organization.schema.organizationRole requires dynamicAccessControl.enabled true",
+      );
     }
     if (Object.keys(schema).length > 0) config.schema = schema;
   }

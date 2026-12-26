@@ -137,7 +137,7 @@ type OrganizationProfileInput = {
   twoFactor?: Profile["twoFactor"];
 };
 
-function organizationProfileFor(input: OrganizationProfileInput): Profile {
+export function organizationProfileFor(input: OrganizationProfileInput): Profile {
   const base = input.base ?? defaultProfile;
   const baseRecord = base.options as Record<string, unknown>;
   const baseAdvanced =

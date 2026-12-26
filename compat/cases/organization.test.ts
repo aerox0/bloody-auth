@@ -2090,10 +2090,19 @@ it("validates organization profile, TOML startup and additive migrations", { tim
       ...organizationProfile,
       organization: {
         ...organizationProfile.organization!,
-        teams: { enabled: true },
+        teams: { enabled: false, maximumTeams: 2 },
       } as never,
     } as never),
-  ).toThrow(/teams|unsupported|field/i);
+  ).toThrow(/teams/i);
+  expect(() =>
+    referenceProfile({
+      ...organizationProfile,
+      organization: {
+        ...organizationProfile.organization!,
+        dynamicAccessControl: { enabled: true },
+      } as never,
+    } as never),
+  ).toThrow(/dynamicAccessControl|statements|roles/i);
 
   const rendered = renderBloodHostConfig(organizationProfile);
   expect(rendered).toContain("organization = true");

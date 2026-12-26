@@ -598,7 +598,12 @@ pub struct OrganizationSettings {
     pub statements: Vec<AccessStatement>,
     pub roles: Vec<AccessRoleDefinition>,
     pub teams_enabled: bool,
+    pub teams_default_team_enabled: bool,
+    pub teams_maximum_teams: Option<u64>,
+    pub teams_maximum_members_per_team: Option<u64>,
+    pub teams_allow_removing_all_teams: bool,
     pub dynamic_access_control_enabled: bool,
+    pub dynamic_maximum_roles_per_organization: Option<u64>,
 }
 
 pub fn OrganizationSettings.default() -> OrganizationSettings {
@@ -620,7 +625,12 @@ pub fn OrganizationSettings.default() -> OrganizationSettings {
         statements: Vec.new<AccessStatement>(),
         roles: Vec.new<AccessRoleDefinition>(),
         teams_enabled: false,
+        teams_default_team_enabled: true,
+        teams_maximum_teams: Option.None,
+        teams_maximum_members_per_team: Option.None,
+        teams_allow_removing_all_teams: false,
         dynamic_access_control_enabled: false,
+        dynamic_maximum_roles_per_organization: Option.None,
     }
 }
 
@@ -1190,6 +1200,24 @@ pub fn organization_active_org_field() -> AdditionalField {
     }
 }
 
+/// Additional session field contributed when organization teams are enabled.
+pub fn organization_active_team_field() -> AdditionalField {
+    AdditionalField {
+        name: "activeTeamId".clone(),
+        column: "activeTeamId".clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
 pub fn organization_model_config(model: str, table: str) -> ModelConfig {
     ModelConfig {
         model: model.clone(),
@@ -1200,26 +1228,39 @@ pub fn organization_model_config(model: str, table: str) -> ModelConfig {
 }
 
 /// Apply the organization model/field contributions to a model list while
-/// preserving configured organization/member/invitation/session mappings.
+/// preserving configured organization/member/invitation/session mappings and
+/// adding conditional team/teamMember/organizationRole models and session
+/// activeTeamId field when their extensions are enabled.
 pub fn apply_organization_model_entries(
     models: Vec<ModelConfig>,
+    settings: OrganizationSettings,
 ) -> Vec<ModelConfig> {
     let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
     let mut_have_org: bool = false
     let mut_have_member: bool = false
     let mut_have_invitation: bool = false
+    let mut_have_team: bool = false
+    let mut_have_team_member: bool = false
+    let mut_have_org_role: bool = false
     for entry in models {
         if entry.model == "session" {
             let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
             let mut_have: bool = false
+            let mut_have_team_field: bool = false
             for field in entry.additional_fields {
                 if field.name == "activeOrganizationId" {
                     mut_have = true
+                }
+                if field.name == "activeTeamId" {
+                    mut_have_team_field = true
                 }
                 fields.push(field.clone())
             }
             if !mut_have {
                 fields.push(organization_active_org_field())
+            }
+            if settings.teams_enabled && !mut_have_team_field {
+                fields.push(organization_active_team_field())
             }
             out.push(ModelConfig {
                 additional_fields: fields,
@@ -1234,6 +1275,15 @@ pub fn apply_organization_model_entries(
         } else if entry.model == "invitation" {
             mut_have_invitation = true
             out.push(entry.clone())
+        } else if entry.model == "team" {
+            mut_have_team = true
+            out.push(entry.clone())
+        } else if entry.model == "teamMember" {
+            mut_have_team_member = true
+            out.push(entry.clone())
+        } else if entry.model == "organizationRole" {
+            mut_have_org_role = true
+            out.push(entry.clone())
         } else {
             out.push(entry.clone())
         }
@@ -1247,6 +1297,17 @@ pub fn apply_organization_model_entries(
     if !mut_have_invitation {
         out.push(organization_model_config("invitation", "invitation"))
     }
+    if settings.teams_enabled {
+        if !mut_have_team {
+            out.push(organization_model_config("team", "team"))
+        }
+        if !mut_have_team_member {
+            out.push(organization_model_config("teamMember", "teamMember"))
+        }
+    }
+    if settings.dynamic_access_control_enabled && !mut_have_org_role {
+        out.push(organization_model_config("organizationRole", "organizationRole"))
+    }
     out
 }
 
@@ -1256,7 +1317,10 @@ pub fn apply_organization_models(config: Config) -> Config {
         return config.clone()
     }
     Config {
-        models: apply_organization_model_entries(config.models.clone()),
+        models: apply_organization_model_entries(
+            config.models.clone(),
+            config.organization.clone(),
+        ),
         ..config.clone()
     }
 }
@@ -3072,6 +3136,16 @@ priv fn valid_organization_hook_kind(kind: str) -> bool {
         || kind == "afterRejectInvitation"
         || kind == "beforeCancelInvitation"
         || kind == "afterCancelInvitation"
+        || kind == "beforeCreateTeam"
+        || kind == "afterCreateTeam"
+        || kind == "beforeUpdateTeam"
+        || kind == "afterUpdateTeam"
+        || kind == "beforeDeleteTeam"
+        || kind == "afterDeleteTeam"
+        || kind == "beforeAddTeamMember"
+        || kind == "afterAddTeamMember"
+        || kind == "beforeRemoveTeamMember"
+        || kind == "afterRemoveTeamMember"
 }
 
 priv fn validate_organization_hooks(
@@ -3101,6 +3175,9 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
     let mut_member: Option<ModelConfig> = Option.None
     let mut_invitation: Option<ModelConfig> = Option.None
     let mut_session: Option<ModelConfig> = Option.None
+    let mut_team: Option<ModelConfig> = Option.None
+    let mut_team_member: Option<ModelConfig> = Option.None
+    let mut_org_role: Option<ModelConfig> = Option.None
     for entry in config.models {
         if entry.model == "organization" {
             mut_org = Option.Some(entry.clone())
@@ -3110,14 +3187,24 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
             mut_invitation = Option.Some(entry.clone())
         } else if entry.model == "session" {
             mut_session = Option.Some(entry.clone())
+        } else if entry.model == "team" {
+            mut_team = Option.Some(entry.clone())
+        } else if entry.model == "teamMember" {
+            mut_team_member = Option.Some(entry.clone())
+        } else if entry.model == "organizationRole" {
+            mut_org_role = Option.Some(entry.clone())
         }
     }
     let mut_session_field: Option<AdditionalField> = Option.None
+    let mut_active_team_field: Option<AdditionalField> = Option.None
     match mut_session.clone() {
         .Some(session_model) => {
             for field in session_model.additional_fields {
                 if field.name == "activeOrganizationId" {
                     mut_session_field = Option.Some(field.clone())
+                }
+                if field.name == "activeTeamId" {
+                    mut_active_team_field = Option.Some(field.clone())
                 }
             }
         },
@@ -3128,6 +3215,10 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
             || mut_member is Option.Some { .. }
             || mut_invitation is Option.Some { .. }
             || mut_session_field is Option.Some { .. }
+            || mut_active_team_field is Option.Some { .. }
+            || mut_team is Option.Some { .. }
+            || mut_team_member is Option.Some { .. }
+            || mut_org_role is Option.Some { .. }
         {
             fail invalid_config()
         }
@@ -3148,14 +3239,75 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
             || settings.statements.len() != 0u64
             || settings.roles.len() != 0u64
             || settings.teams_enabled
+            || settings.teams_default_team_enabled != defaults.teams_default_team_enabled
+            || settings.teams_maximum_teams != defaults.teams_maximum_teams
+            || settings.teams_maximum_members_per_team != defaults.teams_maximum_members_per_team
+            || settings.teams_allow_removing_all_teams != defaults.teams_allow_removing_all_teams
             || settings.dynamic_access_control_enabled
+            || settings.dynamic_maximum_roles_per_organization != defaults.dynamic_maximum_roles_per_organization
         {
             fail invalid_config()
         }
         return
     }
-    if settings.teams_enabled || settings.dynamic_access_control_enabled {
-        fail unsupported_feature()
+    if !settings.teams_enabled {
+        if !settings.teams_default_team_enabled
+            || settings.teams_maximum_teams is Option.Some { .. }
+            || settings.teams_maximum_members_per_team is Option.Some { .. }
+            || settings.teams_allow_removing_all_teams
+        {
+            fail invalid_config()
+        }
+    }
+    if !settings.dynamic_access_control_enabled
+        && settings.dynamic_maximum_roles_per_organization is Option.Some { .. }
+    {
+        fail invalid_config()
+    }
+    if settings.teams_enabled {
+        if mut_team is Option.None || mut_team_member is Option.None {
+            fail invalid_config()
+        }
+    } else if mut_team is Option.Some { .. } || mut_team_member is Option.Some { .. } {
+        fail invalid_config()
+    }
+    if settings.dynamic_access_control_enabled {
+        if mut_org_role is Option.None {
+            fail invalid_config()
+        }
+    } else if mut_org_role is Option.Some { .. } {
+        fail invalid_config()
+    }
+    match mut_team_member.clone() {
+        .Some(entry) => if entry.additional_fields.len() > 0u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match mut_invitation.clone() {
+        .Some(entry) => {
+            for mapping in entry.fields {
+                if mapping.canonical == "teamId" && !settings.teams_enabled {
+                    fail invalid_config()
+                }
+            }
+            for field in entry.additional_fields {
+                if field.name == "teamId" {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    match mut_session.clone() {
+        .Some(entry) => {
+            for field in entry.additional_fields {
+                if field.name == "activeTeamId" && !settings.teams_enabled {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
     }
     if mut_org is Option.None
         || mut_member is Option.None
@@ -3182,6 +3334,28 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
     {
         fail invalid_config()
     }
+    if settings.teams_enabled {
+        let team_model: ModelConfig = match mut_team {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        let team_member_model: ModelConfig = match mut_team_member {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        if team_model.table.is_empty() || team_member_model.table.is_empty() {
+            fail invalid_config()
+        }
+    }
+    if settings.dynamic_access_control_enabled {
+        let role_model: ModelConfig = match mut_org_role {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        if role_model.table.is_empty() {
+            fail invalid_config()
+        }
+    }
     let active_field: AdditionalField = match mut_session_field {
         .Some(value) => value,
         .None => fail invalid_config(),
@@ -3196,10 +3370,43 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
     {
         fail invalid_config()
     }
+    if settings.teams_enabled {
+        let team_field: AdditionalField = match mut_active_team_field {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        if !(team_field.field_type is FieldType.String)
+            || team_field.input
+            || !team_field.returned
+            || team_field.required
+            || team_field.has_default
+            || team_field.unique
+            || team_field.index
+        {
+            fail invalid_config()
+        }
+    }
     if settings.membership_limit > 1_000_000u64
         || settings.invitation_limit > 1_000_000u64
         || settings.invitation_expires_in_seconds > 31_536_000u64
         || !valid_access_token(settings.creator_role.clone())
+    {
+        fail invalid_config()
+    }
+    match settings.teams_maximum_teams {
+        .Some(value) => if value > 1_000_000u64 { fail invalid_config() },
+        .None => (),
+    }
+    match settings.teams_maximum_members_per_team {
+        .Some(value) => if value > 1_000_000u64 { fail invalid_config() },
+        .None => (),
+    }
+    match settings.dynamic_maximum_roles_per_organization {
+        .Some(value) => if value > 1_000_000u64 { fail invalid_config() },
+        .None => (),
+    }
+    if settings.dynamic_access_control_enabled
+        && (settings.statements.len() == 0u64 || settings.roles.len() == 0u64)
     {
         fail invalid_config()
     }
