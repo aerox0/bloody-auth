@@ -43,9 +43,10 @@ beforeAll(async () => {
     behaviors: GENERIC_OAUTH_INITIAL_BEHAVIORS,
   });
   process.env[GENERIC_OAUTH_TRUST_ROOTS_ENV] = peer.caPath;
-  process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV] = JSON.stringify(
-    peer.clientAssertionPrivateJwk,
-  );
+  process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV] = JSON.stringify({
+    ...peer.clientAssertionPrivateJwk,
+    kid: peer.clientAssertionKid,
+  });
   for (const id of GENERIC_OAUTH_ALL_PROVIDER_IDS) {
     const env = genericOAuthEnv(id);
     const endpoints = peer.endpoints(id);
@@ -144,9 +145,13 @@ function locationError(response: Response): string | null {
   }
 }
 
-function sideEmitsEffects(s: Pair, side: Side): boolean {
+function isStandaloneBloodSide(s: Pair, side: Side): boolean {
   const kind = side === s.a ? s.pairing.a : s.pairing.b;
-  return !(kind === "blood" && s.pairing.bloodMode === "standalone");
+  return kind === "blood" && s.pairing.bloodMode === "standalone";
+}
+
+function sideEmitsEffects(s: Pair, side: Side): boolean {
+  return !isStandaloneBloodSide(s, side);
 }
 
 async function waitForHookTrace(
@@ -543,6 +548,87 @@ scenario("generic_oauth discovery and token validation", async (s) => {
   );
   expect((await accountRows(s))[0]!.providerId).toBe("custom-issuer-override");
 
+  // Trailing-slash configured keycloak/okta issuers validate against the
+  // discovered issuer (upstream provider.issuer), not the configured value.
+  for (const providerId of ["keycloak", "okta"]) {
+    genericPeer.reset();
+    await clearTables(s);
+    const discoveredIssuer = `${new URL(genericPeer.url).origin}/generic/${providerId}`;
+    const accepted = await completeProviderSignIn(s, providerId, {
+      extraCallbackQuery: `&iss=${encodeURIComponent(discoveredIssuer)}`,
+    });
+    expect(accepted.callbackResponse.headers.get("location"), providerId).toBe(
+      "/done",
+    );
+    expect((await accountRows(s))[0]!.providerId, providerId).toBe(providerId);
+
+    genericPeer.reset();
+    await clearTables(s);
+    const slashMismatch = await completeProviderSignIn(s, providerId, {
+      extraCallbackQuery: `&iss=${encodeURIComponent(`${discoveredIssuer}/`)}`,
+    });
+    expect(locationError(slashMismatch.callbackResponse), providerId).toBe(
+      "issuer_mismatch",
+    );
+    expect(await accountRows(s), providerId).toHaveLength(0);
+  }
+
+  // A configured issuer is ignored when discovery supplies the issuer.
+  genericPeer.reset();
+  await clearTables(s);
+  const configuredMismatch = await completeProviderSignIn(
+    s,
+    "custom-issuer-override",
+    {
+      extraCallbackQuery:
+        "&iss=https%3A%2F%2Fconfigured-issuer.example.test",
+    },
+  );
+  expect(locationError(configuredMismatch.callbackResponse)).toBe(
+    "issuer_mismatch",
+  );
+  expect(await accountRows(s)).toHaveLength(0);
+
+  // A discovery failure during callback issuer validation fails closed
+  // instead of skipping RFC 9207 validation.
+  genericPeer.reset();
+  await clearTables(s);
+  const startDiscovery = await postJson(
+    s.a,
+    s.profile.origin,
+    "/sign-in/social",
+    {
+      provider: "custom-discovery",
+      callbackURL: "/done",
+      disableRedirect: true,
+    },
+  );
+  expect(startDiscovery.status).toBe(200);
+  const startDiscoveryBody = (await startDiscovery.json()) as { url?: string };
+  const startDiscoveryAuth = genericPeer.authorizeFromUrl(
+    "custom-discovery",
+    startDiscoveryBody.url!,
+  );
+  genericPeer.setBehavior("custom-discovery", {
+    discoveryUp: false,
+    discoveryStatus: 503,
+  });
+  const downCallback = await s.b.get(
+    `/callback/custom-discovery?code=${encodeURIComponent(startDiscoveryAuth.code)}&state=${encodeURIComponent(startDiscoveryAuth.state)}&iss=${encodeURIComponent(`${new URL(genericPeer.url).origin}/generic/custom-discovery`)}`,
+  );
+  expect(downCallback.status).toBe(302);
+  if (s.pairing.b === "blood") {
+    expect(locationError(downCallback)).toBe("oauth_provider_not_found");
+    expect(await accountRows(s)).toHaveLength(0);
+    expect(await userRows(s)).toHaveLength(0);
+  } else {
+    expect(downCallback.headers.get("location")).toBe("/done");
+  }
+  genericPeer.setBehavior("custom-discovery", {
+    discoveryUp: true,
+    discoveryStatus: 200,
+  });
+
   // ID token signature/issuer/audience/nonce failures reject sign-in.
   for (const mode of [
     "wrongKey",
@@ -904,28 +990,32 @@ scenario("generic_oauth options headers and policies", async (s) => {
   const dynamicRefreshRequest = genericPeer.tokenRequests.filter(
     (entry) => entry.providerId === "custom-refresh-dynamic",
   )[1]!;
-  expect(dynamicRefreshRequest.body.scope).toBe(
-    "urn:zitadel:iam:org:id:org-from-header",
-  );
-  if (sideEmitsEffects(s, s.b) && s.pairing.b !== "upstream") {
-    // Callback was on s.b; refresh on s.a emits from side a when it emits effects.
-  }
-  if (sideEmitsEffects(s, s.a)) {
-    const trace = await waitForHookTrace(s, (candidate) =>
-      candidate.effects.hooks.some(
-        (hook) =>
-          hook.peer === "a" &&
-          hook.name === "genericOAuth.refreshTokenParams",
-      ),
+  if (isStandaloneBloodSide(s, s.a)) {
+    // Standalone production hosts reject and strip probe-only dynamic refresh
+    // fixtures; no scope parameter is derived from request headers.
+    expect(dynamicRefreshRequest.body.scope).toBeUndefined();
+  } else {
+    expect(dynamicRefreshRequest.body.scope).toBe(
+      "urn:zitadel:iam:org:id:org-from-header",
     );
-    const hook = trace.effects.hooks.find(
-      (entry) =>
-        entry.peer === "a" && entry.name === "genericOAuth.refreshTokenParams",
-    );
-    expect(hook?.data).toMatchObject({
-      providerId: "custom-refresh-dynamic",
-      callback: "refreshTokenParams",
-    });
+    if (sideEmitsEffects(s, s.a)) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "a" &&
+            hook.name === "genericOAuth.refreshTokenParams",
+        ),
+      );
+      const hook = trace.effects.hooks.find(
+        (entry) =>
+          entry.peer === "a" &&
+          entry.name === "genericOAuth.refreshTokenParams",
+      );
+      expect(hook?.data).toMatchObject({
+        providerId: "custom-refresh-dynamic",
+        callback: "refreshTokenParams",
+      });
+    }
   }
 
   // requireEmailVerification, disableSignUp and disableImplicitSignUp policies.
@@ -1042,6 +1132,10 @@ scenario("generic_oauth options headers and policies", async (s) => {
     `${s.profile.origin}${s.profile.basePath}/callback/custom-idp-initiated`,
   );
   expect(bounceUrl.searchParams.get("nonce")).toBeTruthy();
+  expect(bounceUrl.searchParams.get("code_challenge_method")).toBe("S256");
+  expect(bounceUrl.searchParams.get("code_challenge")).toMatch(
+    /^[A-Za-z0-9_-]{43}$/,
+  );
   expect(bounceUrl.searchParams.get("code")).toBeNull();
   expect(
     bounce.headers.getSetCookie().some((cookie) => cookie.includes("state")),
@@ -1093,13 +1187,18 @@ scenario("generic_oauth options headers and policies", async (s) => {
   expect(((await wrongNonce.json()) as { code?: string }).code).toBe(
     "INVALID_TOKEN",
   );
-  const wrongAudience = genericPeer.issueIdToken("custom-discovery");
+  const wrongAudience = genericPeer.issueIdToken("custom-discovery", undefined, {
+    aud: "wrong-client",
+  });
   const badDirect = await postJson(s.a, s.profile.origin, "/sign-in/social", {
     provider: "custom-discovery",
     callbackURL: "/done",
-    idToken: { token: "not-a-jwt" },
+    idToken: { token: wrongAudience },
   });
   expect(badDirect.status).toBe(401);
+  expect(((await badDirect.json()) as { code?: string }).code).toBe(
+    "INVALID_TOKEN",
+  );
   const wrongIssuerToken = genericPeer.issueIdToken("custom-issuer-override");
   const validOverride = await postJson(s.a, s.profile.origin, "/sign-in/social", {
     provider: "custom-issuer-override",
@@ -1107,7 +1206,6 @@ scenario("generic_oauth options headers and policies", async (s) => {
     idToken: { token: wrongIssuerToken },
   });
   expect(validOverride.status).toBe(200);
-  expect(wrongAudience).toBeTruthy();
   resetPeerBehaviors();
 });
 
@@ -1162,6 +1260,21 @@ scenario("generic_oauth logout", async (s) => {
     GENERIC_OAUTH_CLIENT_ID,
   );
   expect(staticLogout.searchParams.get("state")).toBe("logout-state");
+
+  // Configured postLogoutRedirectURI is used when no callbackURL is supplied.
+  genericPeer.reset();
+  await clearTables(s);
+  await completeProviderSignIn(s, "logout-configured-redirect");
+  const configuredSignOut = await postJson(s.a, origin, "/sign-out", {});
+  expect(configuredSignOut.status).toBe(200);
+  const configuredBody = (await configuredSignOut.json()) as { url?: string };
+  const configuredLogout = new URL(configuredBody.url!);
+  expect(configuredLogout.searchParams.get("post_logout_redirect_uri")).toBe(
+    "https://app.example.test/after-logout",
+  );
+  expect(configuredLogout.searchParams.get("client_id")).toBe(
+    GENERIC_OAUTH_CLIENT_ID,
+  );
 
   // disableRedirect returns URL without Location.
   genericPeer.reset();
@@ -1238,70 +1351,88 @@ it("generic_oauth callbacks", { timeout: 600_000 }, async () => {
   await runPair(genericOAuthCallbacksProfile, async (s) => {
   const genericPeer = requirePeer();
   resetPeerBehaviors();
+  const callbackStandalone = isStandaloneBloodSide(s, s.b);
 
   genericPeer.reset();
   await clearTables(s);
   const callbacks = await completeProviderSignIn(s, "custom-callbacks");
   expect(callbacks.callbackResponse.headers.get("location")).toBe("/done");
-  expect(
-    genericPeer.tokenRequests.filter(
-      (entry) => entry.providerId === "custom-callbacks",
-    ),
-  ).toHaveLength(0);
   const callbackAccount = (await accountRows(s))[0]!;
   expect(callbackAccount.providerId).toBe("custom-callbacks");
   expect(callbackAccount.accountId).toBe("callback-subject");
-  expect(callbackAccount.accessToken).toBe("fixture-access-token");
-  expect(callbackAccount.refreshToken).toBe("fixture-refresh-token");
   expect(callbackAccount.accessTokenExpiresAt).not.toBeNull();
   const callbackUser = (await userRows(s))[0]!;
-  expect(callbackUser.name).toBe("Mapped Callback User");
-  expect(callbackUser.email).toBe("mapped-callback@example.test");
   expect(callbackUser.emailVerified).toBe(true);
-  expect(callbackUser.image).toBe(
-    "https://avatars.example.test/callback",
-  );
-  if (sideEmitsEffects(s, s.b)) {
-    const trace = await waitForHookTrace(s, (candidate) =>
-      candidate.effects.hooks.some(
-        (hook) =>
-          hook.peer === "b" &&
-          hook.name === "genericOAuth.mapProfileToUser",
+  if (callbackStandalone) {
+    // Standalone production hosts strip probe-only callback fixtures and use
+    // the real token/userinfo endpoints with typed accountSubject config.
+    const fixture = genericOAuthFixture("custom-callbacks");
+    expect(
+      genericPeer.tokenRequests.filter(
+        (entry) => entry.providerId === "custom-callbacks",
       ),
+    ).toHaveLength(1);
+    expect(callbackAccount.accessToken).not.toBe("fixture-access-token");
+    expect(typeof callbackAccount.accessToken).toBe("string");
+    expect(callbackAccount.refreshToken).toBeTruthy();
+    expect(callbackUser.name).toBe(fixture.name);
+    expect(callbackUser.email).toBe(fixture.email);
+    expect(callbackUser.image).toBe(fixture.image);
+  } else {
+    expect(
+      genericPeer.tokenRequests.filter(
+        (entry) => entry.providerId === "custom-callbacks",
+      ),
+    ).toHaveLength(0);
+    expect(callbackAccount.accessToken).toBe("fixture-access-token");
+    expect(callbackAccount.refreshToken).toBe("fixture-refresh-token");
+    expect(callbackUser.name).toBe("Mapped Callback User");
+    expect(callbackUser.email).toBe("mapped-callback@example.test");
+    expect(callbackUser.image).toBe(
+      "https://avatars.example.test/callback",
     );
-    const names = trace.effects.hooks
-      .filter((hook) => hook.peer === "b")
-      .map((hook) => hook.name);
-    expect(names).toEqual(
-      expect.arrayContaining([
-        "genericOAuth.getToken",
-        "genericOAuth.getUserInfo",
-        "genericOAuth.mapProfileToUser",
-      ]),
-    );
-    const getTokenHook = trace.effects.hooks.find(
-      (hook) => hook.peer === "b" && hook.name === "genericOAuth.getToken",
-    );
-    expect(getTokenHook?.data).toMatchObject({
-      providerId: "custom-callbacks",
-      callback: "getToken",
-    });
-  }
+    if (sideEmitsEffects(s, s.b)) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "b" &&
+            hook.name === "genericOAuth.mapProfileToUser",
+        ),
+      );
+      const names = trace.effects.hooks
+        .filter((hook) => hook.peer === "b")
+        .map((hook) => hook.name);
+      expect(names).toEqual(
+        expect.arrayContaining([
+          "genericOAuth.getToken",
+          "genericOAuth.getUserInfo",
+          "genericOAuth.mapProfileToUser",
+        ]),
+      );
+      const getTokenHook = trace.effects.hooks.find(
+        (hook) => hook.peer === "b" && hook.name === "genericOAuth.getToken",
+      );
+      expect(getTokenHook?.data).toMatchObject({
+        providerId: "custom-callbacks",
+        callback: "getToken",
+      });
+    }
 
-  for (const [providerId, expectedError] of [
-    ["custom-callbacks-fail-token", "invalid_code"],
-    ["custom-callbacks-null-user", "unable_to_get_user_info"],
-    ["custom-callbacks-no-email", "email_not_found"],
-  ] as const) {
-    genericPeer.reset();
-    await clearTables(s);
-    const failed = await completeProviderSignIn(s, providerId);
-    expect(failed.callbackResponse.status, providerId).toBe(302);
-    expect(locationError(failed.callbackResponse), providerId).toBe(
-      expectedError,
-    );
-    expect(await accountRows(s), providerId).toHaveLength(0);
-    expect(await userRows(s), providerId).toHaveLength(0);
+    for (const [providerId, expectedError] of [
+      ["custom-callbacks-fail-token", "invalid_code"],
+      ["custom-callbacks-null-user", "unable_to_get_user_info"],
+      ["custom-callbacks-no-email", "email_not_found"],
+    ] as const) {
+      genericPeer.reset();
+      await clearTables(s);
+      const failed = await completeProviderSignIn(s, providerId);
+      expect(failed.callbackResponse.status, providerId).toBe(302);
+      expect(locationError(failed.callbackResponse), providerId).toBe(
+        expectedError,
+      );
+      expect(await accountRows(s), providerId).toHaveLength(0);
+      expect(await userRows(s), providerId).toHaveLength(0);
+    }
   }
 
   // Client authentication modes.
@@ -1516,6 +1647,13 @@ describe("generic OAuth configuration validation", () => {
         ...genericOAuthProfile,
         genericOAuth: structuredClone(genericOAuthProfile.genericOAuth),
       }) as Record<string, any>;
+    const cloneCallbacks = (): Record<string, any> =>
+      ({
+        ...genericOAuthCallbacksProfile,
+        genericOAuth: structuredClone(
+          genericOAuthCallbacksProfile.genericOAuth,
+        ),
+      }) as Record<string, any>;
     const unknown = clone();
     unknown.genericOAuth.providers[0].unknownOption = true;
     expect(() => referenceProfile(unknown as never)).toThrow(/unknown|Unsupported/i);
@@ -1601,6 +1739,57 @@ describe("generic OAuth configuration validation", () => {
     expect(() => referenceProfile(badRefreshKind as never)).toThrow(/kind/i);
     expect(() => renderBloodHostConfig(badRefreshKind as never)).toThrow(/kind/i);
 
+    // Valid pinned option values accepted by the profile parser also render.
+    const parity = clone();
+    parity.genericOAuth.providers[0].name = "Generic Provider Name";
+    parity.genericOAuth.providers[0].prompt = "create";
+    parity.genericOAuth.providers[0].accessTokenExpiresIn = 315_576_000;
+    parity.genericOAuth.providers[0].discoveryHeaders = {
+      "X-Test!#$%&'*+.^_`|~": "value with spaces",
+    };
+    expect(() => referenceProfile(parity as never)).not.toThrow();
+    expect(() => renderBloodHostConfig(parity as never)).not.toThrow();
+    const loginConsent = clone();
+    loginConsent.genericOAuth.providers[0].prompt = "login consent";
+    expect(() => referenceProfile(loginConsent as never)).not.toThrow();
+    expect(() => renderBloodHostConfig(loginConsent as never)).not.toThrow();
+
+    // Profile validation parses env-provided private JWKs and pins RS256/RSA.
+    const originalJwkEnv = process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV];
+    expect(originalJwkEnv).toBeTruthy();
+    const baseJwk = JSON.parse(originalJwkEnv!) as Record<string, unknown>;
+    const invalidJwkValues: Array<[string, string]> = [
+      ["alg RS512", JSON.stringify({ ...baseJwk, alg: "RS512" })],
+      ["alg PS256", JSON.stringify({ ...baseJwk, alg: "PS256" })],
+      ["alg ES256", JSON.stringify({ ...baseJwk, alg: "ES256" })],
+      ["kty EC", JSON.stringify({ ...baseJwk, kty: "EC" })],
+      ["kty oct", JSON.stringify({ ...baseJwk, kty: "oct" })],
+      ["malformed", "{not-json"],
+      [
+        "oversized",
+        JSON.stringify({ ...baseJwk, n: "A".repeat(17_000) }),
+      ],
+      ["small key", JSON.stringify({ ...baseJwk, n: "AQAB", d: "AQAB" })],
+    ];
+    try {
+      for (const [label, value] of invalidJwkValues) {
+        process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV] = value;
+        expect(() => referenceProfile(cloneCallbacks() as never), label).toThrow(
+          /privateKeyJwkEnv|RSA|RS256|base64|bounds|key|JSON/i,
+        );
+        expect(
+          () => renderBloodHostConfig(cloneCallbacks() as never),
+          label,
+        ).toThrow(/privateKeyJwkEnv|RSA|RS256|base64|bounds|key|JSON/i);
+      }
+    } finally {
+      if (originalJwkEnv === undefined) {
+        delete process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV];
+      } else {
+        process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV] = originalJwkEnv;
+      }
+    }
+
     const rendered = renderBloodHostConfig(genericOAuthProfile);
     expect(rendered).toContain("generic_oauth = true");
     expect(rendered).toContain("[auth.generic_oauth]");
@@ -1619,8 +1808,43 @@ describe("generic OAuth configuration validation", () => {
       { includeProbeFixtures: false },
     );
     expect(callbacksEmbedded).toContain("genericOAuth.getToken");
+    expect(callbacksEmbedded).toContain(
+      "[auth.generic_oauth.providers.get_token]",
+    );
     expect(callbacksStandalone).not.toContain("genericOAuth.getToken");
+    expect(callbacksStandalone).not.toContain(
+      "[auth.generic_oauth.providers.get_token]",
+    );
+    expect(callbacksStandalone).not.toContain(
+      "[auth.generic_oauth.providers.get_user_info]",
+    );
+    expect(callbacksStandalone).not.toContain(
+      "[auth.generic_oauth.providers.map_profile_to_user]",
+    );
+    expect(callbacksStandalone).not.toContain(
+      "[auth.generic_oauth.providers.refresh_token_params_fixture]",
+    );
     expect(callbacksStandalone).toContain("[[auth.generic_oauth.providers]]");
+
+    const defaultStandalone = renderBloodHostConfig(genericOAuthProfile, {
+      includeProbeFixtures: false,
+    });
+    expect(defaultStandalone).toContain(
+      "[auth.generic_oauth.providers.refresh_token_params]",
+    );
+    expect(defaultStandalone).toContain('account_subject_source = "field"');
+    expect(defaultStandalone).not.toContain(
+      "[auth.generic_oauth.providers.refresh_token_params_fixture]",
+    );
+    expect(defaultStandalone).not.toContain(
+      "[auth.generic_oauth.providers.get_token]",
+    );
+    expect(defaultStandalone).not.toContain(
+      "[auth.generic_oauth.providers.get_user_info]",
+    );
+    expect(defaultStandalone).not.toContain(
+      "[auth.generic_oauth.providers.map_profile_to_user]",
+    );
   });
 
   function runProcess(
@@ -1652,7 +1876,7 @@ describe("generic OAuth configuration validation", () => {
 
   it(
     "rejects invalid generic OAuth TOML at startup without leaking secrets",
-    { timeout: 240_000 },
+    { timeout: 360_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/generic-oauth-startup-");
@@ -1668,12 +1892,39 @@ describe("generic OAuth configuration validation", () => {
         `\n[[auth.generic_oauth.providers]]\n${lines.join("\n")}\n`;
       const startupToml = (lines: string[], extra = ""): string =>
         `${enabledBase}\n[auth.generic_oauth]\nenabled = true\n${extra}${providerTable(lines)}`;
+      const startupJwkBase = JSON.parse(
+        process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV] ?? "{}",
+      ) as Record<string, unknown>;
+      const startupJwkEnv = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ASSERTION_JWK";
+      const startupJwkCase = (
+        label: string,
+        jwk: string,
+      ): {
+        label: string;
+        toml: string;
+        code: string;
+        env: Record<string, string>;
+      } => ({
+        label,
+        toml: startupToml([
+          'provider_id = "startup"',
+          'client_id_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID"',
+          'token_endpoint_auth = "private_key_jwt"',
+          `client_assertion_private_key_jwk_env = "${startupJwkEnv}"`,
+        ]),
+        code: "invalid_config",
+        env: {
+          BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+          [startupJwkEnv]: jwk,
+        },
+      });
       const cases: Array<{
         label: string;
         toml: string;
         code: string;
         env?: Record<string, string>;
         unset?: string;
+        standaloneOnly?: boolean;
       }> = [
         {
           label: "unknown-provider-option",
@@ -1858,9 +2109,120 @@ describe("generic OAuth configuration validation", () => {
           },
         },
         {
+          ...startupJwkCase(
+            "jwk-alg-rs512",
+            JSON.stringify({ ...startupJwkBase, alg: "RS512" }),
+          ),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-alg-ps256",
+            JSON.stringify({ ...startupJwkBase, alg: "PS256" }),
+          ),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-alg-es256",
+            JSON.stringify({ ...startupJwkBase, alg: "ES256" }),
+          ),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-kty-ec",
+            JSON.stringify({ ...startupJwkBase, kty: "EC" }),
+          ),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-kty-oct",
+            JSON.stringify({ ...startupJwkBase, kty: "oct" }),
+          ),
+        },
+        {
+          ...startupJwkCase("jwk-malformed", "{not-json"),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-oversized",
+            JSON.stringify({ ...startupJwkBase, n: "A".repeat(17_000) }),
+          ),
+        },
+        {
+          ...startupJwkCase(
+            "jwk-small-key",
+            JSON.stringify({ ...startupJwkBase, n: "AQAB", d: "AQAB" }),
+          ),
+        },
+        {
+          label: "standalone-get-token-fixture",
+          toml: startupToml([
+            'provider_id = "startup"',
+            'client_id_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID"',
+            'client_secret_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET"',
+            "[auth.generic_oauth.providers.get_token]",
+            'access_token = "fixture-access"',
+          ]),
+          code: "probe_only_config",
+          env: {
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET: clientSecret,
+          },
+          standaloneOnly: true,
+        },
+        {
+          label: "standalone-get-user-info-fixture",
+          toml: startupToml([
+            'provider_id = "startup"',
+            'client_id_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID"',
+            'client_secret_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET"',
+            "[auth.generic_oauth.providers.get_user_info]",
+            'profile_json = "{}"',
+          ]),
+          code: "probe_only_config",
+          env: {
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET: clientSecret,
+          },
+          standaloneOnly: true,
+        },
+        {
+          label: "standalone-map-profile-fixture",
+          toml: startupToml([
+            'provider_id = "startup"',
+            'client_id_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID"',
+            'client_secret_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET"',
+            "[auth.generic_oauth.providers.map_profile_to_user]",
+            'name = "Mapped"',
+          ]),
+          code: "probe_only_config",
+          env: {
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET: clientSecret,
+          },
+          standaloneOnly: true,
+        },
+        {
+          label: "standalone-refresh-fixture",
+          toml: startupToml([
+            'provider_id = "startup"',
+            'client_id_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID"',
+            'client_secret_env = "BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET"',
+            "[auth.generic_oauth.providers.refresh_token_params_fixture]",
+            'kind = "header_scope"',
+            'header = "x-active-org"',
+          ]),
+          code: "probe_only_config",
+          env: {
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_ID: "synthetic-startup-client-id",
+            BLOOD_TEST_GENERIC_STARTUP_CLIENT_SECRET: clientSecret,
+          },
+          standaloneOnly: true,
+        },
+        {
           label: "probe-only-callback-effect",
           toml: renderBloodHostConfig(genericOAuthCallbacksProfile),
           code: "probe_only_config",
+          standaloneOnly: true,
         },
       ];
       try {
@@ -1880,7 +2242,7 @@ describe("generic OAuth configuration validation", () => {
           delete env.BETTER_AUTH_SECRETS;
           if (entry.unset) delete env[entry.unset];
           for (const binary of [hosts.probe, hosts.server]) {
-            if (entry.label === "probe-only-callback-effect" && binary === hosts.probe) {
+            if (entry.standaloneOnly && binary === hosts.probe) {
               continue;
             }
             const result = await runProcess(binary, ["serve", configPath], env);

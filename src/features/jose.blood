@@ -89,6 +89,146 @@ priv fn rs256_b64url_decode(text: str) -> Option<Vec<u8>> {
     decoded
 }
 
+pub const JOSE_MAX_PRIVATE_JWK_BYTES: u64 = 16_384u64
+priv const RS256_PRIVATE_MIN_MODULUS_BYTES: u64 = 128u64
+priv const RS256_PRIVATE_MAX_MODULUS_BYTES: u64 = 1024u64
+
+priv fn rs256_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rs256_b64url_text_valid(text: str) -> bool {
+    if text.is_empty() || text.len > 2048u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 45u8 && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rs256_parse_private_jwk(jwk_json: str) -> Option<std.json.Value> {
+    if jwk_json.is_empty() || jwk_json.len > JOSE_MAX_PRIVATE_JWK_BYTES {
+        return Option.None
+    }
+    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    match rs256_json_str(root.clone(), "kty".clone()) {
+        .Some(kty) => if kty != "RSA".clone() {
+            return Option.None
+        },
+        .None => return Option.None,
+    }
+    if rs256_json_has(root.clone(), "alg".clone()) {
+        match rs256_json_str(root.clone(), "alg".clone()) {
+            .Some(alg) => if alg != JOSE_RS256 {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    }
+    if rs256_json_has(root.clone(), "use".clone()) {
+        match rs256_json_str(root.clone(), "use".clone()) {
+            .Some(use_value) => if use_value != "sig" {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    }
+    if rs256_json_has(root.clone(), "kid".clone()) {
+        match rs256_json_str(root.clone(), "kid".clone()) {
+            .Some(kid) => if kid.len > 128u64 || rs256_has_control(kid) {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    }
+    let n_b64: str = match rs256_json_str(root.clone(), "n".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d_b64: str = match rs256_json_str(root.clone(), "d".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !rs256_b64url_text_valid(n_b64.clone()) || !rs256_b64url_text_valid(d_b64.clone()) {
+        return Option.None
+    }
+    let n_bytes: Vec<u8> = match rs256_b64url_decode(n_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d_bytes: Vec<u8> = match rs256_b64url_decode(d_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if n_bytes.len() < RS256_PRIVATE_MIN_MODULUS_BYTES
+        || n_bytes.len() > RS256_PRIVATE_MAX_MODULUS_BYTES
+        || d_bytes.len() == 0u64
+        || d_bytes.len() > RS256_PRIVATE_MAX_MODULUS_BYTES
+    {
+        return Option.None
+    }
+    let n_int: std.bigint.BigInt = match rs256_bigint_from_bytes(n_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d_int: std.bigint.BigInt = match rs256_bigint_from_bytes(d_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if n_int.is_zero() || n_int.is_neg() || d_int.is_zero() || d_int.is_neg() {
+        return Option.None
+    }
+    let bit_len: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+    if bit_len < 1024u64 || bit_len > 8192u64 {
+        return Option.None
+    }
+    Option.Some(root)
+}
+
+/// Validate a private RSA JWK for RS256 client-assertion signing. Pins RSA
+/// key type, RS256 (or absent) `alg`, signing `use`, bounded `n`/`d` key sizes
+/// and optional `kid`. Never substitutes another algorithm.
+pub fn jose_rs256_jwk_valid(jwk_json: str) -> bool {
+    match rs256_parse_private_jwk(jwk_json) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Return the JWK-embedded `kid` when present and valid (RFC 7517 fallback).
+pub fn jose_rs256_jwk_kid(jwk_json: str) -> Option<str> {
+    match rs256_parse_private_jwk(jwk_json) {
+        .Some(root) => match rs256_json_str(root, "kid".clone()) {
+            .Some(kid) => if kid.is_empty() {
+                Option.None
+            } else {
+                Option.Some(kid)
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
 priv fn rs256_bigint_from_bytes(bytes: [u8]) -> Option<std.bigint.BigInt> {
     if bytes.len == 0u64 {
         return Option.None
@@ -596,9 +736,9 @@ pub fn jose_rs256_sign_jwk(
     payload_json: str,
     jwk_json: str,
 ) -> str fails { AuthError } {
-    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
-        .Some(value) if value is .Object { .. } => value,
-        _ => fail rs256_invalid_keys(),
+    let root: std.json.Value = match rs256_parse_private_jwk(jwk_json.clone()) {
+        .Some(value) => value,
+        .None => fail rs256_invalid_keys(),
     };
     let n_text: Option<str> = rs256_json_str(root.clone(), "n".clone())
     let d_text: Option<str> = rs256_json_str(root, "d".clone())

@@ -78,11 +78,10 @@ pub fn generic_oauth_preset_default_scopes(preset: str) -> Vec<str> {
 }
 
 priv fn generic_preset_trim_slashes(text: str) -> str {
-    let out: str = text.clone()
-    while out.len > 0u64 && out.byte(out.len - 1u64) == 47u8 {
-        out = out[0u64..out.len - 1u64].clone()
+    if text.len > 0u64 && text.byte(text.len - 1u64) == 47u8 {
+        return text[0u64..text.len - 1u64].clone()
     }
-    out
+    text.clone()
 }
 
 priv fn generic_preset_host(domain: str) -> str {
@@ -884,11 +883,22 @@ priv fn generic_apply_default_expiry(
     }
 }
 
+priv fn generic_expiry_from_seconds(seconds: i64) -> Option<str> needs { std.sys.Clock } {
+    if seconds < 0i64 {
+        return Option.None
+    }
+    if seconds == 0i64 {
+        let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+        return Option.Some(format_iso_millis(now_ts))
+    }
+    social_expiry_from_seconds(seconds)
+}
+
 priv fn generic_tokens_from_fixture(
     fixture: GenericOAuthTokenFixture,
 ) -> Tokens needs { std.sys.Clock } {
     let expires_at: Option<str> = match fixture.expires_in.clone() {
-        .Some(seconds) => social_expiry_from_seconds(seconds),
+        .Some(seconds) => generic_expiry_from_seconds(seconds),
         .None => Option.None,
     }
     Tokens {
@@ -906,7 +916,7 @@ priv fn generic_tokens_from_fixture(
 priv fn generic_client_assertion(
     cfg: GenericOAuthProviderConfig,
     token_endpoint: str,
-    grant_type: str,
+    _grant_type: str,
 ) -> Result<str, AuthError> needs { std.sys.Clock, std.sys.Random } {
     match cfg.client_assertion_static.clone() {
         .Some(value) => if !value.is_empty() {
@@ -924,10 +934,17 @@ priv fn generic_client_assertion(
                 .Err(err) => return Result.Err(err),
             }
             let mut_header: str = "{\"alg\":\"RS256\",\"typ\":\"JWT\""
-            match cfg.client_assertion_kid.clone() {
-                .Some(kid) => if !kid.is_empty() {
+            let resolved_kid: Option<str> = match cfg.client_assertion_kid.clone() {
+                .Some(kid) => if kid.is_empty() { Option.None } else { Option.Some(kid) },
+                .None => match cfg.client_assertion_private_key_jwk.clone() {
+                    .Some(jwk) => jose_rs256_jwk_kid(jwk),
+                    .None => Option.None,
+                },
+            };
+            match resolved_kid {
+                .Some(kid) => {
                     mut_header.push(",\"kid\":")
-                    mut_header.push(json_quote(kid.clone()))
+                    mut_header.push(json_quote(kid))
                 },
                 .None => (),
             }
@@ -945,7 +962,6 @@ priv fn generic_client_assertion(
             mut_payload.push(",\"jti\":")
             mut_payload.push(json_quote(jti))
             mut_payload.push("}")
-            let _ = grant_type
             let signed: Result<str, AuthError> = try {
                 Result.Ok(jose_rs256_sign_jwk(mut_header, mut_payload, jwk)?)
             } catch {
@@ -1002,12 +1018,18 @@ priv fn generic_apply_client_auth(
             cfg.client_secret.clone(),
         )
     } else if method == "none" {
-        if !cfg.client_secret.is_empty() {
+        if !cfg.client_secret.is_empty()
+            || generic_pairs_contains(mut_pairs.clone(), "client_secret".clone())
+        {
             return Result.Err(generic_invalid_config())
         }
         mut_pairs = generic_pairs_set(mut_pairs, "client_id".clone(), cfg.client_id.clone())
     } else if method == "private_key_jwt" {
-        if !cfg.client_secret.is_empty() || cfg.client_id.is_empty() || token_endpoint.is_empty() {
+        if !cfg.client_secret.is_empty()
+            || generic_pairs_contains(mut_pairs.clone(), "client_secret".clone())
+            || cfg.client_id.is_empty()
+            || token_endpoint.is_empty()
+        {
             return Result.Err(generic_invalid_config())
         }
         let assertion: str = match generic_client_assertion(
@@ -1387,7 +1409,7 @@ priv fn generic_preset_user_info(
     cfg: GenericOAuthProviderConfig,
     endpoints: GenericEndpoints,
     tokens: Tokens,
-    id_claims: Option<std.json.Value>,
+    _id_claims: Option<std.json.Value>,
 ) -> Option<std.json.Value> needs { http.Client } {
     let preset: str = cfg.preset.clone()
     let access: Option<str> = match tokens.access_token.clone() {
@@ -1686,7 +1708,7 @@ priv fn generic_preset_user_info(
             _ => return Option.None,
         };
         let email: Option<str> = match social_json_str(data.clone(), "default_email".clone()) {
-            .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+            .Some(value) => Option.Some(value),
             .None => match social_json_array(data.clone(), "emails".clone()) {
                 .Some(items) => {
                     let list: Vec<str> = social_json_str_array(items)
@@ -1696,7 +1718,7 @@ priv fn generic_preset_user_info(
             },
         };
         let email_value: str = match email {
-            .Some(value) => value,
+            .Some(value) => if value.is_empty() { return Option.None } else { value },
             .None => return Option.None,
         };
         let id: Option<str> = social_json_str(data.clone(), "id".clone())
@@ -1882,13 +1904,12 @@ priv fn generic_preset_user_info(
         )
         return Option.Some(mut_merged)
     }
-    let _ = id_claims
     Option.None
 }
 
 priv fn generic_fetch_userinfo(
     provider: Provider,
-    cfg: GenericOAuthProviderConfig,
+    _cfg: GenericOAuthProviderConfig,
     endpoints: GenericEndpoints,
     tokens: Tokens,
     id_claims: Option<std.json.Value>,
@@ -1950,7 +1971,6 @@ priv fn generic_fetch_userinfo(
         .Ok(value) if value is .Object { .. } => value,
         _ => return Option.None,
     };
-    let _ = cfg
     let mut_raw: std.json.Value = data.clone()
     let email: Option<str> = social_json_str(data.clone(), "email".clone())
     let name: Option<str> = social_json_str(data.clone(), "name".clone())
@@ -2114,7 +2134,7 @@ priv fn generic_resolve_user_info(
     let mut_verified: bool = match social_json_get(raw.clone(), "emailVerified".clone()) {
         .Some(.Bool { value }) => value,
         .Some(.Str { value }) => value == "true",
-        _ => social_parse_bool_field(raw.clone(), "email_verified".clone()).unwrap_or(false),
+        _ => false,
     };
     let mut_fields_json: str = "{}".clone()
     match cfg.map_profile_to_user.clone() {
@@ -2257,15 +2277,16 @@ pub fn generic_verify_id(
 
 pub fn generic_expected_issuer(
     provider: Provider,
-) -> Option<str> needs { http.Client } {
+) -> Option<str> needs { http.Client } fails { AuthError } {
     let cfg: GenericOAuthProviderConfig = generic_oauth_config(provider.clone())
-    if cfg.issuer is Option.Some { .. } {
-        return cfg.issuer.clone()
+    if cfg.discovery_url is Option.Some { .. } {
+        let endpoints: GenericEndpoints = match generic_resolve_endpoints(provider.clone()) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        };
+        return endpoints.issuer
     }
-    match generic_resolve_endpoints(provider.clone()) {
-        .Ok(value) => value.issuer,
-        .Err(_) => Option.None,
-    }
+    cfg.issuer.clone()
 }
 
 pub fn generic_logout_url(

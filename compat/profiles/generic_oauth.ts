@@ -107,7 +107,7 @@ const DEFAULT_PROVIDER_SPECS: ProviderSpec[] = [
   {
     providerId: "keycloak",
     preset: "keycloak",
-    issuer: "https://keycloak.example.test/realms/Test",
+    issuer: "https://keycloak.example.test/realms/Test/",
     discovery: true,
     endpoints: true,
   },
@@ -131,7 +131,7 @@ const DEFAULT_PROVIDER_SPECS: ProviderSpec[] = [
   {
     providerId: "okta",
     preset: "okta",
-    issuer: "https://okta.example.test/oauth2/default",
+    issuer: "https://okta.example.test/oauth2/default/",
     discovery: true,
     endpoints: true,
   },
@@ -208,6 +208,7 @@ const DEFAULT_PROVIDER_SPECS: ProviderSpec[] = [
     providerId: "custom-issuer-override",
     discovery: true,
     endpoints: false,
+    extra: { issuer: "https://configured-issuer.example.test" },
   },
   {
     providerId: "custom-gated",
@@ -309,7 +310,7 @@ const DEFAULT_PROVIDER_SPECS: ProviderSpec[] = [
         audience: "https://api.example.test",
         grant_type: "client_credentials",
         refresh_token: "should-not-replace",
-        __proto__: "polluted",
+        ["__proto__"]: "polluted",
         constructor: "polluted",
         prototype: "polluted",
       } as Record<string, string>,
@@ -353,6 +354,11 @@ const DEFAULT_PROVIDER_SPECS: ProviderSpec[] = [
   {
     providerId: "logout-second",
     endpoints: true,
+  },
+  {
+    providerId: "logout-configured-redirect",
+    endpoints: true,
+    extra: { postLogoutRedirectURI: "https://app.example.test/after-logout" },
   },
 ];
 
@@ -457,7 +463,6 @@ const CALLBACK_PROVIDER_SPECS: ProviderSpec[] = [
       clientAssertion: {
         kind: "rs256_jwk",
         privateKeyJwkEnv: GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV,
-        kid: "client-assertion-key-1",
       },
     },
   },
@@ -592,6 +597,9 @@ export const GENERIC_OAUTH_INITIAL_BEHAVIORS: Record<
   },
   "custom-issuer-override": {
     issuerOverride: "https://issuer-override.example.test",
+  },
+  "custom-callbacks": {
+    profileOverride: { custom_id: "callback-subject" },
   },
   "custom-subject-field": {
     profileOverride: { custom_id: "field-subject", id: "ignored-id" },

@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import type { BetterAuthOptions } from "better-auth";
 import {
@@ -3568,6 +3569,69 @@ function genericOAuthEnvName(value: unknown, label: string): string {
   return value;
 }
 
+function validateGenericOAuthPrivateKeyJwk(value: string, label: string): void {
+  if (value.length === 0 || value.length > 16_384) {
+    throw new TypeError(`${label} must be a bounded RSA private JWK`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new TypeError(`${label} must be valid JSON`);
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new TypeError(`${label} must be a JSON object`);
+  }
+  if (parsed.kty !== "RSA") {
+    throw new TypeError(`${label} kty must be RSA`);
+  }
+  if (parsed.alg !== undefined && parsed.alg !== "RS256") {
+    throw new TypeError(`${label} alg must be RS256 or absent`);
+  }
+  if (parsed.use !== undefined && parsed.use !== "sig") {
+    throw new TypeError(`${label} use must be sig or absent`);
+  }
+  if (
+    parsed.kid !== undefined &&
+    (typeof parsed.kid !== "string" ||
+      parsed.kid.length > 128 ||
+      hasControlCharacter(parsed.kid))
+  ) {
+    throw new TypeError(`${label} kid must be a bounded string`);
+  }
+  const decode = (field: "n" | "d"): Buffer => {
+    const raw = parsed[field];
+    if (
+      typeof raw !== "string" ||
+      raw.length === 0 ||
+      raw.length > 2048 ||
+      !/^[A-Za-z0-9_-]+$/.test(raw)
+    ) {
+      throw new TypeError(`${label}.${field} must be base64url`);
+    }
+    const bytes = Buffer.from(raw, "base64url");
+    if (bytes.length === 0) {
+      throw new TypeError(`${label}.${field} must be non-empty`);
+    }
+    return bytes;
+  };
+  const modulus = decode("n");
+  const privateExponent = decode("d");
+  if (modulus.length < 128 || modulus.length > 1024) {
+    throw new TypeError(`${label} RSA modulus size is out of bounds`);
+  }
+  if (privateExponent.length > 1024) {
+    throw new TypeError(`${label} RSA private exponent is out of bounds`);
+  }
+  if (
+    modulus.every((byte) => byte === 0) ||
+    privateExponent.every((byte) => byte === 0)
+  ) {
+    throw new TypeError(`${label} RSA key values must be non-zero`);
+  }
+}
+
+
 function genericOAuthOptionalString(
   value: unknown,
   label: string,
@@ -3930,6 +3994,13 @@ function parseGenericOAuthProvider(
         `${label}.clientAssertion.kid`,
         128,
       );
+      const jwkValue = process.env[privateKeyJwkEnv];
+      if (jwkValue !== undefined) {
+        validateGenericOAuthPrivateKeyJwk(
+          jwkValue,
+          `${label}.clientAssertion.privateKeyJwkEnv`,
+        );
+      }
       provider.clientAssertion = {
         kind: "rs256_jwk",
         privateKeyJwkEnv,

@@ -3120,25 +3120,27 @@ function hostConfigToml(
             }
             if (provider.refreshTokenParams !== undefined) {
               if ("kind" in provider.refreshTokenParams) {
-                const fixture = provider.refreshTokenParams;
-                lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture]");
-                lines.push(`kind = ${tomlString(fixture.kind)}`);
-                if (fixture.header !== undefined) {
-                  lines.push(`header = ${tomlString(fixture.header)}`);
-                }
-                if (fixture.prefix !== undefined) {
-                  lines.push(`prefix = ${tomlString(fixture.prefix)}`);
-                }
-                if (fixture.param !== undefined) {
-                  lines.push(`param = ${tomlString(fixture.param)}`);
-                }
-                if (includeProbeFixtures && fixture.effect !== undefined) {
-                  lines.push(`effect = ${tomlString(fixture.effect)}`);
-                }
-                if (fixture.params !== undefined && Object.keys(fixture.params).length > 0) {
-                  lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture.params]");
-                  for (const [entryKey, entryValue] of Object.entries(fixture.params)) {
-                    lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                if (includeProbeFixtures) {
+                  const fixture = provider.refreshTokenParams;
+                  lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture]");
+                  lines.push(`kind = ${tomlString(fixture.kind)}`);
+                  if (fixture.header !== undefined) {
+                    lines.push(`header = ${tomlString(fixture.header)}`);
+                  }
+                  if (fixture.prefix !== undefined) {
+                    lines.push(`prefix = ${tomlString(fixture.prefix)}`);
+                  }
+                  if (fixture.param !== undefined) {
+                    lines.push(`param = ${tomlString(fixture.param)}`);
+                  }
+                  if (fixture.effect !== undefined) {
+                    lines.push(`effect = ${tomlString(fixture.effect)}`);
+                  }
+                  if (fixture.params !== undefined && Object.keys(fixture.params).length > 0) {
+                    lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture.params]");
+                    for (const [entryKey, entryValue] of Object.entries(fixture.params)) {
+                      lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                    }
                   }
                 }
               } else if (Object.keys(provider.refreshTokenParams).length > 0) {
@@ -3148,7 +3150,7 @@ function hostConfigToml(
                 }
               }
             }
-            if (provider.getToken !== undefined) {
+            if (includeProbeFixtures && provider.getToken !== undefined) {
               const fixture = provider.getToken;
               lines.push("", "[auth.generic_oauth.providers.get_token]");
               if (fixture.accessToken !== undefined) {
@@ -3172,22 +3174,22 @@ function hostConfigToml(
               if (fixture.fail !== undefined) {
                 lines.push(`fail = ${fixture.fail ? "true" : "false"}`);
               }
-              if (includeProbeFixtures && fixture.effect !== undefined) {
+              if (fixture.effect !== undefined) {
                 lines.push(`effect = ${tomlString(fixture.effect)}`);
               }
             }
-            if (provider.getUserInfo !== undefined) {
+            if (includeProbeFixtures && provider.getUserInfo !== undefined) {
               const fixture = provider.getUserInfo;
               lines.push("", "[auth.generic_oauth.providers.get_user_info]");
               lines.push(`profile_json = ${tomlString(JSON.stringify(fixture.profile))}`);
               if (fixture.nullResult !== undefined) {
                 lines.push(`null_result = ${fixture.nullResult ? "true" : "false"}`);
               }
-              if (includeProbeFixtures && fixture.effect !== undefined) {
+              if (fixture.effect !== undefined) {
                 lines.push(`effect = ${tomlString(fixture.effect)}`);
               }
             }
-            if (provider.mapProfileToUser !== undefined) {
+            if (includeProbeFixtures && provider.mapProfileToUser !== undefined) {
               const fixture = provider.mapProfileToUser;
               lines.push("", "[auth.generic_oauth.providers.map_profile_to_user]");
               if (fixture.name !== undefined) {
@@ -3205,7 +3207,7 @@ function hostConfigToml(
               if (fixture.fields !== undefined) {
                 lines.push(`fields_json = ${tomlString(JSON.stringify(fixture.fields))}`);
               }
-              if (includeProbeFixtures && fixture.effect !== undefined) {
+              if (fixture.effect !== undefined) {
                 lines.push(`effect = ${tomlString(fixture.effect)}`);
               }
             }
