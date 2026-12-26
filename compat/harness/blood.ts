@@ -24,6 +24,9 @@ import {
   parseTwoFactorConfig,
   parseOrganizationConfig,
   parseAdminConfig,
+  parseAnonymousConfig,
+  parseUsernameConfig,
+  resolvedUsernameNormalization,
   validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
   type ProfileOAuthProvider,
@@ -1092,6 +1095,98 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         index: false,
         bigint: false,
         ...(name === "banned" ? { defaultJson: "false" } : {}),
+      });
+    }
+  }
+  const anonymousSchema = profile.anonymous?.schema;
+  const anonymousColumn = anonymousSchema?.user?.fields?.isAnonymous;
+  if (anonymousColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "isAnonymous",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "isAnonymous",
+        column: anonymousColumn,
+        type: "boolean",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        defaultJson: "false",
+      });
+    }
+  }
+  const usernameSchema = profile.username?.schema;
+  const usernameColumns = usernameSchema?.user?.fields ?? {};
+  const usernameColumn = usernameColumns.username;
+  if (usernameColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some((field) => field.name === "username")
+    ) {
+      userMapping.additionalFields.push({
+        name: "username",
+        column: usernameColumn,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: true,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const displayUsernameColumn = usernameColumns.displayUsername;
+  if (displayUsernameColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "displayUsername",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "displayUsername",
+        column: displayUsernameColumn,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
       });
     }
   }
@@ -2478,6 +2573,14 @@ function hostConfigToml(
       : undefined;
   const adminConfig =
     profile.admin !== undefined ? parseAdminConfig(profile.admin) : undefined;
+  const anonymousConfig =
+    profile.anonymous !== undefined
+      ? parseAnonymousConfig(profile.anonymous)
+      : undefined;
+  const usernameConfig =
+    profile.username !== undefined
+      ? parseUsernameConfig(profile.username)
+      : undefined;
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
@@ -2832,6 +2935,8 @@ function hostConfigToml(
     `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
     `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
     `admin = ${adminConfig !== undefined ? "true" : "false"}`,
+    `anonymous = ${anonymousConfig !== undefined ? "true" : "false"}`,
+    `username = ${usernameConfig !== undefined ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -3598,6 +3703,88 @@ function hostConfigToml(
               )
             : []),
         ]
+      : []),
+    ...(anonymousConfig !== undefined
+      ? [
+          "",
+          "[auth.anonymous]",
+          "enabled = true",
+          ...(anonymousConfig.emailDomainName !== undefined
+            ? [`email_domain_name = ${tomlString(anonymousConfig.emailDomainName)}`]
+            : []),
+          `disable_delete_anonymous_user = ${anonymousConfig.disableDeleteAnonymousUser ? "true" : "false"}`,
+          `generate_name_kind = ${tomlString(anonymousConfig.generateName?.kind ?? "default")}`,
+          ...(anonymousConfig.generateName?.value !== undefined
+            ? [`generate_name_value = ${tomlString(anonymousConfig.generateName.value)}`]
+            : []),
+          `generate_random_email_kind = ${tomlString(anonymousConfig.generateRandomEmail?.kind ?? "default")}`,
+          ...(anonymousConfig.generateRandomEmail?.value !== undefined
+            ? [`generate_random_email_value = ${tomlString(anonymousConfig.generateRandomEmail.value)}`]
+            : []),
+          ...(anonymousConfig.generateRandomEmail?.domain !== undefined
+            ? [`generate_random_email_domain = ${tomlString(anonymousConfig.generateRandomEmail.domain)}`]
+            : []),
+          `on_link_account_effects = ${JSON.stringify(
+            includeProbeFixtures && anonymousConfig.onLinkAccount !== undefined
+              ? [anonymousConfig.onLinkAccount]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(usernameConfig !== undefined
+      ? (() => {
+          const usernameNorm = resolvedUsernameNormalization(
+            usernameConfig.usernameNormalization,
+            "lowercase",
+          );
+          const displayNorm = resolvedUsernameNormalization(
+            usernameConfig.displayUsernameNormalization,
+            "none",
+          );
+          const renderNormScalars = (
+            prefix: string,
+            norm: typeof usernameNorm,
+          ): string[] => [
+            `${prefix}_normalization_kind = ${tomlString(norm.kind)}`,
+            `${prefix}_normalization_lowercase = ${norm.lowercase ? "true" : "false"}`,
+            `${prefix}_normalization_remove_chars = ${tomlString(norm.removeChars)}`,
+          ];
+          const renderNormReplacements = (
+            prefix: string,
+            norm: typeof usernameNorm,
+          ): string[] =>
+            norm.replacements.flatMap((entry) => [
+              "",
+              `[[auth.username.${prefix}_normalization_replacements]]`,
+              `from = ${tomlString(entry.from)}`,
+              `to = ${tomlString(entry.to)}`,
+            ]);
+          const usernameValidator = usernameConfig.usernameValidator;
+          const displayValidator = usernameConfig.displayUsernameValidator;
+          return [
+            "",
+            "[auth.username]",
+            "enabled = true",
+            `min_username_length = ${usernameConfig.minUsernameLength ?? 3}`,
+            `max_username_length = ${usernameConfig.maxUsernameLength ?? 30}`,
+            `username_validator_kind = ${tomlString(usernameValidator?.kind ?? "default")}`,
+            ...(usernameValidator?.value !== undefined
+              ? [`username_validator_value = ${tomlString(usernameValidator.value)}`]
+              : []),
+            `display_username_validator_kind = ${tomlString(displayValidator?.kind ?? "none")}`,
+            ...(displayValidator?.value !== undefined
+              ? [`display_username_validator_value = ${tomlString(displayValidator.value)}`]
+              : []),
+            ...renderNormScalars("username", usernameNorm),
+            ...renderNormScalars("display_username", displayNorm),
+            `username_validation_order = ${tomlString(usernameConfig.validationOrder?.username ?? "pre-normalization")}`,
+            `display_username_validation_order = ${tomlString(usernameConfig.validationOrder?.displayUsername ?? "pre-normalization")}`,
+            `immutable_username = ${usernameConfig.immutableUsername ? "true" : "false"}`,
+            `display_username = ${usernameConfig.displayUsername === false ? "false" : "true"}`,
+            ...renderNormReplacements("username", usernameNorm),
+            ...renderNormReplacements("display_username", displayNorm),
+          ];
+        })()
       : []),
     ...(accountOptions.validateUserInfo !== null
       ? [

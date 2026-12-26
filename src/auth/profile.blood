@@ -130,6 +130,15 @@ priv fn profile_merge_headers(
     out
 }
 
+priv fn profile_username_error(err: AuthError) -> bool {
+    err.code == "USERNAME_IS_ALREADY_TAKEN"
+        || err.code == "USERNAME_IS_IMMUTABLE"
+        || err.code == "INVALID_USERNAME"
+        || err.code == "USERNAME_TOO_SHORT"
+        || err.code == "USERNAME_TOO_LONG"
+        || err.code == "INVALID_DISPLAY_USERNAME"
+}
+
 /// `POST /update-user`: requires a session, validates the record body, rejects
 /// email updates, applies returned additional user fields through Task 3.1
 /// projections, updates the user row and reissues session cookies. When the
@@ -148,6 +157,12 @@ pub fn update_user_route(call: Call) -> Reply needs {
         .Ok(pair) => pair,
         .Err(reply) => return reply,
     };
+    if config.features.username && config.username.enabled {
+        match username_update_http_validate(config.clone(), keys.clone(), values.clone()) {
+            .Some(err) => return credential_error(400u16, err.code.clone(), err.message.clone()),
+            .None => (),
+        }
+    }
     let (lifecycle, middleware_headers): (LifecycleSession, Vec<Header>) =
         match lifecycle_require_session(call.clone(), .Session) {
             .Ok(value) => value,
@@ -280,20 +295,31 @@ pub fn update_user_route(call: Call) -> Reply needs {
         }
     }
     let update_result: Result<Option<User>, AuthError> = try {
-        Result.Ok(update_user_with_config(
+        Result.Ok(update_user_with_config_context(
             config.clone(),
             session.user.id.clone(),
             update_json.clone(),
+            "/update-user".clone(),
+            Option.None,
+            true,
         )?)
     } catch {
         err => Result.Err(err)
     };
     let updated_opt: Option<User> = match update_result {
         .Ok(value) => value,
-        .Err(_) => return lifecycle_append_headers(
-            Reply.empty(500u16),
-            middleware_headers,
-        ),
+        .Err(err) => {
+            if profile_username_error(err.clone()) {
+                return lifecycle_append_headers(
+                    error_reply(err),
+                    middleware_headers,
+                )
+            }
+            return lifecycle_append_headers(
+                Reply.empty(500u16),
+                middleware_headers,
+            )
+        },
     }
     let cookie_headers_result: Result<Vec<Header>, AuthError> = match updated_opt.clone() {
         .Some(updated_user) => try {

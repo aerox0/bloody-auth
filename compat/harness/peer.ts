@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, createPrivateKey, createSign, hkdfSync, randomUUID } from "node:crypto";
+import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -15,6 +15,9 @@ import {
   type ProfileTwoFactorConfig,
   type ProfileOrganizationConfig,
   type ProfileAdminConfig,
+  type ProfileAnonymousConfig,
+  type ProfileUsernameConfig,
+  resolvedUsernameNormalization,
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
@@ -314,6 +317,204 @@ async function referenceAdminPluginOptions(
   return options;
 }
 
+function referenceRandomAlnum(length: number): string {
+  const alphabet =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let out = "";
+  while (out.length < length) {
+    for (const byte of randomBytes(64)) {
+      if (byte >= 248) continue;
+      out += alphabet[byte % 62];
+      if (out.length >= length) break;
+    }
+  }
+  return out;
+}
+
+type ReferenceAnonymousFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceAnonymousFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceAnonymousFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/anonymous");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    anonymous?: ReferenceAnonymousFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.anonymous ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.anonymous === "function"
+      ? (loaded.default.anonymous as ReferenceAnonymousFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference anonymous plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceAnonymousPluginOptions(
+  config: ProfileAnonymousConfig,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.emailDomainName !== undefined) {
+    options.emailDomainName = config.emailDomainName;
+  }
+  if (config.disableDeleteAnonymousUser !== undefined) {
+    options.disableDeleteAnonymousUser = config.disableDeleteAnonymousUser;
+  }
+  if (config.generateName !== undefined) {
+    const generator = config.generateName;
+    if (generator.kind === "fixed") {
+      options.generateName = () => generator.value ?? "";
+    } else if (generator.kind === "prefix") {
+      options.generateName = () =>
+        `${generator.value ?? ""}${referenceRandomAlnum(32)}`;
+    }
+  }
+  if (config.generateRandomEmail !== undefined) {
+    const generator = config.generateRandomEmail;
+    if (generator.kind === "fixed") {
+      options.generateRandomEmail = () => generator.value ?? "";
+    } else if (generator.kind === "prefix") {
+      options.generateRandomEmail = () =>
+        `${generator.value ?? ""}${referenceRandomAlnum(32)}@${generator.domain ?? ""}`;
+    }
+  }
+  if (config.onLinkAccount !== undefined && emitEffect !== undefined) {
+    const effectName = config.onLinkAccount;
+    options.onLinkAccount = async (data: unknown) => {
+      const record = isRecord(data) ? data : {};
+      const anonymousUser = isRecord(record.anonymousUser)
+        ? record.anonymousUser
+        : {};
+      const newUser = isRecord(record.newUser) ? record.newUser : {};
+      emitEffect({
+        kind: "hook",
+        name: effectName,
+        data: {
+          anonymousUser: {
+            user: anonymousUser.user,
+            session: anonymousUser.session,
+          },
+          newUser: {
+            user: newUser.user,
+            session: newUser.session,
+          },
+        },
+      });
+    };
+  }
+  if (config.schema !== undefined) options.schema = config.schema;
+  return options;
+}
+
+type ReferenceUsernameFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceUsernameFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceUsernameFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/username");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    username?: ReferenceUsernameFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.username ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.username === "function"
+      ? (loaded.default.username as ReferenceUsernameFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference username plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceUsernameValidator(
+  config: ProfileUsernameConfig["usernameValidator"],
+  fallback: "default" | "none",
+): ((value: string) => boolean) | undefined {
+  if (config === undefined) return undefined;
+  if (config.kind === "default") {
+    return fallback === "default" ? undefined : () => true;
+  }
+  if (config.kind === "none") return () => true;
+  const raw = config.value ?? "";
+  if (config.kind === "prefix") {
+    return (value: string) => value.startsWith(raw);
+  }
+  return (value: string) =>
+    value.length > 0 && Array.from(value).every((ch) => raw.includes(ch));
+}
+
+function referenceUsernameNormalizationFn(
+  spec: ReturnType<typeof resolvedUsernameNormalization>,
+): ((value: string) => string) | false | undefined {
+  if (spec.kind === "none") return false;
+  if (spec.kind === "lowercase") return undefined;
+  return (value: string) => {
+    let out = value;
+    for (const entry of spec.replacements) {
+      out = out.replaceAll(entry.from, entry.to);
+    }
+    for (const ch of spec.removeChars) {
+      out = out.split(ch).join("");
+    }
+    if (spec.lowercase) out = out.toLowerCase();
+    return out;
+  };
+}
+
+function referenceUsernamePluginOptions(
+  config: ProfileUsernameConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.minUsernameLength !== undefined) {
+    options.minUsernameLength = config.minUsernameLength;
+  }
+  if (config.maxUsernameLength !== undefined) {
+    options.maxUsernameLength = config.maxUsernameLength;
+  }
+  const usernameValidator = referenceUsernameValidator(
+    config.usernameValidator,
+    "default",
+  );
+  if (usernameValidator !== undefined) options.usernameValidator = usernameValidator;
+  const displayValidator = referenceUsernameValidator(
+    config.displayUsernameValidator,
+    "none",
+  );
+  if (displayValidator !== undefined) options.displayUsernameValidator = displayValidator;
+  const usernameNorm = referenceUsernameNormalizationFn(
+    resolvedUsernameNormalization(config.usernameNormalization, "lowercase"),
+  );
+  if (usernameNorm !== undefined) options.usernameNormalization = usernameNorm;
+  const displayNorm = referenceUsernameNormalizationFn(
+    resolvedUsernameNormalization(
+      config.displayUsernameNormalization,
+      "none",
+    ),
+  );
+  if (displayNorm !== undefined) options.displayUsernameNormalization = displayNorm;
+  if (config.validationOrder !== undefined) {
+    options.validationOrder = config.validationOrder;
+  }
+  if (config.immutableUsername !== undefined) {
+    options.immutableUsername = config.immutableUsername;
+  }
+  if (config.displayUsername !== undefined) {
+    options.displayUsername = config.displayUsername;
+  }
+  if (config.schema !== undefined) options.schema = config.schema;
+  return options;
+}
+
 async function loadReferenceAccessModule(
   cloneRequire: ReturnType<typeof createRequire>,
 ): Promise<{
@@ -587,6 +788,26 @@ export async function migrateReference(
         config,
         databaseOption(pool, config.schema, cloneRequire),
       );
+      if (config.anonymous !== undefined) {
+        const factory = await loadReferenceAnonymousFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceAnonymousPluginOptions(config.anonymous)),
+        ];
+      }
+      if (config.username !== undefined) {
+        const factory = await loadReferenceUsernameFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceUsernamePluginOptions(config.username)),
+        ];
+      }
       if (config.twoFactor !== undefined) {
         const factory = await loadReferenceTwoFactorFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
@@ -3647,6 +3868,113 @@ async function runReferenceAdminDirect(
   }
 }
 
+async function runReferenceAccountDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const isFacade = operation.includes(".facade.");
+  const isAnonymous = operation.startsWith("anonymous.");
+  const suffix = operation.slice(
+    operation.indexOf(isFacade ? ".facade." : ".direct.") +
+      (isFacade ? ".facade.".length : ".direct.".length),
+  );
+  let methodName = "";
+  const args: Record<string, unknown> = {};
+  if (isAnonymous) {
+    if (suffix === "signIn" || suffix === "signInAnonymous") {
+      methodName = "signInAnonymous";
+    } else if (suffix === "delete" || suffix === "deleteAnonymousUser") {
+      methodName = "deleteAnonymousUser";
+    } else {
+      throw new Error(`Unknown anonymous direct operation: ${operation}`);
+    }
+  } else if (suffix === "signIn" || suffix === "signInUsername") {
+    methodName = "signInUsername";
+    const body = isRecord(input.body) ? { ...input.body } : {};
+    if (!isRecord(input.body)) {
+      for (const key of [
+        "username",
+        "password",
+        "rememberMe",
+        "callbackURL",
+      ]) {
+        if (input[key] !== undefined) body[key] = input[key];
+      }
+    }
+    args.body = body;
+  } else if (
+    suffix === "isAvailable" ||
+    suffix === "isUsernameAvailable"
+  ) {
+    methodName = "isUsernameAvailable";
+    const body = isRecord(input.body)
+      ? { ...input.body }
+      : { username: typeof input.username === "string" ? input.username : "" };
+    args.body = body;
+  } else {
+    throw new Error(`Unknown username direct operation: ${operation}`);
+  }
+  args.headers = headers;
+  if (!isFacade) args.returnHeaders = true;
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headerPairs = (value: unknown): Array<[string, string]> => {
+    if (!(value instanceof Headers)) return [];
+    const pairs: Array<[string, string]> = [];
+    const getSetCookie = (value as Headers & { getSetCookie?: () => string[] })
+      .getSetCookie;
+    if (typeof getSetCookie === "function") {
+      for (const cookie of getSetCookie.call(value)) {
+        pairs.push(["set-cookie", cookie]);
+      }
+    }
+    return pairs;
+  };
+  try {
+    const raw = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    if (!isFacade && isRecord(raw) && "response" in raw) {
+      return {
+        ok: true,
+        status: 200,
+        value: raw.response === undefined ? null : raw.response,
+        headers: headerPairs(raw.headers),
+      };
+    }
+    const value = raw === undefined ? null : raw;
+    return isFacade
+      ? { ok: true, status: 200, value }
+      : { ok: true, status: 200, value, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
 async function runReferenceTwoFactorDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -4545,6 +4873,35 @@ async function runReferenceWorker(): Promise<void> {
               oneTapFactory(pluginOptions),
             ];
           }
+          const anonymousConfig = workerConfig.profile.anonymous;
+          if (anonymousConfig) {
+            const anonymousFactory =
+              await loadReferenceAnonymousFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              anonymousFactory(
+                referenceAnonymousPluginOptions(
+                  anonymousConfig,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
+          const usernameConfig = workerConfig.profile.username;
+          if (usernameConfig) {
+            const usernameFactory =
+              await loadReferenceUsernameFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              usernameFactory(referenceUsernamePluginOptions(usernameConfig)),
+            ];
+          }
           const twoFactorConfig = workerConfig.profile.twoFactor;
           if (twoFactorConfig) {
             const twoFactorFactory =
@@ -5107,6 +5464,21 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceOrganizationDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("anonymous.facade.") ||
+              message.operation.startsWith("anonymous.direct.") ||
+              message.operation.startsWith("username.facade.") ||
+              message.operation.startsWith("username.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceAccountDirect(
               authApi,
               message.operation,
               message.input,

@@ -76,6 +76,7 @@ struct StateGenerateOptions {
     pub request_sign_up: Option<bool>,
     pub id_token_nonce: Option<str>,
     pub include_server_context: bool = true,
+    pub server_context_extra_json: Option<str> = Option.None,
 }
 
 @derive(Eq)
@@ -679,7 +680,25 @@ priv fn oauth_generate_state(
     }
     let server_context_json: Option<str> = Option.None
     if options.include_server_context {
-        match OAuthContext.server_context() {
+        let configured: Option<str> = OAuthContext.server_context()
+        let combined: Option<str> = match configured {
+            .Some(base) => match options.server_context_extra_json.clone() {
+                .Some(extra) => {
+                    let merged: Result<str, AuthError> = try {
+                        Result.Ok(merge_json_objects(base, extra)?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match merged {
+                        .Ok(value) => Option.Some(value),
+                        .Err(_) => Option.None,
+                    }
+                },
+                .None => Option.Some(base),
+            },
+            .None => options.server_context_extra_json.clone(),
+        };
+        match combined {
             .Some(text) => {
                 let parsed: Option<std.json.Value> = try {
                     Option.Some(std.json.Value.parse(text.clone())?)
@@ -3063,6 +3082,10 @@ pub fn oauth_begin(call: Call) -> Reply needs {
             _ => Option.None,
         },
         id_token_nonce: id_token_nonce.clone(),
+        server_context_extra_json: anonymous_oauth_server_context(
+            call.clone(),
+            config.clone(),
+        ),
     };
     let generated: StateGenerated = match oauth_generate_state(config.clone(), options) {
         .Ok(value) => value,
@@ -4195,7 +4218,15 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
                 outcome.1.clone(),
             )
         }
-        return oauth_redirect_reply(parsed.callback_url.clone(), outcome.1)
+        let linked_reply: Reply = oauth_redirect_reply(
+            parsed.callback_url.clone(),
+            outcome.1,
+        );
+        return anonymous_after_reply(
+            call.clone(),
+            linked_reply,
+            parsed.server_context.clone(),
+        )
     }
     if (profile.email.clone() ?? "").is_empty() {
         return oauth_error_redirect_reply(
@@ -4302,7 +4333,12 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
     } else {
         parsed.callback_url.clone()
     };
-    oauth_redirect_reply(target, headers)
+    let success_reply: Reply = oauth_redirect_reply(target, headers);
+    anonymous_after_reply(
+        call.clone(),
+        success_reply,
+        parsed.server_context.clone(),
+    )
 }
 
 /// Public callback entrypoint with popup completion and proxy unwrap after

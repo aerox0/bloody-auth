@@ -450,6 +450,10 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation.starts_with("organization.direct.")
         || operation.starts_with("admin.facade.")
         || operation.starts_with("admin.direct.")
+        || operation.starts_with("anonymous.facade.")
+        || operation.starts_with("anonymous.direct.")
+        || operation.starts_with("username.facade.")
+        || operation.starts_with("username.direct.")
         || operation == "access.authorize"
 }
 
@@ -3216,6 +3220,13 @@ pub fn core_probe_execute(
     {
         return admin_direct_probe(auth, operation, input)
     }
+    if operation.starts_with("anonymous.facade.")
+        || operation.starts_with("anonymous.direct.")
+        || operation.starts_with("username.facade.")
+        || operation.starts_with("username.direct.")
+    {
+        return account_direct_probe(auth, operation, input)
+    }
     if operation == "access.authorize" {
         return access_probe_authorize(auth, input)
     }
@@ -4639,6 +4650,173 @@ priv fn admin_direct_probe(
         .None => return Result.Err(identity_input_error("unknown admin direct operation")),
     }
     let payload: str = payload_value.encode()
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
+}
+
+priv fn account_probe_body(input: std.json.Value) -> std.json.Value {
+    match organization_probe_field(input.clone(), "body".clone()) {
+        .Some(.Object { .. }) => match organization_probe_field(input.clone(), "body".clone()) {
+            .Some(value) => value,
+            _ => std.json.Value.Null,
+        },
+        _ => input,
+    }
+}
+
+priv fn account_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let payload_value: std.json.Value = account_probe_body(input.clone())
+    if operation.starts_with("anonymous.facade.".clone()) {
+        let suffix: str = operation["anonymous.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "signIn" || suffix == "signInAnonymous" {
+                let value: bloody_auth.AnonymousSignInOutput =
+                    bloody_auth.api_anonymous_sign_in(
+                        auth,
+                        ctx,
+                        bloody_auth.AnonymousSignInInput {},
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "delete" || suffix == "deleteAnonymousUser" {
+                let value: bloody_auth.DeleteAnonymousUserOutput =
+                    bloody_auth.api_delete_anonymous_user(
+                        auth,
+                        ctx,
+                        bloody_auth.DeleteAnonymousUserInput {},
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error(
+                    "unknown anonymous facade operation",
+                )))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    if operation.starts_with("username.facade.".clone()) {
+        let suffix: str = operation["username.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "signIn" || suffix == "signInUsername" {
+                let username: str = match organization_probe_str(payload_value.clone(), "username".clone()) {
+                    .Some(value) => value,
+                    .None => "".clone(),
+                };
+                let password: str = match organization_probe_str(payload_value.clone(), "password".clone()) {
+                    .Some(value) => value,
+                    .None => "".clone(),
+                };
+                let remember_me: Option<bool> = match organization_probe_field(payload_value.clone(), "rememberMe".clone()) {
+                    .Some(.Bool { value }) => Option.Some(value),
+                    _ => Option.None,
+                };
+                let callback_url: Option<str> =
+                    organization_probe_str(payload_value.clone(), "callbackURL".clone());
+                let value: bloody_auth.SignInUsernameOutput =
+                    bloody_auth.api_username_sign_in(
+                        auth,
+                        ctx,
+                        bloody_auth.SignInUsernameInput {
+                            username: username,
+                            password: password,
+                            remember_me: remember_me,
+                            callback_url: callback_url,
+                        },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "isAvailable" || suffix == "isUsernameAvailable" {
+                let username: str = match organization_probe_str(payload_value.clone(), "username".clone()) {
+                    .Some(value) => value,
+                    .None => "".clone(),
+                };
+                let value: bloody_auth.IsUsernameAvailableOutput =
+                    bloody_auth.api_is_username_available(
+                        auth,
+                        ctx,
+                        bloody_auth.IsUsernameAvailableInput { username: username },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error(
+                    "unknown username facade operation",
+                )))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    let is_anonymous: bool = operation.starts_with("anonymous.direct.".clone());
+    let op_id: str = if is_anonymous {
+        let suffix: str = operation["anonymous.direct.".len..operation.len].clone()
+        if suffix == "signIn" || suffix == "signInAnonymous" {
+            "signInAnonymous".clone()
+        } else if suffix == "delete" || suffix == "deleteAnonymousUser" {
+            "deleteAnonymousUser".clone()
+        } else {
+            return Result.Err(identity_input_error("unknown anonymous direct operation"))
+        }
+    } else {
+        let suffix: str = operation["username.direct.".len..operation.len].clone()
+        if suffix == "signIn" || suffix == "signInUsername" {
+            "signInUsername".clone()
+        } else if suffix == "isAvailable" || suffix == "isUsernameAvailable" {
+            "isUsernameAvailable".clone()
+        } else {
+            return Result.Err(identity_input_error("unknown username direct operation"))
+        }
+    };
+    let payload: str = if is_anonymous {
+        "{}".clone()
+    } else {
+        payload_value.encode()
+    };
     let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
         Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
     } catch {

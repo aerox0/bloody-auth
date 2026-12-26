@@ -529,6 +529,7 @@ priv fn insert_user_and_account(
     user: User,
     encoded: str,
     fields_json: str,
+    username_skip_validation: bool,
 ) -> (User, Account) needs { sql.Db, std.sys.Random } fails { AuthError } {
     let explicit_user_id: Option<str> = match config.id_generation {
         .Uuid | .Serial => .None,
@@ -556,6 +557,11 @@ priv fn insert_user_and_account(
     }
     let user_core: str = user_core_json(user_for_insert.clone())
     let mut_user_merged: str = merge_json_objects(user_core, fields_json)?
+    mut_user_merged = username_create_fields(
+        config.clone(),
+        mut_user_merged.clone(),
+        username_skip_validation,
+    )?
     if config.features.admin
         && config.admin.enabled
         && !json_object_contains_key(mut_user_merged.clone(), "role".clone())
@@ -610,14 +616,12 @@ priv fn insert_user_and_account(
     (created_user, created_account)
 }
 
-/// Persist one user row and its credential account row in a single
-/// transaction using an explicit configuration and optional additional-field
-/// input.
-pub fn create_identity_with_config(
+priv fn create_identity_with_config_inner(
     config: Config,
     user: User,
     encoded: str,
     fields_json: str,
+    username_skip_validation: bool,
 ) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
     validate_identity_input(config.clone(), user.clone(), encoded.clone())?
     let attempt: Result<User, AuthError> = try {
@@ -628,6 +632,7 @@ pub fn create_identity_with_config(
                     user.clone(),
                     encoded.clone(),
                     fields_json.clone(),
+                    username_skip_validation,
                 )?
             }
             match IdentityHooks.before_commit(inserted.0.clone()) {
@@ -661,6 +666,41 @@ pub fn create_identity_with_config(
     created
 }
 
+/// Persist one user row and its credential account row in a single
+/// transaction using an explicit configuration and optional additional-field
+/// input.
+pub fn create_identity_with_config(
+    config: Config,
+    user: User,
+    encoded: str,
+    fields_json: str,
+) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
+    create_identity_with_config_inner(
+        config,
+        user,
+        encoded,
+        fields_json,
+        false,
+    )?
+}
+
+/// Sign-up variant of `create_identity_with_config`: the HTTP username before
+/// hooks already validated/normalized format and uniqueness.
+pub fn create_signup_identity_with_config(
+    config: Config,
+    user: User,
+    encoded: str,
+    fields_json: str,
+) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
+    create_identity_with_config_inner(
+        config,
+        user,
+        encoded,
+        fields_json,
+        true,
+    )?
+}
+
 /// Persist one user row and its credential account row using the default
 /// configuration.
 pub fn create_identity(
@@ -668,6 +708,112 @@ pub fn create_identity(
     encoded: str,
 ) -> User needs { sql.Db, IdentityHooks, std.sys.Random } fails { AuthError } {
     create_identity_with_config(Config.default(), user, encoded, "{}".clone())?
+}
+
+/// Persist one anonymous user row without a credential account in a single
+/// transaction, applying identity hooks and the admin default role.
+pub fn create_anonymous_user_with_config(
+    config: Config,
+    user: User,
+    fields_json: str,
+) -> User needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    if user.email.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let created_at: str = if user.created_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.created_at.clone()
+    }
+    let updated_at: str = if user.updated_at.trim().is_empty() {
+        now_text.clone()
+    } else {
+        user.updated_at.clone()
+    }
+    let attempt: Result<User, AuthError> = try {
+        let created: User = sql.tx(|mut tx: sql.Tx| -> User {
+            let inserted: User = provide { sql.InTx(tx.id()) } {
+                let explicit_user_id: Option<str> = match config.id_generation {
+                    .Text => Option.Some(new_text_id()?),
+                    .Uuid | .Serial => Option.None,
+                    .Configured => Option.Some(configured_id(config.clone(), "user".clone())?),
+                }
+                let user_for_insert: User = User {
+                    id: match explicit_user_id.clone() {
+                        .Some(value) => value,
+                        .None => "".clone(),
+                    },
+                    name: user.name.clone(),
+                    email: credential_ascii_lower(user.email.clone()),
+                    email_verified: false,
+                    image: user.image.clone(),
+                    created_at: created_at.clone(),
+                    updated_at: updated_at.clone(),
+                }
+                let user_core: str = user_core_json(user_for_insert.clone())
+                let mut_user_merged: str = merge_json_objects(user_core, fields_json.clone())?
+                mut_user_merged = username_create_fields(
+                    config.clone(),
+                    mut_user_merged.clone(),
+                    false,
+                )?
+                if config.features.admin
+                    && config.admin.enabled
+                    && !json_object_contains_key(mut_user_merged.clone(), "role".clone())
+                {
+                    let role_json: str = "{\"role\":${json_quote(config.admin.default_role.clone())}}"
+                    mut_user_merged = merge_json_objects(mut_user_merged, role_json)?
+                }
+                let user_create: str =
+                    project_create_row(mut_user_merged, "user".clone(), config.clone())?
+                let user_id: str = execute_insert_id(
+                    config.clone(),
+                    "user".clone(),
+                    user_create,
+                    explicit_user_id,
+                    .Identity,
+                    false,
+                )?
+                User {
+                    id: user_id,
+                    ..user_for_insert.clone()
+                }
+            }
+            match IdentityHooks.before_commit(inserted.clone()) {
+                .Veto => fail identity_vetoed(),
+                .Continue => (),
+            }
+            inserted
+        })?
+        Result.Ok(created)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        err => map_caught_storage_error<User>(err, .Identity),
+    }
+    let created: User = match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let queued: Vec<IdentityEffect> = Vec.with_capacity<IdentityEffect>(1u64)
+    queued.push(IdentityEffect {
+        hook: "user.create.after".clone(),
+        user: created.clone(),
+    })
+    for effect in queued {
+        IdentityHooks.after_create(effect)
+    }
+    created
 }
 
 /// Persist one admin-created user and optional credential account atomically.
@@ -712,6 +858,11 @@ pub fn create_admin_identity_with_config(
                 }
                 let user_core: str = user_core_json(user_for_insert.clone())
                 let mut_user_merged: str = merge_json_objects(user_core, fields_json.clone())?
+                mut_user_merged = username_create_fields(
+                    config.clone(),
+                    mut_user_merged.clone(),
+                    false,
+                )?
                 if config.features.admin
                     && config.admin.enabled
                     && !json_object_contains_key(mut_user_merged.clone(), "role".clone())
@@ -826,6 +977,7 @@ priv fn create_identity_with_session_core(
     call: Call,
     remember: bool,
     tag_session_errors: bool,
+    username_skip_validation: bool,
 ) -> (User, Session) needs {
     sql.Db,
     IdentityHooks,
@@ -842,6 +994,7 @@ priv fn create_identity_with_session_core(
                     user.clone(),
                     encoded.clone(),
                     fields_json.clone(),
+                    username_skip_validation,
                 )?
                 let session_result: Result<Session, AuthError> = try {
                     Result.Ok(insert_session_in_tx(
@@ -920,6 +1073,7 @@ pub fn create_identity_with_session_fields_remembered(
         call,
         remember,
         false,
+        false,
     )?
 }
 
@@ -944,6 +1098,7 @@ pub fn create_signup_identity_with_session(
         fields_json,
         call,
         remember,
+        true,
         true,
     )?
 }
@@ -1092,6 +1247,112 @@ pub fn find_user_by_email_with_config(
     }
 }
 
+/// Exact lookup of a user by its normalized username under an explicit
+/// configuration. Callers normalize and validate before calling.
+pub fn find_user_by_username_with_config(
+    config: Config,
+    username: str,
+) -> Option<User> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let username_col: str =
+        match model_column(config.clone(), "user".clone(), "username".clone()) {
+            .Some(value) => value,
+            .None => "username".clone(),
+        }
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(username_col)} = ? LIMIT 1"
+    let user_result: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.query_opt<User>(statement, [sql.text(username.clone())])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match user_result {
+        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.None) => Option.None,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+/// All additional user columns (including hidden ones) projected to canonical
+/// JSON for one user id.
+pub fn user_additional_json_with_config(
+    config: Config,
+    user_id: str,
+) -> str needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    match fetch_all_additional_row(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => project_all_additional_output(row, "user".clone(), config)?,
+        .None => "{}".clone(),
+    }
+}
+
+priv fn identity_additional_json_field(
+    json: str,
+    name: str,
+) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(json.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let found: Option<std.json.Value> = Option.None
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    found = Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            found
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn user_is_anonymous_with_config(config: Config, user_id: str) -> bool needs { sql.Db } {
+    let outcome: Result<bool, AuthError> = try {
+        let json: str = user_additional_json_with_config(config.clone(), user_id)?;
+        match identity_additional_json_field(json, "isAnonymous".clone()) {
+            .Some(.Bool { value }) => Result.Ok(value),
+            _ => Result.Ok(false),
+        }
+    } catch {
+        _ => Result.Ok(false),
+    };
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+pub fn user_username_optional(config: Config, user_id: str) -> Option<str> needs { sql.Db } {
+    let outcome: Result<Option<str>, AuthError> = try {
+        let json: str = user_additional_json_with_config(config.clone(), user_id)?;
+        match identity_additional_json_field(json, "username".clone()) {
+            .Some(.Str { value }) => Result.Ok(Option.Some(value)),
+            _ => Result.Ok(Option.None),
+        }
+    } catch {
+        _ => Result.Ok(Option.None),
+    };
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => Option.None,
+    }
+}
+
 priv fn prepared_user_update_json(update_json: str, now_text: str) -> Result<str, AuthError> {
     let parsed: Option<std.json.Value> = try {
         Option.Some(std.json.Value.parse(update_json)?)
@@ -1160,6 +1421,36 @@ priv fn update_user_matching(
     }
 }
 
+/// Update supplied fields of one user by id, applying the username plugin's
+/// database update hook with an explicit HTTP route context.
+pub fn update_user_with_config_context(
+    config: Config,
+    user_id: str,
+    update_json: str,
+    context_path: str,
+    target_user_id: Option<str>,
+    username_skip_validation: bool,
+) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if user_id.trim().is_empty() {
+        fail invalid_identity()
+    }
+    let prepared_update: str = username_update_fields(
+        config.clone(),
+        user_id.clone(),
+        update_json.clone(),
+        context_path,
+        target_user_id,
+        username_skip_validation,
+    )?
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    update_user_matching(config, "id".clone(), id_bind, prepared_update)?
+}
+
 /// Update supplied fields of one user by id, lowercasing email and refreshing
 /// `updatedAt` like upstream internalAdapter.updateUser. Untouched core and
 /// additional columns are preserved; unique/constraint failures map through the
@@ -1169,16 +1460,14 @@ pub fn update_user_with_config(
     user_id: str,
     update_json: str,
 ) -> Option<User> needs { sql.Db, std.sys.Clock } fails { AuthError } {
-    if user_id.trim().is_empty() {
-        fail invalid_identity()
-    }
-    let id_bind: sql.Val = bind_field_text(
-        config.clone(),
-        "user".clone(),
-        "id".clone(),
-        user_id.clone(),
+    update_user_with_config_context(
+        config,
+        user_id,
+        update_json,
+        "".clone(),
+        Option.None,
+        false,
     )?
-    update_user_matching(config, "id".clone(), id_bind, update_json)?
 }
 
 /// Update supplied fields of one user by caller-normalized email, matching
@@ -1192,13 +1481,28 @@ pub fn update_user_by_email_with_config(
     if email.trim().is_empty() {
         fail invalid_identity()
     }
+    let prepared_update: str = if config.features.username && config.username.enabled {
+        match find_user_by_email_with_config(config.clone(), credential_ascii_lower(email.clone()))? {
+            .Some(existing) => username_update_fields(
+                config.clone(),
+                existing.id.clone(),
+                update_json.clone(),
+                "".clone(),
+                Option.None,
+                false,
+            )?,
+            .None => update_json.clone(),
+        }
+    } else {
+        update_json.clone()
+    }
     let email_bind: sql.Val = bind_field_text(
         config.clone(),
         "user".clone(),
         "email".clone(),
         credential_ascii_lower(email),
     )?
-    update_user_matching(config, "email".clone(), email_bind, update_json)?
+    update_user_matching(config, "email".clone(), email_bind, prepared_update)?
 }
 
 pub fn update_user(user_id: str, update_json: str) -> Option<User> needs {
@@ -1789,6 +2093,11 @@ pub fn create_oauth_identity_with_config(
                 }
                 let user_core: str = user_core_json(user_for_insert.clone())
                 let mut_user_merged: str = merge_json_objects(user_core, user_fields_json.clone())?
+                mut_user_merged = username_create_fields(
+                    config.clone(),
+                    mut_user_merged.clone(),
+                    false,
+                )?
                 if config.features.admin
                     && config.admin.enabled
                     && !json_object_contains_key(mut_user_merged.clone(), "role".clone())

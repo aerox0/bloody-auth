@@ -463,6 +463,7 @@ priv fn parse_models(
     two_factor_table: str,
     organization: bloody_auth.OrganizationSettings,
     admin: bloody_auth.AdminSettings,
+    username: bloody_auth.UsernameSettings,
 ) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
     let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
@@ -539,6 +540,12 @@ priv fn parse_models(
     }
     if features.admin {
         mut_models = bloody_auth.apply_admin_model_entries(mut_models)
+    }
+    if features.anonymous {
+        mut_models = bloody_auth.apply_anonymous_model_entries(mut_models)
+    }
+    if features.username {
+        mut_models = bloody_auth.apply_username_model_entries(username, mut_models)
     }
     mut_models
 }
@@ -2713,6 +2720,8 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "oauth_popup".clone(),
                 "oauth_proxy".clone(),
                 "admin".clone(),
+                "anonymous".clone(),
+                "username".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
@@ -2723,7 +2732,9 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 generic_oauth: opt_bool(table.clone(), "generic_oauth", defaults.generic_oauth)?,
                 oauth_popup: opt_bool(table.clone(), "oauth_popup", defaults.oauth_popup)?,
                 oauth_proxy: opt_bool(table.clone(), "oauth_proxy", defaults.oauth_proxy)?,
-                admin: opt_bool(table, "admin", defaults.admin)?,
+                admin: opt_bool(table.clone(), "admin", defaults.admin)?,
+                anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
+                username: opt_bool(table, "username", defaults.username)?,
             }
         },
     }
@@ -3335,6 +3346,312 @@ priv fn parse_admin(
                 admin_user_ids: opt_str_array(table.clone(), "admin_user_ids", Vec.new<str>())?,
                 statements: mut_statements,
                 roles: mut_roles,
+            }
+        },
+    }
+}
+
+priv fn parse_anonymous(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.AnonymousSettings fails { HostError } {
+    let defaults: bloody_auth.AnonymousSettings =
+        bloody_auth.AnonymousSettings.default()
+    match table_field(auth, "anonymous")? {
+        .None => bloody_auth.AnonymousSettings {
+            enabled: features.anonymous,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "email_domain_name".clone(),
+                "disable_delete_anonymous_user".clone(),
+                "generate_name_kind".clone(),
+                "generate_name_value".clone(),
+                "generate_random_email_kind".clone(),
+                "generate_random_email_value".clone(),
+                "generate_random_email_domain".clone(),
+                "on_link_account_effects".clone(),
+            ], "auth.anonymous")?
+            let name_kind_text: str = opt_str(
+                table.clone(),
+                "generate_name_kind",
+                "default".clone(),
+            )?
+            let name_kind: bloody_auth.AnonymousNameKind =
+                if name_kind_text == "default" {
+                    .Default
+                } else if name_kind_text == "fixed" {
+                    .Fixed
+                } else if name_kind_text == "prefix" {
+                    .Prefix
+                } else {
+                    fail invalid_config("unknown anonymous generate_name_kind")
+                }
+            let email_kind_text: str = opt_str(
+                table.clone(),
+                "generate_random_email_kind",
+                "default".clone(),
+            )?
+            let email_kind: bloody_auth.AnonymousEmailKind =
+                if email_kind_text == "default" {
+                    .Default
+                } else if email_kind_text == "fixed" {
+                    .Fixed
+                } else if email_kind_text == "prefix" {
+                    .Prefix
+                } else {
+                    fail invalid_config("unknown anonymous generate_random_email_kind")
+                }
+            let domain_text: str = opt_str(
+                table.clone(),
+                "email_domain_name",
+                "".clone(),
+            )?
+            let email_domain_name: Option<str> = if domain_text.is_empty() {
+                Option.None
+            } else {
+                Option.Some(domain_text)
+            }
+            bloody_auth.AnonymousSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.anonymous)?,
+                email_domain_name: email_domain_name,
+                disable_delete_anonymous_user: opt_bool(
+                    table.clone(),
+                    "disable_delete_anonymous_user",
+                    defaults.disable_delete_anonymous_user,
+                )?,
+                generate_name: bloody_auth.AnonymousNameGenerator {
+                    kind: name_kind,
+                    value: opt_str(table.clone(), "generate_name_value", "".clone())?,
+                },
+                generate_random_email: bloody_auth.AnonymousEmailGenerator {
+                    kind: email_kind,
+                    value: opt_str(table.clone(), "generate_random_email_value", "".clone())?,
+                    domain: opt_str(table.clone(), "generate_random_email_domain", "".clone())?,
+                },
+                on_link_account_effects: opt_str_array(
+                    table.clone(),
+                    "on_link_account_effects",
+                    Vec.new<str>(),
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_username_replacements(
+    table: toml.Value,
+    key: str,
+    label: str,
+) -> Vec<bloody_auth.NormalizationReplacement> fails { HostError } {
+    let out: Vec<bloody_auth.NormalizationReplacement> =
+        Vec.new<bloody_auth.NormalizationReplacement>()
+    match table.get(key) {
+        .None => (),
+        .Some(value) => match value {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Table { .. } => {
+                            check_keys(
+                                item.clone(),
+                                ["from".clone(), "to".clone()],
+                                label.clone(),
+                            )?
+                            out.push(bloody_auth.NormalizationReplacement {
+                                from: required_str(item.clone(), "from")?,
+                                to: required_str(item.clone(), "to")?,
+                            })
+                        },
+                        _ => fail invalid_config("${label} entries must be tables"),
+                    }
+                }
+            },
+            _ => fail invalid_config("${label} must be an array of tables"),
+        },
+    }
+    out
+}
+
+priv fn parse_username_normalization(
+    table: toml.Value,
+    prefix: str,
+    defaults: bloody_auth.UsernameNormalization,
+) -> bloody_auth.UsernameNormalization fails { HostError } {
+    let kind_key: str = "${prefix}_normalization_kind".clone()
+    let lower_key: str = "${prefix}_normalization_lowercase".clone()
+    let remove_key: str = "${prefix}_normalization_remove_chars".clone()
+    let repl_key: str = "${prefix}_normalization_replacements".clone()
+    let default_kind: str = match defaults.kind {
+        .DefaultLowercase => "lowercase".clone(),
+        .None => "none".clone(),
+        .Rule => "rule".clone(),
+    }
+    let kind_text: str = opt_str(table.clone(), kind_key, default_kind)?
+    let kind: bloody_auth.NormalizationKind = if kind_text == "lowercase" {
+        .DefaultLowercase
+    } else if kind_text == "none" {
+        .None
+    } else if kind_text == "rule" {
+        .Rule
+    } else {
+        fail invalid_config("unknown username normalization kind")
+    }
+    let default_lowercase: bool = match defaults.kind {
+        .DefaultLowercase => true,
+        .None => false,
+        .Rule => defaults.lowercase,
+    }
+    let label: str = "auth.username.${repl_key}".clone()
+    let replacements: Vec<bloody_auth.NormalizationReplacement> =
+        if table.get(repl_key.clone()) is .Some { .. } {
+            parse_username_replacements(table.clone(), repl_key, label)?
+        } else {
+            defaults.replacements.clone()
+        }
+    bloody_auth.UsernameNormalization {
+        kind: kind,
+        lowercase: opt_bool(table.clone(), lower_key, default_lowercase)?,
+        remove_chars: opt_str(table.clone(), remove_key, defaults.remove_chars)?,
+        replacements: replacements,
+    }
+}
+
+priv fn parse_username(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.UsernameSettings fails { HostError } {
+    let defaults: bloody_auth.UsernameSettings =
+        bloody_auth.UsernameSettings.default()
+    match table_field(auth, "username")? {
+        .None => bloody_auth.UsernameSettings {
+            enabled: features.username,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "min_username_length".clone(),
+                "max_username_length".clone(),
+                "username_validator_kind".clone(),
+                "username_validator_value".clone(),
+                "display_username_validator_kind".clone(),
+                "display_username_validator_value".clone(),
+                "username_normalization_kind".clone(),
+                "username_normalization_lowercase".clone(),
+                "username_normalization_remove_chars".clone(),
+                "username_normalization_replacements".clone(),
+                "display_username_normalization_kind".clone(),
+                "display_username_normalization_lowercase".clone(),
+                "display_username_normalization_remove_chars".clone(),
+                "display_username_normalization_replacements".clone(),
+                "username_validation_order".clone(),
+                "display_username_validation_order".clone(),
+                "immutable_username".clone(),
+                "display_username".clone(),
+            ], "auth.username")?
+            let validator_kind_text: str = opt_str(
+                table.clone(),
+                "username_validator_kind",
+                "default".clone(),
+            )?
+            let validator_kind: bloody_auth.UsernameValidatorKind =
+                if validator_kind_text == "default" {
+                    .Default
+                } else if validator_kind_text == "prefix" {
+                    .Prefix
+                } else if validator_kind_text == "chars" {
+                    .Chars
+                } else {
+                    fail invalid_config("unknown username_validator_kind")
+                }
+            let display_validator_text: str = opt_str(
+                table.clone(),
+                "display_username_validator_kind",
+                "none".clone(),
+            )?
+            let display_validator_kind: bloody_auth.UsernameValidatorKind =
+                if display_validator_text == "none" {
+                    .None
+                } else if display_validator_text == "prefix" {
+                    .Prefix
+                } else if display_validator_text == "chars" {
+                    .Chars
+                } else {
+                    fail invalid_config("unknown display_username_validator_kind")
+                }
+            let username_order: str = opt_str(
+                table.clone(),
+                "username_validation_order",
+                "pre-normalization".clone(),
+            )?
+            let display_order: str = opt_str(
+                table.clone(),
+                "display_username_validation_order",
+                "pre-normalization".clone(),
+            )?
+            let username_post: bool = if username_order == "post-normalization" {
+                true
+            } else if username_order == "pre-normalization" {
+                false
+            } else {
+                fail invalid_config("unknown username_validation_order")
+            }
+            let display_post: bool = if display_order == "post-normalization" {
+                true
+            } else if display_order == "pre-normalization" {
+                false
+            } else {
+                fail invalid_config("unknown display_username_validation_order")
+            }
+            bloody_auth.UsernameSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.username)?,
+                min_username_length: opt_u64(
+                    table.clone(),
+                    "min_username_length",
+                    defaults.min_username_length,
+                )?,
+                max_username_length: opt_u64(
+                    table.clone(),
+                    "max_username_length",
+                    defaults.max_username_length,
+                )?,
+                username_validator: bloody_auth.UsernameValidator {
+                    kind: validator_kind,
+                    value: opt_str(table.clone(), "username_validator_value", "".clone())?,
+                },
+                display_username_validator: bloody_auth.UsernameValidator {
+                    kind: display_validator_kind,
+                    value: opt_str(
+                        table.clone(),
+                        "display_username_validator_value",
+                        "".clone(),
+                    )?,
+                },
+                username_normalization: parse_username_normalization(
+                    table.clone(),
+                    "username".clone(),
+                    defaults.username_normalization.clone(),
+                )?,
+                display_username_normalization: parse_username_normalization(
+                    table.clone(),
+                    "display_username".clone(),
+                    defaults.display_username_normalization.clone(),
+                )?,
+                username_validation_post: username_post,
+                display_username_validation_post: display_post,
+                immutable_username: opt_bool(
+                    table.clone(),
+                    "immutable_username",
+                    defaults.immutable_username,
+                )?,
+                include_display_username: opt_bool(
+                    table.clone(),
+                    "display_username",
+                    defaults.include_display_username,
+                )?,
             }
         },
     }
@@ -3986,6 +4303,7 @@ pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError 
         || config.two_factor.otp_delivery_effects.len() > 0u64
         || config.organization.hooks.len() > 0u64
         || config.organization.invitation_effects.len() > 0u64
+        || config.anonymous.on_link_account_effects.len() > 0u64
         || config.generic_oauth.has_probe_fixtures()
     if has_fixture {
         fail HostError.new(
@@ -4081,6 +4399,8 @@ pub fn load_settings(
         "oauth_popup".clone(),
         "oauth_proxy".clone(),
         "admin".clone(),
+        "anonymous".clone(),
+        "username".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -4119,6 +4439,10 @@ pub fn load_settings(
         parse_organization(auth.clone(), features.clone())?
     let admin: bloody_auth.AdminSettings =
         parse_admin(auth.clone(), features.clone())?
+    let anonymous: bloody_auth.AnonymousSettings =
+        parse_anonymous(auth.clone(), features.clone())?
+    let username: bloody_auth.UsernameSettings =
+        parse_username(auth.clone(), features.clone())?
     let generic_oauth: bloody_auth.GenericOAuthSettings =
         parse_generic_oauth(auth.clone(), features.clone())?
     let oauth_popup: bloody_auth.OAuthPopupSettings =
@@ -4165,7 +4489,7 @@ pub fn load_settings(
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
     let models: Vec<bloody_auth.ModelConfig> =
-        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone())?
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -4321,6 +4645,8 @@ pub fn load_settings(
         oauth_popup: oauth_popup,
         oauth_proxy: oauth_proxy,
         admin: admin,
+        anonymous: anonymous,
+        username: username,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

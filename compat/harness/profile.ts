@@ -461,6 +461,61 @@ export type ProfileAdminConfig = {
   schema?: ProfileAdminSchemaConfig;
 };
 
+export type ProfileAnonymousNameGenerator = {
+  kind: "default" | "fixed" | "prefix";
+  value?: string;
+};
+
+export type ProfileAnonymousEmailGenerator = {
+  kind: "default" | "fixed" | "prefix";
+  value?: string;
+  domain?: string;
+};
+
+export type ProfileAnonymousConfig = {
+  emailDomainName?: string;
+  disableDeleteAnonymousUser?: boolean;
+  generateName?: ProfileAnonymousNameGenerator;
+  generateRandomEmail?: ProfileAnonymousEmailGenerator;
+  onLinkAccount?: string;
+  schema?: { user?: { fields?: { isAnonymous?: string } } };
+};
+
+export type ProfileUsernameValidatorConfig = {
+  kind: "default" | "none" | "prefix" | "chars";
+  value?: string;
+};
+
+export type ProfileUsernameNormalizationReplacement = {
+  from: string;
+  to: string;
+};
+
+export type ProfileUsernameNormalizationConfig = {
+  kind?: "default" | "none" | "rule";
+  lowercase?: boolean;
+  removeChars?: string;
+  replacements?: ProfileUsernameNormalizationReplacement[];
+};
+
+export type ProfileUsernameConfig = {
+  minUsernameLength?: number;
+  maxUsernameLength?: number;
+  usernameValidator?: ProfileUsernameValidatorConfig;
+  displayUsernameValidator?: ProfileUsernameValidatorConfig;
+  usernameNormalization?: ProfileUsernameNormalizationConfig | false;
+  displayUsernameNormalization?: ProfileUsernameNormalizationConfig | false;
+  validationOrder?: {
+    username?: "pre-normalization" | "post-normalization";
+    displayUsername?: "pre-normalization" | "post-normalization";
+  };
+  immutableUsername?: boolean;
+  displayUsername?: boolean;
+  schema?: {
+    user?: { fields?: { username?: string; displayUsername?: string } };
+  };
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -477,6 +532,8 @@ export type Profile = {
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
+  anonymous?: ProfileAnonymousConfig;
+  username?: ProfileUsernameConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -516,6 +573,8 @@ const PROFILE_KEYS = new Set([
   "twoFactor",
   "organization",
   "admin",
+  "anonymous",
+  "username",
   "effects",
   "nodeEnv",
   "fixture",
@@ -537,6 +596,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "twoFactor",
   "organization",
   "admin",
+  "anonymous",
+  "username",
   "effects",
   "nodeEnv",
 ]);
@@ -2136,6 +2197,453 @@ function twoFactorPositiveInteger(value: unknown, label: string): number {
     throw new TypeError(`${label} must be a positive integer`);
   }
   return value;
+}
+
+function parseProfileColumnName(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)
+  ) {
+    throw new TypeError(`${label} must be a column name`);
+  }
+  return value;
+}
+
+function parseProfileBoundedString(
+  value: unknown,
+  label: string,
+  maxLength: number,
+  allowEmpty: boolean,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length > maxLength ||
+    (!allowEmpty && value.length === 0) ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded string`);
+  }
+  return value;
+}
+
+export function parseAnonymousConfig(value: unknown): ProfileAnonymousConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile anonymous must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "emailDomainName",
+      "disableDeleteAnonymousUser",
+      "generateName",
+      "generateRandomEmail",
+      "onLinkAccount",
+      "schema",
+    ]),
+    "anonymous",
+  );
+  rejectCallbackValue(value, "anonymous");
+  const config: ProfileAnonymousConfig = {};
+  if (value.emailDomainName !== undefined) {
+    config.emailDomainName = parseProfileBoundedString(
+      value.emailDomainName,
+      "anonymous.emailDomainName",
+      320,
+      true,
+    );
+  }
+  if (value.disableDeleteAnonymousUser !== undefined) {
+    if (typeof value.disableDeleteAnonymousUser !== "boolean") {
+      throw new TypeError(
+        "anonymous.disableDeleteAnonymousUser must be a boolean",
+      );
+    }
+    config.disableDeleteAnonymousUser = value.disableDeleteAnonymousUser;
+  }
+  if (value.generateName !== undefined) {
+    if (!isPlainRecord(value.generateName)) {
+      throw new TypeError("anonymous.generateName must be a plain object");
+    }
+    assertKnownKeys(
+      value.generateName,
+      new Set(["kind", "value"]),
+      "anonymous.generateName",
+    );
+    const kind = value.generateName.kind;
+    if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
+      throw new TypeError("anonymous.generateName.kind is not supported");
+    }
+    const parsed: ProfileAnonymousNameGenerator = { kind };
+    if (value.generateName.value !== undefined) {
+      parsed.value = parseProfileBoundedString(
+        value.generateName.value,
+        "anonymous.generateName.value",
+        1024,
+        true,
+      );
+    }
+    config.generateName = parsed;
+  }
+  if (value.generateRandomEmail !== undefined) {
+    if (!isPlainRecord(value.generateRandomEmail)) {
+      throw new TypeError("anonymous.generateRandomEmail must be a plain object");
+    }
+    assertKnownKeys(
+      value.generateRandomEmail,
+      new Set(["kind", "value", "domain"]),
+      "anonymous.generateRandomEmail",
+    );
+    const kind = value.generateRandomEmail.kind;
+    if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
+      throw new TypeError("anonymous.generateRandomEmail.kind is not supported");
+    }
+    const parsed: ProfileAnonymousEmailGenerator = { kind };
+    if (value.generateRandomEmail.value !== undefined) {
+      parsed.value = parseProfileBoundedString(
+        value.generateRandomEmail.value,
+        "anonymous.generateRandomEmail.value",
+        1024,
+        true,
+      );
+    }
+    if (value.generateRandomEmail.domain !== undefined) {
+      parsed.domain = parseProfileBoundedString(
+        value.generateRandomEmail.domain,
+        "anonymous.generateRandomEmail.domain",
+        320,
+        true,
+      );
+    }
+    config.generateRandomEmail = parsed;
+  }
+  if (value.onLinkAccount !== undefined) {
+    config.onLinkAccount = parseProfileBoundedString(
+      value.onLinkAccount,
+      "anonymous.onLinkAccount",
+      256,
+      false,
+    );
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("anonymous.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["user"]), "anonymous.schema");
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("anonymous.schema.user must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.user,
+        new Set(["fields"]),
+        "anonymous.schema.user",
+      );
+      if (value.schema.user.fields !== undefined) {
+        if (!isPlainRecord(value.schema.user.fields)) {
+          throw new TypeError(
+            "anonymous.schema.user.fields must be a plain object",
+          );
+        }
+        assertKnownKeys(
+          value.schema.user.fields,
+          new Set(["isAnonymous"]),
+          "anonymous.schema.user.fields",
+        );
+        const fields: Record<string, string> = {};
+        for (const [name, column] of Object.entries(
+          value.schema.user.fields,
+        )) {
+          fields[name] = parseProfileColumnName(
+            column,
+            `anonymous.schema.user.fields.${name}`,
+          );
+        }
+        if (Object.keys(fields).length > 0) {
+          config.schema = { user: { fields } };
+        }
+      }
+    }
+  }
+  return config;
+}
+
+function parseUsernameValidatorConfig(
+  value: unknown,
+  label: string,
+  allowedKinds: readonly string[],
+): ProfileUsernameValidatorConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(value, new Set(["kind", "value"]), label);
+  const kind = value.kind;
+  if (typeof kind !== "string" || !allowedKinds.includes(kind)) {
+    throw new TypeError(`${label}.kind is not supported`);
+  }
+  const parsed: ProfileUsernameValidatorConfig = {
+    kind: kind as ProfileUsernameValidatorConfig["kind"],
+  };
+  if (value.value !== undefined) {
+    parsed.value = parseProfileBoundedString(
+      value.value,
+      `${label}.value`,
+      1024,
+      true,
+    );
+  }
+  return parsed;
+}
+
+function parseUsernameNormalizationConfig(
+  value: unknown,
+  label: string,
+): ProfileUsernameNormalizationConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(
+    value,
+    new Set(["kind", "lowercase", "removeChars", "replacements"]),
+    label,
+  );
+  const config: ProfileUsernameNormalizationConfig = {};
+  if (value.kind !== undefined) {
+    if (
+      value.kind !== "default" &&
+      value.kind !== "none" &&
+      value.kind !== "rule"
+    ) {
+      throw new TypeError(`${label}.kind is not supported`);
+    }
+    config.kind = value.kind;
+  }
+  if (value.lowercase !== undefined) {
+    if (typeof value.lowercase !== "boolean") {
+      throw new TypeError(`${label}.lowercase must be a boolean`);
+    }
+    config.lowercase = value.lowercase;
+  }
+  if (value.removeChars !== undefined) {
+    config.removeChars = parseProfileBoundedString(
+      value.removeChars,
+      `${label}.removeChars`,
+      256,
+      true,
+    );
+  }
+  if (value.replacements !== undefined) {
+    if (!Array.isArray(value.replacements)) {
+      throw new TypeError(`${label}.replacements must be an array`);
+    }
+    const replacements: ProfileUsernameNormalizationReplacement[] = [];
+    for (const [index, raw] of value.replacements.entries()) {
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(
+          `${label}.replacements[${index}] must be a plain object`,
+        );
+      }
+      assertKnownKeys(
+        raw,
+        new Set(["from", "to"]),
+        `${label}.replacements[${index}]`,
+      );
+      const from = parseProfileBoundedString(
+        raw.from,
+        `${label}.replacements[${index}].from`,
+        128,
+        false,
+      );
+      const to = parseProfileBoundedString(
+        raw.to,
+        `${label}.replacements[${index}].to`,
+        128,
+        true,
+      );
+      replacements.push({ from, to });
+    }
+    config.replacements = replacements;
+  }
+  return config;
+}
+
+export function parseUsernameConfig(value: unknown): ProfileUsernameConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile username must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "minUsernameLength",
+      "maxUsernameLength",
+      "usernameValidator",
+      "displayUsernameValidator",
+      "usernameNormalization",
+      "displayUsernameNormalization",
+      "validationOrder",
+      "immutableUsername",
+      "displayUsername",
+      "schema",
+    ]),
+    "username",
+  );
+  rejectCallbackValue(value, "username");
+  const config: ProfileUsernameConfig = {};
+  for (const key of ["minUsernameLength", "maxUsernameLength"] as const) {
+    if (value[key] !== undefined) {
+      if (
+        typeof value[key] !== "number" ||
+        !Number.isFinite(value[key]) ||
+        !Number.isInteger(value[key]) ||
+        (value[key] as number) < 0
+      ) {
+        throw new TypeError(`username.${key} must be a non-negative integer`);
+      }
+      config[key] = value[key] as number;
+    }
+  }
+  if (value.usernameValidator !== undefined) {
+    config.usernameValidator = parseUsernameValidatorConfig(
+      value.usernameValidator,
+      "username.usernameValidator",
+      ["default", "prefix", "chars"],
+    );
+  }
+  if (value.displayUsernameValidator !== undefined) {
+    config.displayUsernameValidator = parseUsernameValidatorConfig(
+      value.displayUsernameValidator,
+      "username.displayUsernameValidator",
+      ["none", "prefix", "chars"],
+    );
+  }
+  for (const key of [
+    "usernameNormalization",
+    "displayUsernameNormalization",
+  ] as const) {
+    if (value[key] === false) {
+      config[key] = false;
+    } else if (value[key] !== undefined) {
+      config[key] = parseUsernameNormalizationConfig(
+        value[key],
+        `username.${key}`,
+      );
+    }
+  }
+  if (value.validationOrder !== undefined) {
+    if (!isPlainRecord(value.validationOrder)) {
+      throw new TypeError("username.validationOrder must be a plain object");
+    }
+    assertKnownKeys(
+      value.validationOrder,
+      new Set(["username", "displayUsername"]),
+      "username.validationOrder",
+    );
+    const order: NonNullable<ProfileUsernameConfig["validationOrder"]> = {};
+    for (const key of ["username", "displayUsername"] as const) {
+      const entry = value.validationOrder[key];
+      if (entry !== undefined) {
+        if (
+          entry !== "pre-normalization" &&
+          entry !== "post-normalization"
+        ) {
+          throw new TypeError(
+            `username.validationOrder.${key} is not supported`,
+          );
+        }
+        order[key] = entry;
+      }
+    }
+    config.validationOrder = order;
+  }
+  for (const key of ["immutableUsername", "displayUsername"] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`username.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("username.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["user"]), "username.schema");
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("username.schema.user must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.user,
+        new Set(["fields"]),
+        "username.schema.user",
+      );
+      if (value.schema.user.fields !== undefined) {
+        if (!isPlainRecord(value.schema.user.fields)) {
+          throw new TypeError(
+            "username.schema.user.fields must be a plain object",
+          );
+        }
+        assertKnownKeys(
+          value.schema.user.fields,
+          new Set(["username", "displayUsername"]),
+          "username.schema.user.fields",
+        );
+        const fields: Record<string, string> = {};
+        for (const [name, column] of Object.entries(
+          value.schema.user.fields,
+        )) {
+          fields[name] = parseProfileColumnName(
+            column,
+            `username.schema.user.fields.${name}`,
+          );
+        }
+        if (Object.keys(fields).length > 0) {
+          config.schema = { user: { fields } };
+        }
+      }
+    }
+  }
+  return config;
+}
+
+export type ResolvedUsernameNormalization = {
+  kind: "lowercase" | "none" | "rule";
+  lowercase: boolean;
+  removeChars: string;
+  replacements: ProfileUsernameNormalizationReplacement[];
+};
+
+export function resolvedUsernameNormalization(
+  value: ProfileUsernameNormalizationConfig | false | undefined,
+  fallback: "lowercase" | "none",
+): ResolvedUsernameNormalization {
+  const empty = {
+    lowercase: false,
+    removeChars: "",
+    replacements: [] as ProfileUsernameNormalizationReplacement[],
+  };
+  if (value === false) {
+    return { kind: "none", ...empty };
+  }
+  if (value === undefined) {
+    return fallback === "lowercase"
+      ? { kind: "lowercase", ...empty, lowercase: true }
+      : { kind: "none", ...empty };
+  }
+  const kind = value.kind ?? "rule";
+  if (kind === "none") {
+    return { kind: "none", ...empty };
+  }
+  if (kind === "default") {
+    return fallback === "lowercase"
+      ? { kind: "lowercase", ...empty, lowercase: true }
+      : { kind: "none", ...empty };
+  }
+  return {
+    kind: "rule",
+    lowercase: value.lowercase ?? false,
+    removeChars: value.removeChars ?? "",
+    replacements: value.replacements ?? [],
+  };
 }
 
 export function parseTwoFactorConfig(value: unknown): ProfileTwoFactorConfig {
@@ -4742,6 +5250,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.admin !== undefined) {
     reference.admin = parseAdminConfig(profile.admin);
   }
+  if (profile.anonymous !== undefined) {
+    reference.anonymous = parseAnonymousConfig(profile.anonymous);
+  }
+  if (profile.username !== undefined) {
+    reference.username = parseUsernameConfig(profile.username);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -4776,6 +5290,8 @@ export function validateReferenceProfile(
       ? parseOrganizationConfig(value.organization)
       : undefined;
   if (value.admin !== undefined) parseAdminConfig(value.admin);
+  if (value.anonymous !== undefined) parseAnonymousConfig(value.anonymous);
+  if (value.username !== undefined) parseUsernameConfig(value.username);
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

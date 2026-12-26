@@ -33,6 +33,16 @@ const adminCoveredOperations = new Set([
   "userHasPermission",
 ]);
 
+const anonymousCoveredOperations = new Set([
+  "deleteAnonymousUser",
+  "signInAnonymous",
+]);
+
+const usernameCoveredOperations = new Set([
+  "isUsernameAvailable",
+  "signInUsername",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -166,7 +176,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(112);
+    expect(coveredNonCore).toHaveLength(116);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -205,6 +215,12 @@ describe("versioned contract inventory", () => {
           (row.feature === "admin" &&
             row.mode === "http" &&
             adminCoveredOperations.has(row.operation)) ||
+          (row.feature === "anonymous" &&
+            row.mode === "http" &&
+            anonymousCoveredOperations.has(row.operation)) ||
+          (row.feature === "username" &&
+            row.mode === "http" &&
+            usernameCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -233,6 +249,16 @@ describe("versioned contract inventory", () => {
               row.mode === "http" &&
               adminCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "anonymous" &&
+              row.mode === "http" &&
+              anonymousCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "username" &&
+              row.mode === "http" &&
+              usernameCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -258,6 +284,7 @@ describe("versioned contract inventory", () => {
         genericOAuth?: string;
         redirects?: string;
         admin?: string;
+        accounts?: string;
       };
       summary: {
         totalRows: number;
@@ -319,6 +346,11 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.admin).toMatch(/impersonation/i);
     expect(matrix.claimBoundary.admin).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.admin).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/4 anonymous\/username/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/guest|anonymous/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/normalization|username/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -332,8 +364,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(145);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 145);
+    expect(matrix.summary.coveredRows).toBe(149);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 149);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -530,6 +562,54 @@ describe("versioned contract inventory", () => {
         expect(row.pairings, row.operation).toEqual(allPairings);
         expect(row.hosts, row.operation).toEqual(allHosts);
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.7/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const anonymousRows = matrix.rows.filter(
+      (row) => row.feature === "anonymous",
+    );
+    expect(anonymousRows).toHaveLength(5);
+    for (const row of anonymousRows) {
+      if (row.mode === "http" && anonymousCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("anonymous");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/accounts.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const usernameRows = matrix.rows.filter(
+      (row) => row.feature === "username",
+    );
+    expect(usernameRows).toHaveLength(6);
+    for (const row of usernameRows) {
+      if (row.mode === "http" && usernameCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("username");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/accounts.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
         expect(row.status, row.operation).toBe("uncovered");
