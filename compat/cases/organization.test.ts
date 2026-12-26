@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Pool } from "pg";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
@@ -18,7 +19,11 @@ import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile } from "../harness/profile.js";
 import {
   ORGANIZATION_AFTER_ACCEPT_HOOK,
+  ORGANIZATION_AFTER_ACCEPT_HOOK_1,
+  ORGANIZATION_AFTER_ACCEPT_HOOK_2,
   ORGANIZATION_BEFORE_ACCEPT_HOOK,
+  ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+  ORGANIZATION_BEFORE_ACCEPT_HOOK_2,
   ORGANIZATION_EFFECT,
   ORGANIZATION_ENV,
   ORGANIZATION_TEMPLATE,
@@ -28,6 +33,10 @@ import {
   organizationDisabledProfile,
   organizationLimitsProfile,
   organizationMappedProfile,
+  organizationMultiHookProfile,
+  organizationMultiHookVetoProfile,
+  organizationNoCreateProfile,
+  organizationOptionsProfile,
   organizationProfile,
   organizationSerialProfile,
   organizationTwoFactorProfile,
@@ -289,7 +298,12 @@ scenario("organization", async (s) => {
   const invitationId = invitation.id;
   const receipts = receiptsFor(invitee.email);
   expect(receipts.length).toBeGreaterThanOrEqual(1);
-  expect(receipts[receipts.length - 1]!.body).toContain(invitationId);
+  const invitationReceipt = receipts[receipts.length - 1]!;
+  const expectedInvitationLink = `${origin}/organization/invitation/${invitationId}`;
+  expect(invitationReceipt.body).toContain(invitationId);
+  expect(invitationReceipt.body).toContain(expectedInvitationLink);
+  expect(invitationReceipt.link).toBe(expectedInvitationLink);
+  expect(invitationReceipt.link).not.toContain("example.test/invitation");
 
   const [responseA, responseB] = await Promise.all([
     postJson(s.a, origin, "/organization/accept-invitation", { invitationId }, invitee.cookie),
@@ -478,7 +492,9 @@ scenario("organization access and permissions", async (s) => {
     owner.cookie,
   );
   expect(created.status).toBe(200);
-  const organizationId = ((await created.json()) as { id: string }).id;
+  const createdBody = (await created.json()) as { id: string; createdAt?: string };
+  const organizationId = createdBody.id;
+  expect(createdBody.createdAt).toBeTruthy();
   const ownerReadCookie = withoutCookieName(owner.cookie, "better-auth.session_data");
 
   const addedAdmin = await s.a.direct("organization.facade.addMember", {
@@ -542,6 +558,24 @@ scenario("organization access and permissions", async (s) => {
     owner.cookie,
   );
   expect(both.status).toBe(400);
+  const invalidPermissionBodies: Record<string, unknown>[] = [
+    { organizationId, permission: "bad" },
+    { organizationId, permission: { organization: "update" } },
+    { organizationId, permissions: "bad" },
+    { organizationId, permissions: { organization: "update" } },
+    { organizationId, permissions: { organization: [1] } },
+    { organizationId, permissions: null },
+  ];
+  for (const body of invalidPermissionBodies) {
+    const invalid = await postJson(
+      s.a,
+      origin,
+      "/organization/has-permission",
+      body,
+      owner.cookie,
+    );
+    expect(invalid.status, JSON.stringify(body)).toBe(400);
+  }
 
   // Access connector/unknown/empty semantics directly on both hosts.
   const accessStatements = [
@@ -611,6 +645,22 @@ scenario("organization access and permissions", async (s) => {
     ownerReadCookie,
   );
   expect(((await filtered.json()) as { total: number }).total).toBe(1);
+  const badSort = await getJson(
+    s.a,
+    origin,
+    "/organization/list-members?sortDirection=sideways",
+    ownerReadCookie,
+  );
+  expect(badSort.status).toBe(400);
+  expect(((await badSort.json()) as { code?: string }).code).toBe("VALIDATION_ERROR");
+  const badFilterOperator = await getJson(
+    s.a,
+    origin,
+    "/organization/list-members?filterField=role&filterOperator=like&filterValue=admin",
+    ownerReadCookie,
+  );
+  expect(badFilterOperator.status).toBe(400);
+  expect(((await badFilterOperator.json()) as { code?: string }).code).toBe("VALIDATION_ERROR");
 
   const full = await getJson(s.a, origin, `/organization/get-full-organization?organizationId=${organizationId}`, ownerReadCookie);
   expect(full.status).toBe(200);
@@ -626,6 +676,14 @@ scenario("organization access and permissions", async (s) => {
   const taken = await postJson(s.a, origin, "/organization/check-slug", { slug: "access-org" }, owner.cookie);
   expect(taken.status).toBe(400);
   expect(((await taken.json()) as { code?: string }).code).toBe("ORGANIZATION_SLUG_ALREADY_TAKEN");
+  const unauthenticatedSlug = await postJson(
+    s.a,
+    origin,
+    "/organization/check-slug",
+    { slug: "unused-slug" },
+  );
+  expect(unauthenticatedSlug.status).toBe(401);
+  expect(((await unauthenticatedSlug.json()) as { code?: string }).code).toBe("UNAUTHORIZED");
 
   const updated = await postJson(
     s.a,
@@ -635,9 +693,38 @@ scenario("organization access and permissions", async (s) => {
     owner.cookie,
   );
   expect(updated.status).toBe(200);
-  const updatedBody = (await updated.json()) as { name?: string; metadata?: { tier?: string } };
+  const updatedBody = (await updated.json()) as {
+    name?: string;
+    metadata?: { tier?: string };
+    createdAt?: string;
+    unknownField?: unknown;
+  };
   expect(updatedBody.name).toBe("Access Org 2");
   expect(updatedBody.metadata).toEqual({ tier: "gold" });
+  expect(updatedBody.createdAt).toBe(createdBody.createdAt);
+  const ignoredUpdate = await postJson(
+    s.a,
+    origin,
+    "/organization/update",
+    {
+      organizationId,
+      data: {
+        name: "Access Org 2",
+        createdAt: "2000-01-01T00:00:00.000Z",
+        unknownField: "drop",
+      },
+    },
+    owner.cookie,
+  );
+  expect(ignoredUpdate.status).toBe(200);
+  const ignoredBody = (await ignoredUpdate.json()) as {
+    name?: string;
+    createdAt?: string;
+    unknownField?: unknown;
+  };
+  expect(ignoredBody.name).toBe("Access Org 2");
+  expect(ignoredBody.createdAt).toBe(createdBody.createdAt);
+  expect(ignoredBody.unknownField).toBeUndefined();
 
   // Admin cannot remove/update owner or invite owner; owner updates member roles.
   const ownerMember = ((await fullBody.members as Array<{ id: string; role: string }>).find((m) => m.role === "owner"))!;
@@ -707,7 +794,36 @@ scenario("organization access and permissions", async (s) => {
     owner.cookie,
   );
   expect(invite.status).toBe(200);
-  const invitation = (await invite.json()) as { id: string };
+  const invitation = (await invite.json()) as { id: string; expiresAt?: string };
+  const oldExpiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  await s.db.query(
+    'UPDATE "public"."invitation" SET "expiresAt" = $2 WHERE "id" = $1',
+    [invitation.id, oldExpiry],
+  );
+  const resent = await postJson(
+    s.a,
+    origin,
+    "/organization/invite-member",
+    { organizationId, email: invitee.email, role: "member", resend: true },
+    owner.cookie,
+  );
+  expect(resent.status).toBe(200);
+  const resentBody = (await resent.json()) as { id?: string; expiresAt?: string };
+  expect(resentBody.id).toBe(invitation.id);
+  expect(new Date(resentBody.expiresAt ?? 0).getTime()).toBeGreaterThan(
+    new Date(oldExpiry).getTime(),
+  );
+  const duplicateInvite = await postJson(
+    s.a,
+    origin,
+    "/organization/invite-member",
+    { organizationId, email: invitee.email, role: "member" },
+    owner.cookie,
+  );
+  expect(duplicateInvite.status).toBe(400);
+  expect(((await duplicateInvite.json()) as { code?: string }).code).toBe(
+    "USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION",
+  );
   const listInvitations = await getJson(s.a, origin, `/organization/list-invitations?organizationId=${organizationId}`, owner.cookie);
   expect((await listInvitations.json()) as unknown[]).toHaveLength(1);
   const userInvitations = await getJson(s.a, origin, "/organization/list-user-invitations", invitee.cookie);
@@ -1198,6 +1314,277 @@ it("organization limits, owner protections and two-factor active switching", { t
   });
 });
 
+it("organization multi-hook sequential effects and veto", { timeout: 600_000 }, async () => {
+  await runPair(organizationMultiHookProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const owner = await signUpVerifiedUser(s, s.a, "multi-hook-owner");
+    const invitee = await signUpVerifiedUser(s, s.a, "multi-hook-invitee");
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Multi Hook Org", slug: "multi-hook-org" },
+      owner.cookie,
+    );
+    expect(created.status).toBe(200);
+    const organizationId = ((await created.json()) as { id: string }).id;
+    const invite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: invitee.email, role: "member" },
+      owner.cookie,
+    );
+    expect(invite.status).toBe(200);
+    const invitationId = ((await invite.json()) as { id: string }).id;
+    const accepted = await postJson(
+      s.a,
+      origin,
+      "/organization/accept-invitation",
+      { invitationId },
+      invitee.cookie,
+    );
+    expect(accepted.status).toBe(200);
+    if (sideEmitsEffects(s, s.a)) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "a" &&
+            hook.name === ORGANIZATION_AFTER_ACCEPT_HOOK_2,
+        ),
+      );
+      const expectedNames = [
+        ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+        ORGANIZATION_BEFORE_ACCEPT_HOOK_2,
+        ORGANIZATION_AFTER_ACCEPT_HOOK_1,
+        ORGANIZATION_AFTER_ACCEPT_HOOK_2,
+      ];
+      const hooks = trace.effects.hooks
+        .filter(
+          (hook) =>
+            hook.peer === "a" && expectedNames.includes(hook.name),
+        )
+        .map((hook) => hook.name);
+      expect(hooks).toEqual(expectedNames);
+    }
+  });
+
+  await runPair(organizationMultiHookVetoProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const owner = await signUpVerifiedUser(s, s.a, "multi-veto-owner");
+    const invitee = await signUpVerifiedUser(
+      s,
+      s.a,
+      "multi-veto-invitee",
+      ORGANIZATION_VETO_INVITEE_EMAIL,
+    );
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Multi Veto Org", slug: "multi-veto-org" },
+      owner.cookie,
+    );
+    expect(created.status).toBe(200);
+    const organizationId = ((await created.json()) as { id: string }).id;
+    const invite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: invitee.email, role: "member" },
+      owner.cookie,
+    );
+    expect(invite.status).toBe(200);
+    const invitationId = ((await invite.json()) as { id: string }).id;
+    const direct = (await s.a.direct("organization.facade.acceptInvitation", {
+      cookie: invitee.cookie,
+      body: { invitationId },
+    })) as { ok: boolean; status: number; code?: string; message?: string };
+    expect(direct).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "ORGANIZATION_HOOK_VETOED",
+      message: "Organization hook vetoed",
+    });
+    expect(await rowsFor(s, "invitation", `"id" = '${invitationId}'`)).toMatchObject([
+      { status: "pending" },
+    ]);
+    expect(
+      await rowsFor(s, "member", `"organizationId" = '${organizationId}'`),
+    ).toHaveLength(1);
+    if (sideEmitsEffects(s, s.a)) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "a" &&
+            hook.name === ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+        ),
+      );
+      const hooks = trace.effects.hooks
+        .filter(
+          (hook) =>
+            hook.peer === "a" &&
+            [
+              ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+              ORGANIZATION_BEFORE_ACCEPT_HOOK_2,
+              ORGANIZATION_AFTER_ACCEPT_HOOK_1,
+              ORGANIZATION_AFTER_ACCEPT_HOOK_2,
+            ].includes(hook.name),
+        )
+        .map((hook) => hook.name);
+      expect(hooks).toEqual([ORGANIZATION_BEFORE_ACCEPT_HOOK_1]);
+      const rejected = await postJson(
+        s.a,
+        origin,
+        "/organization/accept-invitation",
+        { invitationId },
+        invitee.cookie,
+      );
+      expect(rejected.status).toBe(400);
+      expect(((await rejected.json()) as { code?: string }).code).toBe(
+        "ORGANIZATION_HOOK_VETOED",
+      );
+      expect(await rowsFor(s, "invitation", `"id" = '${invitationId}'`)).toMatchObject([
+        { status: "pending" },
+      ]);
+      expect(
+        await rowsFor(s, "member", `"organizationId" = '${organizationId}'`),
+      ).toHaveLength(1);
+    }
+  });
+});
+
+it("organization option toggles, creator role, resend/cancel and allow-create controls", { timeout: 600_000 }, async () => {
+  await runPair(organizationOptionsProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const owner = await signUpVerifiedUser(s, s.a, "options-owner");
+    const ownerReadCookie = withoutCookieName(owner.cookie, "better-auth.session_data");
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Options Org", slug: "options-org" },
+      owner.cookie,
+    );
+    expect(created.status).toBe(200);
+    const createdBody = (await created.json()) as {
+      id: string;
+      members?: Array<{ role?: string }>;
+    };
+    expect(createdBody.members?.[0]?.role).toBe("admin");
+    const organizationId = createdBody.id;
+    const activeRole = await getJson(
+      s.a,
+      origin,
+      "/organization/get-active-member-role",
+      ownerReadCookie,
+    );
+    expect(activeRole.status).toBe(200);
+    expect(await activeRole.json()).toEqual({ role: "admin" });
+
+    const second = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      {
+        name: "Options Org 2",
+        slug: "options-org-2",
+        keepCurrentActiveOrganization: true,
+      },
+      owner.cookie,
+    );
+    expect(second.status).toBe(200);
+    const sessionAfterKeep = await getJson(s.a, origin, "/get-session", ownerReadCookie);
+    expect(
+      ((await sessionAfterKeep.json()) as { session?: { activeOrganizationId?: string } })
+        .session?.activeOrganizationId,
+    ).toBe(organizationId);
+    const third = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Options Org 3", slug: "options-org-3" },
+      owner.cookie,
+    );
+    expect(third.status).toBe(200);
+    const thirdBody = (await third.json()) as { id: string };
+    const sessionAfterDefault = await getJson(s.a, origin, "/get-session", ownerReadCookie);
+    expect(
+      ((await sessionAfterDefault.json()) as { session?: { activeOrganizationId?: string } })
+        .session?.activeOrganizationId,
+    ).toBe(thirdBody.id);
+    const cleared = await s.a.direct("organization.facade.setActive", {
+      cookie: ownerReadCookie,
+      body: { organizationId: null },
+    });
+    expect(envelopeValue(cleared)).toBeNull();
+    const sessionAfterClear = await getJson(s.a, origin, "/get-session", ownerReadCookie);
+    expect(
+      ((await sessionAfterClear.json()) as {
+        session?: { activeOrganizationId?: string | null };
+      }).session?.activeOrganizationId ?? null,
+    ).toBeNull();
+
+    const deleted = await postJson(
+      s.a,
+      origin,
+      "/organization/delete",
+      { organizationId },
+      owner.cookie,
+    );
+    expect(deleted.status).toBe(404);
+    expect(((await deleted.json()) as { code?: string }).code).toBe(
+      "ORGANIZATION_DELETION_DISABLED",
+    );
+
+    const inviteEmail = `options-invite-${randomBytes(4).toString("hex")}@example.test`;
+    const firstInvite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: inviteEmail, role: "member" },
+      owner.cookie,
+    );
+    expect(firstInvite.status).toBe(200);
+    const firstInvitation = (await firstInvite.json()) as { id: string };
+    const secondInvite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: inviteEmail, role: "member" },
+      owner.cookie,
+    );
+    expect(secondInvite.status).toBe(200);
+    const secondInvitation = (await secondInvite.json()) as { id: string };
+    expect(secondInvitation.id).not.toBe(firstInvitation.id);
+    const oldRows = await rowsFor(s, "invitation", `"id" = '${firstInvitation.id}'`);
+    expect(oldRows[0]!.status).toBe("canceled");
+    const newRows = await rowsFor(s, "invitation", `"id" = '${secondInvitation.id}'`);
+    expect(newRows[0]!.status).toBe("pending");
+  });
+
+  await runPair(organizationNoCreateProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const owner = await signUpVerifiedUser(s, s.a, "no-create-owner");
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Denied Org", slug: "denied-org" },
+      owner.cookie,
+    );
+    expect(created.status).toBe(403);
+    expect(((await created.json()) as { code?: string }).code).toBe(
+      "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION",
+    );
+    expect(await rowsFor(s, "organization")).toHaveLength(0);
+  });
+});
+
 it("organization disabled sibling has no routes or schema", { timeout: 600_000 }, async () => {
   await runPair(organizationDisabledProfile, async (s) => {
     await clearTables(s);
@@ -1351,6 +1738,22 @@ it("organization mapped schema, additional fields, ID strategies and schema CLI 
     );
     expect(orgColumnNames).not.toContain("name");
     expect(orgColumnNames).not.toContain("slug");
+    const tierUpdate = await postJson(
+      s.a,
+      origin,
+      "/organization/update",
+      { organizationId, data: { tier: "silver" } },
+      owner.cookie,
+    );
+    expect(tierUpdate.status).toBe(200);
+    expect(((await tierUpdate.json()) as { tier?: string }).tier).toBe("silver");
+    const tierRows = await rowsFor(
+      s,
+      "app_organization",
+      `"id" = '${organizationId}'`,
+      "auth_alt",
+    );
+    expect(tierRows[0]!.org_tier).toBe("silver");
 
     const invite = await postJson(
       s.a,
@@ -1389,6 +1792,29 @@ it("organization mapped schema, additional fields, ID strategies and schema CLI 
       invitee.cookie,
     );
     expect(accept.status).toBe(200);
+    if (sideEmitsEffects(s, s.a)) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "a" && hook.name === ORGANIZATION_AFTER_ACCEPT_HOOK,
+        ),
+      );
+      const beforeHook = trace.effects.hooks.find(
+        (hook) =>
+          hook.peer === "a" && hook.name === ORGANIZATION_BEFORE_ACCEPT_HOOK,
+      );
+      const afterHook = trace.effects.hooks.find(
+        (hook) =>
+          hook.peer === "a" && hook.name === ORGANIZATION_AFTER_ACCEPT_HOOK,
+      );
+      expect(beforeHook).toBeDefined();
+      expect(afterHook).toBeDefined();
+      for (const hook of [beforeHook, afterHook]) {
+        const serialized = JSON.stringify(hook?.data);
+        expect(serialized).toContain("silver");
+        expect(serialized).toContain("campaign");
+      }
+    }
     const memberRows = await rowsFor(
       s,
       "app_member",
@@ -1408,6 +1834,49 @@ it("organization mapped schema, additional fields, ID strategies and schema CLI 
       "auth_alt",
     );
     expect(extraRows[0]!.member_note).toBe("vip");
+    const filteredNote = await getJson(
+      s.a,
+      origin,
+      `/organization/list-members?organizationId=${organizationId}&filterField=note&filterOperator=eq&filterValue=vip`,
+      owner.cookie,
+    );
+    expect(filteredNote.status).toBe(200);
+    const filteredNoteBody = (await filteredNote.json()) as {
+      total: number;
+      members: Array<{ note?: string; user?: { email?: string } }>;
+    };
+    expect(filteredNoteBody.total).toBe(1);
+    expect(filteredNoteBody.members).toHaveLength(1);
+    expect(filteredNoteBody.members[0]!.note).toBe("vip");
+    expect(filteredNoteBody.members[0]!.user?.email).toBe(extra.email);
+    await s.db.query(
+      'UPDATE "auth_alt"."app_member" SET "member_note" = CASE WHEN "member_user_id" = $1 THEN \'vip\' WHEN "member_user_id" = $2 THEN \'beta\' ELSE \'alpha\' END WHERE "member_org_id" = $3',
+      [extra.userId, invitee.userId, organizationId],
+    );
+    const sortedNote = await getJson(
+      s.a,
+      origin,
+      `/organization/list-members?organizationId=${organizationId}&sortBy=note&sortDirection=desc`,
+      owner.cookie,
+    );
+    expect(sortedNote.status).toBe(200);
+    const sortedNoteBody = (await sortedNote.json()) as {
+      total: number;
+      members: Array<{ note?: string }>;
+    };
+    expect(sortedNoteBody.total).toBe(3);
+    expect(sortedNoteBody.members[0]!.note).toBe("vip");
+    const sortedNoteAsc = await getJson(
+      s.a,
+      origin,
+      `/organization/list-members?organizationId=${organizationId}&sortBy=note&sortDirection=asc`,
+      owner.cookie,
+    );
+    expect(sortedNoteAsc.status).toBe(200);
+    const sortedNoteAscBody = (await sortedNoteAsc.json()) as {
+      members: Array<{ note?: string }>;
+    };
+    expect(sortedNoteAscBody.members[0]!.note).toBe("alpha");
     const active = await postJson(
       s.a,
       origin,
@@ -1493,6 +1962,22 @@ it("organization mapped schema, additional fields, ID strategies and schema CLI 
       );
       expect(created.status).toBe(200);
       const organization = (await created.json()) as { id: string; members?: Array<{ id: string }> };
+      const slugLookup = await getJson(
+        s.a,
+        origin,
+        `/organization/get-organization?organizationSlug=${encodeURIComponent(`${profile.id}-org`)}`,
+        owner.cookie,
+      );
+      expect(slugLookup.status).toBe(200);
+      expect(((await slugLookup.json()) as { id?: string }).id).toBe(organization.id);
+      const fullSlugLookup = await getJson(
+        s.a,
+        origin,
+        `/organization/get-full-organization?organizationSlug=${encodeURIComponent(`${profile.id}-org`)}`,
+        owner.cookie,
+      );
+      expect(fullSlugLookup.status).toBe(200);
+      expect(((await fullSlugLookup.json()) as { id?: string }).id).toBe(organization.id);
       const invite = await postJson(
         s.a,
         origin,
@@ -1704,40 +2189,65 @@ it("validates organization profile, TOML startup and additive migrations", { tim
       await rm(directory, { recursive: true, force: true });
     }
   };
-  const invalidCases = [
-    startupToml(["organization = true", "", "[auth.organization]", 'creator_role = "bad role!"']),
-    startupToml([
-      "organization = true",
-      "",
-      "[auth.organization]",
-      "invitation_expires_in = 999999999",
-    ]),
-    startupToml([
-      "organization = true",
-      "",
-      "[auth.organization]",
-      "send_invitation_email = true",
-    ]),
-    startupToml(["organization = false", "", "[auth.organization]", "enabled = true"]),
-    startupToml([
-      "organization = true",
-      "",
-      "[auth.organization]",
-      "teams = true",
-    ]),
-    startupToml([
-      "organization = true",
-      "",
-      "[auth.organization]",
-      'invitation_template = "x"',
-    ]),
+  const invalidCases: Array<{ label: string; text: string; code: string }> = [
+    {
+      label: "bad creator role",
+      text: startupToml(["organization = true", "", "[auth.organization]", 'creator_role = "bad role!"']),
+      code: "invalid_config",
+    },
+    {
+      label: "expiry out of range",
+      text: startupToml([
+        "organization = true",
+        "",
+        "[auth.organization]",
+        "invitation_expires_in = 999999999",
+      ]),
+      code: "invalid_config",
+    },
+    {
+      label: "missing delivery service",
+      text: startupToml([
+        "organization = true",
+        "",
+        "[auth.organization]",
+        "send_invitation_email = true",
+      ]),
+      code: "missing_delivery_service",
+    },
+    {
+      label: "disabled feature with enabled table",
+      text: startupToml(["organization = false", "", "[auth.organization]", "enabled = true"]),
+      code: "invalid_config",
+    },
+    {
+      label: "unsupported teams option",
+      text: startupToml([
+        "organization = true",
+        "",
+        "[auth.organization]",
+        "teams = true",
+      ]),
+      code: "unknown_config_key",
+    },
+    {
+      label: "template without email",
+      text: startupToml([
+        "organization = true",
+        "",
+        "[auth.organization]",
+        'invitation_template = "x"',
+      ]),
+      code: "invalid_config",
+    },
   ];
-  for (const text of invalidCases) {
+  for (const { label, text, code } of invalidCases) {
     const result = await runStartup(text);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).not.toContain(secret);
-    expect(result.stderr).not.toContain(dbUrl);
-    expect(result.stderr).not.toContain(dbPassword);
+    expect(result.exitCode, label).not.toBe(0);
+    expect(result.stderr, label).toContain(`bloody_auth_server: ${code}`);
+    expect(result.stderr, label).not.toContain(secret);
+    expect(result.stderr, label).not.toContain(dbUrl);
+    expect(result.stderr, label).not.toContain(dbPassword);
   }
   const probeOnlyStandalone = standaloneRendered.replace(
     "invitation_effects = []",
@@ -1746,7 +2256,7 @@ it("validates organization profile, TOML startup and additive migrations", { tim
   expect(probeOnlyStandalone).not.toBe(standaloneRendered);
   const standaloneRejected = await runStartup(probeOnlyStandalone);
   expect(standaloneRejected.exitCode).not.toBe(0);
-  expect(standaloneRejected.stderr).toMatch(/probe_only_config|probe-only/i);
+  expect(standaloneRejected.stderr).toContain("bloody_auth_server: probe_only_config");
   expect(standaloneRejected.stderr).not.toContain(secret);
   expect(standaloneRejected.stderr).not.toContain(dbUrl);
   expect(standaloneRejected.stderr).not.toContain(dbPassword);
@@ -1784,6 +2294,62 @@ it("validates organization profile, TOML startup and additive migrations", { tim
       });
       expect(preview.status, preview.stderr).toBe(0);
       expect(preview.stdout.trim()).toBe("");
+    } finally {
+      await rm(configPath, { force: true });
+    }
+  });
+
+  // Blood-applied schema creation from an empty database.
+  await withDatabase(async (url) => {
+    const configPath = join(
+      "/tmp/opencode",
+      `organization-empty-schema-${randomBytes(6).toString("hex")}.toml`,
+    );
+    await writeFile(configPath, renderBloodHostConfig(organizationProfile), "utf8");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      BETTER_AUTH_URL: organizationProfile.origin,
+      BETTER_AUTH_SECRET: organizationProfile.keys.secret,
+      DATABASE_URL: url,
+    };
+    delete env.BETTER_AUTH_SECRETS;
+    try {
+      const apply = spawnSync(schemaTool, ["apply", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(apply.status, apply.stderr).toBe(0);
+      const check = spawnSync(schemaTool, ["check", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(check.status, check.stderr).toBe(0);
+      const pool = new Pool({ connectionString: url, max: 1 });
+      pool.on("error", () => {});
+      try {
+        const tables = await pool.query(
+          "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+        );
+        const tableNames = (tables.rows as Array<{ table_name: string }>).map(
+          (row) => row.table_name,
+        );
+        expect(tableNames).toEqual(
+          expect.arrayContaining(["organization", "member", "invitation", "session", "user"]),
+        );
+        const columns = await pool.query(
+          "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'session'",
+        );
+        const columnNames = (columns.rows as Array<{ column_name: string }>).map(
+          (row) => row.column_name,
+        );
+        expect(columnNames).toContain("activeOrganizationId");
+      } finally {
+        await pool.end();
+      }
     } finally {
       await rm(configPath, { force: true });
     }

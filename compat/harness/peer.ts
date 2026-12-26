@@ -379,6 +379,7 @@ async function referenceOrganizationPluginOptions(
   }
   if (config.invitationEmail !== undefined && profile !== undefined) {
     const invitationEmail = config.invitationEmail;
+    const invitationOrigin = profile.origin;
     options.sendInvitationEmail = async (data: unknown) => {
       if (!isRecord(data) || typeof data.email !== "string") {
         throw new Error("Invalid organization invitation payload");
@@ -387,6 +388,7 @@ async function referenceOrganizationPluginOptions(
       const inviter = isRecord(data.inviter) ? data.inviter : {};
       const inviterUser = isRecord(inviter.user) ? inviter.user : {};
       const invitationId = typeof data.id === "string" ? data.id : "";
+      const invitationLink = `${invitationOrigin}/organization/invitation/${encodeURIComponent(invitationId)}`;
       const role = typeof data.role === "string" ? data.role : "";
       const organizationId =
         typeof organization.id === "string" ? organization.id : "";
@@ -415,8 +417,8 @@ async function referenceOrganizationPluginOptions(
               organizationSlug,
               inviterName,
               inviterEmail,
-              link: "https://example.test/invitation",
-              url: "https://example.test/invitation",
+              link: invitationLink,
+              url: invitationLink,
             },
           },
           process.env,

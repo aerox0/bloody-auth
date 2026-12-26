@@ -19,6 +19,12 @@ pub struct MemberRow {
     @sql.Row(column: "createdAt") pub created_at: str,
 }
 
+@derive(Eq)
+pub struct MemberView {
+    pub row: MemberRow,
+    pub json: str,
+}
+
 @derive(sql.Row, Eq)
 pub struct InvitationRow {
     @sql.Row(column: "id") pub id: str,
@@ -282,6 +288,109 @@ pub fn org_list_members_rows(
     } catch {
         err => Result.Err(err),
     }
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+}
+
+/// Load every member row and its projected public JSON (including returned
+/// additional fields) in one query, so filtering/sorting never issues per-row
+/// or per-comparison database reads.
+pub fn org_list_member_views(
+    config: Config,
+    organization_id: str,
+) -> Vec<MemberView> needs { sql.Db } fails { AuthError } {
+    let columns: str = physical_select_list(config.clone(), "member".clone(), false)
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let org_col_name: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), organization_id.clone())?
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(org_col_name)} = ?) t"
+    let result: Result<Vec<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_as<RowJson>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let raw_rows: Vec<RowJson> = match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    };
+    let out: Vec<MemberView> = Vec.new<MemberView>()
+    for raw in raw_rows {
+        let json_text: str = match org_output_json(config.clone(), "member".clone(), raw.row_json.clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let parsed: std.json.Value = match org_parse_json(json_text.clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let id: str = match org_json_str(parsed.clone(), "id".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let org_id: str = match org_json_str(parsed.clone(), "organizationId".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let user_id: str = match org_json_str(parsed.clone(), "userId".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let role: str = match org_json_str(parsed.clone(), "role".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let created_at: str = match org_json_str(parsed.clone(), "createdAt".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        out.push(MemberView {
+            row: MemberRow {
+                id: id,
+                organization_id: org_id,
+                user_id: user_id,
+                role: role,
+                created_at: created_at,
+            },
+            json: json_text,
+        })
+    }
+    out
+}
+
+/// Batch user lookup for member list projections.
+pub fn org_find_users_by_ids(
+    config: Config,
+    user_ids: Vec<str>,
+) -> Vec<User> needs { sql.Db } fails { AuthError } {
+    if user_ids.len() == 0u64 {
+        return Vec.new<User>()
+    }
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let id_col: str = match model_column(config.clone(), "user".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    };
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} IN ("
+    let params: Vec<sql.Val> = Vec.new<sql.Val>()
+    let i: u64 = 0u64
+    while i < user_ids.len() {
+        if i > 0u64 {
+            statement.push(", ")
+        }
+        statement.push("?")
+        let bind: sql.Val = bind_field_text(config.clone(), "user".clone(), "id".clone(), user_ids[i].clone())?
+        params.push(bind)
+        i += 1u64
+    }
+    statement.push(")")
+    let result: Result<Vec<User>, sql.Error> = try {
+        Result.Ok(sql.query_as<User>(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
     match result {
         .Ok(rows) => rows,
         .Err(_) => fail org_storage_error(),
@@ -668,18 +777,22 @@ pub fn org_member_output_json(
     let user: Option<User> = find_user_by_id_with_config(config, row.user_id.clone())?
     match user {
         .Some(found) => {
-            let image_json: str = match found.image.clone() {
-                .Some(value) => json_quote(value),
-                .None => "null".clone(),
-            };
-            let user_json: str = "{\"id\":${json_quote(found.id.clone())},\"name\":${json_quote(found.name.clone())},\"email\":${json_quote(found.email.clone())},\"image\":${image_json}}"
+            let user_json: str = org_member_user_json(found)
             Option.Some(org_merge_user_into_member(base, user_json))
         },
         .None => Option.Some(base),
     }
 }
 
-priv fn org_merge_user_into_member(member_json: str, user_json: str) -> str {
+pub fn org_member_user_json(user: User) -> str {
+    let image_json: str = match user.image.clone() {
+        .Some(value) => json_quote(value),
+        .None => "null".clone(),
+    };
+    "{\"id\":${json_quote(user.id.clone())},\"name\":${json_quote(user.name.clone())},\"email\":${json_quote(user.email.clone())},\"image\":${image_json}}".clone()
+}
+
+pub fn org_merge_user_into_member(member_json: str, user_json: str) -> str {
     let trimmed: str = member_json.trim().clone()
     if trimmed.ends_with("}".clone()) {
         let prefix: str = trimmed[0u64..trimmed.len - 1u64].clone()

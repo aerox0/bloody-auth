@@ -169,10 +169,27 @@ priv layer OrgTestLogMem: OrgTestLog {
     }
 }
 
+priv fn org_test_message_variable(message: Message, name: str) -> str {
+    let i: u64 = 0u64
+    while i < message.variables.len() {
+        if message.variables[i].name == name {
+            return message.variables[i].value.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
 priv layer OrgTestDelivery: Delivery needs { OrgTestLog } {
     fn deliver(message: Message) -> () fails { AuthError } {
+        let link: str = org_test_message_variable(message.clone(), "link".clone())
+        let url: str = org_test_message_variable(message.clone(), "url".clone())
+        let rendered: str = match render_delivery_template("{{link}}".clone(), message.clone()) {
+            .Ok(value) => value,
+            .Err(_) => "".clone(),
+        };
         OrgTestLog.record_message(
-            "${message.recipient}|${message.template}|${message.variables.len()}",
+            "${message.recipient}|${message.template}|${message.variables.len()}|${link}|${url}|${rendered}",
         )
     }
 }
@@ -188,8 +205,8 @@ priv fn org_test_delivery_settings() -> DeliverySettings {
     templates.push(DeliveryTemplate {
         name: "email.organization_invitation".clone(),
         channel: "email".clone(),
-        body: "Join {{organizationName}} as {{role}}: {{url:link}}".clone(),
-        link: "https://example.test/invitation".clone(),
+        body: "Join {{organizationName}} as {{role}}: {{link}}".clone(),
+        link: "{{link}}".clone(),
     })
     DeliverySettings {
         email: Option.Some(DeliveryProviderSettings {
@@ -368,6 +385,22 @@ test "organization_access_roles_connectors_and_denials" {
         Option.None,
     )
     assert !invalid_action.success
+    let sentinel_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    sentinel_statements.push(AccessStatement {
+        resource: "custom".clone(),
+        actions: ["__bloody_invalid_action__".clone()],
+    })
+    let sentinel_role: AccessRole = AccessRole { statements: sentinel_statements }
+    assert access_authorize_role(
+        sentinel_role.clone(),
+        "{\"custom\":[\"__bloody_invalid_action__\"]}".clone(),
+        Option.None,
+    ).success
+    assert !access_authorize_role(
+        sentinel_role,
+        "{\"custom\":[\"__bloody_invalid_action__\",7]}".clone(),
+        Option.None,
+    ).success
 
     // Parsing helpers and JSON role representation.
     let statements_json: str = "[{\"resource\":\"project\",\"actions\":[\"read\",\"write\"]}]"
@@ -795,6 +828,7 @@ test "organization_role_parsing_effective_settings_and_hooks" {
     assert hook_line.contains("\"id\":\"inv-1\"")
 
     let request: OrganizationInvitationEmail = OrganizationInvitationEmail {
+        origin: "https://auth.example.test".clone(),
         invitation_id: "inv-1".clone(),
         email: "invitee@example.test".clone(),
         role: "member".clone(),
@@ -826,7 +860,9 @@ test "organization_role_parsing_effective_settings_and_hooks" {
         let messages: Vec<str> = OrgTestLog.messages()
         let effects: Vec<str> = OrgTestLog.effects()
         assert messages.len() == 1u64
-        assert messages[0u64] == "invitee@example.test|email.organization_invitation|11"
+        let expected_link: str = "https://auth.example.test/organization/invitation/inv-1".clone()
+        assert messages[0u64] == "invitee@example.test|email.organization_invitation|11|${expected_link}|${expected_link}|${expected_link}"
+        assert !messages[0u64].contains("example.test/invitation")
         assert effects.len() == 1u64
         assert effects[0u64].contains("\"name\":\"invitation.sent\"")
         assert effects[0u64].contains("\"target\":\"invitee@example.test\"")
@@ -1810,4 +1846,33 @@ test "organization_config_validation_rejects_bad_configurations" {
         e => e.code == "invalid_config"
     }
     assert rejected_effects_without_email
+}
+
+test "organization_api_facade_inputs_encode_team_and_null_active" {
+    let invite: OrganizationInviteInput = OrganizationInviteInput {
+        email: "team-invite@example.test".clone(),
+        role: std.json.Value.Str { value: "member".clone() },
+        organization_id: Option.Some("org-1".clone()),
+        resend: Option.None,
+        team_id: Option.Some(std.json.Value.Str { value: "team-1".clone() }),
+    };
+    let invite_json: str = std.json.encode(invite)
+    assert invite_json.contains("\"teamId\":\"team-1\"")
+    assert invite_json.contains("\"organizationId\":\"org-1\"")
+
+    let clear: OrganizationSetActiveInput = OrganizationSetActiveInput {
+        organization_id: Option.Some(std.json.Value.Null),
+        organization_slug: Option.None,
+    };
+    let clear_json: str = std.json.encode(clear)
+    assert clear_json.contains("\"organizationId\":null")
+    assert !clear_json.contains("organizationSlug")
+
+    let set: OrganizationSetActiveInput = OrganizationSetActiveInput {
+        organization_id: Option.Some(std.json.Value.Str { value: "org-2".clone() }),
+        organization_slug: Option.Some("org-slug".clone()),
+    };
+    let set_json: str = std.json.encode(set)
+    assert set_json.contains("\"organizationId\":\"org-2\"")
+    assert set_json.contains("\"organizationSlug\":\"org-slug\"")
 }

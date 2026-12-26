@@ -19,6 +19,14 @@ export const ORGANIZATION_TWO_FACTOR_TEMPLATE = "email.two_factor_otp";
 export const ORGANIZATION_TWO_FACTOR_EFFECT = "twoFactor.sendOTP";
 export const ORGANIZATION_VETO_INVITEE_EMAIL =
   "veto-invitee@example.test";
+export const ORGANIZATION_BEFORE_ACCEPT_HOOK_1 =
+  "organization.beforeAcceptInvitation.1";
+export const ORGANIZATION_BEFORE_ACCEPT_HOOK_2 =
+  "organization.beforeAcceptInvitation.2";
+export const ORGANIZATION_AFTER_ACCEPT_HOOK_1 =
+  "organization.afterAcceptInvitation.1";
+export const ORGANIZATION_AFTER_ACCEPT_HOOK_2 =
+  "organization.afterAcceptInvitation.2";
 
 export const ORGANIZATION_ENV = {
   emailUrl: "BLOOD_TEST_ORGANIZATION_EMAIL_URL",
@@ -40,8 +48,8 @@ export function organizationDeliveryConfig(
     {
       name: ORGANIZATION_TEMPLATE,
       channel: "email",
-      body: "Invitation to {{organizationName}} for {{email}} as {{role}} ({{invitationId}})",
-      link: "https://example.test/invitation?invitationId={{url:invitationId}}",
+      body: "Invitation to {{organizationName}} for {{email}} as {{role}} ({{invitationId}}) {{link}}",
+      link: "{{link}}",
     },
   ];
   if (includeTwoFactor) {
@@ -290,6 +298,16 @@ export const organizationMappedProfile: Profile = (() => {
         template: ORGANIZATION_TEMPLATE,
         effect: ORGANIZATION_EFFECT,
       },
+      hooks: [
+        {
+          hook: "organization.beforeAcceptInvitation",
+          name: ORGANIZATION_BEFORE_ACCEPT_HOOK,
+        },
+        {
+          hook: "organization.afterAcceptInvitation",
+          name: ORGANIZATION_AFTER_ACCEPT_HOOK,
+        },
+      ],
       schema: {
         organization: {
           modelName: "app_organization",
@@ -386,4 +404,81 @@ export const organizationConfiguredProfile: Profile = organizationProfileFor({
   base: mappingProfile("configured", "default"),
   env: ORGANIZATION_ENV,
   organization: defaultOrganization(),
+});
+
+export const organizationMultiHookProfile: Profile = organizationProfileFor({
+  id: "organization-multi-hook",
+  env: ORGANIZATION_ENV,
+  organization: {
+    invitationEmail: {
+      template: ORGANIZATION_TEMPLATE,
+      effect: ORGANIZATION_EFFECT,
+    },
+    hooks: [
+      {
+        hook: "organization.beforeAcceptInvitation",
+        name: ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+      },
+      {
+        hook: "organization.beforeAcceptInvitation",
+        name: ORGANIZATION_BEFORE_ACCEPT_HOOK_2,
+      },
+      {
+        hook: "organization.afterAcceptInvitation",
+        name: ORGANIZATION_AFTER_ACCEPT_HOOK_1,
+      },
+      {
+        hook: "organization.afterAcceptInvitation",
+        name: ORGANIZATION_AFTER_ACCEPT_HOOK_2,
+      },
+    ],
+  },
+});
+
+export const organizationMultiHookVetoProfile: Profile = organizationProfileFor({
+  id: "organization-multi-hook-veto",
+  env: ORGANIZATION_ENV,
+  organization: {
+    invitationEmail: {
+      template: ORGANIZATION_TEMPLATE,
+      effect: ORGANIZATION_EFFECT,
+    },
+    hooks: [
+      {
+        hook: "organization.beforeAcceptInvitation",
+        name: ORGANIZATION_BEFORE_ACCEPT_HOOK_1,
+      },
+      {
+        hook: "organization.beforeAcceptInvitation",
+        name: ORGANIZATION_BEFORE_ACCEPT_HOOK_2,
+        vetoValue: ORGANIZATION_VETO_INVITEE_EMAIL,
+      },
+      {
+        hook: "organization.afterAcceptInvitation",
+        name: ORGANIZATION_AFTER_ACCEPT_HOOK_1,
+      },
+    ],
+  },
+});
+
+export const organizationOptionsProfile: Profile = organizationProfileFor({
+  id: "organization-options",
+  env: ORGANIZATION_ENV,
+  organization: {
+    invitationEmail: {
+      template: ORGANIZATION_TEMPLATE,
+      effect: ORGANIZATION_EFFECT,
+    },
+    creatorRole: "admin",
+    cancelPendingInvitationsOnReInvite: true,
+    disableOrganizationDeletion: true,
+  },
+});
+
+export const organizationNoCreateProfile: Profile = organizationProfileFor({
+  id: "organization-no-create",
+  env: ORGANIZATION_ENV,
+  organization: {
+    allowUserToCreateOrganization: false,
+  },
 });
