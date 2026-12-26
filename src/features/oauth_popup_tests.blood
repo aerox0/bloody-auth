@@ -1,0 +1,303 @@
+namespace bloody_auth
+
+priv const POPUP_TEST_SECRET: str = "synthetic-popup-test-secret-0123456789"
+
+priv fn popup_test_config(popup: bool, proxy: bool) -> Config {
+    Config {
+        keys: KeyRing.single(POPUP_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: POPUP_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            oauth_popup: popup,
+            oauth_proxy: proxy,
+            ..Features.default()
+        },
+        oauth_popup: OAuthPopupSettings { enabled: popup },
+        oauth_proxy: OAuthProxySettings {
+            enabled: proxy,
+            ..OAuthProxySettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv layer PopupTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "oauth_popup_script_hash_and_csp_pinned" {
+    let bytes: Vec<u8> = std.bytes.of_str(OAUTH_POPUP_COMPLETE_SCRIPT.clone())
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    let encoded: str = std.enc.base64_str(digest, std.enc.Base64.Standard)
+    assert "sha256-${encoded}" == OAUTH_POPUP_SCRIPT_CSP_HASH
+    assert oauth_popup_script().contains("document.getElementById(\"better-auth-oauth-popup\")")
+    assert oauth_popup_script().contains("window.opener || window.parent")
+    assert oauth_popup_script().contains("postMessage")
+    assert oauth_popup_script().contains("window.close()")
+}
+
+test "oauth_popup_completion_page_escaping_and_headers" {
+    let sep: str = ""
+    std.text.push_char(mut sep, std.text.Char(0x2028u32))
+    let sep2: str = ""
+    std.text.push_char(mut sep2, std.text.Char(0x2029u32))
+    let hostile: str = "</script>"
+    let nonce: str = "${hostile}${sep}${sep2}&<>"
+    let reply: Reply = oauth_popup_completion_reply(
+        "https://app.example.test".clone(),
+        nonce.clone(),
+        Option.Some("token-value".clone()),
+        Option.Some("/dashboard".clone()),
+        Option.None,
+        Option.None,
+    )
+    assert reply.status == 200u16
+    assert reply.header("content-type".clone()) == Option.Some("text/html; charset=utf-8".clone())
+    assert reply.header("cache-control".clone()) == Option.Some("no-store".clone())
+    assert reply.header("pragma".clone()) == Option.Some("no-cache".clone())
+    assert reply.header("content-security-policy".clone()) == Option.Some(
+        "default-src 'none'; script-src '${OAUTH_POPUP_SCRIPT_CSP_HASH}'; base-uri 'none'".clone(),
+    )
+    let body: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    assert body.starts_with("<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>Completing sign-in</title></head>\n<body>\n")
+    assert body.contains("id=\"better-auth-oauth-popup\"")
+    assert body.contains("<script>${OAUTH_POPUP_COMPLETE_SCRIPT}</script>")
+    assert body.contains("\\u003c/script>")
+    assert body.contains("\\u2028")
+    assert body.contains("\\u2029")
+    assert !body.contains("\"nonce\":\"</script>")
+    assert !body.contains(sep.clone())
+    assert !body.contains(sep2.clone())
+
+    let success: str = oauth_popup_data_json(
+        "https://app.example.test".clone(),
+        "n1".clone(),
+        Option.Some("tok".clone()),
+        Option.Some("/done".clone()),
+        Option.None,
+        Option.None,
+    )
+    assert success == "{\"type\":\"better-auth:oauth-popup\",\"targetOrigin\":\"https://app.example.test\",\"nonce\":\"n1\",\"token\":\"tok\",\"redirectTo\":\"/done\"}"
+    let error: str = oauth_popup_data_json(
+        "https://app.example.test".clone(),
+        "n2".clone(),
+        Option.None,
+        Option.None,
+        Option.Some("provider_not_found".clone()),
+        Option.None,
+    )
+    assert error == "{\"type\":\"better-auth:oauth-popup\",\"targetOrigin\":\"https://app.example.test\",\"nonce\":\"n2\",\"error\":{\"code\":\"provider_not_found\"}}"
+    let described: str = oauth_popup_data_json(
+        "https://app.example.test".clone(),
+        "n3".clone(),
+        Option.None,
+        Option.None,
+        Option.Some("invalid_callback_url".clone()),
+        Option.Some("Untrusted URL: x".clone()),
+    )
+    assert described.contains("\"description\":\"Untrusted URL: x\"")
+    assert oauth_popup_inline_json("{\"x\":\"</script>\"}".clone()) == "{\"x\":\"\\u003c/script>\"}"
+}
+
+test "oauth_popup_marker_cookie_signed_roundtrip_and_expire" {
+    let config: Config = popup_test_config(true, false)
+    let settings: CookieSettings = config.cookies.clone()
+    let header: Header = oauth_popup_marker_header(
+        settings.clone(),
+        "https://app.example.test".clone(),
+        "nonce-1".clone(),
+    )?
+    assert header.name == "Set-Cookie"
+    assert header.value.starts_with("better-auth.oauth_popup=")
+    assert header.value.contains("Max-Age=600")
+    let eq: u64 = header.value.find("=")? + 1u64
+    let semi: u64 = header.value.find(";")?
+    let raw: str = header.value[eq..semi].clone()
+    let marker: Option<str> = read_signed(raw, POPUP_TEST_SECRET.clone())
+    assert marker is Option.Some
+    let parsed: Option<(str, str)> = oauth_popup_parse_marker(marker ?? "".clone())
+    assert parsed is Option.Some
+    assert (parsed ?? ("".clone(), "".clone())).0 == "https://app.example.test"
+    assert (parsed ?? ("".clone(), "".clone())).1 == "nonce-1"
+    let tampered: str = read_signed("${raw}x".clone(), POPUP_TEST_SECRET.clone()) ?? "bad".clone()
+    assert tampered == "bad"
+    let expired: Header = oauth_popup_expire_header(settings)?
+    assert expired.value.starts_with("better-auth.oauth_popup=;")
+    assert expired.value.contains("Max-Age=0")
+
+    let custom: CookieSettings = CookieSettings {
+        name: "custom.session_token".clone(),
+        ..settings.clone()
+    }
+    let custom_header: Header = oauth_popup_marker_header(
+        custom,
+        "https://app.example.test".clone(),
+        "n".clone(),
+    )?
+    assert custom_header.value.starts_with("custom.oauth_popup=")
+}
+
+test "oauth_popup_cookie_token_parsing" {
+    assert oauth_popup_parse_cookie_token(
+        "better-auth.session_token=abc%2Edef; Max-Age=3600; Path=/".clone(),
+        "better-auth.session_token".clone(),
+    ) == Option.Some("abc.def".clone())
+    assert oauth_popup_parse_cookie_token(
+        "better-auth.session_data=xyz; Path=/".clone(),
+        "better-auth.session_token".clone(),
+    ).is_none()
+    assert oauth_popup_parse_cookie_token(
+        "better-auth.session_token=\"quoted\"; Path=/".clone(),
+        "better-auth.session_token".clone(),
+    ) == Option.Some("quoted".clone())
+    assert oauth_popup_parse_cookie_token(
+        "other=abc".clone(),
+        "better-auth.session_token".clone(),
+    ).is_none()
+}
+
+test "oauth_popup_feature_metadata_routes_and_disabled" {
+    let disabled_rejected: bool = try {
+        let _ = oauth_popup_feature(Config.default())?
+        false
+    } catch {
+        e => e.code == "invalid_feature"
+    }
+    assert disabled_rejected
+
+    let config: Config = popup_test_config(true, true)
+    let auth: Auth = configure(config.clone())?
+    let feature: Feature = oauth_popup_feature(config.clone())?
+    assert feature.name == "oauth_popup"
+    assert feature.operations.len() == 1u64
+    assert feature.operations[0u64].id == "oauthPopupStart"
+    assert feature.operations[0u64].path == "/oauth-popup/start"
+    assert feature.operations[0u64].method is http.Method.Get
+    assert feature.operations[0u64].visibility is Visibility.Public
+    assert feature.operations[0u64].policy is Policy.Public
+    assert feature.operations[0u64].hide_metadata
+
+    let found: Option<Operation> = find_operation(auth.clone(), "oauthPopupStart".clone())
+    assert found is Option.Some
+    assert (found ?? Operation.default("x", .Get, "/x")).path == "/oauth-popup/start"
+    let matched: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/callback/github/oauth-proxy".clone(),
+    )
+    assert matched is Option.Some
+    let completion: Operation = (matched ?? (Operation.default("x", .Get, "/x"), Vec.new<RouteParam>())).0
+    assert completion.id == "oauthProxyCompletion"
+    let params: Vec<RouteParam> = (matched ?? (Operation.default("x", .Get, "/x"), Vec.new<RouteParam>())).1
+    assert params.len() == 1u64
+    assert params[0u64].name == "id"
+    assert params[0u64].value == "github"
+    let legacy: Option<Operation> = find_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/oauth-proxy-callback".clone(),
+    )
+    assert legacy is Option.Some
+    assert (legacy ?? Operation.default("x", .Get, "/x")).id == "oAuthProxy"
+    let callback: Option<Operation> = find_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/callback/github".clone(),
+    )
+    assert callback is Option.Some
+    assert (callback ?? Operation.default("x", .Get, "/x")).id == "callbackOAuth"
+    let unmatched: Option<Operation> = find_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/callback/github/oauth-proxy/extra".clone(),
+    )
+    assert unmatched.is_none()
+}
+
+test "oauth_popup_facade_and_untrusted_direct_isolation" {
+    let config: Config = popup_test_config(true, true)
+    let auth: Auth = configure(config)?
+    provide {
+        bloody_auth.EmailServices.None,
+        bloody_auth.OAuthProviderService.None,
+        bloody_auth.OAuthContext.None,
+        bloody_auth.OrganizationServices.None,
+        bloody_auth.DispatchHooks.None,
+        bloody_auth.CustomOperations.None,
+        PopupTestDb,
+        bloody_auth.IdentityHooks.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bloody_auth.RateLimitMemory.Default,
+        bloody_auth.PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        bloody_auth.CacheSigner.Default,
+    } {
+        let output: OAuthPopupStartOutput = api_oauth_popup_start(
+            auth.clone(),
+            TrustedContext.library(),
+            OAuthPopupStartInput {
+                provider: "github".clone(),
+                popup_origin: "https://foreign.test".clone(),
+            },
+        )?
+        assert output.status == 403u16
+        assert (output.body ?? "").contains("INVALID_ORIGIN")
+        assert (output.body ?? "").contains("Invalid origin")
+
+        let proxy_output: OAuthProxyCompletionOutput = api_oauth_proxy_callback(
+            auth.clone(),
+            TrustedContext.library(),
+            OAuthProxyCompletionInput {
+                id: Option.None,
+                callback_url: "/dashboard".clone(),
+                profile: Option.None,
+            },
+        )?
+        assert proxy_output.status == 302u16
+        assert (proxy_output.location ?? "").contains("/api/auth/error?error=missing_profile")
+
+        let dynamic_output: OAuthProxyCompletionOutput = api_oauth_proxy_completion(
+            auth.clone(),
+            TrustedContext.library(),
+            OAuthProxyCompletionInput {
+                id: Option.Some("github".clone()),
+                callback_url: "/dashboard".clone(),
+                profile: Option.None,
+            },
+        )?
+        assert dynamic_output.status == 302u16
+        assert (dynamic_output.location ?? "").contains("error=missing_profile")
+
+        let direct_error: AuthError = try {
+            let _ = invoke(
+                auth.clone(),
+                TrustedContext.untrusted(),
+                "oauthPopupStart".clone(),
+                "{}".clone(),
+            )?
+            AuthError.new(.Unsupported, 500u16, "no_error".clone(), "no error".clone())
+        } catch {
+            e => e
+        };
+        assert direct_error.code == "untrusted_context"
+    }
+}

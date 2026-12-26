@@ -1,0 +1,1782 @@
+namespace bloody_auth
+
+pub const OAUTH_PROXY_LEGACY_PATH: str = "/oauth-proxy-callback"
+pub const OAUTH_PROXY_SKIP_HEADER: str = "x-skip-oauth-proxy"
+
+pub fn oauth_proxy_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.oauth_proxy || !config.oauth_proxy.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "oauth_proxy feature is not enabled".clone(),
+        )
+    }
+    let completion: Operation = Operation {
+        id: "oauthProxyCompletion".clone(),
+        method: .Get,
+        path: "/callback/:id/oauth-proxy".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OAuthProxyCompletionInput".clone(),
+        output_type: "OAuthProxyCompletionOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "FORBIDDEN".clone(), status: 403u16, message: "Forbidden".clone() },
+            ErrorSpec { code: "INVALID_CALLBACK_URL".clone(), status: 403u16, message: "Invalid callbackURL".clone() },
+            ErrorSpec { code: "INVALID_ERROR_CALLBACK_URL".clone(), status: 403u16, message: "Invalid errorCallbackURL".clone() },
+            ErrorSpec { code: "INVALID_NEW_USER_CALLBACK_URL".clone(), status: 403u16, message: "Invalid newUserCallbackURL".clone() },
+            ErrorSpec { code: "INVALID_ORIGIN".clone(), status: 403u16, message: "Invalid origin".clone() },
+            ErrorSpec { code: "INVALID_REDIRECT_URL".clone(), status: 403u16, message: "Invalid redirectURL".clone() },
+            ErrorSpec { code: "account_hook_binding_conflict".clone(), status: 409u16, message: "Account hook changed the selected authentication binding".clone() },
+            ErrorSpec { code: "account_ownership_conflict".clone(), status: 409u16, message: "Account is already linked to another user".clone() },
+            ErrorSpec { code: "session_hook_user_conflict".clone(), status: 409u16, message: "Session hook changed the selected user".clone() },
+            ErrorSpec { code: "user_hook_selection_conflict".clone(), status: 409u16, message: "User hook changed the selected user".clone() },
+            ErrorSpec { code: "user_not_found".clone(), status: 404u16, message: "User not found".clone() },
+            ErrorSpec { code: "validation_failed".clone(), status: 403u16, message: "User validation failed".clone() },
+            ErrorSpec { code: "validation_source_missing".clone(), status: 403u16, message: "User validation source is required".clone() },
+        ],
+        ..Operation.default("oauthProxyCompletion", .Get, "/callback/:id/oauth-proxy")
+    }
+    let legacy: Operation = Operation {
+        id: "oAuthProxy".clone(),
+        method: .Get,
+        path: "/oauth-proxy-callback".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OAuthProxyCompletionInput".clone(),
+        output_type: "OAuthProxyCompletionOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_CALLBACK_URL".clone(), status: 403u16, message: "Invalid callbackURL".clone() },
+            ErrorSpec { code: "INVALID_ERROR_CALLBACK_URL".clone(), status: 403u16, message: "Invalid errorCallbackURL".clone() },
+            ErrorSpec { code: "INVALID_NEW_USER_CALLBACK_URL".clone(), status: 403u16, message: "Invalid newUserCallbackURL".clone() },
+            ErrorSpec { code: "INVALID_ORIGIN".clone(), status: 403u16, message: "Invalid origin".clone() },
+            ErrorSpec { code: "INVALID_REDIRECT_URL".clone(), status: 403u16, message: "Invalid redirectURL".clone() },
+        ],
+        ..Operation.default("oAuthProxy", .Get, "/oauth-proxy-callback")
+    }
+    let input: PublicType = PublicType {
+        name: "OAuthProxyCompletionInput".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "profile".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let output: PublicType = PublicType {
+        name: "OAuthProxyCompletionOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "u16".clone(), optional: false },
+            PublicField { name: "location".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: true },
+        ],
+    }
+    Feature {
+        name: "oauth_proxy".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [input, output],
+        operations: [completion, legacy],
+        ..Feature.new("oauth_proxy")
+    }
+}
+
+priv fn proxy_strip_trailing_slash(url: str) -> str {
+    let end: u64 = url.len
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    url[0u64..end].clone()
+}
+
+priv fn proxy_url_origin(url: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let origin: str = value.origin()
+            if origin.is_empty() || origin == "null" {
+                Option.None
+            } else {
+                Option.Some(origin)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn proxy_header_value(call: Call, name: str) -> Option<str> {
+    for header in call.headers.clone() {
+        if header.name.eq_ignore_ascii_case(name.clone()) {
+            return Option.Some(header.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn proxy_request_url_origin(call: Call) -> Option<str> {
+    if call.host.is_empty() {
+        return Option.None
+    }
+    let scheme: str = if call.request_policy.trusted_proxy_headers {
+        match call.forwarded_proto.clone() {
+            .Some(value) => if value == "https" { "https".clone() } else { "http".clone() },
+            .None => "http".clone(),
+        }
+    } else {
+        "http".clone()
+    };
+    Option.Some("${scheme}://${call.host}")
+}
+
+priv fn proxy_production_url(config: Config) -> str {
+    match config.oauth_proxy.production_url.clone() {
+        .Some(value) => value,
+        .None => config.origin.clone(),
+    }
+}
+
+pub fn oauth_proxy_should_skip(config: Config, call: Call) -> bool {
+    match proxy_header_value(call.clone(), OAUTH_PROXY_SKIP_HEADER.clone()) {
+        .Some(value) => if !value.is_empty() {
+            return true
+        },
+        .None => (),
+    }
+    let production: str = proxy_production_url(config.clone())
+    let current: Option<str> = match config.oauth_proxy.current_url.clone() {
+        .Some(value) => Option.Some(value),
+        .None => match proxy_request_url_origin(call.clone()) {
+            .Some(value) => Option.Some(value),
+            .None => config.oauth_proxy.vendor_url.clone(),
+        },
+    };
+    match current {
+        .Some(value) => match proxy_url_origin(production) {
+            .Some(prod_origin) => match proxy_url_origin(value) {
+                .Some(curr_origin) => prod_origin == curr_origin,
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn proxy_resolve_current_origin(config: Config, call: Call) -> str {
+    match config.oauth_proxy.current_url.clone() {
+        .Some(value) => match proxy_url_origin(value) {
+            .Some(origin) => return origin,
+            .None => (),
+        },
+        .None => (),
+    }
+    match proxy_request_url_origin(call.clone()) {
+        .Some(origin) => if is_trusted_origin_url(call.clone(), origin.clone(), false) {
+            return origin
+        },
+        .None => (),
+    }
+    match config.oauth_proxy.vendor_url.clone() {
+        .Some(value) => match proxy_url_origin(value) {
+            .Some(origin) => return origin,
+            .None => (),
+        },
+        .None => (),
+    }
+    config.origin.clone()
+}
+
+/// Proxy before-hook resolution for `/sign-in/social` and `/link-social`.
+/// Returns `(callbackURL, redirectBaseURL)` where `redirectBaseURL` is the
+/// effective base URL used for the provider `redirect_uri`.
+pub fn oauth_proxy_before_authorize(
+    config: Config,
+    call: Call,
+    provider_id: str,
+    original_callback_url: str,
+) -> (str, str) {
+    let default_redirect_base: str = auth_base_url(config.clone())
+    if !config.features.oauth_proxy || !config.oauth_proxy.enabled {
+        return (original_callback_url.clone(), default_redirect_base)
+    }
+    if oauth_proxy_should_skip(config.clone(), call.clone()) {
+        return (original_callback_url.clone(), default_redirect_base)
+    }
+    let current_origin: str = proxy_resolve_current_origin(config.clone(), call)
+    let base_path: str = config.base_path.clone()
+    let encoded_callback: str = encode_cookie_value(original_callback_url)
+    let new_callback: str = "${proxy_strip_trailing_slash(current_origin)}${base_path}/callback/${provider_id}/oauth-proxy?callbackURL=${encoded_callback}"
+    let redirect_base: str = match config.oauth_proxy.production_url.clone() {
+        .Some(value) => "${proxy_strip_trailing_slash(value)}${base_path}",
+        .None => default_redirect_base,
+    };
+    (new_callback, redirect_base)
+}
+
+priv fn proxy_keys(config: Config) -> KeyRing {
+    match config.oauth_proxy.secret.clone() {
+        .Some(keys) => keys,
+        .None => config.keys.clone(),
+    }
+}
+
+priv fn proxy_seal(
+    config: Config,
+    purpose: str,
+    plain: str,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    let derived: Result<KeyRing, AuthError> = try {
+        Result.Ok(purpose_keys(proxy_keys(config), purpose)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match derived {
+        .Ok(keys) => {
+            let sealed: Result<str, AuthError> = try {
+                Result.Ok(seal(plain, keys)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            sealed
+        },
+        .Err(err) => Result.Err(err),
+    }
+}
+
+priv fn proxy_open(
+    config: Config,
+    purpose: str,
+    value: str,
+) -> Result<str, AuthError> {
+    let derived: Result<KeyRing, AuthError> = try {
+        Result.Ok(purpose_keys(proxy_keys(config), purpose)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match derived {
+        .Ok(keys) => {
+            let opened: Result<str, AuthError> = try {
+                Result.Ok(open_sealed(value, keys)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            opened
+        },
+        .Err(err) => Result.Err(err),
+    }
+}
+
+pub fn oauth_proxy_seal_purpose(
+    config: Config,
+    purpose: str,
+    plain: str,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    proxy_seal(config, purpose, plain)
+}
+
+pub fn oauth_proxy_open_purpose(
+    config: Config,
+    purpose: str,
+    value: str,
+) -> Result<str, AuthError> {
+    proxy_open(config, purpose, value)
+}
+
+pub fn oauth_proxy_payload_valid(text: str) -> bool {
+    match proxy_parse_payload(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn proxy_query_field(
+    call: Call,
+    name: str,
+    required: bool,
+    mut errors: Vec<str>,
+) -> Option<str> {
+    let field: BodyField = email_query_field(call, name.clone())
+    match field {
+        .Text { value } => Option.Some(value),
+        .Missing => {
+            if required {
+                errors.push(
+                    "[query.${name}] Invalid input: expected string, received undefined".clone(),
+                )
+            }
+            Option.None
+        },
+        other => {
+            errors.push(
+                "[query.${name}] Invalid input: expected string, received ${field_kind(other)}".clone(),
+            )
+            Option.None
+        },
+    }
+}
+
+priv fn proxy_json_get(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn proxy_json_get_str(value: std.json.Value, name: str) -> Option<str> {
+    match proxy_json_get(value, name) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn proxy_json_get_bool(value: std.json.Value, name: str) -> Option<bool> {
+    match proxy_json_get(value, name) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn proxy_json_parse_object(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => if value is .Object { .. } {
+            Option.Some(value)
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn proxy_query_param(href: str, name: str) -> Option<str> {
+    let question: Option<u64> = try {
+        Option.Some(href.find("?")?)
+    } catch {
+        _ => Option.None,
+    };
+    let start: u64 = match question {
+        .Some(at) => at + 1u64,
+        .None => return Option.None,
+    };
+    let end: u64 = href.len
+    let fragment_at: Option<u64> = .None
+    try {
+        fragment_at = Option.Some(href.find("#")?)
+    } catch {
+        _ => (),
+    }
+    match fragment_at {
+        .Some(at) => if at > start {
+            end = at
+        },
+        .None => (),
+    }
+    let query: str = href[start..end].clone()
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = decode_form(pair[0u64].clone())
+        if key == name {
+            let value: str = if pair.len() > 1u64 {
+                decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            };
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+priv fn proxy_parse_set_cookie_value(
+    raw_header: str,
+    cookie_name: str,
+) -> Option<str> {
+    let parts: Vec<str> = raw_header.split(";")
+    if parts.len() == 0u64 {
+        return Option.None
+    }
+    let first: str = parts[0u64].trim().clone()
+    let at: u64 = try {
+        first.find("=")?
+    } catch {
+        _ => return Option.None,
+    };
+    let name: str = first[0u64..at].trim().clone()
+    if name != cookie_name {
+        return Option.None
+    }
+    let raw_value: str = first[at + 1u64..first.len].trim().clone()
+    let unquoted: str = if raw_value.len >= 2u64
+        && raw_value.byte(0u64) == 34u8
+        && raw_value.byte(raw_value.len - 1u64) == 34u8
+    {
+        raw_value[1u64..raw_value.len - 1u64].clone()
+    } else {
+        raw_value
+    };
+    Option.Some(oauth_decode_cookie_value(unquoted))
+}
+
+priv fn proxy_recover_plaintext_state(
+    config: Config,
+    call: Call,
+    reply: Reply,
+    original_state: str,
+) -> Option<str> needs { sql.Db, VerificationHooks, VerificationCleanup, std.sys.Clock } {
+    if config.store_state_strategy is StoreStateStrategy.Cookie {
+        let full_name: str = "${config.cookies.secure_prefix}${config.cookies.oauth_state_name}"
+        for header in reply.headers.clone() {
+            if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+                match proxy_parse_set_cookie_value(header.value.clone(), full_name.clone()) {
+                    .Some(encrypted) => {
+                        let purpose_result: Result<KeyRing, AuthError> = try {
+                            Result.Ok(purpose_keys(
+                                config.keys.clone(),
+                                PURPOSE_STATE_COOKIE.clone(),
+                            )?)
+                        } catch {
+                            err => Result.Err(err),
+                        };
+                        match purpose_result {
+                            .Ok(keys) => {
+                                let opened: Result<str, AuthError> = try {
+                                    Result.Ok(open_sealed(encrypted, keys)?)
+                                } catch {
+                                    err => Result.Err(err),
+                                };
+                                match opened {
+                                    .Ok(value) => return Option.Some(value),
+                                    .Err(_) => return Option.None,
+                                }
+                            },
+                            .Err(_) => return Option.None,
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        return Option.None
+    }
+    let identifier: str = "auth-state:${original_state}"
+    let found: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config, identifier)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match found {
+        .Ok(.Some(row)) => if row.value.is_empty() {
+            Option.None
+        } else {
+            Option.Some(row.value.clone())
+        },
+        _ => Option.None,
+    }
+}
+
+/// Proxy after-hook for `/sign-in/social` and `/link-social`: replace the
+/// provider URL `state` query parameter with an encrypted proxy state package.
+pub fn oauth_proxy_after_signin(
+    config: Config,
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { sql.Db, std.sys.Random, VerificationHooks, VerificationCleanup, std.sys.Clock } {
+    if !config.features.oauth_proxy || !config.oauth_proxy.enabled {
+        return reply
+    }
+    if oauth_proxy_should_skip(config.clone(), call.clone()) {
+        return reply
+    }
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    let root: Option<std.json.Value> = proxy_json_parse_object(body_text)
+    let root_value: std.json.Value = match root {
+        .Some(value) => value,
+        .None => return reply,
+    }
+    let provider_url: str = match proxy_json_get_str(root_value.clone(), "url".clone()) {
+        .Some(value) => if value.is_empty() { return reply } else { value },
+        .None => return reply,
+    }
+    let original_state: str = match proxy_query_param(provider_url.clone(), "state".clone()) {
+        .Some(value) => if value.is_empty() { return reply } else { value },
+        .None => return reply,
+    }
+    let plaintext: Option<str> = proxy_recover_plaintext_state(
+        config.clone(),
+        call.clone(),
+        reply.clone(),
+        original_state.clone(),
+    )
+    let plaintext_state: str = match plaintext {
+        .Some(value) => if value.is_empty() { return reply } else { value },
+        .None => return reply,
+    }
+    let state_cookie_result: Result<str, AuthError> = try {
+        Result.Ok(proxy_seal(
+            config.clone(),
+            PURPOSE_PROXY_STATE.clone(),
+            plaintext_state,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let state_cookie: str = match state_cookie_result {
+        .Ok(value) => value,
+        .Err(_) => return reply,
+    };
+    let package_json: str = "{"
+    let first: bool = true
+    let first2: bool = json_object_entry(
+        mut package_json,
+        first,
+        "state".clone(),
+        json_quote(original_state.clone()),
+    )
+    let first3: bool = json_object_entry(
+        mut package_json,
+        first2,
+        "stateCookie".clone(),
+        json_quote(state_cookie),
+    )
+    let first4: bool = json_object_entry(
+        mut package_json,
+        first3,
+        "isOAuthProxy".clone(),
+        "true".clone(),
+    )
+    let _ = first4
+    package_json.push("}")
+    let encrypted_package_result: Result<str, AuthError> = try {
+        Result.Ok(proxy_seal(
+            config.clone(),
+            PURPOSE_PROXY_PACKAGE.clone(),
+            package_json,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let encrypted_package: str = match encrypted_package_result {
+        .Ok(value) => value,
+        .Err(_) => return reply,
+    };
+    let new_url: str = reset_set_query_param(
+        provider_url.clone(),
+        "state".clone(),
+        encrypted_package,
+    )
+    let mut_new_body: str = "{"
+    let mut_first: bool = true
+    match root_value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "url" {
+                    mut_first = json_object_entry(
+                        mut mut_new_body,
+                        mut_first,
+                        "url".clone(),
+                        json_quote(new_url.clone()),
+                    )
+                } else {
+                    mut_first = json_object_entry(
+                        mut mut_new_body,
+                        mut_first,
+                        keys[i].clone(),
+                        values[i].clone().encode(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let _ = mut_first
+    mut_new_body.push("}")
+    reply.body = std.bytes.of_str(mut_new_body)
+    reply
+}
+
+/// Proxy before-hook for `/callback/:id`: when `state` is an encrypted proxy
+/// package, exchange the provider callback and redirect to the preview proxy
+/// callback with an encrypted profile payload.
+pub fn oauth_proxy_before_callback(
+    config: Config,
+    call: Call,
+    provider_id: str,
+    callback_map: Vec<KeyValue>,
+) -> Option<Reply> needs {
+    OAuthProviderService,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !config.features.oauth_proxy || !config.oauth_proxy.enabled {
+        return Option.None
+    }
+    let state: str = match oauth_callback_map_value(callback_map.clone(), "state".clone()) {
+        .Some(value) => if value.is_empty() { return Option.None } else { value },
+        .None => return Option.None,
+    };
+    let package_plain: str = match proxy_open(
+        config.clone(),
+        PURPOSE_PROXY_PACKAGE.clone(),
+        state.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let package: std.json.Value = match proxy_json_parse_object(package_plain) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let is_proxy: bool = match proxy_json_get_bool(package.clone(), "isOAuthProxy".clone()) {
+        .Some(value) => value,
+        .None => false,
+    };
+    let package_state: str = match proxy_json_get_str(package.clone(), "state".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let state_cookie_encrypted: str = match proxy_json_get_str(
+        package.clone(),
+        "stateCookie".clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !is_proxy || package_state.is_empty() || state_cookie_encrypted.is_empty() {
+        return Option.None
+    }
+    let state_plain: str = match proxy_open(
+        config.clone(),
+        PURPOSE_PROXY_STATE.clone(),
+        state_cookie_encrypted,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let state_data: std.json.Value = match proxy_json_parse_object(state_plain) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let state_callback_url: str = match proxy_json_get_str(
+        state_data.clone(),
+        "callbackURL".clone(),
+    ) {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let state_code_verifier: Option<str> = proxy_json_get_str(
+        state_data.clone(),
+        "codeVerifier".clone(),
+    )
+    let state_error_url: Option<str> = proxy_json_get_str(
+        state_data.clone(),
+        "errorURL".clone(),
+    )
+    let state_new_user_url: Option<str> = proxy_json_get_str(
+        state_data.clone(),
+        "newUserURL".clone(),
+    )
+    let state_oauth_state: Option<str> = proxy_json_get_str(
+        state_data.clone(),
+        "oauthState".clone(),
+    )
+    let state_id_token_nonce: Option<str> = proxy_json_get_str(
+        state_data.clone(),
+        "idTokenNonce".clone(),
+    )
+    let state_request_sign_up: bool = match proxy_json_get_bool(
+        state_data.clone(),
+        "requestSignUp".clone(),
+    ) {
+        .Some(value) => value,
+        .None => false,
+    };
+    let error_url: str = match state_error_url.clone() {
+        .Some(value) => if value.is_empty() {
+            oauth_default_error_url(config.clone())
+        } else {
+            value
+        },
+        .None => oauth_default_error_url(config.clone()),
+    };
+    match state_oauth_state.clone() {
+        .Some(value) => if value != package_state {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "state_mismatch".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+        .None => (),
+    }
+    let error_param: Option<str> = oauth_callback_map_value(callback_map.clone(), "error".clone())
+    match error_param {
+        .Some(value) => if !value.is_empty() {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                value,
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+        .None => (),
+    }
+    let code: str = match oauth_callback_map_value(callback_map.clone(), "code".clone()) {
+        .Some(value) => if value.is_empty() {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "no_code".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        } else {
+            value
+        },
+        .None => {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "no_code".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+    };
+    let provider: Provider = match configured_provider(config.clone(), provider_id.clone()) {
+        .Some(value) => value,
+        .None => {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "oauth_provider_not_found".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+    };
+    let iss: Option<str> = oauth_callback_map_value(callback_map.clone(), "iss".clone())
+    match iss {
+        .Some(value) => if !value.is_empty() {
+            let expected_result: Result<Option<str>, AuthError> = try {
+                Result.Ok(provider.expected_issuer()?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match expected_result {
+                .Ok(.Some(expected)) => if value != expected {
+                    return Option.Some(oauth_error_redirect_reply(
+                        config.clone(),
+                        Option.Some(error_url),
+                        "issuer_mismatch".clone(),
+                        Option.None,
+                        Vec.new<Header>(),
+                    ))
+                },
+                .Ok(.None) => (),
+                .Err(err) => {
+                    let mapped: str = if err.code == "oauth_provider_unavailable" {
+                        "oauth_provider_not_found".clone()
+                    } else {
+                        err.code.clone()
+                    };
+                    return Option.Some(oauth_error_redirect_reply(
+                        config.clone(),
+                        Option.Some(error_url),
+                        mapped,
+                        Option.None,
+                        Vec.new<Header>(),
+                    ))
+                },
+            }
+        },
+        .None => (),
+    }
+    if provider.options.requires_id_token_nonce
+        && (state_id_token_nonce.clone() ?? "").is_empty()
+    {
+        return Option.Some(oauth_error_redirect_reply(
+            config.clone(),
+            Option.Some(error_url),
+            "nonce_binding_missing".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        ))
+    }
+    let device_id: Option<str> = oauth_callback_map_value(callback_map.clone(), "device_id".clone())
+    let user_param: Option<str> = oauth_callback_map_value(callback_map.clone(), "user".clone())
+    let exchange_result: Result<Tokens, AuthError> = try {
+        Result.Ok(provider.exchange(Exchange {
+            code: code,
+            code_verifier: state_code_verifier.clone(),
+            redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+            device_id: device_id,
+        })?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let mut_tokens: Tokens = match exchange_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            let mapped: str = if err.code == "oauth_provider_unavailable" {
+                "oauth_provider_not_found".clone()
+            } else {
+                "invalid_code".clone()
+            };
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                mapped,
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+    };
+    mut_tokens.expected_id_token_nonce = state_id_token_nonce.clone()
+    mut_tokens.user_json = user_param.clone()
+    let profile_result: Result<Profile, AuthError> = try {
+        Result.Ok(provider.profile(mut_tokens.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let profile: Profile = match profile_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "unable_to_get_user_info".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+    };
+    if !github_valid_subject(profile.account_subject.clone()) {
+        return Option.Some(oauth_error_redirect_reply(
+            config.clone(),
+            Option.Some(error_url),
+            "unable_to_get_user_info".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        ))
+    }
+    let profile_email: str = profile.email.clone() ?? "".clone()
+    if profile_email.is_empty() {
+        return Option.Some(oauth_error_redirect_reply(
+            config.clone(),
+            Option.Some(error_url),
+            "email_not_found".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        ))
+    }
+    if state_callback_url.is_empty() {
+        return Option.Some(oauth_error_redirect_reply(
+            config.clone(),
+            Option.Some(error_url),
+            "no_callback_url".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        ))
+    }
+    let final_callback_url: str = match proxy_query_param(
+        state_callback_url.clone(),
+        "callbackURL".clone(),
+    ) {
+        .Some(value) => if value.is_empty() { state_callback_url.clone() } else { value },
+        .None => state_callback_url.clone(),
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let scopes_list: str = "["
+    let si: u64 = 0u64
+    while si < mut_tokens.scopes.len() {
+        if si > 0u64 {
+            scopes_list.push(",")
+        }
+        scopes_list.push(json_quote(mut_tokens.scopes[si].clone()))
+        si += 1u64
+    }
+    scopes_list.push("]")
+    let scope_join: str = std.text.join(mut_tokens.scopes.clone(), ",".clone())
+    let user_info_json: str = "{"
+    let ufirst: bool = true
+    let u1: bool = json_object_entry(
+        mut user_info_json,
+        ufirst,
+        "id".clone(),
+        json_quote(profile.account_subject.clone()),
+    )
+    let u2: bool = json_object_entry(
+        mut user_info_json,
+        u1,
+        "email".clone(),
+        json_quote(profile_email.clone()),
+    )
+    let u3: bool = json_object_entry(
+        mut user_info_json,
+        u2,
+        "name".clone(),
+        json_quote(profile.name.clone()),
+    )
+    let u4: bool = match profile.image.clone() {
+        .Some(value) => json_object_entry(
+            mut user_info_json,
+            u3,
+            "image".clone(),
+            json_quote(value),
+        ),
+        .None => u3,
+    }
+    let u5: bool = json_object_entry(
+        mut user_info_json,
+        u4,
+        "emailVerified".clone(),
+        if profile.email_verified { "true".clone() } else { "false".clone() },
+    )
+    let _ = u5
+    user_info_json.push("}")
+    let account_json: str = "{"
+    let afirst: bool = true
+    let a1: bool = json_object_entry(
+        mut account_json,
+        afirst,
+        "providerId".clone(),
+        json_quote(provider.id.clone()),
+    )
+    let a2: bool = json_object_entry(
+        mut account_json,
+        a1,
+        "accountId".clone(),
+        json_quote(profile.account_subject.clone()),
+    )
+    let a3: bool = match mut_tokens.access_token.clone() {
+        .Some(value) => json_object_entry(mut account_json, a2, "accessToken".clone(), json_quote(value)),
+        .None => a2,
+    }
+    let a4: bool = match mut_tokens.refresh_token.clone() {
+        .Some(value) => json_object_entry(mut account_json, a3, "refreshToken".clone(), json_quote(value)),
+        .None => a3,
+    }
+    let a5: bool = match mut_tokens.id_token.clone() {
+        .Some(value) => json_object_entry(mut account_json, a4, "idToken".clone(), json_quote(value)),
+        .None => a4,
+    }
+    let a6: bool = match mut_tokens.access_token_expires_at.clone() {
+        .Some(value) => json_object_entry(
+            mut account_json,
+            a5,
+            "accessTokenExpiresAt".clone(),
+            json_quote(value),
+        ),
+        .None => a5,
+    }
+    let a7: bool = match mut_tokens.refresh_token_expires_at.clone() {
+        .Some(value) => json_object_entry(
+            mut account_json,
+            a6,
+            "refreshTokenExpiresAt".clone(),
+            json_quote(value),
+        ),
+        .None => a6,
+    }
+    let a8: bool = json_object_entry(
+        mut account_json,
+        a7,
+        "scope".clone(),
+        json_quote(scope_join.clone()),
+    )
+    let _ = a8
+    account_json.push("}")
+    let profile_json_value: str = match proxy_json_parse_object(profile.data_json.clone()) {
+        .Some(value) => value.encode(),
+        .None => "{}".clone(),
+    }
+    let disable_sign_up: bool = (provider.options.disable_implicit_sign_up
+        && !state_request_sign_up)
+        || provider.options.disable_sign_up
+    let payload_json: str = "{"
+    let pfirst: bool = true
+    let p1: bool = json_object_entry(
+        mut payload_json,
+        pfirst,
+        "userInfo".clone(),
+        user_info_json,
+    )
+    let p2: bool = json_object_entry(
+        mut payload_json,
+        p1,
+        "profile".clone(),
+        profile_json_value,
+    )
+    let p3: bool = json_object_entry(
+        mut payload_json,
+        p2,
+        "scopes".clone(),
+        scopes_list,
+    )
+    let p4: bool = json_object_entry(
+        mut payload_json,
+        p3,
+        "account".clone(),
+        account_json,
+    )
+    let p5: bool = json_object_entry(
+        mut payload_json,
+        p4,
+        "state".clone(),
+        json_quote(package_state.clone()),
+    )
+    let p6: bool = json_object_entry(
+        mut payload_json,
+        p5,
+        "callbackURL".clone(),
+        json_quote(final_callback_url.clone()),
+    )
+    let p7: bool = match state_new_user_url.clone() {
+        .Some(value) => json_object_entry(
+            mut payload_json,
+            p6,
+            "newUserURL".clone(),
+            json_quote(value),
+        ),
+        .None => p6,
+    }
+    let p8: bool = match state_error_url.clone() {
+        .Some(value) => json_object_entry(
+            mut payload_json,
+            p7,
+            "errorURL".clone(),
+            json_quote(value),
+        ),
+        .None => p7,
+    }
+    let p9: bool = json_object_entry(
+        mut payload_json,
+        p8,
+        "disableSignUp".clone(),
+        if disable_sign_up { "true".clone() } else { "false".clone() },
+    )
+    let p10: bool = json_object_entry(
+        mut payload_json,
+        p9,
+        "timestamp".clone(),
+        std.text.show(now_ms),
+    )
+    let _ = p10
+    payload_json.push("}")
+    let encrypted_profile: str = match proxy_seal(
+        config.clone(),
+        PURPOSE_PROXY_PROFILE.clone(),
+        payload_json,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return Option.Some(oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "internal_server_error".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            ))
+        },
+    };
+    let redirect_url: str = reset_set_query_param(
+        state_callback_url.clone(),
+        "profile".clone(),
+        encrypted_profile,
+    )
+    Option.Some(oauth_redirect_reply(redirect_url, Vec.new<Header>()))
+}
+
+/// Proxy after-hook for `/callback/:id`: unwrap a same-origin proxy callback
+/// redirect to its original `callbackURL`.
+pub fn oauth_proxy_after_callback(
+    config: Config,
+    call: Call,
+    move reply: Reply,
+) -> Reply {
+    let _ = call
+    if !config.features.oauth_proxy || !config.oauth_proxy.enabled {
+        return reply
+    }
+    let location: str = match reply.header("Location".clone()) {
+        .Some(value) => value,
+        .None => return reply,
+    }
+    if !location.starts_with("http") {
+        return reply
+    }
+    if !location.contains("/oauth-proxy?callbackURL")
+        && !location.contains("/oauth-proxy-callback?callbackURL")
+    {
+        return reply
+    }
+    let production_url: str = match config.oauth_proxy.production_url.clone() {
+        .Some(value) => value,
+        .None => config.origin.clone(),
+    };
+    let production_origin: str = proxy_url_origin(production_url) ?? "".clone()
+    let location_origin: str = proxy_url_origin(location.clone()) ?? "".clone()
+    if production_origin.is_empty() || location_origin.is_empty() {
+        return reply
+    }
+    if location_origin != production_origin {
+        return reply
+    }
+    match proxy_query_param(location.clone(), "callbackURL".clone()) {
+        .Some(value) => if value.is_empty() {
+            reply
+        } else {
+            reply.with_header("Location".clone(), value)
+        },
+        .None => reply,
+    }
+}
+
+@derive(Eq)
+priv struct ProxyPayload {
+    pub user_id: str,
+    pub user_email: str,
+    pub user_name: str,
+    pub user_image: Option<str>,
+    pub user_email_verified: bool,
+    pub user_extra_json: str,
+    pub account_provider_id: str,
+    pub account_account_id: str,
+    pub account_access_token: Option<str>,
+    pub account_refresh_token: Option<str>,
+    pub account_id_token: Option<str>,
+    pub account_access_expires_at: Option<str>,
+    pub account_refresh_expires_at: Option<str>,
+    pub account_scope: Option<str>,
+    pub profile_json: str,
+    pub scopes: Option<Vec<str>>,
+    pub state: str,
+    pub callback_url: str,
+    pub new_user_url: Option<str>,
+    pub error_url: Option<str>,
+    pub disable_sign_up: Option<bool>,
+    pub timestamp: f64,
+}
+
+priv fn proxy_optional_string_field(
+    obj: std.json.Value,
+    name: str,
+) -> Result<Option<str>, ()> {
+    match proxy_json_get(obj, name) {
+        .None => Result.Ok(Option.None),
+        .Some(.Null) => Result.Ok(Option.None),
+        .Some(.Str { value }) => Result.Ok(Option.Some(value)),
+        _ => Result.Err(()),
+    }
+}
+
+priv fn proxy_parse_payload(text: str) -> Option<ProxyPayload> {
+    let root: std.json.Value = match proxy_json_parse_object(text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_info: std.json.Value = match proxy_json_get(root.clone(), "userInfo".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !(user_info is .Object { .. }) {
+        return Option.None
+    }
+    let user_id: str = match proxy_json_get_str(user_info.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_email: str = match proxy_json_get_str(user_info.clone(), "email".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_name: str = match proxy_json_get_str(user_info.clone(), "name".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_image: Option<str> = match proxy_optional_string_field(
+        user_info.clone(),
+        "image".clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let user_email_verified: bool = match proxy_json_get(user_info.clone(), "emailVerified".clone()) {
+        .None => false,
+        .Some(.Bool { value }) => value,
+        _ => return Option.None,
+    };
+    let extra: str = "{"
+    let mut_extra_first: bool = true
+    match user_info {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "id" && key != "email" && key != "name"
+                    && key != "image" && key != "emailVerified"
+                {
+                    mut_extra_first = json_object_entry(
+                        mut extra,
+                        mut_extra_first,
+                        key,
+                        values[i].clone().encode(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let _ = mut_extra_first
+    extra.push("}")
+    let account: std.json.Value = match proxy_json_get(root.clone(), "account".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !(account is .Object { .. }) {
+        return Option.None
+    }
+    let account_provider_id: str = match proxy_json_get_str(account.clone(), "providerId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let account_account_id: str = match proxy_json_get_str(account.clone(), "accountId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let account_access_token: Option<str> = match proxy_optional_string_field(account.clone(), "accessToken".clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let account_refresh_token: Option<str> = match proxy_optional_string_field(account.clone(), "refreshToken".clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let account_id_token: Option<str> = match proxy_optional_string_field(account.clone(), "idToken".clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let account_access_expires_at: Option<str> = match proxy_optional_string_field(
+        account.clone(),
+        "accessTokenExpiresAt".clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let account_refresh_expires_at: Option<str> = match proxy_optional_string_field(
+        account.clone(),
+        "refreshTokenExpiresAt".clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let account_scope: Option<str> = match proxy_optional_string_field(account.clone(), "scope".clone()) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let profile_json: str = match proxy_json_get(root.clone(), "profile".clone()) {
+        .None => "{}".clone(),
+        .Some(value) => if value is .Object { .. } {
+            value.encode()
+        } else {
+            return Option.None
+        },
+    };
+    let scopes: Option<Vec<str>> = match proxy_json_get(root.clone(), "scopes".clone()) {
+        .None => Option.None,
+        .Some(.List { items }) => {
+            let out: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value),
+                    _ => return Option.None,
+                }
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => return Option.None,
+    };
+    let state: str = match proxy_json_get_str(root.clone(), "state".clone()) {
+        .Some(value) => if value.is_empty() { return Option.None } else { value },
+        .None => return Option.None,
+    };
+    let callback_url: str = match proxy_json_get_str(root.clone(), "callbackURL".clone()) {
+        .Some(value) => if value.is_empty() { return Option.None } else { value },
+        .None => return Option.None,
+    };
+    let new_user_url: Option<str> = match proxy_json_get(root.clone(), "newUserURL".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value),
+        _ => return Option.None,
+    };
+    let error_url: Option<str> = match proxy_json_get(root.clone(), "errorURL".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => Option.Some(value),
+        _ => return Option.None,
+    };
+    let disable_sign_up: Option<bool> = match proxy_json_get(root.clone(), "disableSignUp".clone()) {
+        .None => Option.None,
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => return Option.None,
+    };
+    let timestamp: f64 = match proxy_json_get(root, "timestamp".clone()) {
+        .Some(value) => match value {
+            .Number { .. } => match value.as_f64() {
+                .Some(number) => number,
+                .None => return Option.None,
+            },
+            _ => return Option.None,
+        },
+        .None => return Option.None,
+    };
+    Option.Some(ProxyPayload {
+        user_id: user_id,
+        user_email: user_email,
+        user_name: user_name,
+        user_image: user_image,
+        user_email_verified: user_email_verified,
+        user_extra_json: extra,
+        account_provider_id: account_provider_id,
+        account_account_id: account_account_id,
+        account_access_token: account_access_token,
+        account_refresh_token: account_refresh_token,
+        account_id_token: account_id_token,
+        account_access_expires_at: account_access_expires_at,
+        account_refresh_expires_at: account_refresh_expires_at,
+        account_scope: account_scope,
+        profile_json: profile_json,
+        scopes: scopes,
+        state: state,
+        callback_url: callback_url,
+        new_user_url: new_user_url,
+        error_url: error_url,
+        disable_sign_up: disable_sign_up,
+        timestamp: timestamp,
+    })
+}
+
+priv fn proxy_profile_from_payload(payload: ProxyPayload) -> Profile {
+    Profile {
+        name: payload.user_name.clone(),
+        email: Option.Some(payload.user_email.clone()),
+        image: payload.user_image.clone(),
+        email_verified: payload.user_email_verified,
+        data_json: payload.profile_json.clone(),
+        account_subject: payload.account_account_id.clone(),
+        user_fields_json: payload.user_extra_json.clone(),
+        account_fields_json: "{}".clone(),
+        account_fields_error: Option.None,
+    }
+}
+
+priv fn proxy_account_from_payload(payload: ProxyPayload) -> OAuthAccountData {
+    OAuthAccountData {
+        provider_id: payload.account_provider_id.clone(),
+        account_id: payload.account_account_id.clone(),
+        access_token: payload.account_access_token.clone(),
+        refresh_token: payload.account_refresh_token.clone(),
+        id_token: payload.account_id_token.clone(),
+        access_token_expires_at: payload.account_access_expires_at.clone(),
+        refresh_token_expires_at: payload.account_refresh_expires_at.clone(),
+        scope: payload.account_scope.clone(),
+    }
+}
+
+priv fn proxy_provider_for_payload(config: Config, payload: ProxyPayload) -> Provider {
+    match configured_provider(config.clone(), payload.account_provider_id.clone()) {
+        .Some(value) => value,
+        .None => Provider {
+            id: payload.account_provider_id.clone(),
+            name: "".clone(),
+            kind: .Custom,
+            options: ProviderOptions {
+                disable_sign_up: payload.disable_sign_up.clone() ?? false,
+                disable_implicit_sign_up: false,
+                ..ProviderOptions.default()
+            },
+            generic: Option.None,
+        },
+    }
+}
+
+priv fn oauth_proxy_handle_inner(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let legacy: bool = relative == OAUTH_PROXY_LEGACY_PATH.clone()
+    let errors: Vec<str> = Vec.new<str>()
+    let callback_url_field: Option<str> = proxy_query_field(
+        call.clone(),
+        "callbackURL".clone(),
+        true,
+        mut errors,
+    )
+    let profile_field: Option<str> = proxy_query_field(
+        call.clone(),
+        "profile".clone(),
+        false,
+        mut errors,
+    )
+    if errors.len() > 0u64 {
+        return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        )
+    }
+    let query_callback_url: str = callback_url_field ?? "".clone()
+    if !call.context.trusted {
+        let validated: Result<(), AuthError> = try {
+            Result.Ok(validate_query_callback_url(
+                call.clone(),
+                Option.Some(query_callback_url),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match validated {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let base_url_str: str = config.origin.clone()
+    let default_error_url: str = if !config.on_api_error.error_url.is_empty() {
+        config.on_api_error.error_url.clone()
+    } else {
+        "${proxy_strip_trailing_slash(base_url_str)}/api/auth/error".clone()
+    };
+    let encrypted_profile: str = match profile_field {
+        .Some(value) => if value.is_empty() {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(default_error_url),
+                "missing_profile".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        } else {
+            value
+        },
+        .None => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(default_error_url),
+                "missing_profile".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let decrypted_profile: Result<str, AuthError> = try {
+        Result.Ok(proxy_open(
+            config.clone(),
+            PURPOSE_PROXY_PROFILE.clone(),
+            encrypted_profile,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let decrypted: str = match decrypted_profile {
+        .Ok(value) => value,
+        .Err(_) => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(default_error_url),
+                "invalid_profile".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let payload: ProxyPayload = match proxy_parse_payload(decrypted) {
+        .Some(value) => value,
+        .None => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(default_error_url),
+                "invalid_payload".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let error_url: str = match payload.error_url.clone() {
+        .Some(value) => if value.is_empty() { default_error_url.clone() } else { value },
+        .None => default_error_url.clone(),
+    };
+    if !legacy {
+        let mut_matched: str = ""
+        for param in call.route_params.clone() {
+            if param.name == "id" {
+                mut_matched = param.value.clone()
+            }
+        }
+        if mut_matched.is_empty() && call.context.trusted && !call.input.is_empty() {
+            match proxy_json_parse_object(call.input.clone()) {
+                .Some(root) => {
+                    mut_matched = proxy_json_get_str(root, "id".clone()) ?? "".clone()
+                },
+                .None => (),
+            }
+        }
+        if mut_matched != payload.account_provider_id {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "provider_mismatch".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        }
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let now_f: f64 = now_ms.to_f64()
+    let age: f64 = (now_f - payload.timestamp) / 1000.0
+    let max_age: f64 = config.oauth_proxy.max_age.to_f64()
+    if age > max_age || age < -10.0 {
+        return oauth_error_redirect_reply(
+            config.clone(),
+            Option.Some(error_url),
+            "payload_expired".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+    }
+    let restored: OAuthRestoredState = match oauth_restore_proxy_state(
+        call.clone(),
+        config.clone(),
+        payload.state.clone(),
+    ) {
+        .Some(value) => value,
+        .None => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "state_mismatch".clone(),
+                Option.None,
+                Vec.new<Header>(),
+            )
+        },
+    };
+    OAuthContext.record_state(restored.raw_json.clone())
+    let state_headers: Vec<Header> = restored.headers.clone()
+    let profile: Profile = proxy_profile_from_payload(payload.clone())
+    let account_data: OAuthAccountData = proxy_account_from_payload(payload.clone())
+    match restored.link.clone() {
+        .Some(link) => {
+            let scopes: Vec<str> = match payload.scopes.clone() {
+                .Some(list) => list,
+                .None => match payload.account_scope.clone() {
+                    .Some(scope) => {
+                        let out: Vec<str> = Vec.new<str>()
+                        for part in scope.split(",") {
+                            out.push(part.clone())
+                        }
+                        out
+                    },
+                    .None => Vec.new<str>(),
+                },
+            };
+            let linked: Result<(LinkOutcome, Vec<Header>), AuthError> = try {
+                Result.Ok(oauth_link_account_for_proxy(
+                    call.clone(),
+                    config.clone(),
+                    payload.account_provider_id.clone(),
+                    link,
+                    profile,
+                    account_data,
+                    scopes,
+                    Vec.new<Header>(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match linked {
+                .Ok(outcome) => {
+                    let mut_headers: Vec<Header> = state_headers.clone()
+                    for header in outcome.1.clone() {
+                        mut_headers.push(header.clone())
+                    }
+                    if !outcome.0.linked {
+                        let description: Option<str> = match outcome.0.message.clone() {
+                            .Some(text) => if text.is_empty() { Option.None } else { Option.Some(text) },
+                            .None => Option.None,
+                        };
+                        return oauth_error_redirect_reply(
+                            config.clone(),
+                            Option.Some(error_url),
+                            outcome.0.code.clone(),
+                            description,
+                            mut_headers,
+                        )
+                    }
+                    return oauth_redirect_reply(payload.callback_url.clone(), mut_headers)
+                },
+                .Err(_) => {
+                    return oauth_error_redirect_reply(
+                        config.clone(),
+                        Option.Some(error_url),
+                        "unable_to_link_account".clone(),
+                        Option.None,
+                        state_headers,
+                    )
+                },
+            }
+        },
+        .None => (),
+    }
+    let provider: Provider = proxy_provider_for_payload(config.clone(), payload.clone())
+    let disable_sign_up: bool = payload.disable_sign_up.clone() ?? false
+    let result: OAuthUserResult = oauth_handle_user_info_for_proxy(
+        call.clone(),
+        config.clone(),
+        provider,
+        profile,
+        account_data,
+        payload.callback_url.clone(),
+        disable_sign_up,
+    )
+    if result.error_code is Option.Some { .. } {
+        let code: str = result.error_code.clone() ?? "".clone()
+        match result.error_status.clone() {
+            .Some(status) => if status >= 500u16 {
+                return Reply.empty(500u16)
+            } else {
+                return oauth_error_redirect_reply(
+                    config.clone(),
+                    Option.Some(error_url),
+                    code,
+                    result.error_description.clone(),
+                    state_headers,
+                )
+            },
+            .None => {
+                let mapped: str = code.replace(" ".clone(), "_".clone())
+                return oauth_error_redirect_reply(
+                    config.clone(),
+                    Option.Some(error_url),
+                    mapped,
+                    Option.None,
+                    state_headers,
+                )
+            },
+        }
+    }
+    let session: Session = match result.session.clone() {
+        .Some(value) => value,
+        .None => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "user_creation_failed".clone(),
+                Option.None,
+                state_headers,
+            )
+        },
+    };
+    let user: User = match result.user.clone() {
+        .Some(value) => value,
+        .None => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "user_creation_failed".clone(),
+                Option.None,
+                state_headers,
+            )
+        },
+    };
+    let session_headers_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(oauth_session_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            user.clone(),
+            result.account_headers.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_headers: Vec<Header> = match session_headers_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return oauth_error_redirect_reply(
+                config.clone(),
+                Option.Some(error_url),
+                "internal_server_error".clone(),
+                Option.None,
+                state_headers,
+            )
+        },
+    };
+    let mut_headers: Vec<Header> = state_headers
+    for header in session_headers {
+        mut_headers.push(header.clone())
+    }
+    let final_url: str = if result.is_register {
+        match payload.new_user_url.clone() {
+            .Some(value) => if value.is_empty() { payload.callback_url.clone() } else { value },
+            .None => payload.callback_url.clone(),
+        }
+    } else {
+        payload.callback_url.clone()
+    };
+    oauth_redirect_reply(final_url, mut_headers)
+}
+
+/// Public proxy completion entrypoint with the popup after-callback hook
+/// applied to `/callback/...` responses (including the dynamic proxy route).
+pub fn oauth_proxy_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let reply: Reply = oauth_proxy_handle_inner(call.clone())?
+    oauth_popup_after_callback(config, call, reply)
+}

@@ -2639,6 +2639,8 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "two_factor".clone(),
                 "organization".clone(),
                 "generic_oauth".clone(),
+                "oauth_popup".clone(),
+                "oauth_proxy".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
@@ -2646,7 +2648,148 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 session_cache: opt_bool(table.clone(), "session_cache", defaults.session_cache)?,
                 two_factor: opt_bool(table.clone(), "two_factor", defaults.two_factor)?,
                 organization: opt_bool(table.clone(), "organization", defaults.organization)?,
-                generic_oauth: opt_bool(table, "generic_oauth", defaults.generic_oauth)?,
+                generic_oauth: opt_bool(table.clone(), "generic_oauth", defaults.generic_oauth)?,
+                oauth_popup: opt_bool(table.clone(), "oauth_popup", defaults.oauth_popup)?,
+                oauth_proxy: opt_bool(table, "oauth_proxy", defaults.oauth_proxy)?,
+            }
+        },
+    }
+}
+
+priv fn parse_oauth_popup(auth: toml.Value) -> bloody_auth.OAuthPopupSettings fails { HostError } {
+    let defaults: bloody_auth.OAuthPopupSettings = bloody_auth.OAuthPopupSettings.default()
+    match table_field(auth, "oauth_popup")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), ["enabled".clone()], "auth.oauth_popup")?
+            bloody_auth.OAuthPopupSettings {
+                enabled: opt_bool(table, "enabled", defaults.enabled)?,
+            }
+        },
+    }
+}
+
+priv fn resolve_proxy_option(
+    table: toml.Value,
+    direct_key: str,
+    env_key: str,
+) -> Option<str> needs { std.sys.Env } fails { HostError } {
+    let direct: str = opt_str(table.clone(), direct_key.clone(), "".clone())?
+    let env_name: str = opt_str(table, env_key.clone(), "".clone())?
+    if !direct.is_empty() && !env_name.is_empty() {
+        fail invalid_config("${direct_key} and ${env_key} cannot both be set")
+    }
+    if !env_name.is_empty() {
+        let value: str = resolve_env_required(env_name, "missing_oauth_config")?
+        return Option.Some(value)
+    }
+    if direct.is_empty() {
+        Option.None
+    } else {
+        Option.Some(direct)
+    }
+}
+
+priv fn resolve_proxy_vendor_url() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("VERCEL_URL".clone()) {
+        .Some(value) => if !value.trim().is_empty() {
+            return Option.Some("https://${value.trim()}")
+        },
+        .None => (),
+    }
+    for name in [
+        "NETLIFY_URL".clone(),
+        "RENDER_URL".clone(),
+        "AWS_LAMBDA_FUNCTION_NAME".clone(),
+        "GOOGLE_CLOUD_FUNCTION_NAME".clone(),
+        "AZURE_FUNCTION_NAME".clone(),
+    ] {
+        match std.sys.Env.var(name) {
+            .Some(value) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                    return Option.Some(trimmed)
+                }
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn parse_proxy_secret(value: str) -> bloody_auth.KeyRing fails { HostError } {
+    if value.trim().is_empty() {
+        fail HostError.new("missing_oauth_config", "missing required environment value")
+    }
+    bloody_auth.KeyRing.single(value)
+}
+
+priv fn parse_oauth_proxy(
+    auth: toml.Value,
+) -> bloody_auth.OAuthProxySettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.OAuthProxySettings =
+        bloody_auth.OAuthProxySettings.default()
+    match table_field(auth, "oauth_proxy")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "current_url".clone(),
+                "current_url_env".clone(),
+                "production_url".clone(),
+                "production_url_env".clone(),
+                "max_age".clone(),
+                "secret_env".clone(),
+                "secrets_env".clone(),
+            ], "auth.oauth_proxy")?
+            let enabled: bool = opt_bool(table.clone(), "enabled", defaults.enabled)?
+            let current_url: Option<str> = resolve_proxy_option(
+                table.clone(),
+                "current_url".clone(),
+                "current_url_env".clone(),
+            )?
+            let production_url: Option<str> = resolve_proxy_option(
+                table.clone(),
+                "production_url".clone(),
+                "production_url_env".clone(),
+            )?
+            let max_age: u64 = opt_u64(
+                table.clone(),
+                "max_age",
+                defaults.max_age,
+            )?
+            let secret_env: str = opt_str(table.clone(), "secret_env", "".clone())?
+            let secrets_env: str = opt_str(table, "secrets_env", "".clone())?
+            if !secret_env.is_empty() && !secrets_env.is_empty() {
+                fail invalid_config("secret_env and secrets_env cannot both be set")
+            }
+            let secret: Option<bloody_auth.KeyRing> = if !secrets_env.is_empty() {
+                let value: str = resolve_env_required(
+                    secrets_env,
+                    "missing_oauth_config",
+                )?
+                Option.Some(parse_secrets(value)?)
+            } else if secret_env.is_empty() {
+                Option.None
+            } else {
+                let value: str = resolve_env_required(
+                    secret_env,
+                    "missing_oauth_config",
+                )?
+                Option.Some(parse_proxy_secret(value)?)
+            }
+            let vendor_url: Option<str> = if enabled {
+                resolve_proxy_vendor_url()
+            } else {
+                Option.None
+            }
+            bloody_auth.OAuthProxySettings {
+                enabled: enabled,
+                current_url: current_url,
+                production_url: production_url,
+                max_age: max_age,
+                secret: secret,
+                vendor_url: vendor_url,
             }
         },
     }
@@ -3733,6 +3876,8 @@ pub fn load_settings(
         "two_factor".clone(),
         "organization".clone(),
         "generic_oauth".clone(),
+        "oauth_popup".clone(),
+        "oauth_proxy".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -3771,6 +3916,10 @@ pub fn load_settings(
         parse_organization(auth.clone(), features.clone())?
     let generic_oauth: bloody_auth.GenericOAuthSettings =
         parse_generic_oauth(auth.clone(), features.clone())?
+    let oauth_popup: bloody_auth.OAuthPopupSettings =
+        parse_oauth_popup(auth.clone())?
+    let oauth_proxy: bloody_auth.OAuthProxySettings =
+        parse_oauth_proxy(auth.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -3964,6 +4113,8 @@ pub fn load_settings(
         two_factor: two_factor,
         organization: organization,
         generic_oauth: generic_oauth,
+        oauth_popup: oauth_popup,
+        oauth_proxy: oauth_proxy,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

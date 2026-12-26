@@ -42,6 +42,8 @@ pub const TWO_FACTOR_APP_NAME_DEFAULT: str = "Better Auth"
 pub const DEFAULT_ORGANIZATION_MEMBERSHIP_LIMIT: u64 = 100u64
 pub const DEFAULT_INVITATION_EXPIRES_IN_SECONDS: u64 = 172_800u64
 pub const DEFAULT_INVITATION_LIMIT: u64 = 100u64
+pub const DEFAULT_OAUTH_PROXY_MAX_AGE_SECONDS: u64 = 60u64
+pub const MAX_OAUTH_PROXY_MAX_AGE_SECONDS: u64 = 86_400u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -423,6 +425,39 @@ pub fn OneTapSettings.default() -> OneTapSettings {
 }
 
 @derive(Eq)
+pub struct OAuthPopupSettings {
+    pub enabled: bool,
+}
+
+pub fn OAuthPopupSettings.default() -> OAuthPopupSettings {
+    OAuthPopupSettings { enabled: false }
+}
+
+/// Matched `oauthProxy` plugin options. `secret` is a dedicated key ring for
+/// purpose encryption; `None` uses the main key ring. `vendor_url` is the
+/// resolved hosting-provider base URL (already validated as an origin).
+@derive(Eq)
+pub struct OAuthProxySettings {
+    pub enabled: bool,
+    pub current_url: Option<str>,
+    pub production_url: Option<str>,
+    pub max_age: u64,
+    pub secret: Option<KeyRing>,
+    pub vendor_url: Option<str> = Option.None,
+}
+
+pub fn OAuthProxySettings.default() -> OAuthProxySettings {
+    OAuthProxySettings {
+        enabled: false,
+        current_url: Option.None,
+        production_url: Option.None,
+        max_age: DEFAULT_OAUTH_PROXY_MAX_AGE_SECONDS,
+        secret: Option.None,
+        vendor_url: Option.None,
+    }
+}
+
+@derive(Eq)
 pub struct GenericOAuthTokenFixture {
     pub access_token: Option<str>,
     pub refresh_token: Option<str>,
@@ -735,6 +770,8 @@ pub struct Features {
     pub two_factor: bool = false,
     pub organization: bool = false,
     pub generic_oauth: bool = false,
+    pub oauth_popup: bool = false,
+    pub oauth_proxy: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -1714,6 +1751,8 @@ pub struct Config {
     pub two_factor: TwoFactorSettings = TwoFactorSettings.default(),
     pub organization: OrganizationSettings = OrganizationSettings.default(),
     pub generic_oauth: GenericOAuthSettings = GenericOAuthSettings.default(),
+    pub oauth_popup: OAuthPopupSettings = OAuthPopupSettings.default(),
+    pub oauth_proxy: OAuthProxySettings = OAuthProxySettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -1793,6 +1832,8 @@ pub fn Config.default() -> Config {
         two_factor: TwoFactorSettings.default(),
         organization: OrganizationSettings.default(),
         generic_oauth: GenericOAuthSettings.default(),
+        oauth_popup: OAuthPopupSettings.default(),
+        oauth_proxy: OAuthProxySettings.default(),
     }
 }
 
@@ -4179,6 +4220,71 @@ priv fn valid_generic_provider(provider: GenericOAuthProviderConfig) -> bool {
     true
 }
 
+priv fn trim_trailing_slashes_text(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 && text.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+priv fn valid_proxy_origin_url(text: str) -> bool {
+    let trimmed: str = trim_trailing_slashes_text(text.clone())
+    if trimmed.is_empty() {
+        return false
+    }
+    valid_origin(trimmed)
+}
+
+priv fn validate_oauth_popup(config: Config) -> () fails { AuthError } {
+    if config.features.oauth_popup != config.oauth_popup.enabled {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_oauth_proxy(config: Config) -> () fails { AuthError } {
+    let settings: OAuthProxySettings = config.oauth_proxy
+    if config.features.oauth_proxy != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        if settings.current_url is Option.Some { .. }
+            || settings.production_url is Option.Some { .. }
+            || settings.secret is Option.Some { .. }
+            || settings.vendor_url is Option.Some { .. }
+            || settings.max_age != DEFAULT_OAUTH_PROXY_MAX_AGE_SECONDS
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if settings.max_age == 0u64 || settings.max_age > MAX_OAUTH_PROXY_MAX_AGE_SECONDS {
+        fail invalid_config()
+    }
+    match settings.current_url.clone() {
+        .Some(value) => if !valid_proxy_origin_url(value) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.production_url.clone() {
+        .Some(value) => if !valid_proxy_origin_url(value) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.vendor_url.clone() {
+        .Some(value) => if !valid_proxy_origin_url(value) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.secret.clone() {
+        .Some(keys) => validate_envelope_key_ring(keys)?,
+        .None => (),
+    }
+}
+
 priv fn validate_generic_oauth(config: Config) -> () fails { AuthError } {
     let settings: GenericOAuthSettings = config.generic_oauth
     if config.features.generic_oauth != settings.enabled {
@@ -4243,6 +4349,8 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_two_factor(config.clone())?
     validate_organization(config.clone())?
     validate_generic_oauth(config.clone())?
+    validate_oauth_popup(config.clone())?
+    validate_oauth_proxy(config.clone())?
 }
 
 test "config_maps_session_lifetime_and_requires_postgres_authority" {

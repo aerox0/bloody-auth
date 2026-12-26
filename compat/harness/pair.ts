@@ -252,7 +252,7 @@ async function runPairing(
         headless: true,
         args: ["--no-sandbox"],
       });
-      const context = await browser.newContext();
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
       const page = await context.newPage();
       const cdp = await context.newCDPSession(page);
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });

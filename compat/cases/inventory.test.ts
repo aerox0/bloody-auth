@@ -148,7 +148,19 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(94);
+    expect(coveredNonCore).toHaveLength(97);
+    const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
+    const redirectsProxyCoveredOperations = new Set([
+      "oAuthProxy",
+      "oauthProxyCompletion",
+    ]);
+    const isRedirectsCovered = (row: { feature: string; operation: string; mode: string }) =>
+      (row.feature === "oauth-popup" &&
+        row.mode === "http" &&
+        redirectsPopupCoveredOperations.has(row.operation)) ||
+      (row.feature === "oauth-proxy" &&
+        row.mode === "http" &&
+        redirectsProxyCoveredOperations.has(row.operation));
     const twoFactorCoveredOperations = new Set([
       "disableTwoFactor",
       "enableTwoFactor",
@@ -171,7 +183,8 @@ describe("versioned contract inventory", () => {
           (row.feature === "organization" &&
             (row.mode === "http" || row.mode === "library") &&
             organizationCoveredOperations.has(row.operation)) ||
-          (row.feature === "generic-oauth" && row.mode === "preset"),
+          (row.feature === "generic-oauth" && row.mode === "preset") ||
+          isRedirectsCovered(row),
       ),
     ).toBe(true);
     expect(
@@ -193,7 +206,8 @@ describe("versioned contract inventory", () => {
               (row.mode === "http" || row.mode === "library") &&
               organizationCoveredOperations.has(row.operation)
             ) &&
-            !(row.feature === "generic-oauth" && row.mode === "preset"),
+            !(row.feature === "generic-oauth" && row.mode === "preset") &&
+            !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
     ).toBe(true);
@@ -216,6 +230,7 @@ describe("versioned contract inventory", () => {
         socialProviderModes: string;
         organization?: string;
         genericOAuth?: string;
+        redirects?: string;
       };
       summary: {
         totalRows: number;
@@ -267,6 +282,11 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.genericOAuth).toMatch(/plugin-export|JS package exports/i);
     expect(matrix.claimBoundary.genericOAuth).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.genericOAuth).toMatch(/not.*production|no production/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/popup/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/proxy/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/fixture-only/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -280,8 +300,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(127);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 127);
+    expect(matrix.summary.coveredRows).toBe(130);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 130);
     const keyOf = (row: {
       feature: string;
       operation: string;

@@ -75,6 +75,7 @@ struct StateGenerateOptions {
     pub link: Option<LinkState>,
     pub request_sign_up: Option<bool>,
     pub id_token_nonce: Option<str>,
+    pub include_server_context: bool = true,
 }
 
 @derive(Eq)
@@ -85,7 +86,7 @@ struct StateGenerated {
 }
 
 @derive(Eq)
-struct OAuthAccountData {
+pub struct OAuthAccountData {
     pub provider_id: str,
     pub account_id: str,
     pub access_token: Option<str>,
@@ -97,7 +98,7 @@ struct OAuthAccountData {
 }
 
 @derive(Eq)
-struct OAuthUserResult {
+pub struct OAuthUserResult {
     pub error_code: Option<str>,
     pub error_status: Option<u16> = Option.None,
     pub error_description: Option<str>,
@@ -108,10 +109,38 @@ struct OAuthUserResult {
 }
 
 @derive(Eq)
-struct LinkOutcome {
+pub struct LinkOutcome {
     pub linked: bool,
     pub code: str,
     pub message: Option<str>,
+}
+
+@derive(Eq)
+pub struct OAuthStateGenerated {
+    pub state: str,
+    pub code_verifier: str,
+    pub headers: Vec<Header>,
+}
+
+@derive(Eq)
+pub struct OAuthLinkData {
+    pub email: str,
+    pub user_id: str,
+    pub encrypted_session_token: Option<str>,
+}
+
+@derive(Eq)
+pub struct OAuthRestoredState {
+    pub raw_json: str,
+    pub callback_url: str,
+    pub code_verifier: str,
+    pub error_url: Option<str>,
+    pub new_user_url: Option<str>,
+    pub request_sign_up: Option<bool>,
+    pub id_token_nonce: Option<str>,
+    pub link: Option<OAuthLinkData>,
+    pub headers: Vec<Header>,
+    pub server_context_json: Option<str>,
 }
 
 priv fn oauth_auth_error(status: u16, code: str, message: str) -> AuthError {
@@ -180,7 +209,7 @@ pub fn oauth_default_error_url(config: Config) -> str {
     }
 }
 
-priv fn oauth_redirect_reply(location: str, headers: Vec<Header>) -> Reply {
+pub fn oauth_redirect_reply(location: str, headers: Vec<Header>) -> Reply {
     let reply: Reply = Reply.empty(302u16)
     reply.headers.push(Header {
         name: "Content-Type".clone(),
@@ -196,7 +225,7 @@ priv fn oauth_redirect_reply(location: str, headers: Vec<Header>) -> Reply {
     reply
 }
 
-priv fn oauth_error_redirect_reply(
+pub fn oauth_error_redirect_reply(
     config: Config,
     error_url: Option<str>,
     code: str,
@@ -648,23 +677,24 @@ priv fn oauth_generate_state(
             .Err(err) => return Result.Err(err),
         },
     }
-    let server_context_json: Option<str> = match OAuthContext.server_context() {
-        .Some(text) => {
-            let parsed: Option<std.json.Value> = try {
-                Option.Some(std.json.Value.parse(text.clone())?)
-            } catch {
-                _ => Option.None,
-            }
-            match parsed {
-                .Some(.Object { keys, .. }) => if keys.len() > 0u64 {
-                    Option.Some(text)
-                } else {
-                    Option.None
-                },
-                _ => Option.None,
-            }
-        },
-        .None => Option.None,
+    let server_context_json: Option<str> = Option.None
+    if options.include_server_context {
+        match OAuthContext.server_context() {
+            .Some(text) => {
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(text.clone())?)
+                } catch {
+                    _ => Option.None,
+                };
+                match parsed {
+                    .Some(.Object { keys, .. }) => if keys.len() > 0u64 {
+                        server_context_json = Option.Some(text)
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
     }
     let expires_at: i64 = oauth_now_ms() + OAUTH_STATE_EXPIRES_MS
     let link_json: Option<str> = match options.link.clone() {
@@ -1521,7 +1551,7 @@ priv fn oauth_session_headers_inner(
     out
 }
 
-priv fn oauth_session_headers(
+pub fn oauth_session_headers(
     call: Call,
     config: Config,
     session: Session,
@@ -2769,7 +2799,7 @@ pub fn oauth_begin(call: Call) -> Reply needs {
         .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
         _ => Option.None,
     }
-    let callback_url: str = match callback_field {
+    let callback_url: str = match callback_field.clone() {
         .Some(value) => value,
         .None => config.origin.clone(),
     }
@@ -2780,6 +2810,23 @@ pub fn oauth_begin(call: Call) -> Reply needs {
             "callbackURL is required".clone(),
         )
     }
+    let proxy_original_callback_url: str = match callback_field.clone() {
+        .Some(value) => value,
+        .None => auth_base_url(config.clone()),
+    };
+    let proxy_active: bool = config.features.oauth_proxy
+        && config.oauth_proxy.enabled
+        && !oauth_proxy_should_skip(config.clone(), call.clone())
+    let (proxy_callback_url, proxy_redirect_base): (str, str) = if proxy_active {
+        oauth_proxy_before_authorize(
+            config.clone(),
+            call.clone(),
+            provider.id.clone(),
+            proxy_original_callback_url.clone(),
+        )
+    } else {
+        (callback_url.clone(), auth_base_url(config.clone()))
+    };
     let id_token_value: Option<IdToken> = oauth_begin_id_token(root.clone())
     if id_token_value is Option.Some { .. } {
         let id_token: IdToken = id_token_value ?? IdToken {
@@ -2867,9 +2914,13 @@ pub fn oauth_begin(call: Call) -> Reply needs {
             refresh_token_expires_at: Option.None,
             scope: Option.None,
         }
-        let callback_opt: Option<str> = match oauth_json_field(root, "callbackURL".clone()) {
-            .Some(.Str { value }) => Option.Some(value),
-            _ => Option.None,
+        let callback_opt: Option<str> = if proxy_active {
+            Option.Some(proxy_callback_url.clone())
+        } else {
+            match oauth_json_field(root, "callbackURL".clone()) {
+                .Some(.Str { value }) => Option.Some(value),
+                _ => Option.None,
+            }
         }
         let result: OAuthUserResult = oauth_handle_user_info(
             call.clone(),
@@ -2972,7 +3023,7 @@ pub fn oauth_begin(call: Call) -> Reply needs {
         _ => Option.None,
     }
     let options: StateGenerateOptions = StateGenerateOptions {
-        callback_url: callback_url.clone(),
+        callback_url: proxy_callback_url.clone(),
         code_verifier: Option.None,
         additional_data_json: additional_data_json,
         error_url: error_url,
@@ -3003,7 +3054,7 @@ pub fn oauth_begin(call: Call) -> Reply needs {
         state: generated.state.clone(),
         code_verifier: generated.code_verifier.clone(),
         scopes: oauth_begin_scopes(root.clone()),
-        redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+        redirect_uri: "${proxy_redirect_base}/callback/${provider.id}",
         login_hint: login_hint,
         additional_params: oauth_begin_additional_params(root.clone()),
         id_token_nonce: id_token_nonce,
@@ -3041,7 +3092,181 @@ pub fn oauth_begin(call: Call) -> Reply needs {
             value: url,
         })
     }
-    reply
+    oauth_proxy_after_signin(config.clone(), call.clone(), reply)
+}
+
+/// Generate and persist OAuth state for the popup start endpoint using the
+/// configured database/cookie strategy. Returns the state value and response
+/// cookie headers (state cookie for database, encrypted oauth_state for cookie).
+pub fn oauth_generate_state_public(
+    config: Config,
+    callback_url: str,
+    code_verifier: str,
+    additional_data_json: Option<str>,
+    error_url: Option<str>,
+    new_user_url: Option<str>,
+    request_sign_up: Option<bool>,
+    id_token_nonce: Option<str>,
+) -> Result<OAuthStateGenerated, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
+    std.sys.Clock,
+    OAuthContext,
+} {
+    let generated: Result<StateGenerated, AuthError> = oauth_generate_state(
+        config,
+        StateGenerateOptions {
+            callback_url: callback_url.clone(),
+            code_verifier: Option.Some(code_verifier.clone()),
+            additional_data_json: additional_data_json.clone(),
+            error_url: error_url.clone(),
+            new_user_url: new_user_url.clone(),
+            link: Option.None,
+            request_sign_up: request_sign_up,
+            id_token_nonce: id_token_nonce.clone(),
+            include_server_context: false,
+        },
+    );
+    match generated {
+        .Ok(value) => Result.Ok(OAuthStateGenerated {
+            state: value.state,
+            code_verifier: value.code_verifier,
+            headers: value.headers,
+        }),
+        .Err(err) => Result.Err(err),
+    }
+}
+
+/// Restore OAuth state for the proxy completion endpoint, matching upstream
+/// `parseGenericState(ctx, state, { skipStateCookieCheck: true })`: database
+/// state skips the signed state cookie check and consumes the verification
+/// row; cookie state still requires and decrypts the `oauth_state` cookie.
+pub fn oauth_restore_proxy_state(
+    call: Call,
+    config: Config,
+    state: str,
+) -> Option<OAuthRestoredState> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+} {
+    let relaxed: Config = Config {
+        skip_state_cookie_check: true,
+        ..config.clone()
+    };
+    let parsed_result: Result<(ParsedState, Vec<Header>), StateParseFailure> = try {
+        Result.Ok(oauth_parse_state(call, relaxed, state)?)
+    } catch {
+        _ => Result.Err(StateParseFailure {
+            code: "state_mismatch".clone(),
+            error_url: Option.None,
+            headers: Vec.new<Header>(),
+        }),
+    };
+    match parsed_result {
+        .Ok(pair) => {
+            let parsed: ParsedState = pair.0
+            let link: Option<OAuthLinkData> = match parsed.link.clone() {
+                .Some(value) => Option.Some(OAuthLinkData {
+                    email: value.email,
+                    user_id: value.user_id,
+                    encrypted_session_token: value.encrypted_session_token,
+                }),
+                .None => Option.None,
+            };
+            Option.Some(OAuthRestoredState {
+                raw_json: parsed.raw_json,
+                callback_url: parsed.callback_url,
+                code_verifier: parsed.code_verifier,
+                error_url: parsed.error_url,
+                new_user_url: parsed.new_user_url,
+                request_sign_up: parsed.request_sign_up,
+                id_token_nonce: parsed.id_token_nonce,
+                link: link,
+                headers: pair.1,
+                server_context_json: parsed.server_context,
+            })
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Link an OAuth account from a decrypted proxy passthrough payload.
+pub fn oauth_link_account_for_proxy(
+    call: Call,
+    config: Config,
+    provider_id: str,
+    link: OAuthLinkData,
+    profile: Profile,
+    account_data: OAuthAccountData,
+    scopes: Vec<str>,
+    account_headers: Vec<Header>,
+) -> Result<(LinkOutcome, Vec<Header>), AuthError> needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let provider: Provider = Provider {
+        id: provider_id.clone(),
+        name: "".clone(),
+        kind: .Custom,
+        options: ProviderOptions.default(),
+        generic: Option.None,
+    };
+    let link_state: LinkState = LinkState {
+        email: link.email.clone(),
+        user_id: link.user_id.clone(),
+        encrypted_session_token: link.encrypted_session_token.clone(),
+    };
+    oauth_link_account(
+        config,
+        provider,
+        link_state,
+        profile,
+        account_data,
+        Option.None,
+        scopes,
+        account_headers,
+    )
+}
+
+/// Provision or sign in a user from a decrypted proxy passthrough payload,
+/// matching upstream `handleOAuthUserInfo` called without overrideUserInfo.
+pub fn oauth_handle_user_info_for_proxy(
+    call: Call,
+    config: Config,
+    provider: Provider,
+    profile: Profile,
+    account_data: OAuthAccountData,
+    callback_url: str,
+    disable_sign_up: bool,
+) -> OAuthUserResult needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let mut_provider: Provider = provider
+    mut_provider.options.disable_implicit_sign_up = false
+    mut_provider.options.disable_sign_up = disable_sign_up
+    oauth_handle_user_info(
+        call,
+        config,
+        mut_provider,
+        profile,
+        account_data,
+        Option.None,
+        Option.Some(callback_url.clone()),
+        false,
+        false,
+    )
 }
 
 /// Public helper used by the explicit account-linking flow (and probes) to
@@ -3169,6 +3394,7 @@ pub fn oauth_link_state_begin_with_params(
     login_hint: Option<str>,
     additional_params: Vec<KeyValue>,
     disable_redirect: bool,
+    redirect_base_url: Option<str>,
 ) -> Result<(OAuthUrlResponse, Vec<Header>), AuthError> needs {
     sql.Db,
     VerificationHooks,
@@ -3207,11 +3433,15 @@ pub fn oauth_link_state_begin_with_params(
                 id_token_nonce: id_token_nonce.clone(),
             },
         )?
+        let redirect_uri: str = match redirect_base_url.clone() {
+            .Some(base) => "${base}/callback/${provider.id}",
+            .None => "${auth_base_url(config.clone())}/callback/${provider.id}",
+        };
         let authorization: Authorization = Authorization {
             state: generated.state.clone(),
             code_verifier: generated.code_verifier.clone(),
             scopes: scopes.clone(),
-            redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+            redirect_uri: redirect_uri,
             login_hint: login_hint.clone(),
             additional_params: additional_params.clone(),
             id_token_nonce: id_token_nonce,
@@ -3347,7 +3577,7 @@ priv fn oauth_query_map(call: Call) -> Result<Vec<KeyValue>, Reply> {
     }
 }
 
-priv fn oauth_callback_map_value(map: Vec<KeyValue>, key: str) -> Option<str> {
+pub fn oauth_callback_map_value(map: Vec<KeyValue>, key: str) -> Option<str> {
     for pair in map {
         if pair.key == key {
             return Option.Some(pair.value.clone())
@@ -3417,7 +3647,7 @@ priv fn oauth_trusted_object_without(
 }
 
 /// `GET|POST /callback/:id` — finish a social OAuth flow.
-pub fn oauth_finish(call: Call) -> Reply needs {
+priv fn oauth_finish_inner(call: Call) -> Reply needs {
     sql.Db,
     IdentityHooks,
     VerificationHooks,
@@ -3557,6 +3787,19 @@ pub fn oauth_finish(call: Call) -> Reply needs {
                 }
             }
         }
+    }
+    let proxy_callback_map: Vec<KeyValue> = oauth_callback_merged_map(
+        body_map.clone(),
+        query_map.clone(),
+    )
+    match oauth_proxy_before_callback(
+        config.clone(),
+        call.clone(),
+        provider_id.clone(),
+        proxy_callback_map,
+    ) {
+        .Some(reply) => return reply,
+        .None => (),
     }
     if call.method is http.Method.Post {
         let merged: Vec<KeyValue> = oauth_callback_merged_map(body_map.clone(), query_map.clone())
@@ -3998,4 +4241,28 @@ pub fn oauth_finish(call: Call) -> Reply needs {
         parsed.callback_url.clone()
     };
     oauth_redirect_reply(target, headers)
+}
+
+/// Public callback entrypoint with popup completion and proxy unwrap after
+/// hooks applied to every callback outcome.
+pub fn oauth_finish(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+} {
+    let config: Config = call.config.clone()
+    let reply: Reply = oauth_finish_inner(call.clone())
+    let popup_reply: Reply = oauth_popup_after_callback(
+        config.clone(),
+        call.clone(),
+        reply,
+    )
+    oauth_proxy_after_callback(config, call, popup_reply)
 }

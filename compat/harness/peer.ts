@@ -4416,6 +4416,77 @@ async function runReferenceWorker(): Promise<void> {
               built.factory({ config: built.configs }),
             ];
           }
+          const oauthPopupConfig = workerConfig.profile.oauthPopup;
+          if (oauthPopupConfig && oauthPopupConfig.enabled !== false) {
+            const popupEntry = cloneRequire.resolve("better-auth/plugins");
+            const popupModule = (await import(
+              pathToFileURL(popupEntry).href
+            )) as {
+              oauthPopup?: () => unknown;
+              default?: unknown;
+            };
+            const popupFactory =
+              popupModule.oauthPopup ??
+              (isRecord(popupModule.default) &&
+              typeof popupModule.default.oauthPopup === "function"
+                ? (popupModule.default.oauthPopup as () => unknown)
+                : undefined);
+            if (typeof popupFactory !== "function") {
+              throw new Error("Reference oauth-popup plugin is unavailable");
+            }
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [...existingPlugins, popupFactory()];
+          }
+          const oauthProxyConfig = workerConfig.profile.oauthProxy;
+          if (oauthProxyConfig && oauthProxyConfig.enabled !== false) {
+            const proxyEntry = cloneRequire.resolve(
+              "better-auth/plugins/oauth-proxy",
+            );
+            const proxyModule = (await import(
+              pathToFileURL(proxyEntry).href
+            )) as {
+              oAuthProxy?: (options?: Record<string, unknown>) => unknown;
+              default?: unknown;
+            };
+            const proxyFactory =
+              proxyModule.oAuthProxy ??
+              (isRecord(proxyModule.default) &&
+              typeof proxyModule.default.oAuthProxy === "function"
+                ? (proxyModule.default.oAuthProxy as (
+                    options?: Record<string, unknown>,
+                  ) => unknown)
+                : undefined);
+            if (typeof proxyFactory !== "function") {
+              throw new Error("Reference oauth-proxy plugin is unavailable");
+            }
+            const pluginOptions: Record<string, unknown> = {};
+            if (oauthProxyConfig.currentURL !== undefined) {
+              pluginOptions.currentURL = oauthProxyConfig.currentURL;
+            }
+            if (oauthProxyConfig.productionURL !== undefined) {
+              pluginOptions.productionURL = oauthProxyConfig.productionURL;
+            }
+            if (oauthProxyConfig.maxAge !== undefined) {
+              pluginOptions.maxAge = oauthProxyConfig.maxAge;
+            }
+            if (oauthProxyConfig.secretEnv !== undefined) {
+              pluginOptions.secret = envValue(
+                oauthProxyConfig.secretEnv,
+                "oauth proxy secret",
+              );
+            } else if (oauthProxyConfig.secret !== undefined) {
+              pluginOptions.secret = oauthProxyConfig.secret;
+            }
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              proxyFactory(pluginOptions),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (rewrites.length > 0) {

@@ -202,6 +202,19 @@ export type ProfileOneTapConfig = {
   disableSignUp?: boolean;
 };
 
+export type ProfileOAuthPopupConfig = {
+  enabled?: boolean;
+};
+
+export type ProfileOAuthProxyConfig = {
+  enabled?: boolean;
+  currentURL?: string;
+  productionURL?: string;
+  maxAge?: number;
+  secret?: string;
+  secretEnv?: string;
+};
+
 export type ProfileGenericOAuthPresetName =
   | "auth0"
   | "gumroad"
@@ -439,6 +452,8 @@ export type Profile = {
   oauth?: ProfileOAuthConfig;
   oneTap?: ProfileOneTapConfig;
   genericOAuth?: ProfileGenericOAuthConfig;
+  oauthPopup?: ProfileOAuthPopupConfig;
+  oauthProxy?: ProfileOAuthProxyConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   effects?: ProfileEffects;
@@ -475,6 +490,8 @@ const PROFILE_KEYS = new Set([
   "oauth",
   "oneTap",
   "genericOAuth",
+  "oauthPopup",
+  "oauthProxy",
   "twoFactor",
   "organization",
   "effects",
@@ -493,6 +510,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauth",
   "oneTap",
   "genericOAuth",
+  "oauthPopup",
+  "oauthProxy",
   "twoFactor",
   "organization",
   "effects",
@@ -1903,6 +1922,152 @@ function parseOAuthFieldMappings(
     }
     return { source: entry.source as string, target: entry.target as string };
   });
+}
+
+export function parseOAuthPopupConfig(
+  value: unknown,
+): ProfileOAuthPopupConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oauthPopup must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["enabled"]), "oauthPopup");
+  rejectCallbackValue(value, "oauthPopup");
+  const config: ProfileOAuthPopupConfig = {};
+  if (value.enabled !== undefined) {
+    if (typeof value.enabled !== "boolean") {
+      throw new TypeError("oauthPopup.enabled must be a boolean");
+    }
+    config.enabled = value.enabled;
+  }
+  return config;
+}
+
+const OAUTH_PROXY_URL_PLACEHOLDERS = /\{(?:origin|port|host)\}/g;
+
+function validateOAuthProxyURL(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 2048 ||
+    hasControlCharacter(value) ||
+    /\s/.test(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded non-empty URL string`);
+  }
+  const resolved = value
+    .replace(OAUTH_PROXY_URL_PLACEHOLDERS, (match) =>
+      match === "{port}" ? "1" : match === "{host}" ? "127.0.0.1" : "http://127.0.0.1:1",
+    );
+  let parsed: URL;
+  try {
+    parsed = new URL(resolved);
+  } catch {
+    throw new TypeError(`${label} must be a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new TypeError(`${label} must be an http(s) URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new TypeError(`${label} must not include credentials`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new TypeError(`${label} must not include a query or fragment`);
+  }
+  if (parsed.pathname !== "/" && parsed.pathname !== "") {
+    throw new TypeError(`${label} must be an origin URL`);
+  }
+  return value;
+}
+
+export function parseOAuthProxyConfig(
+  value: unknown,
+): ProfileOAuthProxyConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oauthProxy must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "enabled",
+      "currentURL",
+      "productionURL",
+      "maxAge",
+      "secret",
+      "secretEnv",
+    ]),
+    "oauthProxy",
+  );
+  rejectCallbackValue(value, "oauthProxy");
+  const config: ProfileOAuthProxyConfig = {};
+  if (value.enabled !== undefined) {
+    if (typeof value.enabled !== "boolean") {
+      throw new TypeError("oauthProxy.enabled must be a boolean");
+    }
+    config.enabled = value.enabled;
+  }
+  if (value.currentURL !== undefined) {
+    config.currentURL = validateOAuthProxyURL(
+      value.currentURL,
+      "oauthProxy.currentURL",
+    );
+  }
+  if (value.productionURL !== undefined) {
+    config.productionURL = validateOAuthProxyURL(
+      value.productionURL,
+      "oauthProxy.productionURL",
+    );
+  }
+  if (value.maxAge !== undefined) {
+    const maxAge = value.maxAge;
+    if (
+      typeof maxAge !== "number" ||
+      !Number.isFinite(maxAge) ||
+      !Number.isInteger(maxAge) ||
+      maxAge < 1 ||
+      maxAge > 86400
+    ) {
+      throw new TypeError(
+        "oauthProxy.maxAge must be an integer from 1 to 86400",
+      );
+    }
+    config.maxAge = maxAge;
+  }
+  if (value.secret !== undefined && value.secretEnv !== undefined) {
+    throw new TypeError(
+      "oauthProxy.secret and oauthProxy.secretEnv cannot both be set",
+    );
+  }
+  if (value.secret !== undefined) {
+    if (
+      typeof value.secret !== "string" ||
+      value.secret.length === 0 ||
+      value.secret.length > 2048 ||
+      hasControlCharacter(value.secret)
+    ) {
+      throw new TypeError("oauthProxy.secret must be a bounded non-empty string");
+    }
+    config.secret = value.secret;
+  }
+  if (value.secretEnv !== undefined) {
+    if (
+      typeof value.secretEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.secretEnv)
+    ) {
+      throw new TypeError("oauthProxy.secretEnv must be an environment variable name");
+    }
+    config.secretEnv = value.secretEnv;
+  }
+  if (
+    config.enabled === false &&
+    (config.currentURL !== undefined ||
+      config.productionURL !== undefined ||
+      config.maxAge !== undefined ||
+      config.secret !== undefined ||
+      config.secretEnv !== undefined)
+  ) {
+    throw new TypeError("oauthProxy options require enabled true");
+  }
+  return config;
 }
 
 export function parseOneTapConfig(value: unknown): ProfileOneTapConfig {
@@ -4231,6 +4396,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.genericOAuth !== undefined) {
     reference.genericOAuth = parseGenericOAuthConfig(profile.genericOAuth);
   }
+  if (profile.oauthPopup !== undefined) {
+    reference.oauthPopup = parseOAuthPopupConfig(profile.oauthPopup);
+  }
+  if (profile.oauthProxy !== undefined) {
+    reference.oauthProxy = parseOAuthProxyConfig(profile.oauthProxy);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -4260,6 +4431,8 @@ export function validateReferenceProfile(
   if (value.oauth !== undefined) parseOAuthConfig(value.oauth);
   if (value.oneTap !== undefined) parseOneTapConfig(value.oneTap);
   if (value.genericOAuth !== undefined) parseGenericOAuthConfig(value.genericOAuth);
+  if (value.oauthPopup !== undefined) parseOAuthPopupConfig(value.oauthPopup);
+  if (value.oauthProxy !== undefined) parseOAuthProxyConfig(value.oauthProxy);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
@@ -4282,11 +4455,50 @@ export function validateReferenceProfile(
   validateOrganizationDeliveryConsistency({ organization, delivery });
 }
 
+function resolveOriginTemplate(
+  value: string,
+  origin: string,
+  parsedOrigin: URL,
+): string {
+  return value
+    .replaceAll("{origin}", origin)
+    .replaceAll("{port}", parsedOrigin.port)
+    .replaceAll("{host}", parsedOrigin.hostname);
+}
+
 export function withOrigin(profile: Profile, origin: string): Profile {
   if (typeof origin !== "string" || origin.length === 0) {
     throw new TypeError("Profile origin must be a non-empty string");
   }
-  return { ...profile, origin };
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    throw new TypeError("Profile origin must be a valid URL");
+  }
+  const resolve = (value: string): string =>
+    resolveOriginTemplate(value, origin, parsedOrigin);
+  const next: Profile = { ...profile, origin };
+  if (profile.oauthProxy !== undefined) {
+    next.oauthProxy = {
+      ...profile.oauthProxy,
+      ...(profile.oauthProxy.currentURL !== undefined
+        ? { currentURL: resolve(profile.oauthProxy.currentURL) }
+        : {}),
+      ...(profile.oauthProxy.productionURL !== undefined
+        ? { productionURL: resolve(profile.oauthProxy.productionURL) }
+        : {}),
+    };
+  }
+  if (Array.isArray(profile.options.trustedOrigins)) {
+    next.options = {
+      ...profile.options,
+      trustedOrigins: profile.options.trustedOrigins.map((entry) =>
+        typeof entry === "string" ? resolve(entry) : entry,
+      ),
+    };
+  }
+  return next;
 }
 
 export function referenceAuthOptions(

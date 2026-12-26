@@ -19,6 +19,8 @@ import {
   parseOAuthConfig,
   parseGenericOAuthConfig,
   parseOneTapConfig,
+  parseOAuthPopupConfig,
+  parseOAuthProxyConfig,
   parseTwoFactorConfig,
   parseOrganizationConfig,
   validateOrganizationDeliveryConsistency,
@@ -2407,6 +2409,18 @@ function hostConfigToml(
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
       : undefined;
+  const oauthPopupConfig =
+    profile.oauthPopup !== undefined
+      ? parseOAuthPopupConfig(profile.oauthPopup)
+      : undefined;
+  const oauthProxyConfig =
+    profile.oauthProxy !== undefined
+      ? parseOAuthProxyConfig(profile.oauthProxy)
+      : undefined;
+  const oauthPopupEnabled =
+    oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
+  const oauthProxyEnabled =
+    oauthProxyConfig !== undefined && oauthProxyConfig.enabled !== false;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2745,6 +2759,8 @@ function hostConfigToml(
     `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
     `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
+    `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
+    `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3224,6 +3240,30 @@ function hostConfigToml(
             ? [`client_id = ${tomlString(oneTapConfig.clientId)}`]
             : []),
           `disable_sign_up = ${oneTapConfig.disableSignUp ? "true" : "false"}`,
+        ]
+      : []),
+    ...(oauthPopupEnabled
+      ? ["", "[auth.oauth_popup]", "enabled = true"]
+      : []),
+    ...(oauthProxyEnabled && oauthProxyConfig !== undefined
+      ? [
+          "",
+          "[auth.oauth_proxy]",
+          "enabled = true",
+          ...(oauthProxyConfig.currentURL !== undefined
+            ? [`current_url = ${tomlString(oauthProxyConfig.currentURL)}`]
+            : []),
+          ...(oauthProxyConfig.productionURL !== undefined
+            ? [`production_url = ${tomlString(oauthProxyConfig.productionURL)}`]
+            : []),
+          ...(oauthProxyConfig.maxAge !== undefined
+            ? [`max_age = ${oauthProxyConfig.maxAge}`]
+            : []),
+          ...(oauthProxyConfig.secretEnv !== undefined
+            ? [`secret_env = ${tomlString(oauthProxyConfig.secretEnv)}`]
+            : oauthProxyConfig.secret !== undefined
+              ? [`secret_env = "BLOOD_PROFILE_OAUTH_PROXY_SECRET"`]
+              : []),
         ]
       : []),
     ...(twoFactorConfig !== undefined
@@ -3908,6 +3948,14 @@ export async function startBlood(
     BETTER_AUTH_URL: profile.origin,
     DATABASE_URL: url,
   };
+  if (
+    profile.oauthProxy !== undefined &&
+    profile.oauthProxy.enabled !== false &&
+    profile.oauthProxy.secret !== undefined &&
+    profile.oauthProxy.secretEnv === undefined
+  ) {
+    env.BLOOD_PROFILE_OAUTH_PROXY_SECRET = profile.oauthProxy.secret;
+  }
   // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
   // otherwise force the development/test IP fallback in production profiles.
   delete env.TEST;
