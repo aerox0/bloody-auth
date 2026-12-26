@@ -26,6 +26,8 @@ import {
   parseAdminConfig,
   parseAnonymousConfig,
   parseUsernameConfig,
+  parseEmailOtpConfig,
+  parsePhoneNumberConfig,
   resolvedUsernameNormalization,
   validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
@@ -1183,6 +1185,54 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         type: "string",
         required: false,
         input: true,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const phoneSchema = profile.phoneNumber?.schema;
+  const phoneColumns = phoneSchema?.user?.fields ?? {};
+  if (phoneColumns.phoneNumber !== undefined || phoneColumns.phoneNumberVerified !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      phoneColumns.phoneNumber !== undefined &&
+      !userMapping.additionalFields.some((field) => field.name === "phoneNumber")
+    ) {
+      userMapping.additionalFields.push({
+        name: "phoneNumber",
+        column: phoneColumns.phoneNumber,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: true,
+        index: false,
+        bigint: false,
+      });
+    }
+    if (
+      phoneColumns.phoneNumberVerified !== undefined &&
+      !userMapping.additionalFields.some(
+        (field) => field.name === "phoneNumberVerified",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "phoneNumberVerified",
+        column: phoneColumns.phoneNumberVerified,
+        type: "boolean",
+        required: false,
+        input: false,
         returned: true,
         unique: false,
         index: false,
@@ -2581,6 +2631,14 @@ function hostConfigToml(
     profile.username !== undefined
       ? parseUsernameConfig(profile.username)
       : undefined;
+  const emailOtpConfig =
+    profile.emailOtp !== undefined
+      ? parseEmailOtpConfig(profile.emailOtp)
+      : undefined;
+  const phoneNumberConfig =
+    profile.phoneNumber !== undefined
+      ? parsePhoneNumberConfig(profile.phoneNumber)
+      : undefined;
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
@@ -2652,6 +2710,39 @@ function hostConfigToml(
       );
     }
   }
+  for (const [label, send, channel] of [
+    [
+      "emailOtp.sendVerificationOTP",
+      emailOtpConfig?.sendVerificationOTP,
+      "email",
+    ],
+    ["phoneNumber.sendOTP", phoneNumberConfig?.sendOTP, "sms"],
+    [
+      "phoneNumber.sendPasswordResetOTP",
+      phoneNumberConfig?.sendPasswordResetOTP,
+      "sms",
+    ],
+  ] as const) {
+    if (!send) continue;
+    if (delivery === undefined) {
+      throw new Error(
+        `Blood host requires a delivery configuration for ${label}`,
+      );
+    }
+    const template = delivery.templates.find(
+      (entry) => entry.name === send.template,
+    );
+    if (!template) {
+      throw new Error(
+        `Blood host ${label} template ${send.template} is not configured`,
+      );
+    }
+    if (template.channel !== channel) {
+      throw new Error(
+        `Blood host ${label} channel does not match template ${send.template}`,
+      );
+    }
+  }
   const deliveryFixtures: HostDeliveryFixture[] = [];
   const verificationFixtures: ProfileDeliveryFixture[] = [];
   const confirmationFixtures: ProfileDeliveryFixture[] = [];
@@ -2711,6 +2802,14 @@ function hostConfigToml(
     verificationFixtures,
     hookFixtures,
   );
+  if (
+    emailOtpConfig?.overrideDefaultEmailVerification &&
+    emailOtpConfig.sendVerificationOTP !== undefined
+  ) {
+    emailVerification.enabled = true;
+    emailVerification.sendVerificationEmail = true;
+    emailVerification.template = emailOtpConfig.sendVerificationOTP.template;
+  }
   if (
     emailVerification.sendVerificationEmail &&
     delivery !== undefined &&
@@ -2937,6 +3036,8 @@ function hostConfigToml(
     `admin = ${adminConfig !== undefined ? "true" : "false"}`,
     `anonymous = ${anonymousConfig !== undefined ? "true" : "false"}`,
     `username = ${usernameConfig !== undefined ? "true" : "false"}`,
+    `email_otp = ${emailOtpConfig !== undefined ? "true" : "false"}`,
+    `phone_number = ${phoneNumberConfig !== undefined ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -3727,6 +3828,105 @@ function hostConfigToml(
           `on_link_account_effects = ${JSON.stringify(
             includeProbeFixtures && anonymousConfig.onLinkAccount !== undefined
               ? [anonymousConfig.onLinkAccount]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(emailOtpConfig !== undefined
+      ? [
+          "",
+          "[auth.email_otp]",
+          "enabled = true",
+          ...(emailOtpConfig.otpLength !== undefined
+            ? [`otp_length = ${emailOtpConfig.otpLength}`]
+            : []),
+          ...(emailOtpConfig.expiresIn !== undefined
+            ? [`expires_in = ${emailOtpConfig.expiresIn}`]
+            : []),
+          `generate_kind = ${tomlString(emailOtpConfig.generateOTP?.kind ?? "default")}`,
+          ...(emailOtpConfig.generateOTP?.value !== undefined
+            ? [`generate_value = ${tomlString(emailOtpConfig.generateOTP.value)}`]
+            : []),
+          `send_verification_on_sign_up = ${emailOtpConfig.sendVerificationOnSignUp ? "true" : "false"}`,
+          `disable_sign_up = ${emailOtpConfig.disableSignUp ? "true" : "false"}`,
+          ...(emailOtpConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${emailOtpConfig.allowedAttempts}`]
+            : []),
+          `store_otp = ${tomlString(emailOtpConfig.storeOTP ?? "plain")}`,
+          `resend_strategy = ${tomlString(emailOtpConfig.resendStrategy ?? "rotate")}`,
+          `change_email_enabled = ${emailOtpConfig.changeEmail?.enabled ? "true" : "false"}`,
+          `change_email_verify_current_email = ${emailOtpConfig.changeEmail?.verifyCurrentEmail ? "true" : "false"}`,
+          `override_default_email_verification = ${emailOtpConfig.overrideDefaultEmailVerification ? "true" : "false"}`,
+          ...(emailOtpConfig.rateLimit?.window !== undefined
+            ? [`rate_limit_window = ${emailOtpConfig.rateLimit.window}`]
+            : []),
+          ...(emailOtpConfig.rateLimit?.max !== undefined
+            ? [`rate_limit_max = ${emailOtpConfig.rateLimit.max}`]
+            : []),
+          `send_otp_configured = ${emailOtpConfig.sendVerificationOTP !== undefined ? "true" : "false"}`,
+          `send_otp_template = ${tomlString(emailOtpConfig.sendVerificationOTP?.template ?? "")}`,
+          `send_otp_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              emailOtpConfig.sendVerificationOTP?.effect !== undefined
+              ? [emailOtpConfig.sendVerificationOTP.effect]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(phoneNumberConfig !== undefined
+      ? [
+          "",
+          "[auth.phone_number]",
+          "enabled = true",
+          ...(phoneNumberConfig.otpLength !== undefined
+            ? [`otp_length = ${phoneNumberConfig.otpLength}`]
+            : []),
+          ...(phoneNumberConfig.expiresIn !== undefined
+            ? [`expires_in = ${phoneNumberConfig.expiresIn}`]
+            : []),
+          ...(phoneNumberConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${phoneNumberConfig.allowedAttempts}`]
+            : []),
+          `send_otp_configured = ${phoneNumberConfig.sendOTP !== undefined ? "true" : "false"}`,
+          `send_otp_template = ${tomlString(phoneNumberConfig.sendOTP?.template ?? "")}`,
+          `send_otp_effects = ${JSON.stringify(
+            includeProbeFixtures && phoneNumberConfig.sendOTP?.effect !== undefined
+              ? [phoneNumberConfig.sendOTP.effect]
+              : [],
+          )}`,
+          `send_password_reset_configured = ${phoneNumberConfig.sendPasswordResetOTP !== undefined ? "true" : "false"}`,
+          `send_password_reset_template = ${tomlString(phoneNumberConfig.sendPasswordResetOTP?.template ?? "")}`,
+          `send_password_reset_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              phoneNumberConfig.sendPasswordResetOTP?.effect !== undefined
+              ? [phoneNumberConfig.sendPasswordResetOTP.effect]
+              : [],
+          )}`,
+          `validator_kind = ${tomlString(phoneNumberConfig.phoneNumberValidator?.kind ?? "any")}`,
+          ...(phoneNumberConfig.phoneNumberValidator?.value !== undefined
+            ? [`validator_value = ${tomlString(phoneNumberConfig.phoneNumberValidator.value)}`]
+            : []),
+          `require_verification = ${phoneNumberConfig.requireVerification ? "true" : "false"}`,
+          `sign_up_on_verification = ${phoneNumberConfig.signUpOnVerification !== undefined ? "true" : "false"}`,
+          ...(phoneNumberConfig.signUpOnVerification !== undefined
+            ? [
+                `temp_email_kind = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempEmail.kind)}`,
+                ...(phoneNumberConfig.signUpOnVerification.getTempEmail.value !== undefined
+                  ? [`temp_email_value = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempEmail.value)}`]
+                  : []),
+                `temp_name_kind = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempName?.kind ?? "default")}`,
+                ...(phoneNumberConfig.signUpOnVerification.getTempName?.value !== undefined
+                  ? [`temp_name_value = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempName.value)}`]
+                  : []),
+              ]
+            : []),
+          `verify_otp_mode = ${tomlString(phoneNumberConfig.verifyOTP?.kind ?? "default")}`,
+          ...(phoneNumberConfig.verifyOTP?.value !== undefined
+            ? [`verify_otp_value = ${tomlString(phoneNumberConfig.verifyOTP.value)}`]
+            : []),
+          `callback_on_verification_effects = ${JSON.stringify(
+            includeProbeFixtures && phoneNumberConfig.callbackOnVerification !== undefined
+              ? [phoneNumberConfig.callbackOnVerification]
               : [],
           )}`,
         ]

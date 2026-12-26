@@ -1,0 +1,2615 @@
+namespace bloody_auth
+
+// Phone-number OTP feature implementing the pinned Better Auth v1.7.31
+// `phone-number` plugin: user phone columns, delivery hooks, verification
+// policy, password reset, sign-in with 2FA gate integration, and the
+// server-only `consumePhoneNumberOTP` operation.
+
+pub const PHONE_NUMBER_OTP_PREFIX: str = "phone-number-otp-"
+pub const PHONE_NUMBER_RESET_PREFIX: str = "phone-number-reset-"
+
+@derive(std.Json, Eq)
+pub struct PhoneStatusOutput {
+    pub status: bool,
+}
+
+@derive(std.Json, Eq)
+pub struct PhoneSendOTPOutput {
+    pub message: str,
+}
+
+priv fn phone_auth_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    }
+    AuthError.new(cause, status, code.clone(), message.clone())
+}
+
+priv fn phone_delivery_reply(err: AuthError) -> Reply {
+    if err.code == "PHONE_OTP_DELIVERY_FAILED" {
+        Reply.empty(500u16)
+    } else {
+        error_reply(err)
+    }
+}
+
+priv fn phone_message_only_reply(status: u16, message: str) -> Reply {
+    Reply.bytes(
+        status,
+        std.bytes.of_str("{\"message\":${json_quote(message.clone())}}"),
+    ).with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn phone_json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// JSON object helpers
+// ---------------------------------------------------------------------------
+
+priv fn phone_parse_object(text: str) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
+            let out_values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(values.len())
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+                i += 1u64
+            }
+            Option.Some((out_keys, out_values))
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn phone_pairs_find(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option.None
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            found = Option.Some(values[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn phone_pairs_set(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+    value: std.json.Value,
+) -> (Vec<str>, Vec<std.json.Value>) {
+    let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len() + 1u64)
+    let out_values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(values.len() + 1u64)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        out_keys.push(keys[i].clone())
+        if keys[i] == name {
+            out_values.push(value.clone())
+            found = true
+        } else {
+            out_values.push(values[i].clone())
+        }
+        i += 1u64
+    }
+    if !found {
+        out_keys.push(name.clone())
+        out_values.push(value.clone())
+    }
+    (out_keys, out_values)
+}
+
+priv fn phone_pairs_remove(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+) -> (Vec<str>, Vec<std.json.Value>) {
+    let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
+    let out_values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(values.len())
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] != name {
+            out_keys.push(keys[i].clone())
+            out_values.push(values[i].clone())
+        }
+        i += 1u64
+    }
+    (out_keys, out_values)
+}
+
+priv fn phone_pairs_json(keys: Vec<str>, values: Vec<std.json.Value>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        first = json_object_entry(
+            mut out,
+            first,
+            keys[i].clone(),
+            values[i].clone().encode(),
+        )
+        i += 1u64
+    }
+    let _ = first
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Database hooks (user.create.before / user.update.before) and update-user
+// before hook
+// ---------------------------------------------------------------------------
+
+/// Apply the phone-number user.create.before hook to a canonical user JSON
+/// object before projection and insert. A caller-supplied unverified number is
+/// rejected; an empty string is normalized to null/false; the plugin's own
+/// verified create path passes through.
+pub fn phone_number_create_fields(
+    config: Config,
+    user_json: str,
+) -> Result<str, AuthError> {
+    if !config.features.phone_number || !config.phone_number.enabled {
+        return Result.Ok(user_json.clone())
+    }
+    let (keys, values) = match phone_parse_object(user_json.clone()) {
+        .Some(pair) => pair,
+        .None => return Result.Ok(user_json.clone()),
+    };
+    let phone_value: Option<std.json.Value> =
+        phone_pairs_find(keys.clone(), values.clone(), "phoneNumber".clone())
+    match phone_value.clone() {
+        .None | .Some(.Null) => return Result.Ok(user_json.clone()),
+        .Some(_) => (),
+    }
+    let verified: bool = match phone_pairs_find(
+        keys.clone(),
+        values.clone(),
+        "phoneNumberVerified".clone(),
+    ) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    };
+    if verified {
+        return Result.Ok(user_json.clone())
+    }
+    match phone_value {
+        .Some(.Str { value }) => if !value.is_empty() {
+            return Result.Err(phone_auth_error(
+                400u16,
+                "PHONE_NUMBER_CANNOT_BE_SET".clone(),
+                "Phone number can only be set by verifying it".clone(),
+            ))
+        },
+        _ => {
+            return Result.Err(phone_auth_error(
+                400u16,
+                "PHONE_NUMBER_CANNOT_BE_SET".clone(),
+                "Phone number can only be set by verifying it".clone(),
+            ))
+        },
+    }
+    let (out_keys, out_values) = phone_pairs_set(
+        keys.clone(),
+        values.clone(),
+        "phoneNumber".clone(),
+        .Null,
+    );
+    let (out_keys, out_values) = phone_pairs_set(
+        out_keys,
+        out_values,
+        "phoneNumberVerified".clone(),
+        .Bool { value: false },
+    );
+    Result.Ok(phone_pairs_json(out_keys, out_values))
+}
+
+/// Apply the phone-number user.update.before hook to an update JSON object.
+/// Clearing the number also resets the verified flag atomically; a non-null
+/// number is only accepted on the verified plugin path, admin updates, or when
+/// the caller explicitly supplies `phoneNumberVerified: true`. Otherwise the
+/// number is dropped so an existing verified number stays intact.
+pub fn phone_number_update_fields(
+    config: Config,
+    update_json: str,
+    context_path: str,
+) -> Result<str, AuthError> {
+    if !config.features.phone_number || !config.phone_number.enabled {
+        return Result.Ok(update_json.clone())
+    }
+    let (keys, values) = match phone_parse_object(update_json.clone()) {
+        .Some(pair) => pair,
+        .None => return Result.Ok(update_json.clone()),
+    };
+    let phone_value: Option<std.json.Value> =
+        phone_pairs_find(keys.clone(), values.clone(), "phoneNumber".clone())
+    match phone_value.clone() {
+        .None => return Result.Ok(update_json.clone()),
+        .Some(.Null) => {
+            let (out_keys, out_values) = phone_pairs_set(
+                keys,
+                values,
+                "phoneNumberVerified".clone(),
+                .Bool { value: false },
+            );
+            return Result.Ok(phone_pairs_json(out_keys, out_values))
+        },
+        .Some(_) => (),
+    }
+    let verified_true: bool = match phone_pairs_find(
+        keys.clone(),
+        values.clone(),
+        "phoneNumberVerified".clone(),
+    ) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    };
+    if verified_true || context_path == "/admin/update-user" {
+        return Result.Ok(update_json.clone())
+    }
+    let (out_keys, out_values) =
+        phone_pairs_remove(keys, values, "phoneNumber".clone())
+    Result.Ok(phone_pairs_json(out_keys, out_values))
+}
+
+/// HTTP before hook for `/update-user`: a non-null `phoneNumber` is rejected
+/// with PHONE_NUMBER_CANNOT_BE_UPDATED; `null` disassociation is allowed.
+pub fn phone_number_update_http_validate(
+    config: Config,
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+) -> Option<AuthError> {
+    if !config.features.phone_number || !config.phone_number.enabled {
+        return Option.None
+    }
+    match phone_pairs_find(keys, values, "phoneNumber".clone()) {
+        .Some(.Null) | .None => Option.None,
+        .Some(_) => Option.Some(phone_auth_error(
+            400u16,
+            "PHONE_NUMBER_CANNOT_BE_UPDATED".clone(),
+            "Phone number cannot be updated".clone(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validator (typed declarative rule, including a small anchored regex subset)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct PhoneRegexRange {
+    pub lo: u8,
+    pub hi: u8,
+}
+
+@derive(Eq)
+priv struct PhoneRegexAtom {
+    pub kind: str,
+    pub chars: str,
+    pub ranges: Vec<PhoneRegexRange>,
+    pub negate: bool,
+    pub min: u64,
+    pub max: u64,
+}
+
+priv fn phone_regex_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn phone_regex_atom_matches_char(atom: PhoneRegexAtom, b: u8) -> bool {
+    let matched: bool = if atom.kind == "any" {
+        true
+    } else if atom.kind == "digit" {
+        phone_regex_digit(b)
+    } else if atom.kind == "lit" {
+        !atom.chars.is_empty() && atom.chars.byte(0u64) == b
+    } else {
+        let mut_in: bool = false
+        let i: u64 = 0u64
+        while i < atom.chars.len {
+            if atom.chars.byte(i) == b {
+                mut_in = true
+            }
+            i += 1u64
+        }
+        for range in atom.ranges {
+            if b >= range.lo && b <= range.hi {
+                mut_in = true
+            }
+        }
+        if atom.negate {
+            !mut_in
+        } else {
+            mut_in
+        }
+    };
+    matched
+}
+
+priv fn phone_regex_parse(
+    pattern: str,
+) -> Option<(Vec<PhoneRegexAtom>, bool, bool)> {
+    let anchored_start: bool = pattern.starts_with("^".clone())
+    let anchored_end: bool = pattern.ends_with("$".clone())
+    let mut_start: u64 = if anchored_start { 1u64 } else { 0u64 }
+    let mut_end: u64 = if anchored_end && pattern.len > mut_start {
+        pattern.len - 1u64
+    } else {
+        pattern.len
+    };
+    let atoms: Vec<PhoneRegexAtom> = Vec.new<PhoneRegexAtom>()
+    let mut_i: u64 = mut_start
+    while mut_i < mut_end {
+        if atoms.len() >= 64u64 {
+            return Option.None
+        }
+        let b: u8 = pattern.byte(mut_i)
+        let mut_atom: PhoneRegexAtom = PhoneRegexAtom {
+            kind: "lit".clone(),
+            chars: "".clone(),
+            ranges: Vec.new<PhoneRegexRange>(),
+            negate: false,
+            min: 1u64,
+            max: 1u64,
+        }
+        if b == 92u8 {
+            // Escape.
+            mut_i += 1u64
+            if mut_i >= mut_end {
+                return Option.None
+            }
+            let esc: u8 = pattern.byte(mut_i)
+            mut_i += 1u64
+            if esc == 100u8 {
+                mut_atom.kind = "digit".clone()
+            } else {
+                let text: str = ""
+                std.text.push_byte(mut text, esc)
+                mut_atom.kind = "lit".clone()
+                mut_atom.chars = text
+            }
+        } else if b == 46u8 {
+            mut_atom.kind = "any".clone()
+            mut_i += 1u64
+        } else if b == 91u8 {
+            // Character class.
+            mut_i += 1u64
+            mut_atom.kind = "class".clone()
+            if mut_i < mut_end && pattern.byte(mut_i) == 94u8 {
+                mut_atom.negate = true
+                mut_i += 1u64
+            }
+            let mut_chars: str = ""
+            while mut_i < mut_end && pattern.byte(mut_i) != 93u8 {
+                let ch: u8 = pattern.byte(mut_i)
+                if ch == 92u8 && mut_i + 1u64 < mut_end {
+                    mut_i += 1u64
+                    let esc: u8 = pattern.byte(mut_i)
+                    if esc == 100u8 {
+                        mut_atom.ranges.push(PhoneRegexRange { lo: 48u8, hi: 57u8 })
+                    } else {
+                        std.text.push_byte(mut mut_chars, esc)
+                    }
+                    mut_i += 1u64
+                } else if mut_i + 2u64 < mut_end
+                    && pattern.byte(mut_i + 1u64) == 45u8
+                    && pattern.byte(mut_i + 2u64) != 93u8
+                {
+                    let hi: u8 = pattern.byte(mut_i + 2u64)
+                    if hi < ch {
+                        return Option.None
+                    }
+                    mut_atom.ranges.push(PhoneRegexRange { lo: ch, hi: hi })
+                    mut_i += 3u64
+                } else {
+                    std.text.push_byte(mut mut_chars, ch)
+                    mut_i += 1u64
+                }
+            }
+            if mut_i >= mut_end || pattern.byte(mut_i) != 93u8 {
+                return Option.None
+            }
+            mut_i += 1u64
+            mut_atom.chars = mut_chars
+        } else if b == 40u8 || b == 41u8 || b == 124u8 || b == 63u8 && false {
+            return Option.None
+        } else {
+            let text: str = ""
+            std.text.push_byte(mut text, b)
+            mut_atom.kind = "lit".clone()
+            mut_atom.chars = text
+            mut_i += 1u64
+        }
+        // Quantifier.
+        if mut_i < mut_end {
+            let q: u8 = pattern.byte(mut_i)
+            if q == 42u8 {
+                mut_atom.min = 0u64
+                mut_atom.max = 64u64
+                mut_i += 1u64
+            } else if q == 43u8 {
+                mut_atom.min = 1u64
+                mut_atom.max = 64u64
+                mut_i += 1u64
+            } else if q == 63u8 {
+                mut_atom.min = 0u64
+                mut_atom.max = 1u64
+                mut_i += 1u64
+            } else if q == 123u8 {
+                let close: Option<u64> = try {
+                    Option.Some(pattern.find_from("}", mut_i + 1u64)?)
+                } catch {
+                    _ => Option.None,
+                };
+                match close {
+                    .Some(end_idx) => {
+                        let body: str = pattern[mut_i + 1u64..end_idx].clone()
+                        let parts: Vec<str> = body.split(",")
+                        if parts.len() == 1u64 {
+                            let parsed: Option<u64> = try {
+                                Option.Some(std.num.parse_u64(parts[0u64].clone())?)
+                            } catch {
+                                _ => Option.None,
+                            };
+                            match parsed {
+                                .Some(n) => {
+                                    mut_atom.min = n
+                                    mut_atom.max = n
+                                },
+                                .None => return Option.None,
+                            }
+                        } else if parts.len() == 2u64 {
+                            let lo: Option<u64> = try {
+                                Option.Some(std.num.parse_u64(parts[0u64].clone())?)
+                            } catch {
+                                _ => Option.None,
+                            };
+                            let hi: Option<u64> = if parts[1u64].is_empty() {
+                                Option.Some(64u64)
+                            } else {
+                                try {
+                                    Option.Some(std.num.parse_u64(parts[1u64].clone())?)
+                                } catch {
+                                    _ => Option.None,
+                                }
+                            };
+                            match (lo, hi) {
+                                (.Some(a), .Some(b)) => {
+                                    if b < a || b > 64u64 {
+                                        return Option.None
+                                    }
+                                    mut_atom.min = a
+                                    mut_atom.max = b
+                                },
+                                _ => return Option.None,
+                            }
+                        } else {
+                            return Option.None
+                        }
+                        mut_i = end_idx + 1u64
+                    },
+                    .None => return Option.None,
+                }
+            }
+        }
+        atoms.push(mut_atom)
+    }
+    Option.Some((atoms, anchored_start, anchored_end))
+}
+
+priv fn phone_regex_match_from(
+    text: str,
+    pos: u64,
+    atoms: Vec<PhoneRegexAtom>,
+    index: u64,
+    end: u64,
+) -> bool {
+    if index >= atoms.len() {
+        return pos == end
+    }
+    let atom: PhoneRegexAtom = atoms[index].clone()
+    // Greedy: count as many as possible then backtrack.
+    let mut_count: u64 = 0u64
+    let mut_p: u64 = pos
+    while mut_count < atom.max && mut_p < end {
+        if !phone_regex_atom_matches_char(atom.clone(), text.byte(mut_p)) {
+            break
+        }
+        mut_p += 1u64
+        mut_count += 1u64
+    }
+    if mut_count < atom.min {
+        return false
+    }
+    let mut_try: u64 = mut_count
+    loop {
+        let candidate_pos: u64 = pos + mut_try
+        if phone_regex_match_from(text, candidate_pos, atoms.clone(), index + 1u64, end) {
+            return true
+        }
+        if mut_try == atom.min {
+            break
+        }
+        mut_try -= 1u64
+    }
+    false
+}
+
+pub fn phone_number_regex_matches(pattern: str, text: str) -> bool {
+    let parsed: Option<(Vec<PhoneRegexAtom>, bool, bool)> = phone_regex_parse(pattern.clone())
+    let (atoms, anchored_start, anchored_end) = match parsed {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if text.len > 512u64 {
+        return false
+    }
+    if anchored_start && anchored_end {
+        return phone_regex_match_from(text.clone(), 0u64, atoms, 0u64, text.len)
+    }
+    if anchored_start {
+        let mut_end: u64 = 0u64
+        while mut_end <= text.len {
+            if phone_regex_match_from(
+                text.clone(),
+                0u64,
+                atoms.clone(),
+                0u64,
+                mut_end,
+            ) {
+                return true
+            }
+            mut_end += 1u64
+        }
+        return false
+    }
+    let mut_start: u64 = 0u64
+    while mut_start <= text.len {
+        if anchored_end {
+            if phone_regex_match_from(
+                text.clone(),
+                mut_start,
+                atoms.clone(),
+                0u64,
+                text.len,
+            ) {
+                return true
+            }
+        } else {
+            let mut_end: u64 = mut_start
+            while mut_end <= text.len {
+                if phone_regex_match_from(
+                    text.clone(),
+                    mut_start,
+                    atoms.clone(),
+                    0u64,
+                    mut_end,
+                ) {
+                    return true
+                }
+                mut_end += 1u64
+            }
+        }
+        mut_start += 1u64
+    }
+    false
+}
+
+pub fn phone_number_validator_accepts(config: Config, phone: str) -> bool {
+    let settings: PhoneNumberSettings = config.phone_number
+    match settings.validator_kind {
+        .Any => true,
+        .Prefix => phone.starts_with(settings.validator_value.clone()),
+        .Suffix => phone.ends_with(settings.validator_value.clone()),
+        .Exact => phone == settings.validator_value,
+        .Chars => {
+            if phone.is_empty() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < phone.len {
+                let b: u8 = phone.byte(i)
+                // Character membership over UTF-8 bytes.
+                let present: bool = false
+                let j: u64 = 0u64
+                while j < settings.validator_value.len {
+                    if settings.validator_value.byte(j) == b {
+                        present = true
+                    }
+                    j += 1u64
+                }
+                if !present {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .E164 => {
+            if !phone.starts_with("+".clone()) || phone.len < 2u64 || phone.len > 16u64 {
+                return false
+            }
+            let i: u64 = 1u64
+            while i < phone.len {
+                if !phone_regex_digit(phone.byte(i)) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Digits => {
+            if phone.is_empty() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < phone.len {
+                if !phone_regex_digit(phone.byte(i)) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Regex => phone_number_regex_matches(settings.validator_value.clone(), phone),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OTP storage and verification
+// ---------------------------------------------------------------------------
+
+pub fn phone_number_otp_identifier(phone: str) -> str {
+    "${PHONE_NUMBER_OTP_PREFIX}${phone}"
+}
+
+pub fn phone_number_reset_identifier(phone: str) -> str {
+    "${PHONE_NUMBER_RESET_PREFIX}${phone}"
+}
+
+priv fn phone_generate_otp(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
+    if length == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let outcome: Result<str, AuthError> = try {
+        Result.Ok(two_factor_random_string(length, .Digits)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    outcome
+}
+
+priv fn phone_iso_after_seconds(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+priv fn phone_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn phone_timestamp_ms(text: str) -> Option<i64> {
+    session_timestamp_ms(text.clone())
+}
+
+priv fn phone_verification_expired(row: Verification) -> bool needs { std.sys.Clock } {
+    match phone_timestamp_ms(row.expires_at.clone()) {
+        .Some(ms) => ms < phone_now_ms(),
+        .None => true,
+    }
+}
+
+/// Issue a phone OTP row for one identifier. Deletes any prior row, creates a
+/// new `code:0` row, and returns None when a verification.create.before hook
+/// vetoes the write.
+pub fn phone_number_issue_otp(
+    config: Config,
+    identifier: str,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let code: str = match phone_generate_otp(config.phone_number.otp_length) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let verification: Verification = Verification {
+        id: "".clone(),
+        identifier: identifier.clone(),
+        value: "${code}:0",
+        expires_at: phone_iso_after_seconds(config.phone_number.expires_in_seconds),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    };
+    let deleted: Result<bool, AuthError> = try {
+        Result.Ok(delete_verification_by_identifier_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match deleted {
+        .Ok(_) => (),
+        .Err(err) => return Result.Err(err),
+    }
+    let saved: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), verification.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match saved {
+        .Ok(.None) => Result.Ok(Option.None),
+        .Ok(.Some(stored)) => if stored.value == verification.value {
+            Result.Ok(Option.Some(code))
+        } else {
+            // A concurrent write won the identifier: reuse a live unexhausted
+            // code when possible, otherwise replace it.
+            let parts: Vec<str> = stored.value.split(":")
+            let stored_code: str = if parts.len() >= 1u64 { parts[0u64].clone() } else { "".clone() }
+            let attempts_text: str = if parts.len() >= 2u64 { parts[1u64].clone() } else { "0".clone() }
+            let attempts: i64 = phone_parse_attempts(attempts_text)
+            let expired: bool = phone_verification_expired(stored.clone())
+            let allowed: i64 = config.phone_number.allowed_attempts.to_i64()
+            if !expired && attempts < allowed && !stored_code.is_empty() {
+                return Result.Ok(Option.Some(stored_code))
+            }
+            let now_iso: str = format_iso_millis(std.sys.Clock.wall())
+            let update_json: str =
+                "{\"value\":${json_quote("${code}:0")},\"expiresAt\":${json_quote(verification.expires_at.clone())},\"createdAt\":${json_quote(now_iso.clone())},\"updatedAt\":${json_quote(now_iso)}}"
+            let updated: Result<bool, AuthError> = try {
+                Result.Ok(update_verification_fields_with_config(
+                    config.clone(),
+                    stored.id.clone(),
+                    update_json,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match updated {
+                .Ok(true) => Result.Ok(Option.Some(code)),
+                .Ok(false) => Result.Ok(Option.None),
+                .Err(err) => Result.Err(err.clone()),
+            }
+        },
+        .Err(err) => Result.Err(err),
+    }
+}
+
+priv fn phone_parse_attempts(text: str) -> i64 {
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => if value > 0i64 { value } else { 0i64 },
+        .None => 0i64,
+    }
+}
+
+priv fn phone_split_value(value: str) -> (str, str) {
+    let parts: Vec<str> = value.splitn(":", 2u64)
+    let head: str = if parts.len() >= 1u64 { parts[0u64].clone() } else { "".clone() }
+    let tail: str = if parts.len() >= 2u64 { parts[1u64].clone() } else { "".clone() }
+    (head, tail)
+}
+
+/// Atomically verify a phone OTP with race protection. Mirrors upstream
+/// `verifyPhoneNumberOTP`: the consume is the single gate; wrong guesses restore
+/// with an incremented attempt count until exhausted; `"restore"` writes a
+/// correct code back for a follow-up call.
+pub fn phone_number_verify_otp(
+    config: Config,
+    identifier: str,
+    provided_code: str,
+    success_disposition: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let existing: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let existing_row: Verification = match existing {
+        .Ok(.None) => return Result.Err(phone_auth_error(
+            400u16,
+            "OTP_NOT_FOUND".clone(),
+            "OTP not found".clone(),
+        )),
+        .Ok(.Some(row)) => row,
+        .Err(err) => return Result.Err(err),
+    };
+    if phone_verification_expired(existing_row) {
+        return Result.Err(phone_auth_error(
+            400u16,
+            "OTP_EXPIRED".clone(),
+            "OTP expired".clone(),
+        ))
+    }
+    let allowed_attempts: i64 = config.phone_number.allowed_attempts.to_i64()
+    let consumed: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let consumed_row: Verification = match consumed {
+        .Ok(.None) => return Result.Err(phone_auth_error(
+            400u16,
+            "INVALID_OTP".clone(),
+            "Invalid OTP".clone(),
+        )),
+        .Ok(.Some(row)) => row,
+        .Err(err) => return Result.Err(err),
+    };
+    let parts: (str, str) = phone_split_value(consumed_row.value.clone())
+    let otp_value: str = parts.0
+    let attempts: i64 = phone_parse_attempts(parts.1)
+    if attempts >= allowed_attempts {
+        return Result.Err(phone_auth_error(
+            403u16,
+            "TOO_MANY_ATTEMPTS".clone(),
+            "Too many attempts".clone(),
+        ))
+    }
+    let write_back: str = if otp_value != provided_code {
+        let next_value: str = "${otp_value}:${attempts + 1i64}"
+        let restored: Result<Option<Verification>, AuthError> = try {
+            Result.Ok(restore_verification_with_config(
+                config.clone(),
+                Verification {
+                    id: "".clone(),
+                    identifier: identifier.clone(),
+                    value: next_value,
+                    expires_at: consumed_row.expires_at.clone(),
+                    created_at: consumed_row.created_at.clone(),
+                    updated_at: "".clone(),
+                },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match restored {
+            .Ok(_) => (),
+            .Err(err) => return Result.Err(err),
+        }
+        return Result.Err(phone_auth_error(
+            400u16,
+            "INVALID_OTP".clone(),
+            "Invalid OTP".clone(),
+        ))
+    } else {
+        "".clone()
+    };
+    let _ = write_back
+    if success_disposition == "consume" {
+        return Result.Ok(())
+    }
+    let restored_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(restore_verification_with_config(
+            config.clone(),
+            Verification {
+                id: "".clone(),
+                identifier: identifier.clone(),
+                value: consumed_row.value.clone(),
+                expires_at: consumed_row.expires_at.clone(),
+                created_at: consumed_row.created_at.clone(),
+                updated_at: "".clone(),
+            },
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let restored: Option<Verification> = match restored_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    match restored {
+        .None => Result.Err(phone_auth_error(
+            500u16,
+            "INTERNAL_SERVER_ERROR".clone(),
+            "Unable to complete OTP verification".clone(),
+        )),
+        .Some(row) => if row.value != consumed_row.value {
+            Result.Err(phone_auth_error(
+                400u16,
+                "INVALID_OTP".clone(),
+                "Invalid OTP".clone(),
+            ))
+        } else {
+            Result.Ok(())
+        },
+    }
+}
+
+pub fn phone_number_custom_verify(config: Config, code: str) -> bool {
+    match config.phone_number.verify_otp_mode {
+        .Default => false,
+        .Fixed => code == config.phone_number.verify_otp_value,
+        .Prefix => code.starts_with(config.phone_number.verify_otp_value.clone()),
+    }
+}
+
+priv fn phone_verify_and_consume(
+    config: Config,
+    phone: str,
+    code: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !(config.phone_number.verify_otp_mode is PhoneVerifyMode.Default) {
+        if !phone_number_custom_verify(config.clone(), code) {
+            return Result.Err(phone_auth_error(
+                400u16,
+                "INVALID_OTP".clone(),
+                "Invalid OTP".clone(),
+            ))
+        }
+        let deleted: Result<bool, AuthError> = try {
+            Result.Ok(delete_verification_by_identifier_with_config(
+                config.clone(),
+                phone_number_otp_identifier(phone),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match deleted {
+            .Ok(_) => return Result.Ok(()),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    phone_number_verify_otp(
+        config.clone(),
+        phone_number_otp_identifier(phone),
+        code,
+        "consume".clone(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Effect callbacks and delivery
+// ---------------------------------------------------------------------------
+
+pub fn phone_number_emit_callback(
+    config: Config,
+    phone: str,
+    user: User,
+) -> () needs { sql.Db, EmailServices } {
+    let effects: Vec<str> = config.phone_number.callback_on_verification_effects.clone()
+    if effects.len() == 0u64 {
+        return
+    }
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => std.json.encode(public_user_json_from_user(user.clone())),
+    };
+    let payload: str =
+        "{\"phoneNumber\":${json_quote(phone.clone())},\"user\":${user_json}}"
+    for effect_name in effects {
+        EmailServices.effect(effect_name.clone(), payload.clone())
+    }
+}
+
+priv fn phone_send_otp_delivery(
+    config: Config,
+    phone: str,
+    code: str,
+    reset: bool,
+) -> Result<(), AuthError> needs { EmailServices, std.sys.Clock } {
+    let template: str = if reset {
+        config.phone_number.send_password_reset_template.clone()
+    } else {
+        config.phone_number.send_otp_template.clone()
+    };
+    let effects: Vec<str> = if reset {
+        config.phone_number.send_password_reset_effects.clone()
+    } else {
+        config.phone_number.send_otp_effects.clone()
+    };
+    let configured: bool = if reset {
+        config.phone_number.send_password_reset_configured
+    } else {
+        config.phone_number.send_otp_configured
+    };
+    if !configured {
+        return Result.Ok(())
+    }
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "phone_otp".clone(),
+        user: User {
+            id: "".clone(),
+            name: phone.clone(),
+            email: "".clone(),
+            email_verified: false,
+            image: Option.None,
+            created_at: "".clone(),
+            updated_at: "".clone(),
+        },
+        recipient: phone.clone(),
+        url: "".clone(),
+        token: code.clone(),
+        template: template,
+        effect_names: effects,
+        new_email: Option.None,
+        user_json: "".clone(),
+        channel: "sms".clone(),
+    };
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(EmailServices.send(request)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(()) => Result.Ok(()),
+        .Err(_) => Result.Err(phone_auth_error(
+            500u16,
+            "PHONE_OTP_DELIVERY_FAILED".clone(),
+            "Internal Server Error".clone(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared account/password/session helpers
+// ---------------------------------------------------------------------------
+
+priv fn phone_reset_credential_password(
+    config: Config,
+    user: User,
+    password_hash: str,
+    consume_built_in: bool,
+    reset_identifier: str,
+    otp: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+} {
+    let attempt: Result<(), AuthError> = try {
+        let _ = sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                if consume_built_in {
+                    phone_number_verify_otp(
+                        config.clone(),
+                        reset_identifier.clone(),
+                        otp.clone(),
+                        "consume".clone(),
+                    )?
+                }
+                if config.email_password.revoke_sessions_on_password_reset {
+                    delete_sessions_by_user_with_config(
+                        config.clone(),
+                        user.id.clone(),
+                    )?
+                }
+                let account_opt: Option<Account> =
+                    find_credential_account_with_config(
+                        config.clone(),
+                        user.id.clone(),
+                    )?
+                match account_opt {
+                    .Some(account) => {
+                        let updated: Option<Account> =
+                            update_credential_account_password_with_config(
+                                config.clone(),
+                                account.id.clone(),
+                                password_hash.clone(),
+                            )?
+                        match updated {
+                            .Some(_) => (),
+                            .None => fail phone_auth_error(
+                                500u16,
+                                "INTERNAL_SERVER_ERROR".clone(),
+                                "Internal Server Error".clone(),
+                            ),
+                        }
+                    },
+                    .None => {
+                        let _created: Account = link_credential_account_with_config(
+                            config.clone(),
+                            user.id.clone(),
+                            password_hash.clone(),
+                        )?
+                    },
+                }
+            }
+        })?
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(phone_auth_error(
+            500u16,
+            "INTERNAL_SERVER_ERROR".clone(),
+            "Internal Server Error".clone(),
+        )),
+    };
+    attempt
+}
+
+priv fn phone_on_password_reset_hooks(
+    config: Config,
+    user: User,
+) -> Result<(), AuthError> needs { EmailServices } {
+    let effects: Vec<str> = config.email_password.on_password_reset_effects.clone()
+    for effect_name in effects {
+        let outcome: Result<(), AuthError> = try {
+            Result.Ok(EmailServices.hook(
+                "onPasswordReset".clone(),
+                effect_name.clone(),
+                user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn phone_session_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+    remember: bool,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_headers: Vec<Header> = set_session_cache_headers(
+        call,
+        config,
+        session,
+        user,
+        now_ms,
+        !remember,
+        headers.clone(),
+    )?
+    let out: Vec<Header> = headers
+    for header in cache_headers {
+        out.push(header.clone())
+    }
+    Result.Ok(out)
+}
+
+priv fn phone_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    let out: Reply = reply
+    for header in headers {
+        out.headers.push(header.clone())
+    }
+    out
+}
+
+priv fn phone_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration
+// ---------------------------------------------------------------------------
+
+pub fn phone_number_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.phone_number || !config.phone_number.enabled {
+        fail phone_auth_error(
+            400u16,
+            "invalid_feature".clone(),
+            "phone-number feature is not enabled".clone(),
+        )
+    }
+    let limit_window: u64 = 60u64
+    let limit_max: u64 = 10u64
+    let sign_in_op: Operation = Operation {
+        id: "signInPhoneNumber".clone(),
+        method: .Post,
+        path: "/sign-in/phone-number".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PhoneSignInInput".clone(),
+        output_type: "PhoneSignInOutput".clone(),
+        validator: Option.Some("phone_sign_in_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_PHONE_NUMBER".clone(), status: 400u16, message: "Invalid phone number".clone() },
+            ErrorSpec { code: "INVALID_PHONE_NUMBER_OR_PASSWORD".clone(), status: 401u16, message: "Invalid phone number or password".clone() },
+            ErrorSpec { code: "PASSWORD_TOO_LONG".clone(), status: 400u16, message: "Password too long".clone() },
+            ErrorSpec { code: "PHONE_NUMBER_NOT_VERIFIED".clone(), status: 401u16, message: "Phone number not verified".clone() },
+            ErrorSpec { code: "UNEXPECTED_ERROR".clone(), status: 401u16, message: "Unexpected error".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_VERIFICATION".clone(), status: 500u16, message: "Unable to create verification".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_SESSION".clone(), status: 401u16, message: "Failed to create session".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/sign-in/phone-number".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("signInPhoneNumber", .Post, "/sign-in/phone-number")
+    }
+    let send_op: Operation = Operation {
+        id: "sendPhoneNumberOTP".clone(),
+        method: .Post,
+        path: "/phone-number/send-otp".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PhoneSendOTPInput".clone(),
+        output_type: "PhoneSendOTPOutput".clone(),
+        validator: Option.Some("phone_send_otp_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "SEND_OTP_NOT_IMPLEMENTED".clone(), status: 501u16, message: "sendOTP not implemented".clone() },
+            ErrorSpec { code: "INVALID_PHONE_NUMBER".clone(), status: 400u16, message: "Invalid phone number".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_VERIFICATION".clone(), status: 500u16, message: "Unable to create verification".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/phone-number/send-otp".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("sendPhoneNumberOTP", .Post, "/phone-number/send-otp")
+    }
+    let consume_op: Operation = Operation {
+        id: "consumePhoneNumberOTP".clone(),
+        method: .Post,
+        path: "".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "PhoneConsumeOTPInput".clone(),
+        output_type: "PhoneStatusOutput".clone(),
+        validator: Option.Some("phone_consume_otp_json".clone()),
+        handler: .Builtin,
+        hide_metadata: true,
+        errors: [
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "OTP_NOT_FOUND".clone(), status: 400u16, message: "OTP not found".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+        ],
+        ..Operation.default("consumePhoneNumberOTP", .Post, "")
+    }
+    let verify_op: Operation = Operation {
+        id: "verifyPhoneNumber".clone(),
+        method: .Post,
+        path: "/phone-number/verify".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PhoneVerifyInput".clone(),
+        output_type: "PhoneVerifyOutput".clone(),
+        validator: Option.Some("phone_verify_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "ASYNC_VALIDATION_NOT_SUPPORTED".clone(), status: 500u16, message: "Async validation is not supported".clone() },
+            ErrorSpec { code: "OTP_NOT_FOUND".clone(), status: 400u16, message: "OTP not found".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "USER_NOT_FOUND".clone(), status: 401u16, message: "User not found".clone() },
+            ErrorSpec { code: "PHONE_NUMBER_EXIST".clone(), status: 400u16, message: "Phone number already exists".clone() },
+            ErrorSpec { code: "PHONE_NUMBER_NOT_EXIST".clone(), status: 400u16, message: "phone number isn't registered".clone() },
+            ErrorSpec { code: "FAILED_TO_UPDATE_USER".clone(), status: 500u16, message: "Failed to update user".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_USER".clone(), status: 500u16, message: "Failed to create user".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_SESSION".clone(), status: 500u16, message: "Failed to create session".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/phone-number/verify".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("verifyPhoneNumber", .Post, "/phone-number/verify")
+    }
+    let request_reset_op: Operation = Operation {
+        id: "requestPasswordResetPhoneNumber".clone(),
+        method: .Post,
+        path: "/phone-number/request-password-reset".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PhoneRequestPasswordResetInput".clone(),
+        output_type: "PhoneStatusOutput".clone(),
+        validator: Option.Some("phone_request_password_reset_json".clone()),
+        handler: .Builtin,
+        errors: [],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/phone-number/request-password-reset".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("requestPasswordResetPhoneNumber", .Post, "/phone-number/request-password-reset")
+    }
+    let reset_op: Operation = Operation {
+        id: "resetPasswordPhoneNumber".clone(),
+        method: .Post,
+        path: "/phone-number/reset-password".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PhoneResetPasswordInput".clone(),
+        output_type: "PhoneStatusOutput".clone(),
+        validator: Option.Some("phone_reset_password_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "PASSWORD_TOO_SHORT".clone(), status: 400u16, message: "Password too short".clone() },
+            ErrorSpec { code: "PASSWORD_TOO_LONG".clone(), status: 400u16, message: "Password too long".clone() },
+            ErrorSpec { code: "OTP_NOT_FOUND".clone(), status: 400u16, message: "OTP not found".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "UNEXPECTED_ERROR".clone(), status: 400u16, message: "Unexpected error".clone() },
+            ErrorSpec { code: "PHONE_NUMBER_PENDING_VERIFICATION".clone(), status: 400u16, message: "Phone number requires account ownership proof".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/phone-number/reset-password".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("resetPasswordPhoneNumber", .Post, "/phone-number/reset-password")
+    }
+    let types: Vec<PublicType> = phone_number_public_types()
+    let validators: Vec<ValidatorSpec> = phone_number_validators()
+    let user_table: str = match resolved_model(config.clone(), "user".clone()) {
+        .Some(value) => value.table.clone(),
+        .None => "user".clone(),
+    }
+    let number_column: str = match model_column(config.clone(), "user".clone(), "phoneNumber".clone()) {
+        .Some(value) => value,
+        .None => "phoneNumber".clone(),
+    }
+    let verified_column: str = match model_column(config.clone(), "user".clone(), "phoneNumberVerified".clone()) {
+        .Some(value) => value,
+        .None => "phoneNumberVerified".clone(),
+    }
+    let schema_exts: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: user_table,
+            fields: [
+                SchemaField {
+                    name: number_column,
+                    data_type: "text".clone(),
+                    nullable: true,
+                },
+                SchemaField {
+                    name: verified_column,
+                    data_type: "boolean".clone(),
+                    nullable: true,
+                },
+            ],
+        },
+    ]
+    Feature {
+        name: "phone_number".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: schema_exts,
+        public_types: types,
+        validators: validators,
+        operations: [
+            sign_in_op,
+            send_op,
+            consume_op,
+            verify_op,
+            request_reset_op,
+            reset_op,
+        ],
+        ..Feature.new("phone_number")
+    }
+}
+
+priv fn phone_number_public_types() -> Vec<PublicType> {
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "PhoneSignInInput".clone(),
+        fields: [
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "password".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "rememberMe".clone(), type_name: "bool".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneSendOTPInput".clone(),
+        fields: [
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneConsumeOTPInput".clone(),
+        fields: [
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "code".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneVerifyInput".clone(),
+        fields: [
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "code".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "disableSession".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "updatePhoneNumber".clone(), type_name: "bool".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneRequestPasswordResetInput".clone(),
+        fields: [
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneResetPasswordInput".clone(),
+        fields: [
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "newPassword".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneStatusOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneSendOTPOutput".clone(),
+        fields: [
+            PublicField { name: "message".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneSignInOutput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "PhoneUser".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneVerifyOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "user".clone(), type_name: "PhoneUser".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "PhoneUser".clone(),
+        fields: [
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "emailVerified".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "image".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "updatedAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "phoneNumber".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "phoneNumberVerified".clone(), type_name: "bool".clone(), optional: true },
+        ],
+    })
+    types
+}
+
+priv fn phone_number_validators() -> Vec<ValidatorSpec> {
+    [
+        ValidatorSpec { name: "phone_sign_in_json".clone(), target: "signInPhoneNumber".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "phone_send_otp_json".clone(), target: "sendPhoneNumberOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "phone_consume_otp_json".clone(), target: "consumePhoneNumberOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "phone_verify_json".clone(), target: "verifyPhoneNumber".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "phone_request_password_reset_json".clone(), target: "requestPasswordResetPhoneNumber".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "phone_reset_password_json".clone(), target: "resetPasswordPhoneNumber".clone(), kind: "json".clone() },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Body parsing/validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn phone_validation_error(message: str) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), message)
+}
+
+priv fn phone_validate_required(
+    mut errors: Vec<str>,
+    body: ParsedBody,
+    name: str,
+) -> () {
+    match body.field(name.clone()) {
+        .Text { .. } => (),
+        other => errors.push(
+            "[body.${name}] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+}
+
+priv fn phone_validate_optional_bool(
+    mut errors: Vec<str>,
+    body: ParsedBody,
+    name: str,
+) -> () {
+    match body.field(name.clone()) {
+        .Missing | .Boolean { .. } => (),
+        other => errors.push(
+            "[body.${name}] Invalid input: expected boolean, received ${field_kind(other)}",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// POST /phone-number/send-otp
+pub fn phone_send_otp(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    if !config.phone_number.send_otp_configured {
+        return error_reply(phone_auth_error(
+            501u16,
+            "SEND_OTP_NOT_IMPLEMENTED".clone(),
+            "sendOTP not implemented".clone(),
+        ))
+    }
+    if !phone_number_validator_accepts(config.clone(), phone.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "INVALID_PHONE_NUMBER".clone(),
+            "Invalid phone number".clone(),
+        ))
+    }
+    let issued: Result<Option<str>, AuthError> = try {
+        Result.Ok(phone_number_issue_otp(
+            config.clone(),
+            phone_number_otp_identifier(phone.clone()),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let code: str = match issued {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return error_reply(phone_auth_error(
+                500u16,
+                "FAILED_TO_CREATE_VERIFICATION".clone(),
+                "Unable to create verification".clone(),
+            ))
+        },
+        .Err(err) => return error_reply(err),
+    };
+    let delivered: Result<(), AuthError> = phone_send_otp_delivery(
+        config.clone(),
+        phone,
+        code,
+        false,
+    );
+    match delivered {
+        .Ok(()) => (),
+        .Err(err) => return phone_delivery_reply(err),
+    }
+    Reply.json(
+        200u16,
+        PhoneSendOTPOutput {
+            message: "code sent".clone(),
+        },
+    )
+}
+
+/// Server-only POST consumePhoneNumberOTP (never mounted publicly).
+pub fn phone_consume_otp(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    phone_validate_required(mut errors, body.clone(), "code".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    let code: str = field_text(body.field("code".clone()))
+    let outcome: Result<(), AuthError> =
+        phone_verify_and_consume(config.clone(), phone, code);
+    match outcome {
+        .Ok(()) => Reply.json(200u16, PhoneStatusOutput { status: true }),
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// POST /sign-in/phone-number
+pub fn phone_sign_in(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    phone_validate_required(mut errors, body.clone(), "password".clone())
+    phone_validate_optional_bool(mut errors, body.clone(), "rememberMe".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    let password: str = field_text(body.field("password".clone()))
+    let remember: bool = match optional_field_bool(body.field("rememberMe".clone())) {
+        .Some(false) => false,
+        _ => true,
+    };
+    if !phone_number_validator_accepts(config.clone(), phone.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "INVALID_PHONE_NUMBER".clone(),
+            "Invalid phone number".clone(),
+        ))
+    }
+    if utf16_length(password.clone()) > effective_max_password(config.email_password.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "PASSWORD_TOO_LONG".clone(),
+            "Password too long".clone(),
+        ))
+    }
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_phone_number_with_config(config.clone(), phone.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: User = match user_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return error_reply(phone_auth_error(
+                401u16,
+                "INVALID_PHONE_NUMBER_OR_PASSWORD".clone(),
+                "Invalid phone number or password".clone(),
+            ))
+        },
+        .Err(_) => return Reply.empty(500u16),
+    };
+    if config.phone_number.require_verification && !phone_number_verified(config.clone(), user.id.clone()) {
+        let issued: Result<Option<str>, AuthError> = try {
+            Result.Ok(phone_number_issue_otp(
+                config.clone(),
+                phone_number_otp_identifier(phone.clone()),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let otp: str = match issued {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => {
+                return error_reply(phone_auth_error(
+                    500u16,
+                    "FAILED_TO_CREATE_VERIFICATION".clone(),
+                    "Unable to create verification".clone(),
+                ))
+            },
+            .Err(err) => return error_reply(err),
+        };
+        if config.phone_number.send_otp_configured {
+            // runInBackgroundOrAwait logs and swallows callback failures.
+            let delivered: Result<(), AuthError> = phone_send_otp_delivery(
+                config.clone(),
+                phone.clone(),
+                otp,
+                false,
+            );
+            let _ = delivered
+        }
+        return error_reply(phone_auth_error(
+            401u16,
+            "PHONE_NUMBER_NOT_VERIFIED".clone(),
+            "Phone number not verified".clone(),
+        ))
+    }
+    let account_opt: Result<Option<Account>, AuthError> = try {
+        Result.Ok(find_credential_account_with_config(
+            config.clone(),
+            user.id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let account: Account = match account_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return error_reply(phone_auth_error(
+                401u16,
+                "INVALID_PHONE_NUMBER_OR_PASSWORD".clone(),
+                "Invalid phone number or password".clone(),
+            ))
+        },
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let encoded: str = match account.password.clone() {
+        .Some(value) => value,
+        .None => {
+            return error_reply(phone_auth_error(
+                401u16,
+                "UNEXPECTED_ERROR".clone(),
+                "Unexpected error".clone(),
+            ))
+        },
+    };
+    if encoded.is_empty() {
+        return error_reply(phone_auth_error(
+            401u16,
+            "UNEXPECTED_ERROR".clone(),
+            "Unexpected error".clone(),
+        ))
+    }
+    let verified: Result<bool, AuthError> = try {
+        Result.Ok(verify_password(password.clone(), encoded.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match verified {
+        .Ok(true) => (),
+        .Ok(false) => {
+            return error_reply(phone_auth_error(
+                401u16,
+                "INVALID_PHONE_NUMBER_OR_PASSWORD".clone(),
+                "Invalid phone number or password".clone(),
+            ))
+        },
+        .Err(_) => return Reply.empty(500u16),
+    }
+    let mut_gate_headers: Vec<Header> = Vec.new<Header>()
+    if config.features.two_factor && config.two_factor.enabled {
+        let gate_result: Result<TwoFactorSignInOutcome, AuthError> = try {
+            Result.Ok(two_factor_sign_in_gate(
+                call.clone(),
+                config.clone(),
+                user.clone(),
+                remember,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match gate_result {
+            .Ok(TwoFactorSignInOutcome.Continue { headers }) => {
+                for header in headers {
+                    mut_gate_headers.push(header.clone())
+                }
+            },
+            .Ok(TwoFactorSignInOutcome.Challenge { reply }) => return reply,
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let session_result: Result<Session, AuthError> =
+        try_issue_session_with_remember(user.id.clone(), call.clone(), remember);
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            if err.code == "BANNED_USER" {
+                return error_reply(err)
+            }
+            if err.code == "session_not_created" {
+                return error_reply(phone_auth_error(
+                    401u16,
+                    "FAILED_TO_CREATE_SESSION".clone(),
+                    "Failed to create session".clone(),
+                ))
+            }
+            return Reply.empty(500u16)
+        },
+    };
+    let header_result: Result<Vec<Header>, AuthError> = phone_session_headers(
+        call.clone(),
+        config.clone(),
+        session.clone(),
+        user.clone(),
+        remember,
+    );
+    let headers: Vec<Header> = match header_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let reply: Reply = phone_json_text_reply(
+        200u16,
+        "{\"token\":${json_quote(session.token.clone())},\"user\":${user_json}}",
+    );
+    let with_headers: Reply = phone_append_headers(reply, headers)
+    phone_append_headers(with_headers, mut_gate_headers)
+}
+
+/// POST /phone-number/verify
+pub fn phone_verify(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    IdentityHooks,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    phone_validate_required(mut errors, body.clone(), "code".clone())
+    phone_validate_optional_bool(mut errors, body.clone(), "disableSession".clone())
+    phone_validate_optional_bool(mut errors, body.clone(), "updatePhoneNumber".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    let code: str = field_text(body.field("code".clone()))
+    let disable_session: bool =
+        optional_field_bool(body.field("disableSession".clone())) ?? false
+    let update_phone: bool =
+        optional_field_bool(body.field("updatePhoneNumber".clone())) ?? false
+    let verified: Result<(), AuthError> =
+        phone_verify_and_consume(config.clone(), phone.clone(), code);
+    match verified {
+        .Ok(()) => (),
+        .Err(err) => return error_reply(err),
+    }
+    if update_phone {
+        let (session_ctx, session_headers): (Option<SessionContext>, Vec<Header>) =
+            optional_session_context(call.clone())
+        let context: SessionContext = match session_ctx {
+            .Some(value) => value,
+            .None => {
+                return phone_prepend_headers(
+                    error_reply(phone_auth_error(
+                        401u16,
+                        "USER_NOT_FOUND".clone(),
+                        "User not found".clone(),
+                    )),
+                    session_headers,
+                )
+            },
+        };
+        let existing: Result<Option<User>, AuthError> = try {
+            Result.Ok(find_user_by_phone_number_with_config(config.clone(), phone.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match existing {
+            .Ok(.Some(_)) => {
+                return phone_prepend_headers(
+                    error_reply(phone_auth_error(
+                        400u16,
+                        "PHONE_NUMBER_EXIST".clone(),
+                        "Phone number already exists".clone(),
+                    )),
+                    session_headers,
+                )
+            },
+            .Ok(.None) => (),
+            .Err(_) => return phone_prepend_headers(Reply.empty(500u16), session_headers),
+        }
+        let update_json: str =
+            "{\"phoneNumber\":${json_quote(phone.clone())},\"phoneNumberVerified\":true}"
+        let updated: Result<Option<User>, AuthError> = try {
+            Result.Ok(update_user_with_config_context(
+                config.clone(),
+                context.user.id.clone(),
+                update_json,
+                "/phone-number/verify".clone(),
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let updated_user: User = match updated {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => {
+                return phone_prepend_headers(
+                    error_reply(phone_auth_error(
+                        500u16,
+                        "FAILED_TO_UPDATE_USER".clone(),
+                        "Failed to update user".clone(),
+                    )),
+                    session_headers,
+                )
+            },
+            .Err(_) => return phone_prepend_headers(Reply.empty(500u16), session_headers),
+        };
+        phone_number_emit_callback(config.clone(), phone.clone(), updated_user.clone());
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_text(config.clone(), updated_user.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return phone_prepend_headers(Reply.empty(500u16), session_headers),
+        };
+        let reply: Reply = phone_json_text_reply(
+            200u16,
+            "{\"status\":true,\"token\":${json_quote(context.session.token.clone())},\"user\":${user_json}}",
+        );
+        return phone_prepend_headers(reply, session_headers)
+    }
+    let existing_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_phone_number_with_config(config.clone(), phone.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let existing: Option<User> = match existing_opt {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: User = match existing {
+        .Some(value) => {
+            let updated: Result<Option<User>, AuthError> = try {
+                Result.Ok(update_user_with_config_context(
+                    config.clone(),
+                    value.id.clone(),
+                    "{\"phoneNumberVerified\":true}".clone(),
+                    "/phone-number/verify".clone(),
+                    Option.None,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match updated {
+                .Ok(.Some(row)) => row,
+                .Ok(.None) => {
+                    return error_reply(phone_auth_error(
+                        500u16,
+                        "FAILED_TO_UPDATE_USER".clone(),
+                        "Failed to update user".clone(),
+                    ))
+                },
+                .Err(_) => return Reply.empty(500u16),
+            }
+        },
+        .None => {
+            if !config.phone_number.sign_up_on_verification {
+                return error_reply(phone_auth_error(
+                    400u16,
+                    "PHONE_NUMBER_NOT_EXIST".clone(),
+                    "phone number isn't registered".clone(),
+                ))
+            }
+            let gate: Result<(), AuthError> =
+                validate_user_info_assert(config.clone(), "create-user".clone(), "".clone());
+            match gate {
+                .Ok(()) => (),
+                .Err(err) => return error_reply(err),
+            }
+            let temp_email: str = match config.phone_number.temp_email_kind {
+                .Default => "".clone(),
+                .Fixed => config.phone_number.temp_email_value.clone(),
+                .Prefix => "${config.phone_number.temp_email_value}${phone}",
+                .Suffix => "${phone}${config.phone_number.temp_email_value}",
+            };
+            let temp_name: str = match config.phone_number.temp_name_kind {
+                .Default => phone.clone(),
+                .Fixed => config.phone_number.temp_name_value.clone(),
+                .Prefix => "${config.phone_number.temp_name_value}${phone}",
+                .Suffix => "${phone}${config.phone_number.temp_name_value}",
+            };
+            // Additional body fields are parsed with the shared user input
+            // projection (create mode).
+            let extra: Result<str, AuthError> = phone_verify_extra_fields_json(call.clone());
+            let extra_projected: str = match extra {
+                .Ok(raw) => {
+                    let projected: Result<str, AuthError> = try {
+                        Result.Ok(project_additional_input(
+                            raw,
+                            "user".clone(),
+                            config.clone(),
+                        )?)
+                    } catch {
+                        err => Result.Err(err)
+                    };
+                    match projected {
+                        .Ok(value) => value,
+                        .Err(err) => return error_reply(err),
+                    }
+                },
+                .Err(err) => return error_reply(err),
+            };
+            let extra_projected: str = if config.features.phone_number {
+                extra_projected
+            } else {
+                extra_projected
+            };
+            let phone_fields: str =
+                "{\"phoneNumber\":${json_quote(phone.clone())},\"phoneNumberVerified\":true}"
+            let merged_fields: Result<str, AuthError> = try {
+                Result.Ok(merge_json_objects(extra_projected, phone_fields)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            let fields_json: str = match merged_fields {
+                .Ok(value) => value,
+                .Err(_) => return Reply.empty(500u16),
+            };
+            let now: str = format_iso_millis(std.sys.Clock.wall());
+            let candidate: User = User {
+                id: "".clone(),
+                name: temp_name,
+                email: temp_email,
+                email_verified: false,
+                image: Option.None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            let created: Result<User, AuthError> = try {
+                Result.Ok(create_admin_identity_with_config(
+                    config.clone(),
+                    candidate,
+                    fields_json,
+                    Option.None,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match created {
+                .Ok(value) => value,
+                .Err(err) => {
+                    if err.status >= 500u16 {
+                        return error_reply(phone_auth_error(
+                            500u16,
+                            "FAILED_TO_CREATE_USER".clone(),
+                            "Failed to create user".clone(),
+                        ))
+                    }
+                    return error_reply(err)
+                },
+            }
+        },
+    };
+    phone_number_emit_callback(config.clone(), phone.clone(), user.clone());
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    if disable_session {
+        return phone_json_text_reply(
+            200u16,
+            "{\"status\":true,\"token\":null,\"user\":${user_json}}",
+        )
+    }
+    let session_result: Result<Session, AuthError> =
+        try_issue_session(user.id.clone(), call.clone());
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return error_reply(phone_auth_error(
+                500u16,
+                "FAILED_TO_CREATE_SESSION".clone(),
+                "Failed to create session".clone(),
+            ))
+        },
+    };
+    let header_result: Result<Vec<Header>, AuthError> = phone_session_headers(
+        call.clone(),
+        config.clone(),
+        session.clone(),
+        user.clone(),
+        true,
+    );
+    let headers: Vec<Header> = match header_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let reply: Reply = phone_json_text_reply(
+        200u16,
+        "{\"status\":true,\"token\":${json_quote(session.token.clone())},\"user\":${user_json}}",
+    );
+    phone_append_headers(reply, headers)
+}
+
+/// POST /phone-number/request-password-reset
+pub fn phone_request_password_reset(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_phone_number_with_config(config.clone(), phone.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let issued: Result<Option<str>, AuthError> = try {
+        Result.Ok(phone_number_issue_otp(
+            config.clone(),
+            phone_number_reset_identifier(phone.clone()),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let code_opt: Option<str> = match issued {
+        .Ok(value) => value,
+        .Err(_) => Option.None,
+    };
+    let user: Option<User> = match user_opt {
+        .Ok(value) => value,
+        .Err(_) => Option.None,
+    };
+    let hidden: bool = match user.clone() {
+        .None => true,
+        .Some(value) => config.phone_number.require_verification
+            && !phone_number_verified(config.clone(), value.id.clone()),
+    };
+    if hidden {
+        return Reply.json(200u16, PhoneStatusOutput { status: true })
+    }
+    let code: str = match code_opt {
+        .Some(value) => value,
+        .None => return Reply.json(200u16, PhoneStatusOutput { status: true }),
+    };
+    if config.phone_number.send_password_reset_configured {
+        // runInBackgroundOrAwait logs and swallows callback failures.
+        let delivered: Result<(), AuthError> =
+            phone_send_otp_delivery(config.clone(), phone, code, true);
+        let _ = delivered
+    }
+    Reply.json(200u16, PhoneStatusOutput { status: true })
+}
+
+/// POST /phone-number/reset-password
+pub fn phone_reset_password(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match parse_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    if !body.is_object {
+        return phone_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        )
+    }
+    phone_validate_required(mut errors, body.clone(), "otp".clone())
+    phone_validate_required(mut errors, body.clone(), "phoneNumber".clone())
+    phone_validate_required(mut errors, body.clone(), "newPassword".clone())
+    if errors.len() > 0u64 {
+        return phone_validation_error(join_errors(errors))
+    }
+    let otp: str = field_text(body.field("otp".clone()))
+    let phone: str = field_text(body.field("phoneNumber".clone()))
+    let new_password: str = field_text(body.field("newPassword".clone()))
+    let units: u64 = utf16_length(new_password.clone())
+    if units < effective_min_password(config.email_password.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "PASSWORD_TOO_SHORT".clone(),
+            "Password too short".clone(),
+        ))
+    }
+    if units > effective_max_password(config.email_password.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "PASSWORD_TOO_LONG".clone(),
+            "Password too long".clone(),
+        ))
+    }
+    let reset_identifier: str = phone_number_reset_identifier(phone.clone())
+    let custom_verifier: bool =
+        !(config.phone_number.verify_otp_mode is PhoneVerifyMode.Default)
+    if custom_verifier {
+        if !phone_number_custom_verify(config.clone(), otp.clone()) {
+            return error_reply(phone_auth_error(
+                400u16,
+                "INVALID_OTP".clone(),
+                "Invalid OTP".clone(),
+            ))
+        }
+        let deleted: Result<bool, AuthError> = try {
+            Result.Ok(delete_verification_by_identifier_with_config(
+                config.clone(),
+                reset_identifier.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match deleted {
+            .Ok(_) => (),
+            .Err(err) => return error_reply(err),
+        }
+    } else {
+        let verified: Result<(), AuthError> = phone_number_verify_otp(
+            config.clone(),
+            reset_identifier.clone(),
+            otp.clone(),
+            "restore".clone(),
+        );
+        match verified {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_phone_number_with_config(config.clone(), phone.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: User = match user_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return error_reply(phone_auth_error(
+                400u16,
+                "UNEXPECTED_ERROR".clone(),
+                "Unexpected error".clone(),
+            ))
+        },
+        .Err(_) => return Reply.empty(500u16),
+    };
+    if config.phone_number.require_verification && !phone_number_verified(config.clone(), user.id.clone()) {
+        return error_reply(phone_auth_error(
+            400u16,
+            "PHONE_NUMBER_PENDING_VERIFICATION".clone(),
+            "Phone number requires account ownership proof".clone(),
+        ))
+    }
+    let encoded: str = match try_hash_password(new_password) {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let reset_outcome: Result<(), AuthError> = phone_reset_credential_password(
+        config.clone(),
+        user.clone(),
+        encoded,
+        !custom_verifier,
+        reset_identifier.clone(),
+        otp.clone(),
+    );
+    match reset_outcome {
+        .Ok(()) => (),
+        .Err(err) => {
+            if err.code == "INVALID_OTP"
+                || err.code == "OTP_EXPIRED"
+                || err.code == "OTP_NOT_FOUND"
+                || err.code == "TOO_MANY_ATTEMPTS"
+            {
+                return error_reply(err)
+            }
+            return Reply.empty(500u16)
+        },
+    }
+    match phone_on_password_reset_hooks(config.clone(), user) {
+        .Ok(()) => (),
+        .Err(_) => return Reply.empty(500u16),
+    }
+    Reply.json(200u16, PhoneStatusOutput { status: true })
+}
+
+/// Look up a user by their verified/unique phone number column.
+pub fn find_user_by_phone_number_with_config(
+    config: Config,
+    phone: str,
+) -> Option<User> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "user".clone())
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let phone_col: str = match model_column(config.clone(), "user".clone(), "phoneNumber".clone()) {
+        .Some(value) => value,
+        .None => "phoneNumber".clone(),
+    }
+    let phone_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "phoneNumber".clone(),
+        phone.clone(),
+    )?
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(phone_col)} = ? LIMIT 1"
+    let result: Result<Option<User>, sql.Error> = try {
+        Result.Ok(sql.query_opt<User>(statement, [phone_bind])?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Identity),
+    }
+}
+
+pub fn phone_number_verified(config: Config, user_id: str) -> bool needs { sql.Db } {
+    let outcome: Result<bool, AuthError> = try {
+        let json: str = user_additional_json_with_config(config.clone(), user_id.clone())?;
+        let parsed: Option<(Vec<str>, Vec<std.json.Value>)> = phone_parse_object(json);
+        match parsed {
+            .Some((keys, values)) => match phone_pairs_find(
+                keys,
+                values,
+                "phoneNumberVerified".clone(),
+            ) {
+                .Some(.Bool { value }) => Result.Ok(value),
+                _ => Result.Ok(false),
+            },
+            .None => Result.Ok(false),
+        }
+    } catch {
+        _ => Result.Ok(false),
+    };
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+/// Extract record-body extra fields for phone verify sign-up (excluding the
+/// schema-owned phoneNumber/code/disableSession/updatePhoneNumber keys).
+priv fn phone_verify_extra_fields_json(call: Call) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out_keys: Vec<str> = Vec.new<str>()
+            let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "phoneNumber"
+                    && key != "code"
+                    && key != "disableSession"
+                    && key != "updatePhoneNumber"
+                {
+                    out_keys.push(key)
+                    out_values.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            Result.Ok(phone_pairs_json(out_keys, out_values))
+        },
+        _ => Result.Ok("{}".clone()),
+    }
+}
+
+/// `POST /phone-number/send-otp` and other handlers use this entry point from
+/// the shared dispatch table.
+pub fn phone_number_handle_op(
+    op_id: str,
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} {
+    if op_id == "signInPhoneNumber" {
+        phone_sign_in(call)
+    } else if op_id == "sendPhoneNumberOTP" {
+        phone_send_otp(call)
+    } else if op_id == "consumePhoneNumberOTP" {
+        phone_consume_otp(call)
+    } else if op_id == "verifyPhoneNumber" {
+        phone_verify(call)
+    } else if op_id == "requestPasswordResetPhoneNumber" {
+        phone_request_password_reset(call)
+    } else if op_id == "resetPasswordPhoneNumber" {
+        phone_reset_password(call)
+    } else {
+        error_reply(phone_auth_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+}
+
+pub fn phone_number_operation(op_id: str) -> bool {
+    op_id == "signInPhoneNumber"
+        || op_id == "sendPhoneNumberOTP"
+        || op_id == "consumePhoneNumberOTP"
+        || op_id == "verifyPhoneNumber"
+        || op_id == "requestPasswordResetPhoneNumber"
+        || op_id == "resetPasswordPhoneNumber"
+}
+
+pub fn phone_number_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/sign-in/phone-number" {
+        "signInPhoneNumber".clone()
+    } else if relative == "/phone-number/send-otp" {
+        "sendPhoneNumberOTP".clone()
+    } else if relative == "/phone-number/verify" {
+        "verifyPhoneNumber".clone()
+    } else if relative == "/phone-number/request-password-reset" {
+        "requestPasswordResetPhoneNumber".clone()
+    } else if relative == "/phone-number/reset-password" {
+        "resetPasswordPhoneNumber".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(phone_auth_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+    phone_number_handle_op(op_id, call)
+}

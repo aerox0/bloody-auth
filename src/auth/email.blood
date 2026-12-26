@@ -34,6 +34,8 @@ pub struct EmailSendRequest {
     /// fields) used for effect lines and hook payloads.
     pub user_json: str,
     pub channel: str = email_default_channel(),
+    /// OTP purpose tag for email-otp delivery templates/effects.
+    pub otp_type: str = "",
 }
 
 /// Probe-only effect sink. Production hosts provide `EmailEvents.None`; the
@@ -53,6 +55,7 @@ pub service EmailServices {
     fn send(request: EmailSendRequest) -> () fails { AuthError };
     fn hook(kind: str, effect_name: str, user: User) -> () fails { AuthError };
     fn anonymous_link(effect_name: str, payload_json: str) -> ();
+    fn effect(effect_name: str, payload_json: str) -> ();
 }
 
 pub layer EmailServices.None: EmailServices {
@@ -67,6 +70,7 @@ pub layer EmailServices.None: EmailServices {
 
     fn hook(_kind: str, _effect_name: str, _user: User) -> () fails { AuthError } {}
     fn anonymous_link(_effect_name: str, _payload_json: str) -> () {}
+    fn effect(_effect_name: str, _payload_json: str) -> () {}
 }
 
 priv fn email_effect_user_json(user: User) -> str {
@@ -158,6 +162,62 @@ pub layer EmailServices.Configured: EmailServices needs {
     EmailEvents,
 } {
     fn send(request: EmailSendRequest) -> () fails { AuthError } {
+        if request.kind == "email_otp" {
+            let otp_variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+            email_push_variable(mut otp_variables, "name".clone(), request.recipient.clone())
+            email_push_variable(mut otp_variables, "email".clone(), request.recipient.clone())
+            email_push_variable(mut otp_variables, "otp".clone(), request.token.clone())
+            email_push_variable(mut otp_variables, "token".clone(), request.token.clone())
+            email_push_variable(mut otp_variables, "type".clone(), request.otp_type.clone())
+            email_push_variable(mut otp_variables, "link".clone(), "".clone())
+            email_push_variable(mut otp_variables, "url".clone(), "".clone())
+            let otp_message: Message = Message.new(
+                "email".clone(),
+                request.recipient.clone(),
+                request.template.clone(),
+                otp_variables,
+            )
+            deliver(otp_message)?
+            let oi: u64 = 0u64
+            while oi < request.effect_names.len() {
+                EmailEvents.emit(two_factor_otp_delivery_effect_line(
+                    request.effect_names[oi].clone(),
+                    "email".clone(),
+                    request.recipient.clone(),
+                    request.template.clone(),
+                ))
+                oi += 1u64
+            }
+            return
+        }
+        if request.kind == "phone_otp" {
+            let otp_variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
+            email_push_variable(mut otp_variables, "name".clone(), request.recipient.clone())
+            email_push_variable(mut otp_variables, "phoneNumber".clone(), request.recipient.clone())
+            email_push_variable(mut otp_variables, "code".clone(), request.token.clone())
+            email_push_variable(mut otp_variables, "otp".clone(), request.token.clone())
+            email_push_variable(mut otp_variables, "token".clone(), request.token.clone())
+            email_push_variable(mut otp_variables, "link".clone(), "".clone())
+            email_push_variable(mut otp_variables, "url".clone(), "".clone())
+            let otp_message: Message = Message.new(
+                "sms".clone(),
+                request.recipient.clone(),
+                request.template.clone(),
+                otp_variables,
+            )
+            deliver(otp_message)?
+            let oi: u64 = 0u64
+            while oi < request.effect_names.len() {
+                EmailEvents.emit(two_factor_otp_delivery_effect_line(
+                    request.effect_names[oi].clone(),
+                    "sms".clone(),
+                    request.recipient.clone(),
+                    request.template.clone(),
+                ))
+                oi += 1u64
+            }
+            return
+        }
         if request.kind == "two_factor_otp" {
             let otp_variables: Vec<MessageVariable> = Vec.new<MessageVariable>()
             email_push_variable(
@@ -257,6 +317,16 @@ pub layer EmailServices.Configured: EmailServices needs {
     }
 
     fn anonymous_link(effect_name: str, payload_json: str) -> () {
+        if effect_name.is_empty() {
+            return
+        }
+        EmailEvents.emit(email_payload_effect_line(
+            effect_name.clone(),
+            payload_json.clone(),
+        ))
+    }
+
+    fn effect(effect_name: str, payload_json: str) -> () {
         if effect_name.is_empty() {
             return
         }
@@ -497,7 +567,17 @@ pub fn email_send_verification_to_user(
 ) -> Result<(), AuthError> needs {
     EmailServices,
     std.sys.Clock,
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
 } {
+    if config.features.email_otp
+        && config.email_otp.enabled
+        && config.email_otp.override_default_email_verification
+    {
+        return email_otp_override_send_verification(config.clone(), user.email.clone())
+    }
     send_verification_request(
         config.clone(),
         user.email.clone(),
@@ -520,7 +600,17 @@ pub fn email_send_verification_to_user_json(
 ) -> Result<(), AuthError> needs {
     EmailServices,
     std.sys.Clock,
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
 } {
+    if config.features.email_otp
+        && config.email_otp.enabled
+        && config.email_otp.override_default_email_verification
+    {
+        return email_otp_override_send_verification(config.clone(), user.email.clone())
+    }
     send_verification_request(
         config.clone(),
         user.email.clone(),
@@ -771,6 +861,8 @@ pub fn send_verification_email(call: Call) -> Reply needs {
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    VerificationHooks,
+    VerificationCleanup,
 } {
     let body: ParsedBody = match parse_credential_body(call.clone()) {
         .Ok(value) => value,
@@ -816,6 +908,9 @@ priv fn send_verification_email_with_session(
     sql.Db,
     EmailServices,
     std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
 } {
     match session {
         .None => {

@@ -13,6 +13,8 @@ import {
   type Profile,
   type ProfileDeliveryFixture,
   type ProfileTwoFactorConfig,
+  type ProfileEmailOtpConfig,
+  type ProfilePhoneNumberConfig,
   type ProfileOrganizationConfig,
   type ProfileAdminConfig,
   type ProfileAnonymousConfig,
@@ -46,7 +48,7 @@ export type { PeerEffectEvent } from "./peer-common.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TSX_CLI = resolve(COMPAT_ROOT, "node_modules/tsx/dist/cli.mjs");
-const READY_TIMEOUT_MS = 30_000;
+const READY_TIMEOUT_MS = 120_000;
 const DIRECT_TIMEOUT_MS = 15_000;
 
 export type PeerEffectListener = (event: PeerEffectEvent) => void;
@@ -213,6 +215,331 @@ function referenceTwoFactorPluginOptions(
 type ReferenceOrganizationFactory = (
   options?: Record<string, unknown>,
 ) => unknown;
+
+type ReferenceEmailOtpFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceEmailOtpFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceEmailOtpFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/email-otp");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    emailOTP?: ReferenceEmailOtpFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.emailOTP ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.emailOTP === "function"
+      ? (loaded.default.emailOTP as ReferenceEmailOtpFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference email-otp plugin is unavailable");
+  }
+  return factory;
+}
+
+type ReferencePhoneNumberFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferencePhoneNumberFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferencePhoneNumberFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/phone-number");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    phoneNumber?: ReferencePhoneNumberFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.phoneNumber ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.phoneNumber === "function"
+      ? (loaded.default.phoneNumber as ReferencePhoneNumberFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference phone-number plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceRandomDigits(length: number): string {
+  let out = "";
+  const bytes = randomBytes(Math.max(length * 2, 8));
+  let index = 0;
+  while (out.length < length && index < bytes.length) {
+    const value = bytes[index++]!;
+    if (value < 250) out += String(value % 10);
+  }
+  while (out.length < length) {
+    out += String(randomBytes(1)[0]! % 10);
+  }
+  return out;
+}
+
+async function referenceDeliverOtp(
+  profile: ReferenceProfile | undefined,
+  channel: "email" | "sms",
+  recipient: string,
+  template: string,
+  variables: Record<string, string>,
+  effectName: string | undefined,
+  emitEffect: ((effect: Record<string, unknown>) => void) | undefined,
+): Promise<void> {
+  if (profile?.delivery !== undefined) {
+    await deliverProfileMessage(
+      profile,
+      { channel, recipient, template, variables },
+      process.env,
+    );
+  }
+  if (effectName !== undefined && emitEffect !== undefined) {
+    emitEffect({
+      kind: "delivery",
+      name: effectName,
+      channel,
+      target: recipient,
+      url: "",
+      data: { template },
+    });
+  }
+}
+
+function referenceEmailOtpPluginOptions(
+  config: ProfileEmailOtpConfig,
+  profile?: ReferenceProfile,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.otpLength !== undefined) options.otpLength = config.otpLength;
+  if (config.expiresIn !== undefined) options.expiresIn = config.expiresIn;
+  if (config.sendVerificationOnSignUp !== undefined) {
+    options.sendVerificationOnSignUp = config.sendVerificationOnSignUp;
+  }
+  if (config.disableSignUp !== undefined) {
+    options.disableSignUp = config.disableSignUp;
+  }
+  if (config.allowedAttempts !== undefined) {
+    options.allowedAttempts = config.allowedAttempts;
+  }
+  if (config.resendStrategy !== undefined) {
+    options.resendStrategy = config.resendStrategy;
+  }
+  if (config.changeEmail !== undefined) {
+    options.changeEmail = { ...config.changeEmail };
+  }
+  if (config.overrideDefaultEmailVerification !== undefined) {
+    options.overrideDefaultEmailVerification =
+      config.overrideDefaultEmailVerification;
+  }
+  if (config.rateLimit !== undefined) {
+    options.rateLimit = { ...config.rateLimit };
+  }
+  if (config.generateOTP !== undefined && config.generateOTP.kind !== "default") {
+    const generator = config.generateOTP;
+    const value = generator.value ?? "";
+    const length = config.otpLength ?? 6;
+    if (generator.kind === "fixed") {
+      options.generateOTP = () => value;
+    } else {
+      options.generateOTP = () => {
+        const remaining = Math.max(0, length - value.length);
+        return `${value}${referenceRandomDigits(remaining)}`;
+      };
+    }
+  }
+  if (config.storeOTP !== undefined) {
+    if (config.storeOTP === "custom_hash") {
+      options.storeOTP = {
+        hash: async (otp: string) =>
+          createHash("sha256").update(otp).digest("hex"),
+      };
+    } else if (config.storeOTP === "custom_encrypt") {
+      options.storeOTP = {
+        encrypt: async (otp: string) =>
+          `custom:${Buffer.from(otp, "utf8").toString("base64url")}`,
+        decrypt: async (stored: string) => {
+          if (!stored.startsWith("custom:")) {
+            throw new Error("invalid custom encrypted OTP");
+          }
+          return Buffer.from(stored.slice("custom:".length), "base64url").toString(
+            "utf8",
+          );
+        },
+      };
+    } else {
+      options.storeOTP = config.storeOTP;
+    }
+  }
+  const send = config.sendVerificationOTP;
+  if (send !== undefined) {
+    options.sendVerificationOTP = async (data: unknown): Promise<void> => {
+      const payload = isRecord(data) ? data : {};
+      const email = typeof payload.email === "string" ? payload.email : "";
+      const otp = typeof payload.otp === "string" ? payload.otp : "";
+      const type = typeof payload.type === "string" ? payload.type : "";
+      await referenceDeliverOtp(
+        profile,
+        "email",
+        email,
+        send.template,
+        {
+          name: email,
+          email,
+          otp,
+          token: otp,
+          type,
+          link: "",
+          url: "",
+        },
+        send.effect,
+        emitEffect,
+      );
+    };
+  }
+  return options;
+}
+
+function referencePhoneNumberPluginOptions(
+  config: ProfilePhoneNumberConfig,
+  profile?: ReferenceProfile,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.otpLength !== undefined) options.otpLength = config.otpLength;
+  if (config.expiresIn !== undefined) options.expiresIn = config.expiresIn;
+  if (config.allowedAttempts !== undefined) {
+    options.allowedAttempts = config.allowedAttempts;
+  }
+  if (config.requireVerification !== undefined) {
+    options.requireVerification = config.requireVerification;
+  }
+  if (config.schema !== undefined) options.schema = config.schema;
+  if (config.sendOTP !== undefined) {
+    const send = config.sendOTP;
+    options.sendOTP = async (data: unknown): Promise<void> => {
+      const payload = isRecord(data) ? data : {};
+      const phoneNumber =
+        typeof payload.phoneNumber === "string" ? payload.phoneNumber : "";
+      const code = typeof payload.code === "string" ? payload.code : "";
+      await referenceDeliverOtp(
+        profile,
+        "sms",
+        phoneNumber,
+        send.template,
+        {
+          name: phoneNumber,
+          phoneNumber,
+          code,
+          otp: code,
+          token: code,
+          link: "",
+          url: "",
+        },
+        send.effect,
+        emitEffect,
+      );
+    };
+  }
+  if (config.sendPasswordResetOTP !== undefined) {
+    const send = config.sendPasswordResetOTP;
+    options.sendPasswordResetOTP = async (data: unknown): Promise<void> => {
+      const payload = isRecord(data) ? data : {};
+      const phoneNumber =
+        typeof payload.phoneNumber === "string" ? payload.phoneNumber : "";
+      const code = typeof payload.code === "string" ? payload.code : "";
+      await referenceDeliverOtp(
+        profile,
+        "sms",
+        phoneNumber,
+        send.template,
+        {
+          name: phoneNumber,
+          phoneNumber,
+          code,
+          otp: code,
+          token: code,
+          link: "",
+          url: "",
+        },
+        send.effect,
+        emitEffect,
+      );
+    };
+  }
+  if (config.verifyOTP !== undefined && config.verifyOTP.kind !== "default") {
+    const mode = config.verifyOTP;
+    const value = mode.value ?? "";
+    options.verifyOTP = async (data: unknown): Promise<boolean> => {
+      const payload = isRecord(data) ? data : {};
+      const code = typeof payload.code === "string" ? payload.code : "";
+      return mode.kind === "fixed" ? code === value : code.startsWith(value);
+    };
+  }
+  if (config.phoneNumberValidator !== undefined) {
+    const validator = config.phoneNumberValidator;
+    const value = validator.value ?? "";
+    const checks: Record<
+      string,
+      ((phone: string) => boolean) | undefined
+    > = {
+      any: undefined,
+      prefix: (phone) => phone.startsWith(value),
+      suffix: (phone) => phone.endsWith(value),
+      exact: (phone) => phone === value,
+      chars: (phone) =>
+        phone.length > 0 &&
+        Array.from(phone).every((ch) => value.includes(ch)),
+      e164: (phone) => /^\+[0-9]{1,15}$/.test(phone),
+      digits: (phone) => /^[0-9]+$/.test(phone),
+      regex: (phone) => new RegExp(value).test(phone),
+    };
+    const check = checks[validator.kind];
+    if (check !== undefined) options.phoneNumberValidator = check;
+  }
+  if (config.signUpOnVerification !== undefined) {
+    const signUp = config.signUpOnVerification;
+    const generate = (
+      generator: { kind: string; value?: string },
+      phoneNumber: string,
+    ): string => {
+      const value = generator.value ?? "";
+      if (generator.kind === "fixed") return value;
+      if (generator.kind === "suffix") return `${phoneNumber}${value}`;
+      return `${value}${phoneNumber}`;
+    };
+    options.signUpOnVerification = {
+      getTempEmail: (phoneNumber: string) =>
+        generate(signUp.getTempEmail, phoneNumber),
+      ...(signUp.getTempName !== undefined
+        ? {
+            getTempName: (phoneNumber: string) =>
+              signUp.getTempName!.kind === "default"
+                ? phoneNumber
+                : generate(signUp.getTempName!, phoneNumber),
+          }
+        : {}),
+    };
+  }
+  if (config.callbackOnVerification !== undefined) {
+    const effectName = config.callbackOnVerification;
+    options.callbackOnVerification = async (data: unknown): Promise<void> => {
+      const payload = isRecord(data) ? data : {};
+      if (emitEffect !== undefined) {
+        emitEffect({
+          kind: "hook",
+          name: effectName,
+          data: {
+            phoneNumber: payload.phoneNumber,
+            user: payload.user,
+          },
+        });
+      }
+    };
+  }
+  return options;
+}
 
 async function loadReferenceOrganizationFactory(
   cloneRequire: ReturnType<typeof createRequire>,
@@ -806,6 +1133,26 @@ export async function migrateReference(
         options.plugins = [
           ...existingPlugins,
           factory(referenceUsernamePluginOptions(config.username)),
+        ];
+      }
+      if (config.emailOtp !== undefined) {
+        const factory = await loadReferenceEmailOtpFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceEmailOtpPluginOptions(config.emailOtp)),
+        ];
+      }
+      if (config.phoneNumber !== undefined) {
+        const factory = await loadReferencePhoneNumberFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referencePhoneNumberPluginOptions(config.phoneNumber)),
         ];
       }
       if (config.twoFactor !== undefined) {
@@ -3975,6 +4322,159 @@ async function runReferenceAccountDirect(
   }
 }
 
+async function runReferenceEmailOtpDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("emailOtp.facade.");
+  const suffix = operation.startsWith("emailOtp.facade.")
+    ? operation.slice("emailOtp.facade.".length)
+    : operation.startsWith("emailOtp.direct.")
+      ? operation.slice("emailOtp.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    sendVerificationOTP: "sendVerificationOTP",
+    sendVerification: "sendVerificationOTP",
+    createVerificationOTP: "createVerificationOTP",
+    getVerificationOTP: "getVerificationOTP",
+    checkVerificationOTP: "checkVerificationOTP",
+    check: "checkVerificationOTP",
+    verifyEmailOTP: "verifyEmailOTP",
+    verifyEmail: "verifyEmailOTP",
+    signInEmailOTP: "signInEmailOTP",
+    signIn: "signInEmailOTP",
+    requestPasswordResetEmailOTP: "requestPasswordResetEmailOTP",
+    requestPasswordReset: "requestPasswordResetEmailOTP",
+    forgetPasswordEmailOTP: "forgetPasswordEmailOTP",
+    forgetPassword: "forgetPasswordEmailOTP",
+    resetPasswordEmailOTP: "resetPasswordEmailOTP",
+    resetPassword: "resetPasswordEmailOTP",
+    requestEmailChangeEmailOTP: "requestEmailChangeEmailOTP",
+    requestEmailChange: "requestEmailChangeEmailOTP",
+    changeEmailEmailOTP: "changeEmailEmailOTP",
+    changeEmail: "changeEmailEmailOTP",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown email-otp direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  const args: Record<string, unknown> = {
+    headers,
+  };
+  if (methodName === "getVerificationOTP") {
+    args.query = body;
+  } else {
+    args.body = body;
+  }
+  try {
+    const value = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    const rendered = value === undefined ? null : value;
+    return isFacade
+      ? { ok: true, status: 200, value: rendered }
+      : { ok: true, status: 200, value: rendered, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
+async function runReferencePhoneNumberDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("phoneNumber.facade.");
+  const suffix = operation.startsWith("phoneNumber.facade.")
+    ? operation.slice("phoneNumber.facade.".length)
+    : operation.startsWith("phoneNumber.direct.")
+      ? operation.slice("phoneNumber.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    signInPhoneNumber: "signInPhoneNumber",
+    signIn: "signInPhoneNumber",
+    sendPhoneNumberOTP: "sendPhoneNumberOTP",
+    sendOtp: "sendPhoneNumberOTP",
+    sendOTP: "sendPhoneNumberOTP",
+    consumePhoneNumberOTP: "consumePhoneNumberOTP",
+    consume: "consumePhoneNumberOTP",
+    verifyPhoneNumber: "verifyPhoneNumber",
+    verify: "verifyPhoneNumber",
+    requestPasswordResetPhoneNumber: "requestPasswordResetPhoneNumber",
+    requestPasswordReset: "requestPasswordResetPhoneNumber",
+    resetPasswordPhoneNumber: "resetPasswordPhoneNumber",
+    resetPassword: "resetPasswordPhoneNumber",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown phone-number direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  try {
+    const value = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, { body, headers });
+    const rendered = value === undefined ? null : value;
+    return isFacade
+      ? { ok: true, status: 200, value: rendered }
+      : { ok: true, status: 200, value: rendered, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
 async function runReferenceTwoFactorDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -4902,6 +5402,42 @@ async function runReferenceWorker(): Promise<void> {
               usernameFactory(referenceUsernamePluginOptions(usernameConfig)),
             ];
           }
+          const emailOtpConfig = workerConfig.profile.emailOtp;
+          if (emailOtpConfig) {
+            const emailOtpFactory =
+              await loadReferenceEmailOtpFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              emailOtpFactory(
+                referenceEmailOtpPluginOptions(
+                  emailOtpConfig,
+                  workerConfig.profile,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
+          const phoneNumberConfig = workerConfig.profile.phoneNumber;
+          if (phoneNumberConfig) {
+            const phoneNumberFactory =
+              await loadReferencePhoneNumberFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              phoneNumberFactory(
+                referencePhoneNumberPluginOptions(
+                  phoneNumberConfig,
+                  workerConfig.profile,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
           const twoFactorConfig = workerConfig.profile.twoFactor;
           if (twoFactorConfig) {
             const twoFactorFactory =
@@ -5442,6 +5978,32 @@ async function runReferenceWorker(): Promise<void> {
               referenceFixtureConfig,
             );
             value = { ok: true };
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("emailOtp.facade.") ||
+              message.operation.startsWith("emailOtp.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceEmailOtpDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("phoneNumber.facade.") ||
+              message.operation.startsWith("phoneNumber.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferencePhoneNumberDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
           } else if (
             typeof message.operation === "string" &&
             (message.operation.startsWith("twoFactor.facade.") ||

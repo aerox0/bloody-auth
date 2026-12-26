@@ -43,6 +43,29 @@ const usernameCoveredOperations = new Set([
   "signInUsername",
 ]);
 
+const emailOtpCoveredOperations = new Set([
+  "changeEmailEmailOTP",
+  "checkVerificationOTP",
+  "createVerificationOTP",
+  "forgetPasswordEmailOTP",
+  "getVerificationOTP",
+  "requestEmailChangeEmailOTP",
+  "requestPasswordResetEmailOTP",
+  "resetPasswordEmailOTP",
+  "sendVerificationOTP",
+  "signInEmailOTP",
+  "verifyEmailOTP",
+]);
+
+const phoneNumberCoveredOperations = new Set([
+  "consumePhoneNumberOTP",
+  "requestPasswordResetPhoneNumber",
+  "resetPasswordPhoneNumber",
+  "sendPhoneNumberOTP",
+  "signInPhoneNumber",
+  "verifyPhoneNumber",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -176,7 +199,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(116);
+    expect(coveredNonCore).toHaveLength(133);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -221,6 +244,10 @@ describe("versioned contract inventory", () => {
           (row.feature === "username" &&
             row.mode === "http" &&
             usernameCoveredOperations.has(row.operation)) ||
+          (row.feature === "email-otp" &&
+            emailOtpCoveredOperations.has(row.operation)) ||
+          (row.feature === "phone-number" &&
+            phoneNumberCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -259,6 +286,14 @@ describe("versioned contract inventory", () => {
               row.mode === "http" &&
               usernameCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "email-otp" &&
+              emailOtpCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "phone-number" &&
+              phoneNumberCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -285,6 +320,7 @@ describe("versioned contract inventory", () => {
         redirects?: string;
         admin?: string;
         accounts?: string;
+        codes?: string;
       };
       summary: {
         totalRows: number;
@@ -355,6 +391,11 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.accounts).toMatch(/unique index|trigger-synchronized/i);
     expect(matrix.claimBoundary.accounts).toMatch(/non-string/i);
     expect(matrix.claimBoundary.accounts).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.codes).toMatch(/17 email-otp\/phone-number/i);
+    expect(matrix.claimBoundary.codes).toMatch(/purpose-scoped|purpose/i);
+    expect(matrix.claimBoundary.codes).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.codes).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.codes).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -368,8 +409,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(149);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 149);
+    expect(matrix.summary.coveredRows).toBe(166);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 166);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -596,6 +637,44 @@ describe("versioned contract inventory", () => {
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const emailOtpRows = matrix.rows.filter(
+      (row) => row.feature === "email-otp",
+    );
+    expect(emailOtpRows).toHaveLength(14);
+    for (const row of emailOtpRows) {
+      if (emailOtpCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("codes");
+        expect(row.cases, row.operation).toContain("compat/cases/codes.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
+    const phoneNumberRows = matrix.rows.filter(
+      (row) => row.feature === "phone-number",
+    );
+    expect(phoneNumberRows).toHaveLength(9);
+    for (const row of phoneNumberRows) {
+      if (phoneNumberCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("codes");
+        expect(row.cases, row.operation).toContain("compat/cases/codes.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
       }
     }
     const usernameRows = matrix.rows.filter(

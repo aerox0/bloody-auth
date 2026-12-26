@@ -516,6 +516,63 @@ export type ProfileUsernameConfig = {
   };
 };
 
+export type ProfileOtpDeliveryConfig = {
+  template: string;
+  effect?: string;
+};
+
+export type ProfileEmailOtpGeneratorConfig = {
+  kind: "default" | "fixed" | "prefix";
+  value?: string;
+};
+
+export type ProfileEmailOtpConfig = {
+  otpLength?: number;
+  expiresIn?: number;
+  sendVerificationOTP?: ProfileOtpDeliveryConfig;
+  generateOTP?: ProfileEmailOtpGeneratorConfig;
+  sendVerificationOnSignUp?: boolean;
+  disableSignUp?: boolean;
+  allowedAttempts?: number;
+  storeOTP?: "plain" | "hashed" | "encrypted" | "custom_hash" | "custom_encrypt";
+  resendStrategy?: "rotate" | "reuse";
+  changeEmail?: { enabled?: boolean; verifyCurrentEmail?: boolean };
+  overrideDefaultEmailVerification?: boolean;
+  rateLimit?: { window?: number; max?: number };
+};
+
+export type ProfilePhoneValidatorConfig = {
+  kind: "any" | "prefix" | "suffix" | "exact" | "chars" | "e164" | "digits" | "regex";
+  value?: string;
+};
+
+export type ProfilePhoneGeneratorConfig = {
+  kind: "default" | "fixed" | "prefix" | "suffix";
+  value?: string;
+};
+
+export type ProfilePhoneVerifyOtpConfig = {
+  kind: "default" | "fixed" | "prefix";
+  value?: string;
+};
+
+export type ProfilePhoneNumberConfig = {
+  otpLength?: number;
+  expiresIn?: number;
+  allowedAttempts?: number;
+  sendOTP?: ProfileOtpDeliveryConfig;
+  sendPasswordResetOTP?: ProfileOtpDeliveryConfig;
+  verifyOTP?: ProfilePhoneVerifyOtpConfig;
+  phoneNumberValidator?: ProfilePhoneValidatorConfig;
+  requireVerification?: boolean;
+  signUpOnVerification?: {
+    getTempEmail: ProfilePhoneGeneratorConfig;
+    getTempName?: ProfilePhoneGeneratorConfig;
+  };
+  callbackOnVerification?: string;
+  schema?: { user?: { fields?: { phoneNumber?: string; phoneNumberVerified?: string } } };
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -534,6 +591,8 @@ export type Profile = {
   admin?: ProfileAdminConfig;
   anonymous?: ProfileAnonymousConfig;
   username?: ProfileUsernameConfig;
+  emailOtp?: ProfileEmailOtpConfig;
+  phoneNumber?: ProfilePhoneNumberConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -575,6 +634,8 @@ const PROFILE_KEYS = new Set([
   "admin",
   "anonymous",
   "username",
+  "emailOtp",
+  "phoneNumber",
   "effects",
   "nodeEnv",
   "fixture",
@@ -598,6 +659,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "admin",
   "anonymous",
   "username",
+  "emailOtp",
+  "phoneNumber",
   "effects",
   "nodeEnv",
 ]);
@@ -2976,6 +3039,433 @@ export function parseTwoFactorConfig(value: unknown): ProfileTwoFactorConfig {
   return config;
 }
 
+function profileNonNegativeInteger(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    throw new TypeError(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function profileBoundedName(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 128 ||
+    !/^[A-Za-z0-9_.-]+$/.test(value)
+  ) {
+    throw new TypeError(`${label} must be a delivery template or effect name`);
+  }
+  return value;
+}
+
+function parseProfileOtpDelivery(
+  value: unknown,
+  label: string,
+): ProfileOtpDeliveryConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(value, new Set(["template", "effect"]), label);
+  const template = profileBoundedName(value.template, `${label}.template`);
+  const parsed: ProfileOtpDeliveryConfig = { template };
+  if (value.effect !== undefined) {
+    parsed.effect = profileBoundedName(value.effect, `${label}.effect`);
+  }
+  return parsed;
+}
+
+export function parseEmailOtpConfig(value: unknown): ProfileEmailOtpConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile emailOtp must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "otpLength",
+      "expiresIn",
+      "sendVerificationOTP",
+      "generateOTP",
+      "sendVerificationOnSignUp",
+      "disableSignUp",
+      "allowedAttempts",
+      "storeOTP",
+      "resendStrategy",
+      "changeEmail",
+      "overrideDefaultEmailVerification",
+      "rateLimit",
+    ]),
+    "emailOtp",
+  );
+  rejectCallbackValue(value, "emailOtp");
+  const config: ProfileEmailOtpConfig = {};
+  if (value.otpLength !== undefined) {
+    const parsed = profileNonNegativeInteger(value.otpLength, "emailOtp.otpLength");
+    if (parsed < 1 || parsed > 16) {
+      throw new TypeError("emailOtp.otpLength must be between 1 and 16");
+    }
+    config.otpLength = parsed;
+  }
+  if (value.expiresIn !== undefined) {
+    const parsed = profileNonNegativeInteger(value.expiresIn, "emailOtp.expiresIn");
+    if (parsed < 1) throw new TypeError("emailOtp.expiresIn must be positive");
+    config.expiresIn = parsed;
+  }
+  if (value.sendVerificationOTP !== undefined) {
+    config.sendVerificationOTP = parseProfileOtpDelivery(
+      value.sendVerificationOTP,
+      "emailOtp.sendVerificationOTP",
+    );
+  }
+  if (value.generateOTP !== undefined) {
+    if (!isPlainRecord(value.generateOTP)) {
+      throw new TypeError("emailOtp.generateOTP must be a plain object");
+    }
+    assertKnownKeys(value.generateOTP, new Set(["kind", "value"]), "emailOtp.generateOTP");
+    const kind = value.generateOTP.kind;
+    if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
+      throw new TypeError("emailOtp.generateOTP.kind is not supported");
+    }
+    const parsed: ProfileEmailOtpGeneratorConfig = { kind };
+    if (value.generateOTP.value !== undefined) {
+      if (typeof value.generateOTP.value !== "string" || value.generateOTP.value.length > 1024) {
+        throw new TypeError("emailOtp.generateOTP.value must be a bounded string");
+      }
+      parsed.value = value.generateOTP.value;
+    }
+    config.generateOTP = parsed;
+  }
+  for (const key of [
+    "sendVerificationOnSignUp",
+    "disableSignUp",
+    "overrideDefaultEmailVerification",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`emailOtp.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  if (value.allowedAttempts !== undefined) {
+    const parsed = profileNonNegativeInteger(value.allowedAttempts, "emailOtp.allowedAttempts");
+    if (parsed > 1000) throw new TypeError("emailOtp.allowedAttempts exceeds bound");
+    config.allowedAttempts = parsed;
+  }
+  if (value.storeOTP !== undefined) {
+    if (
+      value.storeOTP !== "plain" &&
+      value.storeOTP !== "hashed" &&
+      value.storeOTP !== "encrypted" &&
+      value.storeOTP !== "custom_hash" &&
+      value.storeOTP !== "custom_encrypt"
+    ) {
+      throw new TypeError("emailOtp.storeOTP must be plain, hashed, encrypted, custom_hash or custom_encrypt");
+    }
+    config.storeOTP = value.storeOTP;
+  }
+  if (value.resendStrategy !== undefined) {
+    if (value.resendStrategy !== "rotate" && value.resendStrategy !== "reuse") {
+      throw new TypeError("emailOtp.resendStrategy must be rotate or reuse");
+    }
+    config.resendStrategy = value.resendStrategy;
+  }
+  if (value.changeEmail !== undefined) {
+    if (!isPlainRecord(value.changeEmail)) {
+      throw new TypeError("emailOtp.changeEmail must be a plain object");
+    }
+    assertKnownKeys(
+      value.changeEmail,
+      new Set(["enabled", "verifyCurrentEmail"]),
+      "emailOtp.changeEmail",
+    );
+    const change: { enabled?: boolean; verifyCurrentEmail?: boolean } = {};
+    for (const key of ["enabled", "verifyCurrentEmail"] as const) {
+      if (value.changeEmail[key] !== undefined) {
+        if (typeof value.changeEmail[key] !== "boolean") {
+          throw new TypeError(`emailOtp.changeEmail.${key} must be a boolean`);
+        }
+        change[key] = value.changeEmail[key] as boolean;
+      }
+    }
+    config.changeEmail = change;
+  }
+  if (value.rateLimit !== undefined) {
+    if (!isPlainRecord(value.rateLimit)) {
+      throw new TypeError("emailOtp.rateLimit must be a plain object");
+    }
+    assertKnownKeys(value.rateLimit, new Set(["window", "max"]), "emailOtp.rateLimit");
+    const rate: { window?: number; max?: number } = {};
+    for (const key of ["window", "max"] as const) {
+      if (value.rateLimit[key] !== undefined) {
+        rate[key] = profileNonNegativeInteger(value.rateLimit[key], `emailOtp.rateLimit.${key}`);
+      }
+    }
+    config.rateLimit = rate;
+  }
+  return config;
+}
+
+export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile phoneNumber must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "otpLength",
+      "expiresIn",
+      "allowedAttempts",
+      "sendOTP",
+      "sendPasswordResetOTP",
+      "verifyOTP",
+      "phoneNumberValidator",
+      "requireVerification",
+      "signUpOnVerification",
+      "callbackOnVerification",
+      "schema",
+    ]),
+    "phoneNumber",
+  );
+  rejectCallbackValue(value, "phoneNumber");
+  const config: ProfilePhoneNumberConfig = {};
+  if (value.otpLength !== undefined) {
+    const parsed = profileNonNegativeInteger(value.otpLength, "phoneNumber.otpLength");
+    if (parsed < 1 || parsed > 16) {
+      throw new TypeError("phoneNumber.otpLength must be between 1 and 16");
+    }
+    config.otpLength = parsed;
+  }
+  if (value.expiresIn !== undefined) {
+    const parsed = profileNonNegativeInteger(value.expiresIn, "phoneNumber.expiresIn");
+    if (parsed < 1) throw new TypeError("phoneNumber.expiresIn must be positive");
+    config.expiresIn = parsed;
+  }
+  if (value.allowedAttempts !== undefined) {
+    const parsed = profileNonNegativeInteger(value.allowedAttempts, "phoneNumber.allowedAttempts");
+    if (parsed > 1000) throw new TypeError("phoneNumber.allowedAttempts exceeds bound");
+    config.allowedAttempts = parsed;
+  }
+  if (value.sendOTP !== undefined) {
+    config.sendOTP = parseProfileOtpDelivery(value.sendOTP, "phoneNumber.sendOTP");
+  }
+  if (value.sendPasswordResetOTP !== undefined) {
+    config.sendPasswordResetOTP = parseProfileOtpDelivery(
+      value.sendPasswordResetOTP,
+      "phoneNumber.sendPasswordResetOTP",
+    );
+  }
+  if (value.verifyOTP !== undefined) {
+    if (!isPlainRecord(value.verifyOTP)) {
+      throw new TypeError("phoneNumber.verifyOTP must be a plain object");
+    }
+    assertKnownKeys(value.verifyOTP, new Set(["kind", "value"]), "phoneNumber.verifyOTP");
+    const kind = value.verifyOTP.kind;
+    if (kind !== "default" && kind !== "fixed" && kind !== "prefix") {
+      throw new TypeError("phoneNumber.verifyOTP.kind is not supported");
+    }
+    const parsed: ProfilePhoneVerifyOtpConfig = { kind };
+    if (value.verifyOTP.value !== undefined) {
+      if (typeof value.verifyOTP.value !== "string" || value.verifyOTP.value.length > 1024) {
+        throw new TypeError("phoneNumber.verifyOTP.value must be a bounded string");
+      }
+      parsed.value = value.verifyOTP.value;
+    }
+    config.verifyOTP = parsed;
+  }
+  if (value.phoneNumberValidator !== undefined) {
+    if (!isPlainRecord(value.phoneNumberValidator)) {
+      throw new TypeError("phoneNumber.phoneNumberValidator must be a plain object");
+    }
+    assertKnownKeys(
+      value.phoneNumberValidator,
+      new Set(["kind", "value"]),
+      "phoneNumber.phoneNumberValidator",
+    );
+    const kind = value.phoneNumberValidator.kind;
+    if (
+      kind !== "any" &&
+      kind !== "prefix" &&
+      kind !== "suffix" &&
+      kind !== "exact" &&
+      kind !== "chars" &&
+      kind !== "e164" &&
+      kind !== "digits" &&
+      kind !== "regex"
+    ) {
+      throw new TypeError("phoneNumber.phoneNumberValidator.kind is not supported");
+    }
+    const parsed: ProfilePhoneValidatorConfig = { kind };
+    if (value.phoneNumberValidator.value !== undefined) {
+      if (
+        typeof value.phoneNumberValidator.value !== "string" ||
+        value.phoneNumberValidator.value.length > 512
+      ) {
+        throw new TypeError("phoneNumber.phoneNumberValidator.value must be a bounded string");
+      }
+      parsed.value = value.phoneNumberValidator.value;
+    }
+    config.phoneNumberValidator = parsed;
+  }
+  if (value.requireVerification !== undefined) {
+    if (typeof value.requireVerification !== "boolean") {
+      throw new TypeError("phoneNumber.requireVerification must be a boolean");
+    }
+    config.requireVerification = value.requireVerification;
+  }
+  if (value.signUpOnVerification !== undefined) {
+    if (!isPlainRecord(value.signUpOnVerification)) {
+      throw new TypeError("phoneNumber.signUpOnVerification must be a plain object");
+    }
+    assertKnownKeys(
+      value.signUpOnVerification,
+      new Set(["getTempEmail", "getTempName"]),
+      "phoneNumber.signUpOnVerification",
+    );
+    const parseGenerator = (
+      raw: unknown,
+      label: string,
+      allowDefault: boolean,
+    ): ProfilePhoneGeneratorConfig => {
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(raw, new Set(["kind", "value"]), label);
+      const kind = raw.kind;
+      if (
+        kind !== "fixed" &&
+        kind !== "prefix" &&
+        kind !== "suffix" &&
+        !(allowDefault && kind === "default")
+      ) {
+        throw new TypeError(`${label}.kind is not supported`);
+      }
+      const parsed: ProfilePhoneGeneratorConfig = { kind };
+      if (raw.value !== undefined) {
+        if (typeof raw.value !== "string" || raw.value.length > 1024) {
+          throw new TypeError(`${label}.value must be a bounded string`);
+        }
+        parsed.value = raw.value;
+      }
+      return parsed;
+    };
+    const parsed: NonNullable<ProfilePhoneNumberConfig["signUpOnVerification"]> = {
+      getTempEmail: parseGenerator(
+        value.signUpOnVerification.getTempEmail,
+        "phoneNumber.signUpOnVerification.getTempEmail",
+        false,
+      ),
+    };
+    if (value.signUpOnVerification.getTempName !== undefined) {
+      parsed.getTempName = parseGenerator(
+        value.signUpOnVerification.getTempName,
+        "phoneNumber.signUpOnVerification.getTempName",
+        true,
+      );
+    }
+    config.signUpOnVerification = parsed;
+  }
+  if (value.callbackOnVerification !== undefined) {
+    config.callbackOnVerification = profileBoundedName(
+      value.callbackOnVerification,
+      "phoneNumber.callbackOnVerification",
+    );
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("phoneNumber.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["user"]), "phoneNumber.schema");
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("phoneNumber.schema.user must be a plain object");
+      }
+      assertKnownKeys(value.schema.user, new Set(["fields"]), "phoneNumber.schema.user");
+      if (value.schema.user.fields !== undefined) {
+        if (!isPlainRecord(value.schema.user.fields)) {
+          throw new TypeError("phoneNumber.schema.user.fields must be a plain object");
+        }
+        assertKnownKeys(
+          value.schema.user.fields,
+          new Set(["phoneNumber", "phoneNumberVerified"]),
+          "phoneNumber.schema.user.fields",
+        );
+        const fields: { phoneNumber?: string; phoneNumberVerified?: string } = {};
+        for (const [canonical, column] of Object.entries(value.schema.user.fields)) {
+          if (typeof column !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)) {
+            throw new TypeError(
+              `phoneNumber.schema.user.fields.${canonical} must be a valid column name`,
+            );
+          }
+          fields[canonical as "phoneNumber" | "phoneNumberVerified"] = column;
+        }
+        config.schema = { user: { fields } };
+      }
+    }
+  }
+  return config;
+}
+
+function validateEmailOtpDeliveryConsistency(profile: {
+  emailOtp?: ProfileEmailOtpConfig | undefined;
+  delivery?: ProfileDeliveryConfig | undefined;
+}): void {
+  const send = profile.emailOtp?.sendVerificationOTP;
+  if (!send) return;
+  if (profile.delivery === undefined) {
+    throw new TypeError(
+      "Profile emailOtp.sendVerificationOTP requires a delivery configuration",
+    );
+  }
+  const template = profile.delivery.templates.find(
+    (entry) => entry.name === send.template,
+  );
+  if (!template) {
+    throw new TypeError(
+      `Profile emailOtp.sendVerificationOTP template ${send.template} is not configured`,
+    );
+  }
+  if (template.channel !== "email") {
+    throw new TypeError(
+      `Profile emailOtp.sendVerificationOTP template ${send.template} must be an email template`,
+    );
+  }
+}
+
+function validatePhoneNumberDeliveryConsistency(profile: {
+  phoneNumber?: ProfilePhoneNumberConfig | undefined;
+  delivery?: ProfileDeliveryConfig | undefined;
+}): void {
+  for (const [key, send] of [
+    ["sendOTP", profile.phoneNumber?.sendOTP],
+    ["sendPasswordResetOTP", profile.phoneNumber?.sendPasswordResetOTP],
+  ] as const) {
+    if (!send) continue;
+    if (profile.delivery === undefined) {
+      throw new TypeError(
+        `Profile phoneNumber.${key} requires a delivery configuration`,
+      );
+    }
+    const template = profile.delivery.templates.find(
+      (entry) => entry.name === send.template,
+    );
+    if (!template) {
+      throw new TypeError(
+        `Profile phoneNumber.${key} template ${send.template} is not configured`,
+      );
+    }
+    if (template.channel !== "sms") {
+      throw new TypeError(
+        `Profile phoneNumber.${key} template ${send.template} must be an sms template`,
+      );
+    }
+  }
+}
+
 function validateTwoFactorDeliveryConsistency(profile: {
   twoFactor?: ProfileTwoFactorConfig | undefined;
   delivery?: ProfileDeliveryConfig | undefined;
@@ -5256,12 +5746,20 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.username !== undefined) {
     reference.username = parseUsernameConfig(profile.username);
   }
+  if (profile.emailOtp !== undefined) {
+    reference.emailOtp = parseEmailOtpConfig(profile.emailOtp);
+  }
+  if (profile.phoneNumber !== undefined) {
+    reference.phoneNumber = parsePhoneNumberConfig(profile.phoneNumber);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
   validateProfileDeliveryConsistency(reference);
   validateTwoFactorDeliveryConsistency(reference);
   validateOrganizationDeliveryConsistency(reference);
+  validateEmailOtpDeliveryConsistency(reference);
+  validatePhoneNumberDeliveryConsistency(reference);
   return reference;
 }
 
@@ -5292,6 +5790,14 @@ export function validateReferenceProfile(
   if (value.admin !== undefined) parseAdminConfig(value.admin);
   if (value.anonymous !== undefined) parseAnonymousConfig(value.anonymous);
   if (value.username !== undefined) parseUsernameConfig(value.username);
+  const emailOtp =
+    value.emailOtp !== undefined
+      ? parseEmailOtpConfig(value.emailOtp)
+      : undefined;
+  const phoneNumber =
+    value.phoneNumber !== undefined
+      ? parsePhoneNumberConfig(value.phoneNumber)
+      : undefined;
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (
@@ -5304,6 +5810,8 @@ export function validateReferenceProfile(
   validateProfileDeliveryConsistency({ delivery, effects });
   validateTwoFactorDeliveryConsistency({ twoFactor, delivery });
   validateOrganizationDeliveryConsistency({ organization, delivery });
+  validateEmailOtpDeliveryConsistency({ emailOtp, delivery });
+  validatePhoneNumberDeliveryConsistency({ phoneNumber, delivery });
 }
 
 function resolveOriginTemplate(
