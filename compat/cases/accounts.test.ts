@@ -5,16 +5,21 @@ import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
-import { startGithubPeer, type GithubPeer } from "../harness/github-peer.js";
+import {
+  githubPeerProfile,
+  startGithubPeer,
+  type GithubPeer,
+} from "../harness/github-peer.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { migrateReference } from "../harness/peer.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
-import { referenceProfile, type Profile } from "../harness/profile.js";
+import { referenceProfile } from "../harness/profile.js";
 import { record, type Trace } from "../harness/trace.js";
 import { GITHUB_ENV } from "../profiles/github.js";
 import {
   accountsAdminProfile,
   accountsOAuthProfile,
+  accountsOriginProfile,
   accountsAnonymousDisableDeleteProfile,
   accountsAnonymousEmailProfile,
   accountsAnonymousInvalidEmailProfile,
@@ -543,32 +548,53 @@ scenario("accounts", async (s) => {
     expect((res.body as { code?: string }).code, username).toBe(code);
   }
 
-  // Concurrent colliding registrations: one success, one proper client error.
+  // Concurrent colliding registrations: a BEFORE INSERT pause forces both
+  // requests past the pre-insert username lookup so the database unique index
+  // is the single winner/loser arbiter.
   {
     const password = syntheticPassword();
     const username = `race_${randomBytes(4).toString("hex")}`;
-    const responses = await Promise.all([
-      postJson(s.a, origin, "/sign-up/email", {
-        name: "Race One",
-        email: uniqueEmail("race-one"),
-        password,
-        username,
-      }),
-      postJson(s.a, origin, "/sign-up/email", {
-        name: "Race Two",
-        email: uniqueEmail("race-two"),
-        password,
-        username,
-      }),
-    ]);
-    const statuses = responses.map((response) => response.status).sort();
-    expect(statuses[0]).toBe(200);
-    expect(statuses[1]).toBeGreaterThanOrEqual(400);
-    expect(statuses[1]).toBeLessThan(500);
-    const loser = responses.find((response) => response.status !== 200)!;
-    const loserBody = (await loser.json()) as { code?: string };
-    expect(typeof loserBody.code).toBe("string");
-    expect(loserBody.code).not.toBe("");
+    await s.db.query(
+      `CREATE OR REPLACE FUNCTION public.accounts_race_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW."username" = '${username}' THEN PERFORM pg_sleep(0.5); END IF; RETURN NEW; END $$`,
+    );
+    await s.db.query(
+      'DROP TRIGGER IF EXISTS accounts_race_pause_trigger ON "public"."user"',
+    );
+    await s.db.query(
+      'CREATE TRIGGER accounts_race_pause_trigger BEFORE INSERT ON "public"."user" FOR EACH ROW EXECUTE FUNCTION public.accounts_race_pause()',
+    );
+    try {
+      const responses = await Promise.all([
+        postJson(s.a, origin, "/sign-up/email", {
+          name: "Race One",
+          email: uniqueEmail("race-one"),
+          password,
+          username,
+        }),
+        postJson(s.b, origin, "/sign-up/email", {
+          name: "Race Two",
+          email: uniqueEmail("race-two"),
+          password,
+          username,
+        }),
+      ]);
+      const bodies = await Promise.all(
+        responses.map(async (response) => await response.json()),
+      );
+      const statuses = responses.map((response) => response.status).sort();
+      expect(statuses).toEqual([200, 422]);
+      const loserIndex = responses.findIndex(
+        (response) => response.status !== 200,
+      );
+      const loserBody = bodies[loserIndex] as { code?: string; message?: string };
+      expect(loserBody.code).toBe("FAILED_TO_CREATE_USER");
+      expect(loserBody.message).toBe("Failed to create user");
+    } finally {
+      await s.db.query(
+        'DROP TRIGGER IF EXISTS accounts_race_pause_trigger ON "public"."user"',
+      );
+      await s.db.query("DROP FUNCTION IF EXISTS public.accounts_race_pause()");
+    }
   }
 
   // Update username hooks: format before session, uniqueness, display updates.
@@ -578,6 +604,9 @@ scenario("accounts", async (s) => {
     password: syntheticPassword(),
   });
   expect(updateUser.response.status).toBe(200);
+  const updateUserId = String(
+    (updateUser.body.user as Record<string, unknown>).id,
+  );
   const updateCookie = cookieHeaderFromValues(
     setCookieValues(updateUser.response),
   );
@@ -660,6 +689,65 @@ scenario("accounts", async (s) => {
   expect(((await emptyUpdate.json()) as { code?: string }).code).toBe(
     "USERNAME_TOO_SHORT",
   );
+
+  // Non-string username/displayUsername updates are rejected fail-closed on
+  // Blood without coercion or mutation. Upstream rejects truthy non-string
+  // usernames with an empty 500 and coerces falsy/display values; that
+  // divergence is asserted on the reference control only.
+  const updateBloodSide =
+    s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+  if (updateBloodSide !== null) {
+    for (const field of ["username", "displayUsername"] as const) {
+      for (const value of [-1, 0, true, false, ["x"], null] as const) {
+        const response = await postJson(
+          updateBloodSide,
+          origin,
+          "/update-user",
+          { [field]: value },
+          updatedCookie,
+        );
+        expect(response.status, `${field}=${JSON.stringify(value)}`).toBe(400);
+        expect(
+          ((await response.json()) as { code?: string }).code,
+          `${field}=${JSON.stringify(value)}`,
+        ).toBe(
+          field === "username"
+            ? "INVALID_USERNAME"
+            : "INVALID_DISPLAY_USERNAME",
+        );
+        const rows = await rowsFor(
+          s,
+          "user",
+          `"id" = '${updateUserId}'`,
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.username).toBe("new_username_2.1");
+        expect(rows[0]!.displayUsername).toBe("Updated Display");
+      }
+    }
+    const directUpdate = (await updateBloodSide.direct("user.facade.update", {
+      cookie: updatedCookie,
+      additionalJson: JSON.stringify({ username: 123 }),
+    })) as { ok?: boolean; status?: number; code?: string };
+    expect(directUpdate.ok).toBe(false);
+    expect(directUpdate.status).toBe(400);
+    expect(directUpdate.code).toBe("INVALID_USERNAME");
+    const directRows = await rowsFor(s, "user", `"id" = '${updateUserId}'`);
+    expect(directRows[0]!.username).toBe("new_username_2.1");
+  } else {
+    for (const value of [-1, true, ["x"]] as const) {
+      const response = await postJson(
+        s.a,
+        origin,
+        "/update-user",
+        { username: value },
+        updatedCookie,
+      );
+      expect(response.status, JSON.stringify(value)).toBe(500);
+      const rows = await rowsFor(s, "user", `"id" = '${updateUserId}'`);
+      expect(rows[0]!.username).toBe("new_username_2.1");
+    }
+  }
 
   // Anonymous sign-in again with same cookie is rejected.
   {
@@ -895,6 +983,91 @@ it("accounts anonymous options, placeholders and validation", { timeout: 600_000
       );
       expect(linkHookCount(trace, peer)).toBe(1);
     }
+  });
+
+  await runPair(accountsOriginProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const raw = async (
+      headers: Record<string, string>,
+      body?: string,
+    ): Promise<Response> =>
+      await s.a.request("/sign-in/anonymous", {
+        method: "POST",
+        credentials: "omit",
+        headers,
+        ...(body !== undefined ? { body } : {}),
+      });
+
+    const valid = await raw(
+      { "content-type": "application/json", origin },
+      "{}",
+    );
+    expect(valid.status).toBe(200);
+    expect(
+      ((await valid.json()) as { user: { isAnonymous: boolean } }).user
+        .isAnonymous,
+    ).toBe(true);
+
+    const missingOrigin = await raw({ "content-type": "application/json" }, "{}");
+    expect(missingOrigin.status).toBe(403);
+    expect(((await missingOrigin.json()) as { code?: string }).code).toBe(
+      "MISSING_OR_NULL_ORIGIN",
+    );
+
+    const invalidOrigin = await raw(
+      {
+        "content-type": "application/json",
+        origin: "https://evil.example.test",
+      },
+      "{}",
+    );
+    expect(invalidOrigin.status).toBe(403);
+    expect(((await invalidOrigin.json()) as { code?: string }).code).toBe(
+      "INVALID_ORIGIN",
+    );
+
+    const inferredOrigin = await raw(
+      {
+        "content-type": "application/json",
+        origin: "null",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-mode": "cors",
+      },
+      "{}",
+    );
+    expect(inferredOrigin.status).toBe(200);
+
+    for (const body of ["[]", '"x"', "123", "null", '{"unexpected":true}', ""]) {
+      const response = await raw(
+        { "content-type": "application/json", origin },
+        body,
+      );
+      expect(response.status, body).toBe(200);
+      expect(
+        ((await response.json()) as { user: { isAnonymous: boolean } }).user
+          .isAnonymous,
+        body,
+      ).toBe(true);
+    }
+
+    const malformed = await raw(
+      { "content-type": "application/json", origin },
+      "{",
+    );
+    expect(malformed.status).toBe(400);
+    const malformedBody = (await malformed.json()) as {
+      code?: string;
+      message?: string;
+    };
+    expect(malformedBody.code).toBe("BAD_REQUEST");
+    expect(malformedBody.message).toBe("Invalid JSON in request body");
+
+    const unsupported = await raw({ origin }, "{}");
+    expect(unsupported.status).toBe(415);
+    expect(((await unsupported.json()) as { code?: string }).code).toBe(
+      "UNSUPPORTED_MEDIA_TYPE",
+    );
   });
 });
 
@@ -1146,6 +1319,17 @@ it("accounts username options, normalization order, display names and immutabili
       )
     ).json()) as { user: Record<string, unknown> };
     expect(updatedSession.user.username).toBe("user_new");
+    const badDisplayUpdate = await postJson(
+      s.a,
+      origin,
+      "/update-user",
+      { displayUsername: "Bad Display!" },
+      applySetCookies(signupCookie, update),
+    );
+    expect(badDisplayUpdate.status).toBe(400);
+    expect(
+      ((await badDisplayUpdate.json()) as { code?: string }).code,
+    ).toBe("INVALID_DISPLAY_USERNAME");
   });
 
   await runPair(accountsUsernamePreProfile, async (s) => {
@@ -1339,6 +1523,7 @@ it("accounts username options, normalization order, display names and immutabili
 it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_000 }, async () => {
   await runPair(accountsMappedProfile, async (s) => {
     await clearTables(s, "auth_alt");
+    const origin = s.profile.origin;
     await s.db.query(
       'ALTER TABLE "auth_alt"."app_user" ADD COLUMN IF NOT EXISTS "app_unknown" text DEFAULT \'keep\'',
     );
@@ -1382,6 +1567,47 @@ it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_00
     );
     expect(guestRows).toHaveLength(1);
     expect(guestRows[0]!.app_unknown).toBe("keep");
+    const guestId = String(guestBody.user.id);
+    const guestCookie = cookieHeaderFromValues(setCookieValues(guest));
+    const upgradePassword = syntheticPassword();
+    const upgraded = await signUp(
+      s,
+      s.a,
+      {
+        email: uniqueEmail("mapped-upgrade"),
+        username: "Grace",
+        password: upgradePassword,
+      },
+      guestCookie,
+    );
+    expect(upgraded.response.status).toBe(200);
+    const upgradedUser = upgraded.body.user as Record<string, unknown>;
+    expect(upgradedUser.username).toBe("grace");
+    expect(upgradedUser.displayUsername).toBe("Grace");
+    expect(upgradedUser.isAnonymous).toBe(false);
+    expect(await rowsFor(s, "app_user", `"id" = '${guestId}'`, "auth_alt")).toHaveLength(0);
+    expect(await rowsFor(s, "app_user", `"is_anon" = true`, "auth_alt")).toHaveLength(0);
+    const upgradedRows = await rowsFor(
+      s,
+      "app_user",
+      `"user_name" = 'grace'`,
+      "auth_alt",
+    );
+    expect(upgradedRows).toHaveLength(1);
+    expect(upgradedRows[0]!.display_name).toBe("Grace");
+    expect(upgradedRows[0]!.is_anon).toBe(false);
+    expect(upgradedRows[0]!.app_unknown).toBe("keep");
+    const mappedSignIn = await postJson(s.a, origin, "/sign-in/username", {
+      username: "GRACE",
+      password: upgradePassword,
+    });
+    expect(mappedSignIn.status).toBe(200);
+    const mappedSignInBody = (await mappedSignIn.json()) as {
+      user: Record<string, unknown>;
+    };
+    expect(mappedSignInBody.user.username).toBe("grace");
+    expect(mappedSignInBody.user.displayUsername).toBe("Grace");
+    expect(String(mappedSignInBody.user.id)).toBe(String(upgradedUser.id));
     const uniqueIndex = await s.db.query(
       "SELECT indexdef FROM pg_indexes WHERE schemaname = 'auth_alt' AND tablename = 'app_user'",
     );
@@ -1420,6 +1646,20 @@ it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_00
       });
       expect(preview.status, preview.stderr).toBe(0);
       expect(preview.stdout.trim()).toBe("");
+      const apply = spawnSync(schemaTool, ["apply", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(apply.status, apply.stderr).toBe(0);
+      const recheck = spawnSync(schemaTool, ["check", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(recheck.status, recheck.stderr).toBe(0);
     } finally {
       await rm(configPath, { force: true });
     }
@@ -1478,6 +1718,20 @@ it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_00
       });
       expect(preview.status, preview.stderr).toBe(0);
       expect(preview.stdout.trim()).toBe("");
+      const apply = spawnSync(schemaTool, ["apply", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(apply.status, apply.stderr).toBe(0);
+      const recheck = spawnSync(schemaTool, ["check", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(recheck.status, recheck.stderr).toBe(0);
     } finally {
       await rm(configPath, { force: true });
     }
@@ -1721,6 +1975,208 @@ it("accounts admin interactions and schema additive migration", { timeout: 600_0
     const listedAdmin = listBody.users.find((user) => user.id === adminId);
     expect(listedAdmin?.username).toBe("admin_user");
     expect(listedAdmin?.isAnonymous).toBe(false);
+
+    // Admin create-user preserves username plugin validation errors instead
+    // of collapsing them to 500 FAILED_TO_CREATE_USER.
+    const adminCreateCases: Array<{
+      data: Record<string, unknown>;
+      code: string;
+      message: string;
+    }> = [
+      {
+        data: { username: "bad name!" },
+        code: "INVALID_USERNAME",
+        message: "Username is invalid",
+      },
+      {
+        data: { username: "ab" },
+        code: "USERNAME_TOO_SHORT",
+        message: "Username is too short",
+      },
+      {
+        data: { username: "a".repeat(31) },
+        code: "USERNAME_TOO_LONG",
+        message: "Username is too long",
+      },
+      {
+        data: { username: "admin_user" },
+        code: "USERNAME_IS_ALREADY_TAKEN",
+        message: "Username is already taken. Please try another.",
+      },
+      {
+        data: {
+          username: "valid_created_display",
+          displayUsername: "Bad Display!",
+        },
+        code: "INVALID_DISPLAY_USERNAME",
+        message: "Display username is invalid",
+      },
+    ];
+    for (const entry of adminCreateCases) {
+      const email = uniqueEmail("admin-create-invalid");
+      const response = await postJson(
+        s.a,
+        origin,
+        "/admin/create-user",
+        {
+          name: "Admin Create Invalid",
+          email,
+          password: syntheticPassword(),
+          data: entry.data,
+        },
+        adminCookie,
+      );
+      expect(response.status, entry.code).toBe(400);
+      const body = (await response.json()) as { code?: string; message?: string };
+      expect(body.code, entry.code).toBe(entry.code);
+      expect(body.message, entry.code).toBe(entry.message);
+      expect(
+        await rowsFor(s, "user", `"email" = '${email}'`),
+        entry.code,
+      ).toHaveLength(0);
+    }
+
+    const adminCreatedEmail = uniqueEmail("admin-created");
+    const adminCreated = await postJson(
+      s.a,
+      origin,
+      "/admin/create-user",
+      {
+        name: "Admin Created",
+        email: adminCreatedEmail,
+        password: syntheticPassword(),
+        data: { username: "Admin_Created" },
+      },
+      adminCookie,
+    );
+    expect(adminCreated.status).toBe(200);
+    const adminCreatedBody = (await adminCreated.json()) as {
+      user: Record<string, unknown>;
+    };
+    expect(adminCreatedBody.user.username).toBe("admin_created");
+    expect(adminCreatedBody.user.displayUsername).toBe("Admin_Created");
+    expect(adminCreatedBody.user.isAnonymous).toBe(false);
+    const adminCreatedId = String(adminCreatedBody.user.id);
+
+    const adminCreatedDisplayEmail = uniqueEmail("admin-created-display");
+    const adminCreatedDisplay = await postJson(
+      s.a,
+      origin,
+      "/admin/create-user",
+      {
+        name: "Admin Created Display",
+        email: adminCreatedDisplayEmail,
+        password: syntheticPassword(),
+        data: {
+          username: "Admin_Created2",
+          displayUsername: "Custom Display",
+        },
+      },
+      adminCookie,
+    );
+    expect(adminCreatedDisplay.status).toBe(200);
+    const adminCreatedDisplayBody = (await adminCreatedDisplay.json()) as {
+      user: Record<string, unknown>;
+    };
+    expect(adminCreatedDisplayBody.user.username).toBe("admin_created2");
+    expect(adminCreatedDisplayBody.user.displayUsername).toBe("Custom Display");
+
+    const adminUpdated = await postJson(
+      s.a,
+      origin,
+      "/admin/update-user",
+      {
+        userId: adminCreatedId,
+        data: {
+          username: "Admin_Updated",
+          displayUsername: "Updated Admin",
+        },
+      },
+      adminCookie,
+    );
+    const adminUpdatedText = await adminUpdated.clone().text();
+    expect(adminUpdated.status, adminUpdatedText).toBe(200);
+    const adminUpdatedBody = JSON.parse(adminUpdatedText) as Record<
+      string,
+      unknown
+    >;
+    expect(adminUpdatedBody.username).toBe("admin_updated");
+    expect(adminUpdatedBody.displayUsername).toBe("Updated Admin");
+
+    const adminUpdateCases: Array<{
+      data: Record<string, unknown>;
+      code: string;
+      message: string;
+    }> = [
+      {
+        data: { username: "bad name!" },
+        code: "INVALID_USERNAME",
+        message: "Username is invalid",
+      },
+      {
+        data: { username: "ab" },
+        code: "USERNAME_TOO_SHORT",
+        message: "Username is too short",
+      },
+      {
+        data: { username: "a".repeat(31) },
+        code: "USERNAME_TOO_LONG",
+        message: "Username is too long",
+      },
+      {
+        data: { username: "admin_user" },
+        code: "USERNAME_IS_ALREADY_TAKEN",
+        message: "Username is already taken. Please try another.",
+      },
+      {
+        data: {
+          username: "Admin_Updated",
+          displayUsername: "Bad Display!",
+        },
+        code: "INVALID_DISPLAY_USERNAME",
+        message: "Display username is invalid",
+      },
+    ];
+    for (const entry of adminUpdateCases) {
+      const response = await postJson(
+        s.a,
+        origin,
+        "/admin/update-user",
+        { userId: adminCreatedId, data: entry.data },
+        adminCookie,
+      );
+      expect(response.status, entry.code).toBe(400);
+      const body = (await response.json()) as { code?: string; message?: string };
+      expect(body.code, entry.code).toBe(entry.code);
+      expect(body.message, entry.code).toBe(entry.message);
+      const rows = await rowsFor(
+        s,
+        "user",
+        `"id" = '${adminCreatedId}'`,
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.username).toBe("admin_updated");
+      expect(rows[0]!.displayUsername).toBe("Updated Admin");
+    }
+
+    const adminBloodSide =
+      s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+    if (adminBloodSide !== null) {
+      const numericUpdate = await postJson(
+        adminBloodSide,
+        origin,
+        "/admin/update-user",
+        { userId: adminCreatedId, data: { username: 123 } },
+        adminCookie,
+      );
+      expect(numericUpdate.status).toBe(400);
+      expect(((await numericUpdate.json()) as { code?: string }).code).toBe(
+        "INVALID_USERNAME",
+      );
+      const rows = await rowsFor(s, "user", `"id" = '${adminCreatedId}'`);
+      expect(rows[0]!.username).toBe("admin_updated");
+    }
+
     const ban = await postJson(
       s.a,
       origin,
@@ -2133,6 +2589,93 @@ it("accounts interrupted OAuth upgrade and cookie-less callback link", { timeout
       );
     };
 
+    // OAuth creation preserves username hook validation errors in the
+    // callback redirect instead of collapsing to unable_to_create_user.
+    {
+      peer.reset();
+      peer.setBehavior({
+        profile: githubPeerProfile({ login: "bad name!" }),
+      });
+      const guest = await anonymousSignIn(s, s.a);
+      expect(guest.status).toBe(200);
+      const guestBody = (await guest.json()) as {
+        user: Record<string, unknown>;
+      };
+      const guestId = String(guestBody.user.id);
+      const guestCookie = cookieHeaderFromValues(setCookieValues(guest));
+      const peerLabel = sideLabel(s, s.a);
+      const baseline = sideEmitsEffects(s, s.a)
+        ? linkHookCount(await record(s), peerLabel)
+        : 0;
+      const start = await startOAuth(guestCookie);
+      const authorization = peer.authorizeFromUrl(start.url);
+      const failed = await callback(
+        authorization.code,
+        start.state,
+        `${guestCookie}; ${start.stateCookie}`,
+      );
+      expect(failed.status).toBe(302);
+      const location = new URL(
+        String(failed.headers.get("location")),
+        origin,
+      );
+      expect(location.searchParams.get("error")).toBe("INVALID_USERNAME");
+      expect(location.searchParams.get("error_description")).toBe(
+        "Username is invalid",
+      );
+      expect(
+        await rowsFor(s, "user", `"email" = 'octocat@example.test'`),
+      ).toHaveLength(0);
+      expect(await rowsFor(s, "user", `"id" = '${guestId}'`)).toHaveLength(1);
+      if (sideEmitsEffects(s, s.a)) {
+        const trace = await record(s);
+        expect(linkHookCount(trace, peerLabel)).toBe(baseline);
+      }
+    }
+
+    {
+      peer.reset();
+      const taken = await signUp(s, s.a, {
+        email: uniqueEmail("taken-oauth"),
+        username: "taken_oauth",
+        password: syntheticPassword(),
+      });
+      expect(taken.response.status).toBe(200);
+      peer.setBehavior({
+        profile: githubPeerProfile({ login: "Taken_OAuth" }),
+      });
+      const guest = await anonymousSignIn(s, s.a);
+      expect(guest.status).toBe(200);
+      const guestBody = (await guest.json()) as {
+        user: Record<string, unknown>;
+      };
+      const guestId = String(guestBody.user.id);
+      const guestCookie = cookieHeaderFromValues(setCookieValues(guest));
+      const start = await startOAuth(guestCookie);
+      const authorization = peer.authorizeFromUrl(start.url);
+      const failed = await callback(
+        authorization.code,
+        start.state,
+        `${guestCookie}; ${start.stateCookie}`,
+      );
+      expect(failed.status).toBe(302);
+      const location = new URL(
+        String(failed.headers.get("location")),
+        origin,
+      );
+      expect(location.searchParams.get("error")).toBe(
+        "USERNAME_IS_ALREADY_TAKEN",
+      );
+      expect(location.searchParams.get("error_description")).toBe(
+        "Username is already taken. Please try another.",
+      );
+      expect(
+        await rowsFor(s, "user", `"email" = 'octocat@example.test'`),
+      ).toHaveLength(0);
+      expect(await rowsFor(s, "user", `"id" = '${guestId}'`)).toHaveLength(1);
+      peer.reset();
+    }
+
     // Interrupted OAuth upgrade: provider token failure leaves guest intact.
     {
       const guest = await anonymousSignIn(s, s.a);
@@ -2216,6 +2759,8 @@ it("accounts interrupted OAuth upgrade and cookie-less callback link", { timeout
       expect(oauthUsers).toHaveLength(1);
       expect(oauthUsers[0]!.emailVerified).toBe(true);
       expect(oauthUsers[0]!.isAnonymous).toBe(false);
+      expect(oauthUsers[0]!.username).toBe("octocat");
+      expect(oauthUsers[0]!.displayUsername).toBe("octocat");
       expect(
         await rowsFor(s, "account", `"providerId" = 'github'`),
       ).toHaveLength(1);
@@ -2271,30 +2816,6 @@ it("accounts interrupted OAuth upgrade and cookie-less callback link", { timeout
     }
   });
 });
-
-// Keep unused profile imports referenced for strict typechecking.
-const _profiles: Profile[] = [
-  accountsProfile,
-  accountsDisabledProfile,
-  accountsAnonymousOnlyProfile,
-  accountsUsernameOnlyProfile,
-  accountsAnonymousOptionsProfile,
-  accountsAnonymousEmailProfile,
-  accountsAnonymousInvalidEmailProfile,
-  accountsAnonymousDisableDeleteProfile,
-  accountsAnonymousValidationProfile,
-  accountsUsernameOptionsProfile,
-  accountsUsernameImmutableProfile,
-  accountsUsernameNoDisplayProfile,
-  accountsUsernamePostProfile,
-  accountsUsernamePreProfile,
-  accountsMappedProfile,
-  accountsSerialProfile,
-  accountsTwoFactorProfile,
-  accountsAdminProfile,
-  accountsOAuthProfile,
-];
-void _profiles;
 
 function indexUniqueIndexRows(rows: unknown[]): string[] {
   return rows

@@ -47,6 +47,7 @@ type AccountsProfileInput = {
   twoFactor?: ProfileTwoFactorConfig;
   base?: Profile;
   options?: Record<string, unknown>;
+  disableOriginCheck?: boolean;
 };
 
 function accountsProfileFor(input: AccountsProfileInput): Profile {
@@ -69,7 +70,7 @@ function accountsProfileFor(input: AccountsProfileInput): Profile {
     telemetry: baseRecord.telemetry ?? defaults.telemetry,
     advanced: {
       ...baseAdvanced,
-      disableOriginCheck: true,
+      disableOriginCheck: input.disableOriginCheck ?? true,
       disableCSRFCheck: false,
     },
   };
@@ -105,6 +106,13 @@ export const accountsProfile: Profile = accountsProfileFor({
 
 export const accountsDisabledProfile: Profile = accountsProfileFor({
   id: "accounts-disabled",
+});
+
+export const accountsOriginProfile: Profile = accountsProfileFor({
+  id: "accounts-origin",
+  anonymous: { onLinkAccount: LINK_EFFECT },
+  username: {},
+  disableOriginCheck: false,
 });
 
 export const accountsAnonymousOnlyProfile: Profile = accountsProfileFor({
@@ -293,7 +301,7 @@ export const accountsOAuthProfile: Profile = {
       requireEmailVerification: false,
       overrideUserInfoOnSignIn: false,
       requiresIdTokenNonce: false,
-      userFieldMappings: [],
+      userFieldMappings: [{ source: "login", target: "username" }],
       accountFieldMappings: [],
     },
   },
@@ -302,7 +310,12 @@ export const accountsOAuthProfile: Profile = {
 export const accountsAdminProfile: Profile = accountsProfileFor({
   id: "accounts-admin",
   anonymous: { onLinkAccount: LINK_EFFECT },
-  username: {},
+  username: {
+    displayUsernameValidator: {
+      kind: "chars",
+      value: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-",
+    },
+  },
   admin: { defaultRole: "user" },
 });
 

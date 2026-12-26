@@ -14,9 +14,11 @@ pub fn username_feature(config: Config) -> Feature fails { AuthError } {
     let sign_in_errors: Vec<str> = [
         "EMAIL_NOT_VERIFIED".clone(),
         "FAILED_TO_CREATE_SESSION".clone(),
+        "INVALID_USERNAME".clone(),
         "INVALID_USERNAME_OR_PASSWORD".clone(),
         "PASSWORD_TOO_LONG".clone(),
-        "UNAUTHORIZED".clone(),
+        "USERNAME_TOO_LONG".clone(),
+        "USERNAME_TOO_SHORT".clone(),
     ]
     let available_errors: Vec<str> = [
         "INVALID_USERNAME".clone(),
@@ -169,6 +171,18 @@ priv fn username_error_specs(codes: Vec<str>) -> Vec<ErrorSpec> {
     out
 }
 
+/// True for username-plugin hook/validation failures that upstream raises as
+/// APIError (preserved by admin/OAuth callers instead of collapsing to a
+/// generic 500/redirect).
+pub fn username_error_is_plugin_hook(err: AuthError) -> bool {
+    err.code == "USERNAME_IS_ALREADY_TAKEN"
+        || err.code == "USERNAME_TOO_SHORT"
+        || err.code == "USERNAME_TOO_LONG"
+        || err.code == "INVALID_USERNAME"
+        || err.code == "INVALID_DISPLAY_USERNAME"
+        || err.code == "USERNAME_IS_IMMUTABLE"
+}
+
 pub fn username_error_reply(status: u16, code: str, message: str) -> Reply {
     credential_error(status, code, message)
 }
@@ -191,6 +205,7 @@ priv fn username_public_types() -> Vec<PublicType> {
             PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
             PublicField { name: "username".clone(), type_name: "str".clone(), optional: true },
             PublicField { name: "displayUsername".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "isAnonymous".clone(), type_name: "bool".clone(), optional: true },
         ],
     })
     types.push(PublicType {
@@ -524,6 +539,16 @@ pub fn username_signup_hooks(config: Config, extras_json: str) -> Result<str, Au
         username_pairs_find(keys.clone(), values.clone(), "username".clone())
     let mut_display: Option<std.json.Value> =
         username_pairs_find(keys.clone(), values.clone(), "displayUsername".clone())
+    match mut_username.clone() {
+        .Some(.Str { .. }) | .Some(.Null) | .None => (),
+        .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_USERNAME".clone())),
+    }
+    if config.username.include_display_username {
+        match mut_display.clone() {
+            .Some(.Str { .. }) | .Some(.Null) | .None => (),
+            .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_DISPLAY_USERNAME".clone())),
+        }
+    }
     // Hook 1: displayUsername-only fallback before validation.
     if mut_username is Option.None {
         match mut_display.clone() {
@@ -624,7 +649,8 @@ pub fn username_update_http_validate(
                 .None => (),
             }
         },
-        _ => (),
+        .Some(_) => return Option.Some(username_code_error(400u16, "INVALID_USERNAME".clone())),
+        .None => (),
     }
     if config.username.include_display_username {
         match username_pairs_find(keys.clone(), values.clone(), "displayUsername".clone()) {
@@ -634,7 +660,8 @@ pub fn username_update_http_validate(
                     .None => (),
                 }
             },
-            _ => (),
+            .Some(_) => return Option.Some(username_code_error(400u16, "INVALID_DISPLAY_USERNAME".clone())),
+            .None => (),
         }
     }
     Option.None
@@ -662,6 +689,16 @@ pub fn username_create_fields(
         username_pairs_find(keys.clone(), values.clone(), "username".clone())
     let display_value: Option<std.json.Value> =
         username_pairs_find(keys.clone(), values.clone(), "displayUsername".clone())
+    match username_value.clone() {
+        .Some(.Str { .. }) | .Some(.Null) | .None => (),
+        .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_USERNAME".clone())),
+    }
+    if config.username.include_display_username {
+        match display_value.clone() {
+            .Some(.Str { .. }) | .Some(.Null) | .None => (),
+            .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_DISPLAY_USERNAME".clone())),
+        }
+    }
     let username_raw: Option<str> = match username_value.clone() {
         .Some(.Str { value }) => Option.Some(value),
         _ => Option.None,
@@ -766,7 +803,6 @@ pub fn username_update_fields(
     update_json: str,
     context_path: str,
     target_user_id: Option<str>,
-    skip_validation: bool,
 ) -> Result<str, AuthError> needs { sql.Db } {
     if !config.features.username || !config.username.enabled {
         return Result.Ok(update_json.clone())
@@ -779,6 +815,16 @@ pub fn username_update_fields(
         username_pairs_find(keys.clone(), values.clone(), "username".clone())
     let display_value: Option<std.json.Value> =
         username_pairs_find(keys.clone(), values.clone(), "displayUsername".clone())
+    match username_value.clone() {
+        .Some(.Str { .. }) | .None => (),
+        .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_USERNAME".clone())),
+    }
+    if config.username.include_display_username {
+        match display_value.clone() {
+            .Some(.Str { .. }) | .None => (),
+            .Some(_) => return Result.Err(username_code_error(400u16, "INVALID_DISPLAY_USERNAME".clone())),
+        }
+    }
     let username_present: bool = username_value is Option.Some { .. }
     let username_raw: Option<str> = match username_value.clone() {
         .Some(.Str { value }) => Option.Some(value),
@@ -823,35 +869,33 @@ pub fn username_update_fields(
             .Err(err) => return Result.Err(err.clone()),
         }
     }
+    if config.username.include_display_username && display_raw is Option.Some { .. } {
+        let display_text: str = display_raw.clone() ?? "".clone()
+        match username_validate_display_value(config.clone(), display_text) {
+            .Some(err) => return Result.Err(username_validation_auth_error(err)),
+            .None => (),
+        }
+    }
     if username_truthy {
         let raw: str = username_raw.clone() ?? "".clone()
-        if !skip_validation {
-            match username_validate_value(config.clone(), raw.clone()) {
-                .Some(err) => return Result.Err(username_validation_auth_error(err)),
-                .None => (),
-            }
-            let normalized: str = username_normalize(config.clone(), raw.clone())
-            let exclude_id: str = match target_user_id.clone() {
-                .Some(value) => value,
-                .None => current_user_id.clone(),
-            }
-            match username_lookup_user(config.clone(), normalized) {
-                .Ok(.Some(existing)) => if existing.id != exclude_id {
-                    return Result.Err(username_code_error(
-                        400u16,
-                        "USERNAME_IS_ALREADY_TAKEN".clone(),
-                    ))
-                },
-                .Ok(.None) => (),
-                .Err(err) => return Result.Err(err.clone()),
-            }
-            if config.username.include_display_username && display_truthy {
-                let display_text: str = display_raw.clone() ?? "".clone()
-                match username_validate_display_value(config.clone(), display_text) {
-                    .Some(err) => return Result.Err(username_validation_auth_error(err)),
-                    .None => (),
-                }
-            }
+        match username_validate_value(config.clone(), raw.clone()) {
+            .Some(err) => return Result.Err(username_validation_auth_error(err)),
+            .None => (),
+        }
+        let normalized: str = username_normalize(config.clone(), raw.clone())
+        let exclude_id: str = match target_user_id.clone() {
+            .Some(value) => value,
+            .None => current_user_id.clone(),
+        }
+        match username_lookup_user(config.clone(), normalized) {
+            .Ok(.Some(existing)) => if existing.id != exclude_id {
+                return Result.Err(username_code_error(
+                    400u16,
+                    "USERNAME_IS_ALREADY_TAKEN".clone(),
+                ))
+            },
+            .Ok(.None) => (),
+            .Err(err) => return Result.Err(err.clone()),
         }
     }
     let mut_out_keys: Vec<str> = keys.clone()

@@ -350,6 +350,10 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.accounts).toMatch(/guest|anonymous/i);
     expect(matrix.claimBoundary.accounts).toMatch(/normalization|username/i);
     expect(matrix.claimBoundary.accounts).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/negative\/fractional/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/standalone|withhold/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/unique index|trigger-synchronized/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/non-string/i);
     expect(matrix.claimBoundary.accounts).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",

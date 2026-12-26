@@ -147,6 +147,12 @@ function defaultProfile(): Record<string, unknown> {
   };
 }
 
+export function githubPeerProfile(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { ...defaultProfile(), ...overrides };
+}
+
 function defaultEmails(): GithubPeerEmail[] {
   return [
     {
