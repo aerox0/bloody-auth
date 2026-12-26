@@ -43,6 +43,10 @@ pub const DEFAULT_ORGANIZATION_MEMBERSHIP_LIMIT: u64 = 100u64
 pub const DEFAULT_INVITATION_EXPIRES_IN_SECONDS: u64 = 172_800u64
 pub const DEFAULT_INVITATION_LIMIT: u64 = 100u64
 pub const DEFAULT_OAUTH_PROXY_MAX_AGE_SECONDS: f64 = 60.0
+pub const DEFAULT_ADMIN_ROLE: str = "user"
+pub const DEFAULT_ADMIN_BANNED_USER_MESSAGE: str =
+    "You have been banned from this application. Please contact support if you believe this is an error."
+pub const MAX_ADMIN_DURATION_SECONDS: u64 = 31_536_000u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -774,6 +778,7 @@ pub struct Features {
     pub generic_oauth: bool = false,
     pub oauth_popup: bool = false,
     pub oauth_proxy: bool = false,
+    pub admin: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -933,6 +938,208 @@ pub fn OrganizationSettings.default() -> OrganizationSettings {
         teams_allow_removing_all_teams: false,
         dynamic_access_control_enabled: false,
         dynamic_maximum_roles_per_organization: Option.None,
+    }
+}
+
+/// Matched `admin` plugin options. Upstream JavaScript `bannedUserMessage`
+/// callbacks are represented by a static configured message; unsupported
+/// callbacks are rejected by the profile/config boundary.
+@derive(Eq)
+pub struct AdminSettings {
+    pub enabled: bool,
+    pub default_role: str,
+    pub admin_roles: Vec<str>,
+    pub admin_roles_explicit: bool,
+    pub default_ban_reason: Option<str>,
+    pub default_ban_expires_in: Option<u64>,
+    pub impersonation_session_duration: Option<u64>,
+    pub banned_user_message: str,
+    pub allow_impersonating_admins: bool,
+    pub admin_user_ids: Vec<str>,
+    pub statements: Vec<AccessStatement>,
+    pub roles: Vec<AccessRoleDefinition>,
+}
+
+pub fn AdminSettings.default() -> AdminSettings {
+    let admin_roles: Vec<str> = Vec.new<str>()
+    admin_roles.push("admin".clone())
+    AdminSettings {
+        enabled: false,
+        default_role: DEFAULT_ADMIN_ROLE.clone(),
+        admin_roles: admin_roles,
+        admin_roles_explicit: false,
+        default_ban_reason: Option.None,
+        default_ban_expires_in: Option.None,
+        impersonation_session_duration: Option.None,
+        banned_user_message: DEFAULT_ADMIN_BANNED_USER_MESSAGE.clone(),
+        allow_impersonating_admins: false,
+        admin_user_ids: Vec.new<str>(),
+        statements: Vec.new<AccessStatement>(),
+        roles: Vec.new<AccessRoleDefinition>(),
+    }
+}
+
+/// Additional user fields contributed by the enabled admin feature.
+pub fn admin_role_field() -> AdditionalField {
+    AdditionalField {
+        name: "role".clone(),
+        column: "role".clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+pub fn admin_banned_field() -> AdditionalField {
+    AdditionalField {
+        name: "banned".clone(),
+        column: "banned".clone(),
+        field_type: .Boolean,
+        required: false,
+        has_default: true,
+        default_json: "false".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+pub fn admin_ban_reason_field() -> AdditionalField {
+    AdditionalField {
+        name: "banReason".clone(),
+        column: "banReason".clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+pub fn admin_ban_expires_field() -> AdditionalField {
+    AdditionalField {
+        name: "banExpires".clone(),
+        column: "banExpires".clone(),
+        field_type: .Date,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+/// Additional session field contributed by the enabled admin feature.
+pub fn admin_impersonated_by_field() -> AdditionalField {
+    AdditionalField {
+        name: "impersonatedBy".clone(),
+        column: "impersonatedBy".clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+/// Apply the admin model/field contributions while preserving any configured
+/// `user`/`session` mappings (including renamed admin columns and custom
+/// additional fields).
+pub fn apply_admin_model_entries(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_user_seen: bool = false
+    let mut_session_seen: bool = false
+    for entry in models {
+        if entry.model == "user" {
+            mut_user_seen = true
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have_role: bool = false
+            let mut_have_banned: bool = false
+            let mut_have_reason: bool = false
+            let mut_have_expires: bool = false
+            for field in entry.additional_fields {
+                if field.name == "role" { mut_have_role = true }
+                if field.name == "banned" { mut_have_banned = true }
+                if field.name == "banReason" { mut_have_reason = true }
+                if field.name == "banExpires" { mut_have_expires = true }
+                fields.push(field.clone())
+            }
+            if !mut_have_role { fields.push(admin_role_field()) }
+            if !mut_have_banned { fields.push(admin_banned_field()) }
+            if !mut_have_reason { fields.push(admin_ban_reason_field()) }
+            if !mut_have_expires { fields.push(admin_ban_expires_field()) }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else if entry.model == "session" {
+            mut_session_seen = true
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have_impersonated: bool = false
+            for field in entry.additional_fields {
+                if field.name == "impersonatedBy" { mut_have_impersonated = true }
+                fields.push(field.clone())
+            }
+            if !mut_have_impersonated {
+                fields.push(admin_impersonated_by_field())
+            }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !mut_user_seen {
+        let user_entry: ModelConfig = default_model_config("user", "user")
+        user_entry.additional_fields.push(admin_role_field())
+        user_entry.additional_fields.push(admin_banned_field())
+        user_entry.additional_fields.push(admin_ban_reason_field())
+        user_entry.additional_fields.push(admin_ban_expires_field())
+        out.push(user_entry)
+    }
+    if !mut_session_seen {
+        let session_entry: ModelConfig = default_model_config("session", "session")
+        session_entry.additional_fields.push(admin_impersonated_by_field())
+        out.push(session_entry)
+    }
+    out
+}
+
+/// Apply the config-aware admin model/field mappings when enabled. Idempotent;
+/// used by settings parsing and in-memory config fixtures.
+pub fn apply_admin_models(config: Config) -> Config {
+    if !config.features.admin {
+        return config.clone()
+    }
+    Config {
+        models: apply_admin_model_entries(config.models.clone()),
+        ..config.clone()
     }
 }
 
@@ -1755,6 +1962,7 @@ pub struct Config {
     pub generic_oauth: GenericOAuthSettings = GenericOAuthSettings.default(),
     pub oauth_popup: OAuthPopupSettings = OAuthPopupSettings.default(),
     pub oauth_proxy: OAuthProxySettings = OAuthProxySettings.default(),
+    pub admin: AdminSettings = AdminSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -1836,6 +2044,7 @@ pub fn Config.default() -> Config {
         generic_oauth: GenericOAuthSettings.default(),
         oauth_popup: OAuthPopupSettings.default(),
         oauth_proxy: OAuthProxySettings.default(),
+        admin: AdminSettings.default(),
     }
 }
 
@@ -3772,6 +3981,229 @@ priv fn validate_organization(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_admin_message(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        if b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_admin_user_id(text: str) -> bool {
+    if text.is_empty() || text.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn admin_field_matches(
+    field: AdditionalField,
+    field_type: FieldType,
+    has_default: bool,
+    default_json: str,
+) -> bool {
+    if field.field_type != field_type
+        || field.input
+        || !field.returned
+        || field.required
+        || field.has_default != has_default
+        || field.default_json != default_json
+        || field.unique
+        || field.index
+    {
+        return false
+    }
+    field.validator is Option.None && field.transform is Option.None
+}
+
+priv fn validate_admin(config: Config) -> () fails { AuthError } {
+    let settings: AdminSettings = config.admin
+    if config.features.admin != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_user: Option<ModelConfig> = Option.None
+    let mut_session: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "user" {
+            mut_user = Option.Some(entry.clone())
+        } else if entry.model == "session" {
+            mut_session = Option.Some(entry.clone())
+        }
+    }
+    let mut_role: Option<AdditionalField> = Option.None
+    let mut_banned: Option<AdditionalField> = Option.None
+    let mut_reason: Option<AdditionalField> = Option.None
+    let mut_expires: Option<AdditionalField> = Option.None
+    let mut_impersonated: Option<AdditionalField> = Option.None
+    match mut_user.clone() {
+        .Some(user_model) => {
+            for field in user_model.additional_fields {
+                if field.name == "role" { mut_role = Option.Some(field.clone()) }
+                if field.name == "banned" { mut_banned = Option.Some(field.clone()) }
+                if field.name == "banReason" { mut_reason = Option.Some(field.clone()) }
+                if field.name == "banExpires" { mut_expires = Option.Some(field.clone()) }
+            }
+        },
+        .None => (),
+    }
+    match mut_session.clone() {
+        .Some(session_model) => {
+            for field in session_model.additional_fields {
+                if field.name == "impersonatedBy" {
+                    mut_impersonated = Option.Some(field.clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    if !settings.enabled {
+        if mut_role is Option.Some { .. }
+            || mut_banned is Option.Some { .. }
+            || mut_reason is Option.Some { .. }
+            || mut_expires is Option.Some { .. }
+            || mut_impersonated is Option.Some { .. }
+        {
+            fail invalid_config()
+        }
+        let defaults: AdminSettings = AdminSettings.default()
+        if settings.default_role != defaults.default_role
+            || settings.admin_roles != defaults.admin_roles
+            || settings.admin_roles_explicit
+            || settings.default_ban_reason != defaults.default_ban_reason
+            || settings.default_ban_expires_in != defaults.default_ban_expires_in
+            || settings.impersonation_session_duration != defaults.impersonation_session_duration
+            || settings.banned_user_message != defaults.banned_user_message
+            || settings.allow_impersonating_admins != defaults.allow_impersonating_admins
+            || settings.admin_user_ids.len() != 0u64
+            || settings.statements.len() != 0u64
+            || settings.roles.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_user is Option.None || mut_session is Option.None {
+        fail invalid_config()
+    }
+    let role_field: AdditionalField = match mut_role {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let banned_field: AdditionalField = match mut_banned {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let reason_field: AdditionalField = match mut_reason {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let expires_field: AdditionalField = match mut_expires {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    let impersonated_field: AdditionalField = match mut_impersonated {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    }
+    if !admin_field_matches(role_field, FieldType.String, false, "".clone())
+        || !admin_field_matches(banned_field, FieldType.Boolean, true, "false".clone())
+        || !admin_field_matches(reason_field, FieldType.String, false, "".clone())
+        || !admin_field_matches(expires_field, FieldType.Date, false, "".clone())
+        || !admin_field_matches(impersonated_field, FieldType.String, false, "".clone())
+    {
+        fail invalid_config()
+    }
+    if !valid_access_token(settings.default_role.clone())
+        || !valid_admin_message(settings.banned_user_message.clone(), 1024u64)
+    {
+        fail invalid_config()
+    }
+    match settings.default_ban_reason.clone() {
+        .Some(value) => if value.len > 512u64
+            || !valid_admin_message(if value.is_empty() { "x".clone() } else { value }, 512u64)
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.default_ban_expires_in {
+        .Some(value) => if value == 0u64 || value > MAX_ADMIN_DURATION_SECONDS {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.impersonation_session_duration {
+        .Some(value) => if value == 0u64 || value > MAX_ADMIN_DURATION_SECONDS {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    let mut_seen_ids: Vec<str> = Vec.new<str>()
+    for user_id in settings.admin_user_ids {
+        if !valid_admin_user_id(user_id.clone()) || mut_seen_ids.contains(user_id.clone()) {
+            fail invalid_config()
+        }
+        mut_seen_ids.push(user_id.clone())
+    }
+    let statements: Vec<AccessStatement> = if settings.statements.len() > 0u64 {
+        if !valid_access_statements(settings.statements.clone()) {
+            fail invalid_config()
+        }
+        settings.statements.clone()
+    } else {
+        access_admin_default_statements()
+    }
+    let roles: Vec<AccessRoleDefinition> = if settings.roles.len() > 0u64 {
+        if !valid_access_roles(settings.roles.clone(), statements.clone()) {
+            fail invalid_config()
+        }
+        settings.roles.clone()
+    } else {
+        access_admin_default_role_definitions()
+    }
+    let default_admin_roles: Vec<str> = Vec.new<str>()
+    default_admin_roles.push("admin".clone())
+    let explicit_roles: bool = settings.admin_roles_explicit
+        || settings.admin_roles != default_admin_roles
+    if explicit_roles {
+        if settings.admin_roles.len() == 0u64 {
+            fail invalid_config()
+        }
+        for admin_role in settings.admin_roles.clone() {
+            if !valid_access_token(admin_role.clone()) {
+                fail invalid_config()
+            }
+            let mut_found: bool = false
+            for role in roles.clone() {
+                if role.name.eq_ignore_ascii_case(admin_role.clone()) {
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                fail invalid_config()
+            }
+        }
+    }
+}
+
 priv fn valid_generic_provider_id(text: str) -> bool {
     if text.is_empty() || text.len > 128u64 {
         return false
@@ -4349,6 +4781,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_on_api_error(config.clone())?
     validate_two_factor(config.clone())?
     validate_organization(config.clone())?
+    validate_admin(config.clone())?
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?

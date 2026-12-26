@@ -511,6 +511,35 @@ pub fn get_session(call: Call) -> Reply needs {
         },
     }
 
+    if config.features.admin && config.admin.enabled {
+        let allowed_result: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                config.clone(),
+                user.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed_result {
+            .Ok(true) => (),
+            .Ok(false) => {
+                match try_delete_session(config.clone(), token.clone()) {
+                    .Ok(_) => (),
+                    .Err(_) => return session_internal_error_reply(),
+                }
+                let reply: Reply = session_json_reply(200u16, "null".clone())
+                let expired_headers: Vec<Header> = delete_session_cookie_into_headers(
+                    headers,
+                    call.clone(),
+                    config.clone(),
+                    false,
+                )
+                return append_headers(reply, expired_headers)
+            },
+            .Err(_) => return session_internal_error_reply(),
+        }
+    }
+
     let disable_refresh_query: bool =
         query_param_truthy(call.query.clone(), "disableRefresh".clone())
     if dont_remember || disable_refresh_query {
@@ -670,7 +699,7 @@ priv fn session_from_principal(
     config: Config,
     principal: Principal,
     now_ms: i64,
-) -> Session needs { sql.Db } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let session_opt: Option<Session> =
         find_session_by_id_with_config(config, principal.session_id.clone())?
     let session: Session = match session_opt {
@@ -687,6 +716,26 @@ priv fn session_from_principal(
     if expires_ms < now_ms {
         fail session_unauthorized_error()
     }
+    if config.features.admin && config.admin.enabled {
+        let allowed: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed {
+            .Ok(true) => (),
+            .Ok(false) => fail session_unauthorized_error(),
+            .Err(AuthError { cause, status, code, message }) => fail AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            },
+        }
+    }
     session
 }
 
@@ -694,7 +743,7 @@ priv fn session_from_cookie(
     call: Call,
     settings: CookieSettings,
     now_ms: i64,
-) -> Session needs { sql.Db } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let token: str = match session_token_from_cookie(call.clone(), settings) {
         .Some(value) => value,
         .None => fail session_unauthorized_error(),
@@ -711,6 +760,26 @@ priv fn session_from_cookie(
     }
     if expires_ms < now_ms {
         fail session_unauthorized_error()
+    }
+    if call.config.features.admin && call.config.admin.enabled {
+        let allowed: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                call.config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed {
+            .Ok(true) => (),
+            .Ok(false) => fail session_unauthorized_error(),
+            .Err(AuthError { cause, status, code, message }) => fail AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            },
+        }
     }
     session
 }
@@ -959,6 +1028,20 @@ pub fn resolve_session_context(
             .Ok(.Some(value)) => value,
             _ => return (Option.None, Vec.new<Header>()),
         };
+        if config.features.admin && config.admin.enabled {
+            let allowed: Result<bool, AuthError> = try {
+                Result.Ok(admin_session_user_allowed(
+                    config.clone(),
+                    user.id.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match allowed {
+                .Ok(true) => (),
+                _ => return (Option.None, Vec.new<Header>()),
+            }
+        }
         let session_json_result: Result<str, AuthError> = try {
             Result.Ok(session_json_text(config.clone(), session.clone())?)
         } catch {

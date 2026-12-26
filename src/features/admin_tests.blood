@@ -1,0 +1,537 @@
+namespace bloody_auth
+
+priv const ADMIN_TEST_SECRET: str = "synthetic-admin-test-secret-0123456789"
+
+priv fn admin_test_base() -> Config {
+    let secret: str = ADMIN_TEST_SECRET.clone()
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn admin_test_config() -> Config {
+    let base: Config = Config {
+        features: Features {
+            admin: true,
+            ..Features.default()
+        },
+        admin: AdminSettings {
+            enabled: true,
+            ..AdminSettings.default()
+        },
+        ..admin_test_base()
+    }
+    apply_admin_models(base)
+}
+
+priv fn admin_test_custom_config() -> Config {
+    let super_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    super_statements.push(AccessStatement {
+        resource: "user".clone(),
+        actions: [
+            "create".clone(),
+            "list".clone(),
+            "set-role".clone(),
+            "ban".clone(),
+            "impersonate".clone(),
+            "impersonate-admins".clone(),
+            "delete".clone(),
+            "set-password".clone(),
+            "set-email".clone(),
+            "set-phone".clone(),
+            "get".clone(),
+            "update".clone(),
+        ],
+    })
+    super_statements.push(AccessStatement {
+        resource: "session".clone(),
+        actions: ["list".clone(), "revoke".clone(), "delete".clone()],
+    })
+    let support_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    support_statements.push(AccessStatement {
+        resource: "user".clone(),
+        actions: ["update".clone()],
+    })
+    let user_statements: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    user_statements.push(AccessStatement {
+        resource: "user".clone(),
+        actions: Vec.new<str>(),
+    })
+    user_statements.push(AccessStatement {
+        resource: "session".clone(),
+        actions: Vec.new<str>(),
+    })
+    let roles: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    roles.push(AccessRoleDefinition {
+        name: "super-admin".clone(),
+        statements: super_statements,
+    })
+    roles.push(AccessRoleDefinition {
+        name: "support".clone(),
+        statements: support_statements,
+    })
+    roles.push(AccessRoleDefinition {
+        name: "user".clone(),
+        statements: user_statements,
+    })
+    let admin_roles: Vec<str> = Vec.new<str>()
+    admin_roles.push("super-admin".clone())
+    let base: Config = Config {
+        features: Features {
+            admin: true,
+            ..Features.default()
+        },
+        admin: AdminSettings {
+            enabled: true,
+            admin_roles: admin_roles,
+            admin_roles_explicit: true,
+            roles: roles,
+            ..AdminSettings.default()
+        },
+        ..admin_test_base()
+    }
+    apply_admin_models(base)
+}
+
+priv fn admin_test_call(config: Config, cookie: Option<str>) -> Call {
+    let route_path: str = relative_path(
+        "/api/auth/admin/stop-impersonating".clone(),
+        config.base_path.clone(),
+    )
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: "{}".clone(),
+        principal: Option.None,
+        policy: Policy.Stored,
+        context: TrustedContext.untrusted(),
+        origin: Option.Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: "/api/auth/admin/stop-impersonating".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 2u64,
+        cookie: cookie.clone(),
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+priv layer AdminTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "admin_access_roles_permissions_and_field_policy" {
+    let config: Config = admin_test_config()
+    validate_config(config.clone())?
+
+    assert access_admin_default_statements().len() == 2u64
+    assert access_admin_default_role_definitions().len() == 2u64
+    assert admin_effective_role_definitions(config.clone()).len() == 2u64
+    assert admin_effective_statements(config.clone()).len() == 2u64
+
+    let create_perm: str = "{\"user\":[\"create\"]}".clone()
+    let set_role_perm: str = "{\"user\":[\"set-role\"]}".clone()
+    let impersonate_admins_perm: str = "{\"user\":[\"impersonate-admins\"]}".clone()
+    let session_list_perm: str = "{\"session\":[\"list\"]}".clone()
+    assert admin_has_permission(config.clone(), "".clone(), Option.Some("admin".clone()), create_perm.clone())
+    assert admin_has_permission(config.clone(), "".clone(), Option.Some("admin".clone()), set_role_perm.clone())
+    assert admin_has_permission(config.clone(), "".clone(), Option.Some("admin".clone()), session_list_perm.clone())
+    assert !admin_has_permission(config.clone(), "".clone(), Option.Some("admin".clone()), impersonate_admins_perm.clone())
+    assert !admin_has_permission(config.clone(), "".clone(), Option.Some("user".clone()), create_perm.clone())
+    assert !admin_has_permission(config.clone(), "".clone(), Option.Some("ghost".clone()), create_perm.clone())
+    // Multiple roles: any authorized role succeeds.
+    assert admin_has_permission(config.clone(), "".clone(), Option.Some("user,admin".clone()), create_perm.clone())
+    // Empty role falls back to defaultRole.
+    assert admin_has_permission(config.clone(), "".clone(), Option.Some("".clone()), create_perm.clone()) == false
+    // adminUserIds grants access regardless of role.
+    let with_ids: Config = Config {
+        admin: AdminSettings {
+            admin_user_ids: ["user-1".clone()],
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    }
+    assert admin_has_permission(with_ids.clone(), "user-1".clone(), Option.Some("user".clone()), impersonate_admins_perm.clone())
+    assert !admin_has_permission(with_ids.clone(), "user-2".clone(), Option.Some("user".clone()), create_perm.clone())
+
+    // Custom roles and adminRoles gating.
+    let custom: Config = admin_test_custom_config()
+    validate_config(custom.clone())?
+    let update_perm: str = "{\"user\":[\"update\"]}".clone()
+    assert admin_has_permission(custom.clone(), "".clone(), Option.Some("support".clone()), update_perm.clone())
+    assert !admin_has_permission(custom.clone(), "".clone(), Option.Some("support".clone()), create_perm.clone())
+    assert admin_has_permission(custom.clone(), "".clone(), Option.Some("super-admin".clone()), impersonate_admins_perm.clone())
+    assert admin_target_is_admin(custom.clone(), "u1".clone(), Option.Some("super-admin".clone()))
+    assert !admin_target_is_admin(custom.clone(), "u1".clone(), Option.Some("admin".clone()))
+    assert admin_target_is_admin(config.clone(), "u1".clone(), Option.Some("admin".clone()))
+    assert !admin_target_is_admin(config.clone(), "u1".clone(), Option.Some("user".clone()))
+    assert admin_target_is_admin(config.clone(), "u2".clone(), Option.Some("user".clone())) == false
+    let id_target: Config = Config {
+        admin: AdminSettings {
+            admin_user_ids: ["u2".clone()],
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    }
+    assert admin_target_is_admin(id_target, "u2".clone(), Option.Some("user".clone()))
+}
+
+test "admin_ban_state_expiry_and_message" {
+    let future: str = "2099-01-01T00:00:00.000Z".clone()
+    let past: str = "2000-01-01T00:00:00.000Z".clone()
+    let now_ms: i64 = 1_700_000_000_000i64
+    let active: AdminUserState = admin_user_state_from_json(
+        "{\"role\":\"user\",\"banned\":true,\"banReason\":\"Spam\",\"banExpires\":\"${future}\"}".clone(),
+    )
+    assert active.role == Option.Some("user".clone())
+    assert active.banned
+    assert active.ban_reason == Option.Some("Spam".clone())
+    assert !admin_ban_is_expired(active.clone(), now_ms)
+    assert admin_ban_is_active(active.clone(), now_ms)
+    let permanent: AdminUserState = admin_user_state_from_json(
+        "{\"role\":\"user\",\"banned\":true,\"banReason\":null,\"banExpires\":null}".clone(),
+    )
+    assert admin_ban_is_active(permanent.clone(), now_ms)
+    assert !admin_ban_is_expired(permanent.clone(), now_ms)
+    let expired: AdminUserState = admin_user_state_from_json(
+        "{\"role\":\"user\",\"banned\":true,\"banReason\":\"Old\",\"banExpires\":\"${past}\"}".clone(),
+    )
+    assert admin_ban_is_expired(expired.clone(), now_ms)
+    assert !admin_ban_is_active(expired.clone(), now_ms)
+    let invalid_date: AdminUserState = admin_user_state_from_json(
+        "{\"role\":\"user\",\"banned\":true,\"banExpires\":\"not-a-date\"}".clone(),
+    )
+    assert !admin_ban_is_expired(invalid_date.clone(), now_ms)
+    assert admin_ban_is_active(invalid_date.clone(), now_ms)
+    let unbanned: AdminUserState = admin_user_state_from_json(
+        "{\"role\":\"user\",\"banned\":false}".clone(),
+    )
+    assert !unbanned.banned
+    assert !admin_ban_is_active(unbanned, now_ms)
+    let default_state: AdminUserState = admin_user_state_from_json("{}".clone())
+    assert default_state.role == Option.None
+    assert !default_state.banned
+
+    let config: Config = Config {
+        admin: AdminSettings {
+            banned_user_message: "Custom banned".clone(),
+            ..admin_test_config().admin.clone()
+        },
+        ..admin_test_config()
+    }
+    let err: AuthError = admin_banned_error(config)
+    assert err.status == 403u16
+    assert err.code == "BANNED_USER"
+    assert err.message == "Custom banned"
+
+    let session_state: AdminSessionState = admin_session_state_from_json(
+        "{\"id\":\"s1\",\"impersonatedBy\":\"admin-1\"}".clone(),
+    )
+    assert session_state.impersonated_by == Option.Some("admin-1".clone())
+    let normal_session: AdminSessionState =
+        admin_session_state_from_json("{\"impersonatedBy\":null}".clone())
+    assert normal_session.impersonated_by == Option.None
+}
+
+test "admin_impersonation_cookie_signing_attributes_and_tamper" {
+    let config: Config = admin_test_config()
+    assert admin_session_raw_name(config.clone()) == "better-auth.admin_session"
+    assert admin_session_wire_name(config.clone()) == "better-auth.admin_session"
+    let header: Option<Header> =
+        admin_set_cookie_header(config.clone(), "admin-token:true".clone())
+    let cookie: Header = match header {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Header { name: "".clone(), value: "".clone() }
+        },
+    }
+    assert cookie.name == "Set-Cookie"
+    assert cookie.value.starts_with("better-auth.admin_session=")
+    assert cookie.value.contains("; Path=/")
+    assert cookie.value.contains("; HttpOnly")
+    assert cookie.value.contains("; SameSite=Lax")
+    assert cookie.value.contains("; Max-Age=604800")
+    let first: str = cookie.value.split(";")[0u64].clone()
+    let wire: str = first["better-auth.admin_session=".len..first.len].clone()
+    let signed: Option<str> = read_signed(wire.clone(), config.cookies.secret.clone())
+    assert signed == Option.Some("admin-token:true".clone())
+    assert read_signed("${wire}x".clone(), config.cookies.secret.clone()) == Option.None
+    assert read_signed(wire.clone(), "wrong-secret-0123456789abcdef".clone()) == Option.None
+    let call: Call = admin_test_call(
+        config.clone(),
+        Option.Some("better-auth.admin_session=${wire}".clone()),
+    )
+    assert admin_read_admin_session_cookie(call.clone(), config.clone())
+        == Option.Some("admin-token:true".clone())
+    let bad_call: Call = admin_test_call(
+        config.clone(),
+        Option.Some("better-auth.admin_session=${wire}x".clone()),
+    )
+    assert admin_read_admin_session_cookie(bad_call, config.clone()) == Option.None
+    let missing_call: Call = admin_test_call(config.clone(), Option.None)
+    assert admin_read_admin_session_cookie(missing_call, config.clone()) == Option.None
+
+    let expire: Header = match admin_expire_cookie_header(config.clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Header { name: "".clone(), value: "".clone() }
+        },
+    }
+    assert expire.value.starts_with("better-auth.admin_session=;")
+    assert expire.value.contains("; Max-Age=0")
+    assert expire.value.contains("; Path=/")
+    assert expire.value.contains("; HttpOnly")
+
+    let marker_wire: str = sign_cookie("true".clone(), config.cookies.secret.clone())
+    let marker_call: Call = admin_test_call(
+        config.clone(),
+        Option.Some("better-auth.dont_remember=${marker_wire}".clone()),
+    )
+    assert admin_read_dont_remember_value(marker_call, config.clone()) == "true"
+    let no_marker_call: Call = admin_test_call(config.clone(), Option.Some("other=value".clone()))
+    assert admin_read_dont_remember_value(no_marker_call, config.clone()) == ""
+}
+
+test "admin_config_validation_schema_mapping_and_feature_metadata" {
+    let config: Config = admin_test_config()
+    validate_config(config.clone())?
+    let feature: Feature = admin_feature(config.clone())?
+    assert feature.name == "admin"
+    assert feature.operations.len() == 15u64
+    assert feature.validators.len() == 12u64
+    assert feature.schema_extensions.len() == 2u64
+    let op_ids: Vec<str> = admin_operation_ids()
+    assert op_ids.len() == 15u64
+    for id in [
+        "setRole".clone(),
+        "getUser".clone(),
+        "createUser".clone(),
+        "adminUpdateUser".clone(),
+        "listUsers".clone(),
+        "listUserSessions".clone(),
+        "unbanUser".clone(),
+        "banUser".clone(),
+        "impersonateUser".clone(),
+        "stopImpersonating".clone(),
+        "revokeUserSession".clone(),
+        "revokeUserSessions".clone(),
+        "removeUser".clone(),
+        "setUserPassword".clone(),
+        "userHasPermission".clone(),
+    ] {
+        assert admin_operation(id.clone())
+        assert admin_operation_id_from_short(id.clone()) == Option.Some(id.clone())
+    }
+    assert admin_operation_id_from_short("updateUser".clone()) == Option.Some("adminUpdateUser".clone())
+    assert admin_operation_id_from_short("hasPermission".clone()) == Option.Some("userHasPermission".clone())
+    assert admin_operation_id_from_short("nope".clone()) == Option.None
+
+    // Expected schema includes admin columns with pinned types and nullability.
+    let schema_result: Result<Schema, AuthError> = try {
+        provide { AdminTestDb } {
+            Result.Ok(schema(config.clone())?)
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    let schema_value: Schema = match schema_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            Schema { schema_name: "".clone(), id_generation: .Text, tables: Vec.new<TableSpec>() }
+        },
+    };
+    let mut_user_found: bool = false
+    let mut_session_found: bool = false
+    for table in schema_value.tables.clone() {
+        if table.name == "user" {
+            mut_user_found = true
+            let mut_cols: Vec<str> = Vec.new<str>()
+            for col in table.columns.clone() {
+                mut_cols.push(col.name.clone())
+            }
+            assert mut_cols.contains("role".clone())
+            assert mut_cols.contains("banned".clone())
+            assert mut_cols.contains("banReason".clone())
+            assert mut_cols.contains("banExpires".clone())
+            assert mut_cols.len() == 11u64
+        } else if table.name == "session" {
+            mut_session_found = true
+            let mut_cols: Vec<str> = Vec.new<str>()
+            for col in table.columns.clone() {
+                mut_cols.push(col.name.clone())
+            }
+            assert mut_cols.contains("impersonatedBy".clone())
+            assert mut_cols.len() == 9u64
+        }
+    }
+    assert mut_user_found
+    assert mut_session_found
+
+    // Disabled config has no admin columns in models.
+    let disabled: Config = admin_test_base()
+    validate_config(disabled.clone())?
+    let disabled_user: ResolvedModel = match resolved_model(disabled.clone(), "user".clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            ResolvedModel { model: "user".clone(), table: "user".clone(), fields: Vec.new<ResolvedField>() }
+        },
+    };
+    for field in disabled_user.fields {
+        assert field.canonical != "role"
+        assert field.canonical != "banned"
+        assert field.canonical != "banReason"
+        assert field.canonical != "banExpires"
+    }
+
+    // Mapped admin columns are preserved and not duplicated.
+    let mut_models: Vec<ModelConfig> = apply_admin_model_entries(config.models.clone())
+    let mut_user_entry: Option<ModelConfig> = Option.None
+    for entry in mut_models.clone() {
+        if entry.model == "user" {
+            mut_user_entry = Option.Some(entry.clone())
+        }
+    }
+    let user_entry: ModelConfig = match mut_user_entry {
+        .Some(value) => value,
+        .None => fail invalid_config(),
+    };
+    let mut_role_count: u64 = 0u64
+    for field in user_entry.additional_fields.clone() {
+        if field.name == "role" {
+            mut_role_count += 1u64
+        }
+    }
+    assert mut_role_count == 1u64
+
+    // Invalid admin configs are rejected.
+    let mismatch: Config = Config {
+        features: Features {
+            admin: false,
+            ..Features.default()
+        },
+        admin: config.admin.clone(),
+        ..config.clone()
+    };
+    let mismatch_rejected: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+    let bad_duration: Config = Config {
+        admin: AdminSettings {
+            default_ban_expires_in: Option.Some(0u64),
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    };
+    let bad_duration_rejected: bool = try {
+        validate_config(bad_duration)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_duration_rejected
+    let bad_role: Config = Config {
+        admin: AdminSettings {
+            admin_roles: ["nope".clone()],
+            admin_roles_explicit: true,
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    };
+    let bad_role_rejected: bool = try {
+        validate_config(bad_role)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_role_rejected
+    let bad_message: Config = Config {
+        admin: AdminSettings {
+            banned_user_message: "".clone(),
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    };
+    let bad_message_rejected: bool = try {
+        validate_config(bad_message)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_message_rejected
+    let disabled_with_fields: Config = Config {
+        features: Features {
+            admin: false,
+            ..Features.default()
+        },
+        admin: AdminSettings.default(),
+        ..config.clone()
+    };
+    let disabled_fields_rejected: bool = try {
+        validate_config(disabled_with_fields)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_fields_rejected
+    let disabled_with_settings: Config = Config {
+        admin: AdminSettings {
+            enabled: false,
+            default_role: "member".clone(),
+            ..AdminSettings.default()
+        },
+        ..admin_test_base()
+    };
+    let disabled_settings_rejected: bool = try {
+        validate_config(disabled_with_settings)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_settings_rejected
+}

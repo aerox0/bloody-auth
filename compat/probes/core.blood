@@ -448,6 +448,8 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation.starts_with("twoFactor.direct.")
         || operation.starts_with("organization.facade.")
         || operation.starts_with("organization.direct.")
+        || operation.starts_with("admin.facade.")
+        || operation.starts_with("admin.direct.")
         || operation == "access.authorize"
 }
 
@@ -3209,6 +3211,11 @@ pub fn core_probe_execute(
     {
         return organization_direct_probe(auth, operation, input)
     }
+    if operation.starts_with("admin.facade.")
+        || operation.starts_with("admin.direct.")
+    {
+        return admin_direct_probe(auth, operation, input)
+    }
     if operation == "access.authorize" {
         return access_probe_authorize(auth, input)
     }
@@ -4389,6 +4396,253 @@ priv fn organization_direct_probe(
         Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
     } catch {
         err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
+}
+
+priv fn admin_probe_required_str(
+    obj: std.json.Value,
+    key: str,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match organization_probe_str(obj, key.clone()) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(identity_input_error("missing admin field ${key}")),
+    }
+}
+
+priv fn admin_probe_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match organization_probe_field(obj, key) {
+        .Some(.Number { .. }) => match organization_probe_field(obj, key) {
+            .Some(value) => value.as_i64(),
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn admin_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    }
+    let payload_value: std.json.Value = organization_probe_payload(input.clone())
+    if operation.starts_with("admin.facade.".clone()) {
+        let suffix: str = operation["admin.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "setRole" || suffix == "setUserRole" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let role: std.json.Value = match organization_probe_field(payload_value.clone(), "role".clone()) {
+                    .Some(value) => value,
+                    .None => return Result.Err(identity_input_error("missing admin field role")),
+                }
+                let value: bloody_auth.AdminUserEnvelope = bloody_auth.api_admin_set_role(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminSetRoleInput {
+                        user_id: user_id,
+                        role: role,
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "getUser" {
+                let id: str = admin_probe_required_str(payload_value.clone(), "id".clone())?
+                let value: bloody_auth.AdminUserRecord = bloody_auth.api_admin_get_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminGetUserInput { id: id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "createUser" {
+                let email: str = admin_probe_required_str(payload_value.clone(), "email".clone())?
+                let name: str = admin_probe_required_str(payload_value.clone(), "name".clone())?
+                let value: bloody_auth.AdminUserEnvelope = bloody_auth.api_admin_create_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminCreateUserInput {
+                        email: email,
+                        name: name,
+                        password: organization_probe_str(payload_value.clone(), "password".clone()),
+                        role: organization_probe_field(payload_value.clone(), "role".clone()),
+                        data: organization_probe_field(payload_value.clone(), "data".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "adminUpdateUser" || suffix == "updateUser" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let data: std.json.Value = match organization_probe_field(payload_value.clone(), "data".clone()) {
+                    .Some(value) => value,
+                    .None => return Result.Err(identity_input_error("missing admin field data")),
+                }
+                let value: bloody_auth.AdminUserRecord = bloody_auth.api_admin_update_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUpdateUserInput {
+                        user_id: user_id,
+                        data: data,
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "listUsers" {
+                let value: bloody_auth.AdminListUsersOutput = bloody_auth.api_admin_list_users(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminListUsersInput {
+                        search_value: organization_probe_str(payload_value.clone(), "searchValue".clone()),
+                        search_field: organization_probe_str(payload_value.clone(), "searchField".clone()),
+                        search_operator: organization_probe_str(payload_value.clone(), "searchOperator".clone()),
+                        limit: organization_probe_u64(payload_value.clone(), "limit".clone()),
+                        offset: organization_probe_u64(payload_value.clone(), "offset".clone()),
+                        sort_by: organization_probe_str(payload_value.clone(), "sortBy".clone()),
+                        sort_direction: organization_probe_str(payload_value.clone(), "sortDirection".clone()),
+                        filter_field: organization_probe_str(payload_value.clone(), "filterField".clone()),
+                        filter_value: organization_probe_field(payload_value.clone(), "filterValue".clone()),
+                        filter_operator: organization_probe_str(payload_value.clone(), "filterOperator".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "listUserSessions" || suffix == "adminListUserSessions" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminListUserSessionsOutput = bloody_auth.api_admin_list_user_sessions(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUserIdInput { user_id: user_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "unbanUser" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminUserEnvelope = bloody_auth.api_admin_unban_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUserIdInput { user_id: user_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "banUser" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminUserEnvelope = bloody_auth.api_admin_ban_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminBanUserInput {
+                        user_id: user_id,
+                        ban_reason: organization_probe_str(payload_value.clone(), "banReason".clone()),
+                        ban_expires_in: admin_probe_i64(payload_value.clone(), "banExpiresIn".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "impersonateUser" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminSessionEnvelope = bloody_auth.api_admin_impersonate_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUserIdInput { user_id: user_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "stopImpersonating" {
+                let value: bloody_auth.AdminSessionEnvelope = bloody_auth.api_admin_stop_impersonating(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminStopImpersonatingInput {},
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "revokeUserSession" {
+                let session_token: str = admin_probe_required_str(payload_value.clone(), "sessionToken".clone())?
+                let value: bloody_auth.AdminSuccessOutput = bloody_auth.api_admin_revoke_user_session(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminRevokeUserSessionInput { session_token: session_token },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "revokeUserSessions" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminSuccessOutput = bloody_auth.api_admin_revoke_user_sessions(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUserIdInput { user_id: user_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "removeUser" {
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminSuccessOutput = bloody_auth.api_admin_remove_user(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminUserIdInput { user_id: user_id },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "setUserPassword" {
+                let new_password: str = admin_probe_required_str(payload_value.clone(), "newPassword".clone())?
+                let user_id: str = admin_probe_required_str(payload_value.clone(), "userId".clone())?
+                let value: bloody_auth.AdminStatusOutput = bloody_auth.api_admin_set_user_password(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminSetUserPasswordInput {
+                        new_password: new_password,
+                        user_id: user_id,
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "userHasPermission" || suffix == "hasPermission" {
+                let value: bloody_auth.AdminHasPermissionOutput = bloody_auth.api_admin_user_has_permission(
+                    auth,
+                    ctx,
+                    bloody_auth.AdminHasPermissionInput {
+                        user_id: organization_probe_str(payload_value.clone(), "userId".clone()),
+                        role: organization_probe_str(payload_value.clone(), "role".clone()),
+                        permission: organization_probe_field(payload_value.clone(), "permission".clone()),
+                        permissions: organization_probe_field(payload_value.clone(), "permissions".clone()),
+                    },
+                )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error("unknown admin facade operation")))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    let suffix: str = operation["admin.direct.".len..operation.len].clone()
+    let op_id: str = match bloody_auth.admin_operation_id_from_short(suffix.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(identity_input_error("unknown admin direct operation")),
+    }
+    let payload: str = payload_value.encode()
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err)
     };
     match outcome {
         .Ok(reply) => linked_probe_reply_envelope(reply),

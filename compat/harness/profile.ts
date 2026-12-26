@@ -442,6 +442,25 @@ export type ProfileOrganizationConfig = {
   schema?: ProfileOrganizationSchemaConfig;
 };
 
+export type ProfileAdminSchemaConfig = {
+  user?: { fields?: Record<string, string> };
+  session?: { fields?: Record<string, string> };
+};
+
+export type ProfileAdminConfig = {
+  defaultRole?: string;
+  adminRoles?: string[];
+  defaultBanReason?: string;
+  defaultBanExpiresIn?: number;
+  impersonationSessionDuration?: number;
+  bannedUserMessage?: string;
+  allowImpersonatingAdmins?: boolean;
+  adminUserIds?: string[];
+  statements?: Record<string, string[]>;
+  roles?: Record<string, Record<string, string[]>>;
+  schema?: ProfileAdminSchemaConfig;
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -457,6 +476,7 @@ export type Profile = {
   oauthProxy?: ProfileOAuthProxyConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
+  admin?: ProfileAdminConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -495,6 +515,7 @@ const PROFILE_KEYS = new Set([
   "oauthProxy",
   "twoFactor",
   "organization",
+  "admin",
   "effects",
   "nodeEnv",
   "fixture",
@@ -515,6 +536,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauthProxy",
   "twoFactor",
   "organization",
+  "admin",
   "effects",
   "nodeEnv",
 ]);
@@ -2599,6 +2621,331 @@ function parseOrganizationStatements(
   return out;
 }
 
+const ADMIN_DEFAULT_STATEMENTS: Record<string, string[]> = {
+  user: [
+    "create",
+    "list",
+    "set-role",
+    "ban",
+    "impersonate",
+    "impersonate-admins",
+    "delete",
+    "set-password",
+    "set-email",
+    "set-phone",
+    "get",
+    "update",
+  ],
+  session: ["list", "revoke", "delete"],
+};
+
+const ADMIN_DEFAULT_ROLES: Record<string, Record<string, string[]>> = {
+  admin: {
+    user: [
+      "create",
+      "list",
+      "set-role",
+      "ban",
+      "impersonate",
+      "delete",
+      "set-password",
+      "set-email",
+      "set-phone",
+      "get",
+      "update",
+    ],
+    session: ["list", "revoke", "delete"],
+  },
+  user: {
+    user: [],
+    session: [],
+  },
+};
+
+const ADMIN_MAX_DURATION_SECONDS = 31_536_000;
+
+function parseAdminString(
+  value: unknown,
+  label: string,
+  maxLength: number,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > maxLength ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded string`);
+  }
+  return value;
+}
+
+function parseAdminDuration(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value <= 0 ||
+    value > ADMIN_MAX_DURATION_SECONDS
+  ) {
+    throw new TypeError(`${label} must be a positive integer of at most one year`);
+  }
+  return value;
+}
+
+export function parseAdminConfig(value: unknown): ProfileAdminConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile admin must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "defaultRole",
+      "adminRoles",
+      "defaultBanReason",
+      "defaultBanExpiresIn",
+      "impersonationSessionDuration",
+      "bannedUserMessage",
+      "allowImpersonatingAdmins",
+      "adminUserIds",
+      "statements",
+      "roles",
+      "schema",
+    ]),
+    "admin",
+  );
+  rejectCallbackValue(value, "admin");
+  const config: ProfileAdminConfig = {};
+  if (value.defaultRole !== undefined) {
+    const role = parseAdminString(value.defaultRole, "admin.defaultRole", 128);
+    if (!ORGANIZATION_TOKEN.test(role)) {
+      throw new TypeError("admin.defaultRole must be a role token");
+    }
+    config.defaultRole = role;
+  }
+  if (value.adminRoles !== undefined) {
+    let rawRoles: unknown[];
+    if (typeof value.adminRoles === "string") {
+      rawRoles = value.adminRoles.split(",").map((entry) => entry.trim());
+    } else if (Array.isArray(value.adminRoles)) {
+      rawRoles = value.adminRoles;
+    } else {
+      throw new TypeError("admin.adminRoles must be a string or string array");
+    }
+    if (rawRoles.length === 0) {
+      throw new TypeError("admin.adminRoles must not be empty");
+    }
+    const roles: string[] = [];
+    for (const raw of rawRoles) {
+      const role = parseAdminString(raw, "admin.adminRoles", 128);
+      if (!ORGANIZATION_TOKEN.test(role)) {
+        throw new TypeError("admin.adminRoles has an invalid role token");
+      }
+      if (roles.includes(role)) {
+        throw new TypeError("admin.adminRoles must not contain duplicates");
+      }
+      roles.push(role);
+    }
+    config.adminRoles = roles;
+  }
+  if (value.defaultBanReason !== undefined) {
+    config.defaultBanReason = parseAdminString(
+      value.defaultBanReason,
+      "admin.defaultBanReason",
+      512,
+    );
+  }
+  if (value.defaultBanExpiresIn !== undefined) {
+    config.defaultBanExpiresIn = parseAdminDuration(
+      value.defaultBanExpiresIn,
+      "admin.defaultBanExpiresIn",
+    );
+  }
+  if (value.impersonationSessionDuration !== undefined) {
+    config.impersonationSessionDuration = parseAdminDuration(
+      value.impersonationSessionDuration,
+      "admin.impersonationSessionDuration",
+    );
+  }
+  if (value.bannedUserMessage !== undefined) {
+    config.bannedUserMessage = parseAdminString(
+      value.bannedUserMessage,
+      "admin.bannedUserMessage",
+      1024,
+    );
+  }
+  if (value.allowImpersonatingAdmins !== undefined) {
+    if (typeof value.allowImpersonatingAdmins !== "boolean") {
+      throw new TypeError("admin.allowImpersonatingAdmins must be a boolean");
+    }
+    config.allowImpersonatingAdmins = value.allowImpersonatingAdmins;
+  }
+  if (value.adminUserIds !== undefined) {
+    if (!Array.isArray(value.adminUserIds)) {
+      throw new TypeError("admin.adminUserIds must be a string array");
+    }
+    const ids: string[] = [];
+    for (const raw of value.adminUserIds) {
+      const id = parseAdminString(raw, "admin.adminUserIds", 128);
+      if (ids.includes(id)) {
+        throw new TypeError("admin.adminUserIds must not contain duplicates");
+      }
+      ids.push(id);
+    }
+    config.adminUserIds = ids;
+  }
+  let effectiveStatements: Record<string, string[]> | null = null;
+  if (value.statements !== undefined) {
+    effectiveStatements = parseOrganizationStatements(
+      value.statements,
+      "admin.statements",
+    );
+    config.statements = effectiveStatements;
+  }
+  if (value.roles !== undefined) {
+    if (!isPlainRecord(value.roles)) {
+      throw new TypeError("admin.roles must be a plain object");
+    }
+    const roles: Record<string, Record<string, string[]>> = {};
+    const statements = effectiveStatements ?? ADMIN_DEFAULT_STATEMENTS;
+    for (const [name, rawStatements] of Object.entries(value.roles)) {
+      if (!ORGANIZATION_TOKEN.test(name)) {
+        throw new TypeError("admin.roles has an invalid role name");
+      }
+      if (!isPlainRecord(rawStatements)) {
+        throw new TypeError(`admin.roles.${name} must be a plain object`);
+      }
+      const parsedStatements: Record<string, string[]> = {};
+      for (const [resource, rawActions] of Object.entries(rawStatements)) {
+        const allowed = statements[resource];
+        if (!allowed) {
+          throw new TypeError(`admin.roles.${name} references unknown resource ${resource}`);
+        }
+        if (!Array.isArray(rawActions)) {
+          throw new TypeError(`admin.roles.${name}.${resource} must be an array`);
+        }
+        const actions: string[] = [];
+        for (const action of rawActions) {
+          if (typeof action !== "string" || !allowed.includes(action)) {
+            throw new TypeError(`admin.roles.${name}.${resource} has an invalid action`);
+          }
+          if (actions.includes(action)) {
+            throw new TypeError(`admin.roles.${name}.${resource} has duplicate actions`);
+          }
+          actions.push(action);
+        }
+        parsedStatements[resource] = actions;
+      }
+      roles[name] = parsedStatements;
+    }
+    if (Object.keys(roles).length === 0) {
+      throw new TypeError("admin.roles must not be empty");
+    }
+    if (config.adminRoles !== undefined) {
+      const names = Object.keys(roles).map((name) => name.toLowerCase());
+      for (const role of config.adminRoles) {
+        if (!names.includes(role.toLowerCase())) {
+          throw new TypeError(
+            `admin.adminRoles references undefined role ${role}`,
+          );
+        }
+      }
+    }
+    config.roles = roles;
+  } else if (config.adminRoles !== undefined && effectiveStatements !== null) {
+    const roleNames = Object.keys(ADMIN_DEFAULT_ROLES).map((name) =>
+      name.toLowerCase(),
+    );
+    for (const role of config.adminRoles) {
+      if (!roleNames.includes(role.toLowerCase())) {
+        throw new TypeError(
+          `admin.adminRoles references undefined role ${role}`,
+        );
+      }
+    }
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("admin.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["user", "session"]), "admin.schema");
+    const schema: ProfileAdminSchemaConfig = {};
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("admin.schema.user must be a plain object");
+      }
+      assertKnownKeys(value.schema.user, new Set(["fields"]), "admin.schema.user");
+      if (value.schema.user.fields !== undefined) {
+        if (!isPlainRecord(value.schema.user.fields)) {
+          throw new TypeError("admin.schema.user.fields must be a plain object");
+        }
+        assertKnownKeys(
+          value.schema.user.fields,
+          new Set(["role", "banned", "banReason", "banExpires"]),
+          "admin.schema.user.fields",
+        );
+        const fields: Record<string, string> = {};
+        for (const [canonical, column] of Object.entries(
+          value.schema.user.fields,
+        )) {
+          if (
+            typeof column !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+          ) {
+            throw new TypeError(
+              `admin.schema.user.fields.${canonical} must be a column name`,
+            );
+          }
+          fields[canonical] = column;
+        }
+        if (Object.keys(fields).length > 0) {
+          schema.user = { fields };
+        }
+      }
+    }
+    if (value.schema.session !== undefined) {
+      if (!isPlainRecord(value.schema.session)) {
+        throw new TypeError("admin.schema.session must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.session,
+        new Set(["fields"]),
+        "admin.schema.session",
+      );
+      if (value.schema.session.fields !== undefined) {
+        if (!isPlainRecord(value.schema.session.fields)) {
+          throw new TypeError("admin.schema.session.fields must be a plain object");
+        }
+        assertKnownKeys(
+          value.schema.session.fields,
+          new Set(["impersonatedBy"]),
+          "admin.schema.session.fields",
+        );
+        const fields: Record<string, string> = {};
+        for (const [canonical, column] of Object.entries(
+          value.schema.session.fields,
+        )) {
+          if (
+            typeof column !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+          ) {
+            throw new TypeError(
+              `admin.schema.session.fields.${canonical} must be a column name`,
+            );
+          }
+          fields[canonical] = column;
+        }
+        if (Object.keys(fields).length > 0) {
+          schema.session = { fields };
+        }
+      }
+    }
+    if (Object.keys(schema).length > 0) {
+      config.schema = schema;
+    }
+  }
+  return config;
+}
+
 export function parseOrganizationConfig(
   value: unknown,
 ): ProfileOrganizationConfig {
@@ -4402,6 +4749,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.organization !== undefined) {
     reference.organization = parseOrganizationConfig(profile.organization);
   }
+  if (profile.admin !== undefined) {
+    reference.admin = parseAdminConfig(profile.admin);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -4435,6 +4785,7 @@ export function validateReferenceProfile(
     value.organization !== undefined
       ? parseOrganizationConfig(value.organization)
       : undefined;
+  if (value.admin !== undefined) parseAdminConfig(value.admin);
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

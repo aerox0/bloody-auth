@@ -14,6 +14,7 @@ import {
   type ProfileDeliveryFixture,
   type ProfileTwoFactorConfig,
   type ProfileOrganizationConfig,
+  type ProfileAdminConfig,
   type ProfileHookFixture,
   type ReferenceProfile,
 } from "./profile.js";
@@ -228,6 +229,89 @@ async function loadReferenceOrganizationFactory(
     throw new Error("Reference organization plugin is unavailable");
   }
   return factory;
+}
+
+type ReferenceAdminFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceAdminFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceAdminFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/admin");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    admin?: ReferenceAdminFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.admin ??
+    (isRecord(loaded.default) && typeof loaded.default.admin === "function"
+      ? (loaded.default.admin as ReferenceAdminFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference admin plugin is unavailable");
+  }
+  return factory;
+}
+
+const ADMIN_DEFAULT_STATEMENTS: Record<string, string[]> = {
+  user: [
+    "create",
+    "list",
+    "set-role",
+    "ban",
+    "impersonate",
+    "impersonate-admins",
+    "delete",
+    "set-password",
+    "set-email",
+    "set-phone",
+    "get",
+    "update",
+  ],
+  session: ["list", "revoke", "delete"],
+};
+
+async function referenceAdminPluginOptions(
+  config: ProfileAdminConfig,
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<Record<string, unknown>> {
+  const options: Record<string, unknown> = {};
+  if (config.defaultRole !== undefined) options.defaultRole = config.defaultRole;
+  if (config.adminRoles !== undefined) options.adminRoles = config.adminRoles;
+  if (config.defaultBanReason !== undefined) {
+    options.defaultBanReason = config.defaultBanReason;
+  }
+  if (config.defaultBanExpiresIn !== undefined) {
+    options.defaultBanExpiresIn = config.defaultBanExpiresIn;
+  }
+  if (config.impersonationSessionDuration !== undefined) {
+    options.impersonationSessionDuration = config.impersonationSessionDuration;
+  }
+  if (config.bannedUserMessage !== undefined) {
+    options.bannedUserMessage = config.bannedUserMessage;
+  }
+  if (config.allowImpersonatingAdmins !== undefined) {
+    options.allowImpersonatingAdmins = config.allowImpersonatingAdmins;
+  }
+  if (config.adminUserIds !== undefined) {
+    options.adminUserIds = config.adminUserIds;
+  }
+  if (config.schema !== undefined) options.schema = config.schema;
+  if (config.statements !== undefined || config.roles !== undefined) {
+    const access = await loadReferenceAccessModule(cloneRequire);
+    const statements = config.statements ?? ADMIN_DEFAULT_STATEMENTS;
+    const ac = access.createAccessControl(statements);
+    options.ac = ac;
+    if (config.roles !== undefined) {
+      const roles: Record<string, unknown> = {};
+      for (const [name, roleStatements] of Object.entries(config.roles)) {
+        roles[name] = ac.newRole(roleStatements);
+      }
+      options.roles = roles;
+    }
+  }
+  return options;
 }
 
 async function loadReferenceAccessModule(
@@ -525,6 +609,18 @@ export async function migrateReference(
               config.organization,
               cloneRequire,
             ),
+          ),
+        ];
+      }
+      if (config.admin !== undefined) {
+        const factory = await loadReferenceAdminFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(
+            await referenceAdminPluginOptions(config.admin, cloneRequire),
           ),
         ];
       }
@@ -3464,6 +3560,93 @@ async function runReferenceLinkedDirect(
   }
 }
 
+async function runReferenceAdminDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("admin.facade.");
+  const suffix = isFacade
+    ? operation.slice("admin.facade.".length)
+    : operation.startsWith("admin.direct.")
+      ? operation.slice("admin.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    setRole: "setRole",
+    setUserRole: "setRole",
+    getUser: "getUser",
+    createUser: "createUser",
+    adminUpdateUser: "adminUpdateUser",
+    updateUser: "adminUpdateUser",
+    listUsers: "listUsers",
+    listUserSessions: "listUserSessions",
+    adminListUserSessions: "listUserSessions",
+    unbanUser: "unbanUser",
+    banUser: "banUser",
+    impersonateUser: "impersonateUser",
+    stopImpersonating: "stopImpersonating",
+    revokeUserSession: "revokeUserSession",
+    revokeUserSessions: "revokeUserSessions",
+    removeUser: "removeUser",
+    setUserPassword: "setUserPassword",
+    userHasPermission: "userHasPermission",
+    hasPermission: "userHasPermission",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown admin direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const hasHeaders = headers.has("cookie");
+  const body = isRecord(input.body) ? input.body : {};
+  const query = isRecord(input.query) ? input.query : {};
+  const getMethods = new Set(["getUser", "listUsers"]);
+  let args: Record<string, unknown>;
+  if (getMethods.has(methodName)) {
+    args = { query };
+  } else if (methodName === "stopImpersonating") {
+    args = {};
+  } else {
+    args = { body };
+  }
+  if (hasHeaders) args.headers = headers;
+  try {
+    const raw = await (
+      method as (args: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args);
+    const rendered = raw === undefined ? null : raw;
+    return isFacade
+      ? { ok: true, status: 200, value: rendered }
+      : { ok: true, status: 200, value: rendered, headers: [] };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: [],
+    };
+  }
+}
+
 async function runReferenceTwoFactorDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -4399,6 +4582,20 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const adminConfig = workerConfig.profile.admin;
+          if (adminConfig) {
+            const adminFactory =
+              await loadReferenceAdminFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              adminFactory(
+                await referenceAdminPluginOptions(adminConfig, cloneRequire),
+              ),
+            ];
+          }
           const genericOAuthConfig = workerConfig.profile.genericOAuth;
           if (genericOAuthConfig) {
             const built = await referenceGenericOAuthBuild(
@@ -4910,6 +5107,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceOrganizationDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("admin.facade.") ||
+              message.operation.startsWith("admin.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceAdminDirect(
               authApi,
               message.operation,
               message.input,

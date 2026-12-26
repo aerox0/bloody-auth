@@ -416,6 +416,7 @@ priv fn parse_models(
     features: bloody_auth.Features,
     two_factor_table: str,
     organization: bloody_auth.OrganizationSettings,
+    admin: bloody_auth.AdminSettings,
 ) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
     let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
@@ -489,6 +490,9 @@ priv fn parse_models(
     }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
+    }
+    if features.admin {
+        mut_models = bloody_auth.apply_admin_model_entries(mut_models)
     }
     mut_models
 }
@@ -2662,6 +2666,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "generic_oauth".clone(),
                 "oauth_popup".clone(),
                 "oauth_proxy".clone(),
+                "admin".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
@@ -2671,7 +2676,8 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 organization: opt_bool(table.clone(), "organization", defaults.organization)?,
                 generic_oauth: opt_bool(table.clone(), "generic_oauth", defaults.generic_oauth)?,
                 oauth_popup: opt_bool(table.clone(), "oauth_popup", defaults.oauth_popup)?,
-                oauth_proxy: opt_bool(table, "oauth_proxy", defaults.oauth_proxy)?,
+                oauth_proxy: opt_bool(table.clone(), "oauth_proxy", defaults.oauth_proxy)?,
+                admin: opt_bool(table, "admin", defaults.admin)?,
             }
         },
     }
@@ -3167,6 +3173,123 @@ priv fn parse_organization(
                 teams_allow_removing_all_teams: opt_bool(table.clone(), "teams_allow_removing_all_teams", defaults.teams_allow_removing_all_teams)?,
                 dynamic_access_control_enabled: opt_bool(table.clone(), "dynamic_access_control_enabled", defaults.dynamic_access_control_enabled)?,
                 dynamic_maximum_roles_per_organization: opt_u64_option(table.clone(), "dynamic_maximum_roles_per_organization")?,
+            }
+        },
+    }
+}
+
+priv fn parse_admin(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.AdminSettings fails { HostError } {
+    let defaults: bloody_auth.AdminSettings =
+        bloody_auth.AdminSettings.default()
+    match table_field(auth, "admin")? {
+        .None => bloody_auth.AdminSettings {
+            enabled: features.admin,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "default_role".clone(),
+                "admin_roles".clone(),
+                "default_ban_reason".clone(),
+                "default_ban_expires_in".clone(),
+                "impersonation_session_duration".clone(),
+                "banned_user_message".clone(),
+                "allow_impersonating_admins".clone(),
+                "admin_user_ids".clone(),
+                "statements".clone(),
+                "role_statements".clone(),
+            ], "auth.admin")?
+            let mut_statements: Vec<bloody_auth.AccessStatement> =
+                Vec.new<bloody_auth.AccessStatement>()
+            match table.get("statements") {
+                .None => (),
+                .Some(value) => mut_statements = parse_access_statements(value, "auth.admin.statements")?,
+            }
+            let mut_roles: Vec<bloody_auth.AccessRoleDefinition> =
+                Vec.new<bloody_auth.AccessRoleDefinition>()
+            match table.get("role_statements") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["role".clone(), "resource".clone(), "actions".clone()], "auth.admin.role_statements")?
+                                    let role_name: str = required_str(item.clone(), "role")?
+                                    let statement: bloody_auth.AccessStatement = bloody_auth.AccessStatement {
+                                        resource: required_str(item.clone(), "resource")?,
+                                        actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                                    }
+                                    let found: Option<u64> = Option.None
+                                    let ri: u64 = 0u64
+                                    while ri < mut_roles.len() {
+                                        if mut_roles[ri].name == role_name {
+                                            found = Option.Some(ri)
+                                        }
+                                        ri += 1u64
+                                    }
+                                    match found {
+                                        .Some(index) => {
+                                            let existing: Vec<bloody_auth.AccessStatement> = mut_roles[index].statements.clone()
+                                            existing.push(statement)
+                                            mut_roles[index] = bloody_auth.AccessRoleDefinition {
+                                                name: role_name.clone(),
+                                                statements: existing,
+                                            }
+                                        },
+                                        .None => {
+                                            let list: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+                                            list.push(statement)
+                                            mut_roles.push(bloody_auth.AccessRoleDefinition {
+                                                name: role_name,
+                                                statements: list,
+                                            })
+                                        },
+                                    }
+                                },
+                                _ => fail invalid_config("auth.admin.role_statements entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.admin.role_statements must be an array of tables"),
+                },
+            }
+            let admin_roles: Vec<str> = opt_str_array(
+                table.clone(),
+                "admin_roles",
+                defaults.admin_roles.clone(),
+            )?
+            let admin_roles_explicit: bool = match table.get("admin_roles") {
+                .None => false,
+                .Some(_) => true,
+            }
+            let ban_reason_text: str = opt_str(
+                table.clone(),
+                "default_ban_reason",
+                "".clone(),
+            )?
+            let default_ban_reason: Option<str> = if ban_reason_text.is_empty() {
+                Option.None
+            } else {
+                Option.Some(ban_reason_text)
+            }
+            bloody_auth.AdminSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.admin)?,
+                default_role: opt_str(table.clone(), "default_role", defaults.default_role)?,
+                admin_roles: admin_roles,
+                admin_roles_explicit: admin_roles_explicit,
+                default_ban_reason: default_ban_reason,
+                default_ban_expires_in: opt_u64_option(table.clone(), "default_ban_expires_in")?,
+                impersonation_session_duration: opt_u64_option(table.clone(), "impersonation_session_duration")?,
+                banned_user_message: opt_str(table.clone(), "banned_user_message", defaults.banned_user_message)?,
+                allow_impersonating_admins: opt_bool(table.clone(), "allow_impersonating_admins", defaults.allow_impersonating_admins)?,
+                admin_user_ids: opt_str_array(table.clone(), "admin_user_ids", Vec.new<str>())?,
+                statements: mut_statements,
+                roles: mut_roles,
             }
         },
     }
@@ -3912,6 +4035,7 @@ pub fn load_settings(
         "generic_oauth".clone(),
         "oauth_popup".clone(),
         "oauth_proxy".clone(),
+        "admin".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -3948,6 +4072,8 @@ pub fn load_settings(
         parse_two_factor(auth.clone(), features.clone())?
     let organization: bloody_auth.OrganizationSettings =
         parse_organization(auth.clone(), features.clone())?
+    let admin: bloody_auth.AdminSettings =
+        parse_admin(auth.clone(), features.clone())?
     let generic_oauth: bloody_auth.GenericOAuthSettings =
         parse_generic_oauth(auth.clone(), features.clone())?
     let oauth_popup: bloody_auth.OAuthPopupSettings =
@@ -3994,7 +4120,7 @@ pub fn load_settings(
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
     let models: Vec<bloody_auth.ModelConfig> =
-        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone())?
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -4149,6 +4275,7 @@ pub fn load_settings(
         generic_oauth: generic_oauth,
         oauth_popup: oauth_popup,
         oauth_proxy: oauth_proxy,
+        admin: admin,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

@@ -23,6 +23,7 @@ import {
   parseOAuthProxyConfig,
   parseTwoFactorConfig,
   parseOrganizationConfig,
+  parseAdminConfig,
   validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
   type ProfileOAuthProvider,
@@ -1058,6 +1059,69 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         table: profile.twoFactor?.twoFactorTable ?? "twoFactor",
         fields,
         additionalFields: [],
+      });
+    }
+  }
+  const adminSchema = profile.admin?.schema;
+  const adminUserColumns = adminSchema?.user?.fields ?? {};
+  const adminUserFields = Object.entries(adminUserColumns);
+  if (adminUserFields.length > 0) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    for (const [name, column] of adminUserFields) {
+      if (userMapping.additionalFields.some((field) => field.name === name)) {
+        continue;
+      }
+      const type = name === "banned" ? "boolean" : name === "banExpires" ? "date" : "string";
+      userMapping.additionalFields.push({
+        name,
+        column,
+        type,
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        ...(name === "banned" ? { defaultJson: "false" } : {}),
+      });
+    }
+  }
+  const impersonatedColumn = adminSchema?.session?.fields?.impersonatedBy;
+  if (impersonatedColumn !== undefined) {
+    let sessionMapping = mappings.find((mapping) => mapping.model === "session");
+    if (!sessionMapping) {
+      sessionMapping = {
+        model: "session",
+        table: "session",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(sessionMapping);
+    }
+    if (
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "impersonatedBy",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "impersonatedBy",
+        column: impersonatedColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
       });
     }
   }
@@ -2412,6 +2476,8 @@ function hostConfigToml(
     profile.organization !== undefined
       ? parseOrganizationConfig(profile.organization)
       : undefined;
+  const adminConfig =
+    profile.admin !== undefined ? parseAdminConfig(profile.admin) : undefined;
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
@@ -2765,6 +2831,7 @@ function hostConfigToml(
     `session_cache = ${sessionCache ? "true" : "false"}`,
     `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
     `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
+    `admin = ${adminConfig !== undefined ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -3478,6 +3545,57 @@ function hostConfigToml(
                   ? [`veto_value = ${tomlString(hook.vetoValue)}`]
                   : []),
               ])
+            : []),
+        ]
+      : []),
+    ...(adminConfig !== undefined
+      ? [
+          "",
+          "[auth.admin]",
+          "enabled = true",
+          ...(adminConfig.defaultRole !== undefined
+            ? [`default_role = ${tomlString(adminConfig.defaultRole)}`]
+            : []),
+          ...(adminConfig.adminRoles !== undefined
+            ? [`admin_roles = ${JSON.stringify(adminConfig.adminRoles)}`]
+            : []),
+          ...(adminConfig.defaultBanReason !== undefined
+            ? [`default_ban_reason = ${tomlString(adminConfig.defaultBanReason)}`]
+            : []),
+          ...(adminConfig.defaultBanExpiresIn !== undefined
+            ? [`default_ban_expires_in = ${adminConfig.defaultBanExpiresIn}`]
+            : []),
+          ...(adminConfig.impersonationSessionDuration !== undefined
+            ? [`impersonation_session_duration = ${adminConfig.impersonationSessionDuration}`]
+            : []),
+          ...(adminConfig.bannedUserMessage !== undefined
+            ? [`banned_user_message = ${tomlString(adminConfig.bannedUserMessage)}`]
+            : []),
+          `allow_impersonating_admins = ${adminConfig.allowImpersonatingAdmins ? "true" : "false"}`,
+          `admin_user_ids = ${JSON.stringify(adminConfig.adminUserIds ?? [])}`,
+          ...(adminConfig.statements !== undefined
+            ? Object.entries(adminConfig.statements).flatMap(
+                ([resource, actions]) => [
+                  "",
+                  "[[auth.admin.statements]]",
+                  `resource = ${tomlString(resource)}`,
+                  `actions = ${JSON.stringify(actions)}`,
+                ],
+              )
+            : []),
+          ...(adminConfig.roles !== undefined
+            ? Object.entries(adminConfig.roles).flatMap(
+                ([roleName, roleStatements]) =>
+                  Object.entries(roleStatements).flatMap(
+                    ([resource, actions]) => [
+                      "",
+                      "[[auth.admin.role_statements]]",
+                      `role = ${tomlString(roleName)}`,
+                      `resource = ${tomlString(resource)}`,
+                      `actions = ${JSON.stringify(actions)}`,
+                    ],
+                  ),
+              )
             : []),
         ]
       : []),

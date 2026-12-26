@@ -1,0 +1,556 @@
+namespace bloody_auth
+
+/// Authoritative admin-related fields read from a user row.
+@derive(Eq)
+pub struct AdminUserState {
+    pub role: Option<str>,
+    pub banned: bool,
+    pub ban_reason: Option<str>,
+    pub ban_expires: Option<str>,
+}
+
+@derive(Eq)
+pub struct AdminSessionState {
+    pub impersonated_by: Option<str>,
+}
+
+priv fn admin_json_str_field(value: std.json.Value, name: str) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return match values[i].clone() {
+                        .Str { value: text } => Option.Some(text),
+                        _ => Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn admin_json_opt_str_field(value: std.json.Value, name: str) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return match values[i].clone() {
+                        .Str { value: text } => Option.Some(text),
+                        .Null => Option.None,
+                        _ => Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn admin_json_bool_field(value: std.json.Value, name: str) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return match values[i].clone() {
+                        .Bool { value: flag } => flag,
+                        _ => false,
+                    }
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn admin_user_state_from_json(text: str) -> AdminUserState {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => AdminUserState {
+            role: admin_json_opt_str_field(value.clone(), "role".clone()),
+            banned: admin_json_bool_field(value.clone(), "banned".clone()),
+            ban_reason: admin_json_opt_str_field(value.clone(), "banReason".clone()),
+            ban_expires: admin_json_opt_str_field(value, "banExpires".clone()),
+        },
+        .None => AdminUserState {
+            role: Option.None,
+            banned: false,
+            ban_reason: Option.None,
+            ban_expires: Option.None,
+        },
+    }
+}
+
+pub fn admin_user_state(
+    config: Config,
+    user_id: str,
+) -> Option<AdminUserState> needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        user_id.clone(),
+    )?
+    match fetch_all_additional_row(
+        config.clone(),
+        "user".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => {
+            let canonical: str =
+                project_all_additional_output(row, "user".clone(), config)?;
+            Option.Some(admin_user_state_from_json(canonical))
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn admin_session_state_from_json(text: str) -> AdminSessionState {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => AdminSessionState {
+            impersonated_by: admin_json_opt_str_field(value, "impersonatedBy".clone()),
+        },
+        .None => AdminSessionState {
+            impersonated_by: Option.None,
+        },
+    }
+}
+
+pub fn admin_session_impersonated_by(
+    config: Config,
+    session_id: str,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "id".clone(),
+        session_id.clone(),
+    )?
+    match fetch_all_additional_row(
+        config.clone(),
+        "session".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => {
+            let canonical: str =
+                project_all_additional_output(row, "session".clone(), config)?;
+            admin_session_state_from_json(canonical).impersonated_by
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn admin_ban_is_expired(state: AdminUserState, now_ms: i64) -> bool {
+    if !state.banned {
+        return false
+    }
+    match state.ban_expires.clone() {
+        .Some(text) => match session_timestamp_ms(text) {
+            .Some(ms) => ms < now_ms,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn admin_ban_is_active(state: AdminUserState, now_ms: i64) -> bool {
+    state.banned && !admin_ban_is_expired(state, now_ms)
+}
+
+pub fn admin_clear_expired_ban(
+    config: Config,
+    user_id: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let update_json: str =
+        "{\"banned\":false,\"banReason\":null,\"banExpires\":null}"
+    let _ = update_user_with_config(
+        config.clone(),
+        user_id.clone(),
+        update_json,
+    )?
+    ()
+}
+
+pub fn admin_banned_error(config: Config) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        403u16,
+        "BANNED_USER".clone(),
+        config.admin.banned_user_message.clone(),
+    )
+}
+
+/// Shared session-create ban gate mirroring the upstream admin plugin's
+/// `session.create.before` database hook: an expired temporary ban is cleared
+/// and allowed; an active ban rejects session creation with 403 BANNED_USER.
+pub fn admin_check_session_creation_allowed(
+    config: Config,
+    user_id: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if !config.features.admin || !config.admin.enabled {
+        return
+    }
+    let state: Option<AdminUserState> = admin_user_state(config.clone(), user_id.clone())?
+    match state {
+        .Some(value) => {
+            if !value.banned {
+                return
+            }
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            if admin_ban_is_expired(value.clone(), now_ms) {
+                admin_clear_expired_ban(config.clone(), user_id.clone())?
+                return
+            }
+            fail admin_banned_error(config)
+        },
+        .None => (),
+    }
+}
+
+/// Authoritative ban gate for reading/reissuing an existing session. Expired
+/// bans are cleared and allowed; active bans deny the session.
+pub fn admin_session_user_allowed(
+    config: Config,
+    user_id: str,
+) -> bool needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if !config.features.admin || !config.admin.enabled {
+        return true
+    }
+    let state: Option<AdminUserState> = admin_user_state(config.clone(), user_id.clone())?
+    match state {
+        .Some(value) => {
+            if !value.banned {
+                return true
+            }
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            if admin_ban_is_expired(value.clone(), now_ms) {
+                admin_clear_expired_ban(config.clone(), user_id.clone())?
+                return true
+            }
+            false
+        },
+        .None => true,
+    }
+}
+
+/// Resolve whether the configured admin plugin treats a target user as an
+/// admin for impersonation gating (role in `adminRoles` or id in
+/// `adminUserIds`).
+pub fn admin_target_is_admin(
+    config: Config,
+    user_id: str,
+    target_role: Option<str>,
+) -> bool {
+    let role_text: str = match target_role.clone() {
+        .Some(value) => if value.is_empty() {
+            if config.admin.default_role.is_empty() {
+                "user".clone()
+            } else {
+                config.admin.default_role.clone()
+            }
+        } else {
+            value
+        },
+        .None => if config.admin.default_role.is_empty() {
+            "user".clone()
+        } else {
+            config.admin.default_role.clone()
+        },
+    };
+    let admin_roles: Vec<str> = Vec.new<str>()
+    for raw in config.admin.admin_roles.clone() {
+        admin_roles.push(raw.trim().clone())
+    }
+    for role in role_text.split(",") {
+        if admin_roles.contains(role.clone()) {
+            return true
+        }
+    }
+    config.admin.admin_user_ids.contains(user_id)
+}
+
+pub fn admin_effective_role_definitions(config: Config) -> Vec<AccessRoleDefinition> {
+    if config.admin.roles.len() > 0u64 {
+        config.admin.roles.clone()
+    } else {
+        access_admin_default_role_definitions()
+    }
+}
+
+pub fn admin_effective_statements(config: Config) -> Vec<AccessStatement> {
+    if config.admin.statements.len() > 0u64 {
+        config.admin.statements.clone()
+    } else {
+        access_admin_default_statements()
+    }
+}
+
+priv fn admin_access_probe_call(config: Config, input_json: str) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: input_json.clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.library(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/admin/has-permission".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: input_json.len,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+    }
+}
+
+/// Pinned `hasPermission` helper: adminUserIds short-circuit, then each
+/// comma-separated role is authorized through `access_handle` against the
+/// effective role definitions.
+pub fn admin_has_permission(
+    config: Config,
+    user_id: str,
+    role: Option<str>,
+    permissions_json: str,
+) -> bool {
+    if !user_id.is_empty() && config.admin.admin_user_ids.contains(user_id.clone()) {
+        return true
+    }
+    let role_text: str = match role {
+        .Some(value) => if value.is_empty() {
+            if config.admin.default_role.is_empty() {
+                "user".clone()
+            } else {
+                config.admin.default_role.clone()
+            }
+        } else {
+            value
+        },
+        .None => if config.admin.default_role.is_empty() {
+            "user".clone()
+        } else {
+            config.admin.default_role.clone()
+        },
+    };
+    let definitions: Vec<AccessRoleDefinition> =
+        admin_effective_role_definitions(config.clone())
+    for role_name in role_text.split(",") {
+        for definition in definitions.clone() {
+            if definition.name == role_name {
+                let role: AccessRole = AccessRole {
+                    statements: definition.statements.clone(),
+                }
+                let statements_json: str = access_role_statements_json(role)
+                let input_json: str =
+                    "{\"role\":${statements_json},\"request\":${permissions_json},\"connector\":\"AND\"}"
+                let probe_call: Call =
+                    admin_access_probe_call(config.clone(), input_json)
+                let reply: Reply = access_handle(probe_call)
+                if reply.status == 200u16 {
+                    let text: str =
+                        std.bytes.to_str(reply.body.view_of()) ?? ""
+                    let parsed: Option<std.json.Value> = try {
+                        Option.Some(std.json.Value.parse(text.clone())?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    match parsed {
+                        .Some(root) => if admin_json_bool_field(root, "success".clone()) {
+                            return true
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Raw admin_session cookie name (before secure prefix), derived from the
+/// configured cookie prefix/session cookie name like `createAuthCookie`.
+pub fn admin_session_raw_name(config: Config) -> str {
+    auth_cookie_raw_name(config.cookies.clone(), "admin_session".clone())
+}
+
+pub fn admin_session_wire_name(config: Config) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    "${settings.secure_prefix}${admin_session_raw_name(config.clone())}"
+}
+
+pub fn admin_cookie_base_attributes(config: Config) -> CookieAttributes {
+    let settings: CookieSettings = config.cookies.clone()
+    CookieAttributes {
+        path: settings.session_attributes.path.clone(),
+        domain: settings.session_attributes.domain.clone(),
+        secure: settings.session_attributes.secure || !settings.secure_prefix.is_empty(),
+        http_only: true,
+        same_site: .Lax,
+        partitioned: false,
+        max_age: Option.None,
+    }
+}
+
+pub fn admin_read_dont_remember_value(call: Call, config: Config) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    let wire_name: str =
+        "${settings.secure_prefix}${settings.dont_remember_name}"
+    match call.cookie.clone() {
+        .Some(header) => match cookie_value(header, wire_name) {
+            .Some(raw) => match read_signed(raw, settings.secret.clone()) {
+                .Some(value) => value,
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+pub fn admin_read_admin_session_cookie(
+    call: Call,
+    config: Config,
+) -> Option<str> {
+    let wire_name: str = admin_session_wire_name(config.clone())
+    match call.cookie.clone() {
+        .Some(header) => match cookie_value(header, wire_name) {
+            .Some(raw) => read_signed(raw, config.cookies.secret.clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn admin_set_cookie_header(
+    config: Config,
+    value: str,
+) -> Option<Header> {
+    let settings: CookieSettings = config.cookies.clone()
+    let signed: str = sign_cookie(value, settings.secret.clone())
+    let raw_name: str = admin_session_raw_name(config.clone())
+    try {
+        Option.Some(serialize_cookie_header(
+            settings.clone(),
+            raw_name,
+            signed,
+            settings.session_attributes.clone(),
+        )?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn admin_expire_cookie_header(config: Config) -> Option<Header> {
+    let settings: CookieSettings = config.cookies.clone()
+    let raw_name: str = admin_session_raw_name(config.clone())
+    let attrs: CookieAttributes = admin_cookie_base_attributes(config.clone())
+    try {
+        Option.Some(serialize_cookie_header_with_max_age(
+            settings,
+            raw_name,
+            "".clone(),
+            attrs,
+            Option.Some(0u64),
+        )?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// Issue session token + cache cookies matching upstream `setSessionCookie`
+/// with an explicit remember flag.
+pub fn admin_set_session_cookie_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+    remember: bool,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let settings: CookieSettings = config.cookies.clone()
+    let had_marker: bool = request_has_dont_remember(call.clone(), settings.clone())
+    let mut_headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        settings,
+        remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_headers: Vec<Header> = set_session_cache_headers(
+        call.clone(),
+        config.clone(),
+        session,
+        user,
+        now_ms,
+        !remember,
+        mut_headers.clone(),
+    )?
+    for header in cache_headers {
+        mut_headers.push(header.clone())
+    }
+    Result.Ok(mut_headers)
+}
+
+pub fn admin_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+pub fn admin_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}

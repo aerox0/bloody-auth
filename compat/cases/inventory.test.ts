@@ -15,6 +15,24 @@ const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const contractPath = resolve(compatRoot, "contracts/1.7.31.json");
 const cloneRoot = "../../better-auth";
 
+const adminCoveredOperations = new Set([
+  "setRole",
+  "getUser",
+  "createUser",
+  "adminUpdateUser",
+  "listUsers",
+  "listUserSessions",
+  "unbanUser",
+  "banUser",
+  "impersonateUser",
+  "stopImpersonating",
+  "revokeUserSession",
+  "revokeUserSessions",
+  "removeUser",
+  "setUserPassword",
+  "userHasPermission",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -148,7 +166,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(97);
+    expect(coveredNonCore).toHaveLength(112);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -184,6 +202,9 @@ describe("versioned contract inventory", () => {
             (row.mode === "http" || row.mode === "library") &&
             organizationCoveredOperations.has(row.operation)) ||
           (row.feature === "generic-oauth" && row.mode === "preset") ||
+          (row.feature === "admin" &&
+            row.mode === "http" &&
+            adminCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -207,6 +228,11 @@ describe("versioned contract inventory", () => {
               organizationCoveredOperations.has(row.operation)
             ) &&
             !(row.feature === "generic-oauth" && row.mode === "preset") &&
+            !(
+              row.feature === "admin" &&
+              row.mode === "http" &&
+              adminCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -231,6 +257,7 @@ describe("versioned contract inventory", () => {
         organization?: string;
         genericOAuth?: string;
         redirects?: string;
+        admin?: string;
       };
       summary: {
         totalRows: number;
@@ -287,6 +314,11 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.redirects).toMatch(/fixture-only/i);
     expect(matrix.claimBoundary.redirects).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.redirects).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.admin).toMatch(/15 admin/i);
+    expect(matrix.claimBoundary.admin).toMatch(/ban wins|ban-wins/i);
+    expect(matrix.claimBoundary.admin).toMatch(/impersonation/i);
+    expect(matrix.claimBoundary.admin).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.admin).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -300,8 +332,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(130);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 130);
+    expect(matrix.summary.coveredRows).toBe(145);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 145);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -484,6 +516,26 @@ describe("versioned contract inventory", () => {
         expect(row.results, row.operation).toBe("not-run");
         expect(row.notes, row.operation).toMatch(/uncovered/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const adminRows = matrix.rows.filter((row) => row.feature === "admin");
+    expect(adminRows).toHaveLength(18);
+    for (const row of adminRows) {
+      if (row.mode === "http" && adminCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("admin");
+        expect(row.cases, row.operation).toContain("compat/cases/admin.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.7/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
       }
     }
     const accessRows = matrix.rows.filter((row) => row.feature === "access");
