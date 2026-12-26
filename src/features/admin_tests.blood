@@ -181,6 +181,28 @@ test "admin_access_roles_permissions_and_field_policy" {
     assert admin_has_permission(config.clone(), "".clone(), Option.Some("user,admin".clone()), create_perm.clone())
     // Empty role falls back to defaultRole.
     assert admin_has_permission(config.clone(), "".clone(), Option.Some("".clone()), create_perm.clone()) == false
+    // Comma-separated multi-role defaultRole is accepted and splits roles.
+    let multi_default: Config = Config {
+        admin: AdminSettings {
+            default_role: "user,admin".clone(),
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    }
+    validate_config(multi_default.clone())?
+    assert admin_has_permission(multi_default.clone(), "".clone(), Option.Some("".clone()), create_perm.clone())
+    assert admin_has_permission(multi_default.clone(), "".clone(), Option.None, create_perm.clone())
+    // Explicit empty adminRoles is accepted and treats no role as admin.
+    let empty_admin_roles: Config = Config {
+        admin: AdminSettings {
+            admin_roles: Vec.new<str>(),
+            admin_roles_explicit: true,
+            ..config.admin.clone()
+        },
+        ..config.clone()
+    }
+    validate_config(empty_admin_roles.clone())?
+    assert !admin_target_is_admin(empty_admin_roles, "u1".clone(), Option.Some("admin".clone()))
     // adminUserIds grants access regardless of role.
     let with_ids: Config = Config {
         admin: AdminSettings {
@@ -330,6 +352,38 @@ test "admin_impersonation_cookie_signing_attributes_and_tamper" {
     assert admin_read_dont_remember_value(marker_call, config.clone()) == "true"
     let no_marker_call: Call = admin_test_call(config.clone(), Option.Some("other=value".clone()))
     assert admin_read_dont_remember_value(no_marker_call, config.clone()) == ""
+
+    // Expiry uses the configured session-cookie attributes, not hardcoded defaults.
+    let custom_config: Config = Config {
+        cookies: CookieSettings {
+            session_attributes: CookieAttributes {
+                path: Option.Some("/custom".clone()),
+                domain: Option.Some("example.test".clone()),
+                secure: true,
+                http_only: true,
+                same_site: .Strict,
+                partitioned: true,
+                max_age: Option.Some(3600u64),
+            },
+            ..config.cookies.clone()
+        },
+        ..config.clone()
+    }
+    let custom_expire: Header = match admin_expire_cookie_header(custom_config) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Header { name: "".clone(), value: "".clone() }
+        },
+    }
+    assert custom_expire.value.starts_with("better-auth.admin_session=;")
+    assert custom_expire.value.contains("; Max-Age=0")
+    assert custom_expire.value.contains("; Domain=example.test")
+    assert custom_expire.value.contains("; Path=/custom")
+    assert custom_expire.value.contains("; HttpOnly")
+    assert custom_expire.value.contains("; Secure")
+    assert custom_expire.value.contains("; SameSite=Strict")
+    assert custom_expire.value.contains("; Partitioned")
 }
 
 test "admin_config_validation_schema_mapping_and_feature_metadata" {
@@ -461,20 +515,19 @@ test "admin_config_validation_schema_mapping_and_feature_metadata" {
         e => e.code == "invalid_config"
     }
     assert mismatch_rejected
-    let bad_duration: Config = Config {
-        admin: AdminSettings {
-            default_ban_expires_in: Option.Some(0u64),
-            ..config.admin.clone()
-        },
-        ..config.clone()
-    };
-    let bad_duration_rejected: bool = try {
-        validate_config(bad_duration)?
-        false
-    } catch {
-        e => e.code == "invalid_config"
+    // Pinned durations accept zero, negative, fractional and large finite numbers.
+    let edge_durations: Vec<f64> = [0.0, -1.5, 0.25, 31536001.0, 1_000_000_000.0]
+    for duration in edge_durations {
+        let edge: Config = Config {
+            admin: AdminSettings {
+                default_ban_expires_in: Option.Some(duration),
+                impersonation_session_duration: Option.Some(duration),
+                ..config.admin.clone()
+            },
+            ..config.clone()
+        };
+        validate_config(edge)?
     }
-    assert bad_duration_rejected
     let bad_role: Config = Config {
         admin: AdminSettings {
             admin_roles: ["nope".clone()],

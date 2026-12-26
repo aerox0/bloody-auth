@@ -840,7 +840,26 @@ priv fn admin_coerce_string(value: std.json.Value) -> Option<str> {
         .Str { value: text } => Option.Some(text.clone()),
         .Number { .. } => Option.Some(value.encode()),
         .Bool { value: flag } => Option.Some(if flag { "true".clone() } else { "false".clone() }),
-        _ => Option.None,
+        .Null => Option.Some("null".clone()),
+        .List { items } => {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                match items[i].clone() {
+                    .Null => (),
+                    item => match admin_coerce_string(item) {
+                        .Some(text) => out.push(text),
+                        .None => out.push("[object Object]".clone()),
+                    },
+                }
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        .Object { .. } => Option.Some("[object Object]".clone()),
     }
 }
 
@@ -899,10 +918,18 @@ priv fn admin_optional_string_field(
     }
 }
 
-priv fn admin_iso_after_seconds(seconds: i64) -> Option<str> needs { std.sys.Clock } {
+priv fn admin_iso_after_seconds(seconds: f64) -> Option<str> needs { std.sys.Clock } {
+    let delta_ms_f: f64 = seconds * 1000.0
+    if !delta_ms_f.is_finite()
+        || delta_ms_f > 9_000_000_000_000.0
+        || delta_ms_f < -9_000_000_000_000.0
+    {
+        return Option.None
+    }
+    let delta_ms: i64 = delta_ms_f.to_i64()
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let target: Option<std.time.Timestamp> = try {
-        Option.Some(std.time.add(now, std.time.seconds(seconds))?)
+        Option.Some(std.time.add(now, std.time.millis(delta_ms))?)
     } catch {
         _ => Option.None,
     };
@@ -1287,8 +1314,12 @@ priv fn admin_create_user_inner(
         .Some(.Object { keys: dkeys, values: dvalues }) => {
             let i: u64 = 0u64
             while i < dkeys.len() && i < dvalues.len() {
-                if dkeys[i] != "role" {
-                    data_keys.push(dkeys[i].clone())
+                let key: str = dkeys[i].clone()
+                // Upstream destructures only `role` from `data` and then
+                // spreads `{...userData, email, name, role}`, so validated
+                // top-level email/name always win over data overrides.
+                if key != "role" && key != "email" && key != "name" {
+                    data_keys.push(key)
                     data_values.push(dvalues[i].clone())
                 }
                 i += 1u64
@@ -1370,7 +1401,10 @@ priv fn admin_create_user_inner(
         fail admin_auth_error(400u16, "INVALID_EMAIL".clone(), admin_code_message("INVALID_EMAIL".clone()))
     }
     let password: Option<str> = match password_field {
-        .Some(value) => value,
+        .Some(value) => match value {
+            .Some(text) => if text.is_empty() { Option.None } else { Option.Some(text) },
+            .None => Option.None,
+        },
         .None => Option.None,
     }
     match password.clone() {
@@ -1808,6 +1842,50 @@ priv fn admin_sort_text(value: std.json.Value, field: str) -> Option<str> {
     }
 }
 
+priv fn admin_user_field_known(config: Config, field: str) -> bool {
+    let canonical: str = if field == "_id" { "id".clone() } else { field.clone() }
+    match resolved_model(config, "user".clone()) {
+        .Some(model) => {
+            for resolved in model.fields {
+                if resolved.canonical == canonical {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn admin_query_number(value: Option<std.json.Value>, mut invalid: bool) -> i64 {
+    match value {
+        .None => 0i64,
+        .Some(item) => {
+            let parsed: Option<f64> = match item.clone() {
+                .Number { .. } => item.as_f64(),
+                .Str { value: text } => try { Option.Some(std.num.parse_f64(text)?) } catch { _ => Option.None },
+                _ => Option.None,
+            };
+            match parsed {
+                .Some(number) => {
+                    if !number.is_finite() || number == 0.0 {
+                        0i64
+                    } else if number < 0.0
+                        || number > 9_000_000_000_000_000.0
+                        || number.to_i64().to_f64() != number
+                    {
+                        invalid = true
+                        0i64
+                    } else {
+                        number.to_i64()
+                    }
+                },
+                .None => 0i64,
+            }
+        },
+    }
+}
+
 priv fn admin_list_users_inner(
     config: Config,
     auth: AdminAuth,
@@ -1869,22 +1947,22 @@ priv fn admin_list_users_inner(
     let sort_by: Option<str> = admin_query_text(call.clone(), "sortBy".clone())
     let limit_raw: Option<std.json.Value> = org_query_value(call.clone(), "limit".clone())
     let offset_raw: Option<std.json.Value> = org_query_value(call.clone(), "offset".clone())
-    let limit_num: i64 = match limit_raw {
-        .Some(value) => match value {
-            .Number { .. } => match value.as_i64() { .Some(n) => n, .None => 0i64 },
-            .Str { value: text } => try { std.num.parse_i64(text)? } catch { _ => 0i64 },
-            _ => 0i64,
+    let mut_page_invalid: bool = false
+    let limit_num: i64 = admin_query_number(limit_raw, mut mut_page_invalid)
+    let offset_num: i64 = admin_query_number(offset_raw, mut mut_page_invalid)
+    let mut_field_invalid: bool = false
+    match sort_by.clone() {
+        .Some(field) => if !field.is_empty() && !admin_user_field_known(config.clone(), field) {
+            mut_field_invalid = true
         },
-        .None => 0i64,
-    };
-    let offset_num: i64 = match offset_raw {
-        .Some(value) => match value {
-            .Number { .. } => match value.as_i64() { .Some(n) => n, .None => 0i64 },
-            .Str { value: text } => try { std.num.parse_i64(text)? } catch { _ => 0i64 },
-            _ => 0i64,
-        },
-        .None => 0i64,
-    };
+        .None => (),
+    }
+    if filter_present && !admin_user_field_known(config.clone(), filter_field.clone()) {
+        mut_field_invalid = true
+    }
+    if mut_page_invalid || mut_field_invalid {
+        return org_json_text_reply(200u16, "{\"users\":[],\"total\":0}".clone())
+    }
     let columns: str = canonical_select_list(config.clone(), "user".clone())
     let table: str = qualified_table(config.clone(), "user".clone())
     let rows_result: Result<Vec<User>, sql.Error> = try {
@@ -2183,12 +2261,18 @@ priv fn admin_ban_user_inner(
     let mut_errors: Vec<str> = Vec.new<str>()
     let user_id: Option<str> = admin_require_string_field(keys.clone(), values.clone(), "userId".clone(), mut mut_errors, false)
     let ban_reason_opt: Option<Option<str>> = admin_optional_string_field(keys.clone(), values.clone(), "banReason".clone(), mut mut_errors)
-    let mut_ban_expires_in: Option<i64> = Option.None
+    let mut_ban_expires_in: Option<f64> = Option.None
     let mut_ban_expires_error: bool = false
     match org_pair_find(keys.clone(), values.clone(), "banExpiresIn".clone()) {
         .None => (),
-        .Some(.Number { .. }) => match value_as_i64(org_pair_find(keys.clone(), values.clone(), "banExpiresIn".clone())) {
-            .Some(value) => mut_ban_expires_in = Option.Some(value),
+        .Some(.Number { .. }) => match admin_parse_number_value(
+            org_pair_find(keys.clone(), values.clone(), "banExpiresIn".clone()) ?? .Null,
+        ) {
+            .Some(value) => if value.is_finite() {
+                mut_ban_expires_in = Option.Some(value)
+            } else {
+                mut_ban_expires_error = true
+            },
             .None => mut_ban_expires_error = true,
         },
         .Some(other) => {
@@ -2221,16 +2305,18 @@ priv fn admin_ban_user_inner(
         }
     }
     let mut_ban_expires: Option<str> = Option.None
+    let mut_ban_expiry_choice: bool = false
     match mut_ban_expires_in {
-        .Some(seconds) => if seconds != 0i64 {
+        .Some(seconds) => if seconds != 0.0 {
+            mut_ban_expiry_choice = true
             mut_ban_expires = admin_iso_after_seconds(seconds)
         },
         .None => (),
     }
-    if mut_ban_expires is Option.None {
+    if !mut_ban_expiry_choice {
         match config.admin.default_ban_expires_in {
-            .Some(seconds) => if seconds > 0u64 {
-                mut_ban_expires = admin_iso_after_seconds(seconds.to_i64())
+            .Some(seconds) => if seconds != 0.0 {
+                mut_ban_expires = admin_iso_after_seconds(seconds)
             },
             .None => (),
         }
@@ -2251,15 +2337,6 @@ priv fn admin_ban_user_inner(
     org_json_text_reply(200u16, "{\"user\":${user_json}}")
 }
 
-priv fn value_as_i64(value: Option<std.json.Value>) -> Option<i64> {
-    match value {
-        .Some(item) => match item {
-            .Number { .. } => item.as_i64(),
-            _ => Option.None,
-        },
-        .None => Option.None,
-    }
-}
 
 /// POST /admin/impersonate-user
 pub fn admin_handle_impersonate_user(call: Call) -> Reply needs {
@@ -2321,9 +2398,9 @@ priv fn admin_impersonate_user_inner(
             return admin_forbidden("YOU_CANNOT_IMPERSONATE_ADMINS".clone())
         }
     }
-    let duration: u64 = match config.admin.impersonation_session_duration {
-        .Some(value) => value,
-        .None => 3600u64,
+    let duration: f64 = match config.admin.impersonation_session_duration {
+        .Some(value) => if value != 0.0 { value } else { 3600.0 },
+        .None => 3600.0,
     }
     let session_result: Result<Session, AuthError> = try {
         let created: Session = sql.tx(|mut tx: sql.Tx| -> Session {
@@ -2463,7 +2540,10 @@ priv fn admin_stop_impersonating_inner(
         _ => return admin_message_only(500u16, "Failed to find admin session".clone()),
     }
     delete_session_by_token_with_config(config.clone(), auth.session.token.clone())?
-    let remember: bool = !remember_marker.is_empty()
+    // Pinned `setSessionCookie(ctx, adminSession, !!dontRememberMeCookie)`:
+    // marker present means session-only + marker set; marker absent means
+    // persistent cookie + expire any stray marker.
+    let remember: bool = remember_marker.is_empty()
     let mut_headers: Vec<Header> = match admin_set_session_cookie_headers(
         call.clone(),
         config.clone(),
@@ -2731,8 +2811,40 @@ priv fn admin_set_user_password_inner(
         fail admin_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PASSWORD".clone(), admin_code_message("YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PASSWORD".clone()))
     }
     let mut_errors: Vec<str> = Vec.new<str>()
-    let new_password: Option<str> = admin_require_string_field(keys.clone(), values.clone(), "newPassword".clone(), mut mut_errors, true)
-    let user_id: Option<str> = admin_require_string_field(keys.clone(), values.clone(), "userId".clone(), mut mut_errors, true)
+    let new_password: Option<str> = match org_pair_find(keys.clone(), values.clone(), "newPassword".clone()) {
+        .Some(.Str { value }) => if value.is_empty() {
+            mut_errors.push("[body.newPassword] newPassword cannot be empty".clone())
+            Option.None
+        } else {
+            Option.Some(value.clone())
+        },
+        .Some(other) => {
+            org_expected_error(mut mut_errors, "body.newPassword".clone(), "string".clone(), Option.Some(other))
+            Option.None
+        },
+        .None => {
+            org_expected_error(mut mut_errors, "body.newPassword".clone(), "string".clone(), Option.None)
+            Option.None
+        },
+    }
+    let user_id: Option<str> = match org_pair_find(keys.clone(), values.clone(), "userId".clone()) {
+        .Some(value) => match admin_coerce_string(value) {
+            .Some(text) => if text.is_empty() {
+                mut_errors.push("[body.userId] userId cannot be empty".clone())
+                Option.None
+            } else {
+                Option.Some(text)
+            },
+            .None => {
+                org_expected_error(mut mut_errors, "body.userId".clone(), "string".clone(), Option.None)
+                Option.None
+            },
+        },
+        .None => {
+            mut_errors.push("[body.userId] Invalid input: expected nonoptional, received undefined".clone())
+            Option.None
+        },
+    }
     if mut_errors.len() > 0u64 || new_password is Option.None || user_id is Option.None {
         return org_validation_reply(mut_errors)
     }

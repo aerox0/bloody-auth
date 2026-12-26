@@ -12,7 +12,9 @@ import { referenceProfile, type Profile } from "../harness/profile.js";
 import {
   adminCustomProfile,
   adminDisabledProfile,
+  adminEdgeProfile,
   adminMappedProfile,
+  adminValidationProfile,
   adminOptionsProfile,
   adminProfile,
   adminSerialProfile,
@@ -98,6 +100,19 @@ async function getJson(
     credentials: "omit",
     headers,
   });
+}
+
+async function waitForCondition(
+  predicate: () => Promise<boolean>,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${label}`);
 }
 
 async function rowsFor(
@@ -586,6 +601,43 @@ scenario("admin", async (s) => {
     expect(res.status, JSON.stringify(body)).toBe(status);
     expect(((await res.json()) as { code?: string }).code, JSON.stringify(body)).toBe(code);
   }
+  for (const [body, message] of [
+    [
+      { userId: "", newPassword: "newPassword" },
+      "[body.userId] userId cannot be empty",
+    ],
+    [
+      { userId: passwordlessId, newPassword: "" },
+      "[body.newPassword] newPassword cannot be empty",
+    ],
+    [
+      { userId: passwordlessId, newPassword: 12345678 },
+      "[body.newPassword] Invalid input: expected string, received number",
+    ],
+    [
+      { userId: passwordlessId },
+      "[body.newPassword] Invalid input: expected string, received undefined",
+    ],
+  ] as const) {
+    const res = await postJson(s.a, origin, "/admin/set-user-password", body, serverAdminCookie);
+    expect(res.status, JSON.stringify(body)).toBe(400);
+    const parsed = (await res.json()) as { code?: string; message?: string };
+    expect(parsed.code, JSON.stringify(body)).toBe("VALIDATION_ERROR");
+    expect(parsed.message, JSON.stringify(body)).toBe(message);
+  }
+  for (const userId of [null, true, 123, ["missing"]]) {
+    const res = await postJson(
+      s.a,
+      origin,
+      "/admin/set-user-password",
+      { userId, newPassword: "newPassword" },
+      serverAdminCookie,
+    );
+    expect(res.status, JSON.stringify(userId)).toBe(404);
+    expect(((await res.json()) as { code?: string }).code, JSON.stringify(userId)).toBe(
+      "USER_NOT_FOUND",
+    );
+  }
   expect(
     (
       await postJson(
@@ -597,6 +649,102 @@ scenario("admin", async (s) => {
       )
     ).status,
   ).toBe(403);
+
+  // Top-level validated email/name win over data.email/data.name.
+  const overrideEmail = `override-${randomBytes(5).toString("hex")}@example.test`;
+  const overrideRes = await postJson(
+    s.a,
+    origin,
+    "/admin/create-user",
+    {
+      name: "Top Level Name",
+      email: overrideEmail,
+      password: "test",
+      data: { email: target.email, name: "Data Override Name", role: "user" },
+    },
+    serverAdminCookie,
+  );
+  expect(overrideRes.status).toBe(200);
+  const overrideBody = (await overrideRes.json()) as {
+    user: { id: string; email: string; name?: string; role?: string };
+  };
+  expect(overrideBody.user.email).toBe(overrideEmail);
+  expect(overrideBody.user.name).toBe("Top Level Name");
+  const overrideRows = await rowsFor(
+    s,
+    "user",
+    `"id" = '${overrideBody.user.id}'`,
+  );
+  expect(overrideRows[0]!.email).toBe(overrideEmail);
+  expect(overrideRows[0]!.name).toBe("Top Level Name");
+  expect(
+    (
+      await postJson(s.a, origin, "/sign-in/email", {
+        email: overrideEmail,
+        password: "test",
+      })
+    ).status,
+  ).toBe(200);
+  const invalidDataEmail = `invalid-data-${randomBytes(5).toString("hex")}@example.test`;
+  const invalidDataRes = await postJson(
+    s.a,
+    origin,
+    "/admin/create-user",
+    {
+      name: "Invalid Data Email Name",
+      email: invalidDataEmail,
+      password: "test",
+      data: { email: "not-an-email", name: "Ignored Data Name" },
+    },
+    serverAdminCookie,
+  );
+  expect(invalidDataRes.status).toBe(200);
+  const invalidDataBody = (await invalidDataRes.json()) as {
+    user: { id: string; email: string; name?: string };
+  };
+  expect(invalidDataBody.user.email).toBe(invalidDataEmail);
+  expect(invalidDataBody.user.name).toBe("Invalid Data Email Name");
+  const invalidDataRows = await rowsFor(
+    s,
+    "user",
+    `"id" = '${invalidDataBody.user.id}'`,
+  );
+  expect(invalidDataRows[0]!.email).toBe(invalidDataEmail);
+  expect(invalidDataRows[0]!.name).toBe("Invalid Data Email Name");
+
+  // Empty password is treated as absent: passwordless user, no credential row.
+  const emptyPasswordEmail = `empty-password-${randomBytes(5).toString("hex")}@example.test`;
+  const emptyPassword = await postJson(
+    s.a,
+    origin,
+    "/admin/create-user",
+    { name: "Empty Password", email: emptyPasswordEmail, password: "" },
+    serverAdminCookie,
+  );
+  expect(emptyPassword.status).toBe(200);
+  const emptyPasswordBody = (await emptyPassword.json()) as {
+    user: { id: string; email: string };
+  };
+  expect(emptyPasswordBody.user.email).toBe(emptyPasswordEmail);
+  expect(
+    await rowsFor(
+      s,
+      "account",
+      `"userId" = '${emptyPasswordBody.user.id}' AND "providerId" = 'credential'`,
+    ),
+  ).toHaveLength(0);
+  const emptyPasswordSignin = await postJson(s.a, origin, "/sign-in/email", {
+    email: emptyPasswordEmail,
+    password: "",
+  });
+  expect(emptyPasswordSignin.status).not.toBe(200);
+  expect(
+    await rowsFor(
+      s,
+      "account",
+      `"userId" = '${createdBody.user.id}' AND "providerId" = 'credential'`,
+    ),
+  ).toHaveLength(1);
 
   // listUsers search/filter/sort/pagination.
   const listAll = await getJson(
@@ -695,6 +843,22 @@ scenario("admin", async (s) => {
   expect(idFilterBody.users.every((user) => user.id !== target.userId)).toBe(true);
   expect(idFilterBody.total).toBe(listAllBody.total - 1);
   expect((await getJson(s.a, origin, "/admin/list-users", nonAdmin.cookie)).status).toBe(403);
+  for (const query of [
+    "sortBy=unknownField&sortDirection=asc",
+    "filterField=unknownField&filterValue=x",
+    "limit=-1",
+    "offset=-1",
+    "limit=1.5",
+  ]) {
+    const empty = await getJson(
+      s.a,
+      origin,
+      `/admin/list-users?${query}`,
+      serverAdminCookie,
+    );
+    expect(empty.status, query).toBe(200);
+    expect(await empty.json(), query).toEqual({ users: [], total: 0 });
+  }
 
   // adminUpdateUser field permissions and validation.
   const updateTarget = await signUpUser(s, s.a, "update-target", { name: "Update Target" });
@@ -941,6 +1105,53 @@ scenario("admin", async (s) => {
     serverAdminCookie,
   );
 
+  // Fractional and negative banExpiresIn follow pinned getDate semantics.
+  const beforeFrac = Date.now();
+  const fracBan = await postJson(
+    s.a,
+    origin,
+    "/admin/ban-user",
+    { userId: banTarget.userId, banExpiresIn: 1.5 },
+    serverAdminCookie,
+  );
+  const afterFrac = Date.now();
+  expect(fracBan.status).toBe(200);
+  const fracBody = (await fracBan.json()) as {
+    user: { banned?: boolean; banExpires?: string };
+  };
+  expect(fracBody.user.banned).toBe(true);
+  const fracExpires = Date.parse(String(fracBody.user.banExpires));
+  expect(fracExpires).toBeGreaterThanOrEqual(beforeFrac + 1150);
+  expect(fracExpires).toBeLessThanOrEqual(afterFrac + 1850);
+  await postJson(
+    s.a,
+    origin,
+    "/admin/unban-user",
+    { userId: banTarget.userId },
+    serverAdminCookie,
+  );
+  const negBan = await postJson(
+    s.a,
+    origin,
+    "/admin/ban-user",
+    { userId: banTarget.userId, banExpiresIn: -10 },
+    serverAdminCookie,
+  );
+  expect(negBan.status).toBe(200);
+  const negBody = (await negBan.json()) as {
+    user: { banned?: boolean; banExpires?: string };
+  };
+  expect(negBody.user.banned).toBe(true);
+  expect(Date.parse(String(negBody.user.banExpires))).toBeLessThan(Date.now());
+  const negSignin = await postJson(s.a, origin, "/sign-in/email", {
+    email: banTarget.email,
+    password: banTarget.password,
+  });
+  expect(negSignin.status).toBe(200);
+  const negRows = await rowsFor(s, "user", `"id" = '${banTarget.userId}'`);
+  expect(negRows[0]!.banned).toBe(false);
+  expect(negRows[0]!.banExpires).toBeNull();
+
   // listUserSessions / revokeUserSession / revokeUserSessions.
   const sessionTarget = await signUpUser(s, s.a, "session-target");
   const secondSignin = await postJson(s.a, origin, "/sign-in/email", {
@@ -1093,6 +1304,23 @@ scenario("admin", async (s) => {
         cookie.startsWith("better-auth.admin_session=;") && /max-age=0/i.test(cookie),
     ),
   ).toBe(true);
+  const restoredTokenCookie = stopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.session_token="),
+  );
+  expect(restoredTokenCookie).toBeDefined();
+  expect(restoredTokenCookie).toMatch(/max-age=/i);
+  expect(restoredTokenCookie).not.toMatch(/max-age=0/i);
+  const restoredMarkerCookie = stopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.dont_remember="),
+  );
+  expect(restoredMarkerCookie).toBeDefined();
+  expect(restoredMarkerCookie).toMatch(/max-age=0/i);
+  const restoredCacheCookie = stopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.session_data="),
+  );
+  expect(restoredCacheCookie).toBeDefined();
+  expect(restoredCacheCookie).toMatch(/max-age=/i);
+  expect(restoredCacheCookie).not.toMatch(/max-age=0/i);
   const restoredCookie = applySetCookies(impersonatedCookie, stop);
   expect(
     cookieMapFromHeader(restoredCookie).has("better-auth.admin_session"),
@@ -1123,6 +1351,67 @@ scenario("admin", async (s) => {
   expect(stopAgain.status).toBe(400);
   expect(((await stopAgain.json()) as { message?: string }).message).toBe(
     "You are not impersonating anyone",
+  );
+
+  // dont_remember admin session restores session-only cookies and marker.
+  const dontRememberSignin = await postJson(s.a, origin, "/sign-in/email", {
+    email: impAdmin.email,
+    password: impAdmin.password,
+    rememberMe: false,
+  });
+  expect(dontRememberSignin.status).toBe(200);
+  const dontRememberCookie = cookieHeaderFromValues(
+    setCookieValues(dontRememberSignin),
+  );
+  expect(cookieMapFromHeader(dontRememberCookie).has("better-auth.dont_remember")).toBe(true);
+  const drImpersonate = await postJson(
+    s.a,
+    origin,
+    "/admin/impersonate-user",
+    { userId: impTarget.userId },
+    dontRememberCookie,
+  );
+  expect(drImpersonate.status).toBe(200);
+  const drImpersonatedCookie = cookieHeaderFromValues(
+    setCookieValues(drImpersonate),
+  );
+  const drStop = await postJson(
+    s.b,
+    origin,
+    "/admin/stop-impersonating",
+    {},
+    drImpersonatedCookie,
+  );
+  expect(drStop.status).toBe(200);
+  expect(
+    ((await drStop.json()) as { user: { id?: string } }).user.id,
+  ).toBe(impAdmin.userId);
+  const drStopCookies = drStop.headers.getSetCookie();
+  const drTokenCookie = drStopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.session_token="),
+  );
+  expect(drTokenCookie).toBeDefined();
+  expect(drTokenCookie).not.toMatch(/max-age=/i);
+  const drMarkerCookie = drStopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.dont_remember="),
+  );
+  expect(drMarkerCookie).toBeDefined();
+  expect(drMarkerCookie).not.toMatch(/max-age=0/i);
+  expect(drMarkerCookie).not.toMatch(/=;/);
+  const drCacheCookie = drStopCookies.find((cookie) =>
+    cookie.startsWith("better-auth.session_data="),
+  );
+  expect(drCacheCookie).toBeDefined();
+  expect(drCacheCookie).not.toMatch(/max-age=/i);
+  const drRestored = applySetCookies(drImpersonatedCookie, drStop);
+  const drSession = await getJson(
+    s.b,
+    origin,
+    "/get-session?disableCookieCache=true",
+    drRestored,
+  );
+  expect(((await drSession.json()) as { user: { id?: string } }).user.id).toBe(
+    impAdmin.userId,
   );
   expect(
     (
@@ -1338,6 +1627,126 @@ scenario("admin", async (s) => {
   // Probe operations are never public HTTP routes.
   expect((await postJson(s.a, origin, "/admin.facade.listUsers", {})).status).toBe(404);
   expect((await postJson(s.a, origin, "/admin.direct.listUsers", {})).status).toBe(404);
+});
+
+it("admin atomic refresh guard blocks ban race on Blood", { timeout: 600_000 }, async () => {
+  await runPair(adminProfile, async (s) => {
+    if (s.pairing.a === "upstream" && s.pairing.b === "upstream") return;
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const bloodSide = s.pairing.a === "blood" ? s.a : s.b;
+    const adminSide = bloodSide === s.a ? s.b : s.a;
+    const admin = await makeAdminViaDb(s, adminSide, "guard-admin");
+    const target = await signUpUser(s, bloodSide, "guard-target");
+    const signin = await postJson(bloodSide, origin, "/sign-in/email", {
+      email: target.email,
+      password: target.password,
+    });
+    expect(signin.status).toBe(200);
+    const targetCookie = cookieHeaderFromValues(setCookieValues(signin));
+    await s.db.query(
+      'UPDATE "public"."session" SET "expiresAt" = now() + interval \'60 seconds\' WHERE "userId" = $1',
+      [target.userId],
+    );
+    const suffix = randomBytes(6).toString("hex");
+    const deleteTrigger = `admin_guard_delete_${suffix}`;
+    const deleteFunction = `admin_guard_delete_fn_${suffix}`;
+    await s.db.query(
+      `CREATE OR REPLACE FUNCTION public."${deleteFunction}"()
+       RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         PERFORM pg_sleep(0.5);
+         RETURN NULL;
+       END
+       $$`,
+    );
+    await s.db.query(
+      `CREATE TRIGGER "${deleteTrigger}"
+       BEFORE DELETE ON "public"."session"
+       FOR EACH STATEMENT
+       EXECUTE FUNCTION public."${deleteFunction}"()`,
+    );
+    const locker = await s.db.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query('LOCK TABLE "public"."session" IN SHARE MODE');
+      const refresh = getJson(
+        bloodSide,
+        origin,
+        "/get-session?disableCookieCache=true",
+        targetCookie,
+      );
+      await waitForCondition(async () => {
+        const waiting = await s.db.query(
+          `SELECT count(*)::int AS waiting
+             FROM pg_locks l
+             JOIN pg_class c ON c.oid = l.relation
+            WHERE c.relname = 'session' AND NOT l.granted`,
+        );
+        return Number(
+          (waiting.rows[0] as { waiting?: number } | undefined)?.waiting ?? 0,
+        ) >= 1;
+      }, "refresh waiting on session table lock");
+      const banPromise = postJson(
+        adminSide,
+        origin,
+        "/admin/ban-user",
+        { userId: target.userId },
+        admin.cookie,
+      );
+      await waitForCondition(async () => {
+        const row = await s.db.query(
+          'SELECT "banned" FROM "public"."user" WHERE "id" = $1',
+          [target.userId],
+        );
+        return (row.rows[0] as { banned?: boolean } | undefined)?.banned === true;
+      }, "ban user update commit");
+      await locker.query("COMMIT");
+      const ban = await banPromise;
+      expect(
+        ((await ban.json()) as { user: { banned?: boolean } }).user.banned,
+      ).toBe(true);
+      const refreshRes = await refresh;
+      const userSessionRows = await rowsFor(
+        s,
+        "session",
+        `"userId" = '${target.userId}'`,
+      );
+      expect(userSessionRows).toHaveLength(0);
+      expect(
+        await (
+          await getJson(
+            bloodSide,
+            origin,
+            "/get-session?disableCookieCache=true",
+            targetCookie,
+          )
+        ).json(),
+      ).toBeNull();
+      expect(refreshRes.status).toBe(401);
+      expect(((await refreshRes.json()) as { code?: string }).code).toBe(
+        "FAILED_TO_GET_SESSION",
+      );
+      for (const cookie of refreshRes.headers
+        .getSetCookie()
+        .filter((entry) => entry.startsWith("better-auth.session_token="))) {
+        expect(cookie).toMatch(/max-age=0/i);
+      }
+    } finally {
+      try {
+        await locker.query("ROLLBACK");
+      } catch {
+        // Transaction already committed.
+      }
+      locker.release();
+      await s.db.query(
+        `DROP TRIGGER IF EXISTS "${deleteTrigger}" ON "public"."session"`,
+      );
+      await s.db.query(
+        `DROP FUNCTION IF EXISTS public."${deleteFunction}"()`,
+      );
+    }
+  });
 });
 
 it("admin disabled sibling has no routes, schema or features", { timeout: 600_000 }, async () => {
@@ -1675,6 +2084,121 @@ it("admin options, adminUserIds, defaults and banned message", { timeout: 600_00
       first.cookie,
     );
     expect(impAdmin.status).toBe(200);
+    // Isolate allowImpersonatingAdmins from adminUserIds: a role-based admin
+    // without impersonate-admins and not in adminUserIds can still impersonate.
+    const roleAdminActor = await createUserDirect(s.a, {
+      name: "Role Admin Actor",
+      email: `role-admin-actor-${randomBytes(4).toString("hex")}@example.test`,
+      password: "test",
+      role: "admin",
+    });
+    const roleAdminCookie = await signInAdmin(s, s.a, {
+      email: String(roleAdminActor.email),
+      password: "test",
+    });
+    const roleAdminTarget = await createUserDirect(s.a, {
+      name: "Role Admin Target",
+      email: `role-admin-target-${randomBytes(4).toString("hex")}@example.test`,
+      password: "test",
+      role: "admin",
+    });
+    const impRoleAdmin = await postJson(
+      s.a,
+      origin,
+      "/admin/impersonate-user",
+      { userId: String(roleAdminTarget.id) },
+      roleAdminCookie,
+    );
+    expect(impRoleAdmin.status).toBe(200);
+  });
+});
+
+it("admin createUser honors validateUserInfo provisioning gate", { timeout: 600_000 }, async () => {
+  await runPair(adminValidationProfile, async (s) => {
+    await clearTables(s);
+    const result = (await s.a.direct("admin.facade.createUser", {
+      body: {
+        name: "Blocked Admin User",
+        email: `blocked-${randomBytes(5).toString("hex")}@example.test`,
+        password: "test",
+      },
+    })) as {
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(403);
+    expect(result.code).toBe("admin_create_blocked");
+    expect(result.message).toBe("This email domain is not allowed");
+    expect(await rowsFor(s, "user")).toHaveLength(0);
+  });
+});
+
+it("admin edge option values match pinned semantics", { timeout: 600_000 }, async () => {
+  await runPair(adminEdgeProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const actor = await signUpUser(s, s.a, "edge-actor");
+    expect(actor.signupBody.role).toBe("user,admin");
+    const hp = await postJson(
+      s.a,
+      origin,
+      "/admin/has-permission",
+      { permissions: { user: ["create"] } },
+      actor.cookie,
+    );
+    expect(hp.status).toBe(200);
+    expect(await hp.json()).toEqual({ error: null, success: true });
+    const target = await signUpUser(s, s.a, "edge-target");
+    const ban = await postJson(
+      s.a,
+      origin,
+      "/admin/ban-user",
+      { userId: target.userId },
+      actor.cookie,
+    );
+    expect(ban.status).toBe(200);
+    const banBody = (await ban.json()) as {
+      user: { banned?: boolean; banExpires?: string | null };
+    };
+    expect(banBody.user.banned).toBe(true);
+    expect(banBody.user.banExpires).toBeNull();
+    const unban = await postJson(
+      s.a,
+      origin,
+      "/admin/unban-user",
+      { userId: target.userId },
+      actor.cookie,
+    );
+    expect(unban.status).toBe(200);
+    const imp = await postJson(
+      s.a,
+      origin,
+      "/admin/impersonate-user",
+      { userId: target.userId },
+      actor.cookie,
+    );
+    expect(imp.status).toBe(200);
+    const impBody = (await imp.json()) as { session: { expiresAt?: string } };
+    const expiresDelta = Date.parse(String(impBody.session.expiresAt)) - Date.now();
+    expect(expiresDelta).toBeGreaterThan(3500_000);
+    expect(expiresDelta).toBeLessThanOrEqual(3700_000);
+    const adminTarget = await createUserDirect(s.a, {
+      name: "Edge Admin Target",
+      email: `edge-admin-${randomBytes(4).toString("hex")}@example.test`,
+      password: "test",
+      role: "admin",
+    });
+    const impAdmin = await postJson(
+      s.a,
+      origin,
+      "/admin/impersonate-user",
+      { userId: String(adminTarget.id) },
+      actor.cookie,
+    );
+    expect(impAdmin.status).toBe(200);
   });
 });
 
@@ -1846,6 +2370,45 @@ it("admin mapped schema, migrations and schema CLI parity", { timeout: 600_000 }
     })) as { ok: boolean; value: { error: null; success: boolean } };
     expect(hp.ok).toBe(true);
     expect(hp.value).toEqual({ error: null, success: false });
+    const schemaTool = await ensureSchemaTool();
+    const configPath = join(
+      "/tmp/opencode",
+      `admin-serial-schema-${randomBytes(6).toString("hex")}.toml`,
+    );
+    await writeFile(configPath, renderBloodHostConfig(s.profile), "utf8");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      BETTER_AUTH_URL: s.profile.origin,
+      BETTER_AUTH_SECRET: s.profile.keys.secret,
+      DATABASE_URL: s.db.options.connectionString ?? "",
+    };
+    delete env.BETTER_AUTH_SECRETS;
+    try {
+      const check = spawnSync(schemaTool, ["check", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(check.status, check.stderr).toBe(0);
+      const preview = spawnSync(schemaTool, ["preview", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(preview.status, preview.stderr).toBe(0);
+      expect(preview.stdout.trim()).toBe("");
+      const apply = spawnSync(schemaTool, ["apply", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(apply.status, apply.stderr).toBe(0);
+    } finally {
+      await rm(configPath, { force: true });
+    }
   });
 });
 
@@ -1867,23 +2430,69 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
     } as never),
   ).toThrow(/adminRoles/i);
   expect(() =>
-    renderBloodHostConfig({
+    referenceProfile({
       ...adminProfile,
       admin: {
         ...adminProfile.admin!,
-        defaultBanExpiresIn: 0,
+        adminRoles: ["non-existent-role"],
       },
     } as never),
-  ).toThrow(/defaultBanExpiresIn/i);
-  expect(() =>
-    renderBloodHostConfig({
-      ...adminProfile,
-      admin: {
-        ...adminProfile.admin!,
-        impersonationSessionDuration: 31_536_001,
-      },
-    } as never),
-  ).toThrow(/impersonationSessionDuration/i);
+  ).toThrow(/adminRoles/i);
+  const edgeProfile = referenceProfile({
+    ...adminProfile,
+    admin: {
+      ...adminProfile.admin!,
+      defaultRole: "user,admin",
+      adminRoles: [],
+      defaultBanExpiresIn: 0,
+      impersonationSessionDuration: 31_536_001,
+    },
+  } as never);
+  expect(edgeProfile.admin?.defaultRole).toBe("user,admin");
+  expect(edgeProfile.admin?.adminRoles).toEqual([]);
+  expect(edgeProfile.admin?.defaultBanExpiresIn).toBe(0);
+  expect(edgeProfile.admin?.impersonationSessionDuration).toBe(31_536_001);
+  const edgeRendered = renderBloodHostConfig({
+    ...adminProfile,
+    admin: {
+      ...adminProfile.admin!,
+      defaultRole: "user,admin",
+      adminRoles: [],
+      defaultBanExpiresIn: -1.5,
+      impersonationSessionDuration: 0.25,
+    },
+  } as never);
+  expect(edgeRendered).toContain('default_role = "user,admin"');
+  expect(edgeRendered).toContain("admin_roles = []");
+  expect(edgeRendered).toContain("default_ban_expires_in = -1.5");
+  expect(edgeRendered).toContain("impersonation_session_duration = 0.25");
+  const edgeSchemaTool = await ensureSchemaTool();
+  const edgeConfigPath = join(
+    "/tmp/opencode",
+    `admin-edge-config-${randomBytes(6).toString("hex")}.toml`,
+  );
+  await writeFile(edgeConfigPath, edgeRendered, "utf8");
+  try {
+    await withDatabase(async (url) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        BETTER_AUTH_URL: adminProfile.origin,
+        BETTER_AUTH_SECRET: adminProfile.keys.secret,
+        DATABASE_URL: url,
+      };
+      delete env.BETTER_AUTH_SECRETS;
+      const preview = spawnSync(edgeSchemaTool, ["preview", edgeConfigPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(preview.status, preview.stderr).toBe(0);
+      expect(preview.stdout.trim().length).toBeGreaterThan(0);
+    });
+  } finally {
+    await rm(edgeConfigPath, { force: true });
+  }
   expect(() =>
     renderBloodHostConfig({
       ...adminProfile,
@@ -2017,12 +2626,12 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
       code: "invalid_config",
     },
     {
-      label: "duration out of range",
+      label: "duration wrong type",
       text: startupToml([
         "admin = true",
         "",
         "[auth.admin]",
-        "default_ban_expires_in = 0",
+        'default_ban_expires_in = "zero"',
       ]),
       code: "invalid_config",
     },
@@ -2050,7 +2659,6 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
   const schemaTool = await ensureSchemaTool();
   await withDatabase(async (url) => {
     await migrateReference(adminDisabledProfile, url);
-    await migrateReference(adminProfile, url);
     const configPath = join(
       "/tmp/opencode",
       `admin-additive-${randomBytes(6).toString("hex")}.toml`,
@@ -2064,13 +2672,6 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
     };
     delete env.BETTER_AUTH_SECRETS;
     try {
-      const check = spawnSync(schemaTool, ["check", configPath], {
-        cwd: join(process.cwd(), ".."),
-        env,
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      expect(check.status, check.stderr).toBe(0);
       const preview = spawnSync(schemaTool, ["preview", configPath], {
         cwd: join(process.cwd(), ".."),
         env,
@@ -2078,7 +2679,21 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
         timeout: 30_000,
       });
       expect(preview.status, preview.stderr).toBe(0);
-      expect(preview.stdout.trim()).toBe("");
+      expect(preview.stdout.trim().length).toBeGreaterThan(0);
+      const apply = spawnSync(schemaTool, ["apply", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(apply.status, apply.stderr).toBe(0);
+      const check = spawnSync(schemaTool, ["check", configPath], {
+        cwd: join(process.cwd(), ".."),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(check.status, check.stderr).toBe(0);
     } finally {
       await rm(configPath, { force: true });
     }
@@ -2200,5 +2815,7 @@ const _profiles: Profile[] = [
   adminOptionsProfile,
   adminMappedProfile,
   adminSerialProfile,
+  adminEdgeProfile,
+  adminValidationProfile,
 ];
 void _profiles;

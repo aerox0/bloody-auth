@@ -2662,8 +2662,6 @@ const ADMIN_DEFAULT_ROLES: Record<string, Record<string, string[]>> = {
   },
 };
 
-const ADMIN_MAX_DURATION_SECONDS = 31_536_000;
-
 function parseAdminString(
   value: unknown,
   label: string,
@@ -2680,14 +2678,20 @@ function parseAdminString(
   return value;
 }
 
-function parseAdminDuration(value: unknown, label: string): number {
+function parseAdminDefaultRole(value: unknown): string {
   if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value <= 0 ||
-    value > ADMIN_MAX_DURATION_SECONDS
+    typeof value !== "string" ||
+    value.length > 1024 ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
   ) {
-    throw new TypeError(`${label} must be a positive integer of at most one year`);
+    throw new TypeError("admin.defaultRole must be a bounded string");
+  }
+  return value;
+}
+
+function parseAdminDuration(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite number`);
   }
   return value;
 }
@@ -2716,11 +2720,7 @@ export function parseAdminConfig(value: unknown): ProfileAdminConfig {
   rejectCallbackValue(value, "admin");
   const config: ProfileAdminConfig = {};
   if (value.defaultRole !== undefined) {
-    const role = parseAdminString(value.defaultRole, "admin.defaultRole", 128);
-    if (!ORGANIZATION_TOKEN.test(role)) {
-      throw new TypeError("admin.defaultRole must be a role token");
-    }
-    config.defaultRole = role;
+    config.defaultRole = parseAdminDefaultRole(value.defaultRole);
   }
   if (value.adminRoles !== undefined) {
     let rawRoles: unknown[];
@@ -2730,9 +2730,6 @@ export function parseAdminConfig(value: unknown): ProfileAdminConfig {
       rawRoles = value.adminRoles;
     } else {
       throw new TypeError("admin.adminRoles must be a string or string array");
-    }
-    if (rawRoles.length === 0) {
-      throw new TypeError("admin.adminRoles must not be empty");
     }
     const roles: string[] = [];
     for (const raw of rawRoles) {
@@ -2840,21 +2837,14 @@ export function parseAdminConfig(value: unknown): ProfileAdminConfig {
     if (Object.keys(roles).length === 0) {
       throw new TypeError("admin.roles must not be empty");
     }
-    if (config.adminRoles !== undefined) {
-      const names = Object.keys(roles).map((name) => name.toLowerCase());
-      for (const role of config.adminRoles) {
-        if (!names.includes(role.toLowerCase())) {
-          throw new TypeError(
-            `admin.adminRoles references undefined role ${role}`,
-          );
-        }
-      }
-    }
     config.roles = roles;
-  } else if (config.adminRoles !== undefined && effectiveStatements !== null) {
-    const roleNames = Object.keys(ADMIN_DEFAULT_ROLES).map((name) =>
-      name.toLowerCase(),
-    );
+  }
+  if (config.adminRoles !== undefined) {
+    const roleNames = (
+      value.roles !== undefined
+        ? Object.keys(config.roles ?? {})
+        : Object.keys(ADMIN_DEFAULT_ROLES)
+    ).map((name) => name.toLowerCase());
     for (const role of config.adminRoles) {
       if (!roleNames.includes(role.toLowerCase())) {
         throw new TypeError(

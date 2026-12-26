@@ -208,4 +208,31 @@ export const adminSerialProfile: Profile = adminProfileFor({
   },
 });
 
+export const adminValidationProfile: Profile = adminProfileFor({
+  id: "admin-validate-user-info",
+  admin: {
+    defaultRole: "user",
+  },
+  options: {
+    user: {
+      validateUserInfo: {
+        action: "create-user",
+        providerId: "",
+        errorCode: "admin_create_blocked",
+        errorDescription: "This email domain is not allowed",
+      },
+    },
+  },
+});
+
+export const adminEdgeProfile: Profile = adminProfileFor({
+  id: "admin-edge",
+  admin: {
+    defaultRole: "user,admin",
+    adminRoles: [],
+    defaultBanExpiresIn: 0,
+    impersonationSessionDuration: 0,
+  },
+});
+
 export default adminProfile;
