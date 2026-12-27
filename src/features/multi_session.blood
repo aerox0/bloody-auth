@@ -1,0 +1,1064 @@
+namespace bloody_auth
+
+/// Typed multi-session device entry returned by `listDeviceSessions` and
+/// `setActiveSession`. `user` keeps the parsed public user object (including
+/// returned additional fields) as JSON.
+@derive(std.Json, Eq)
+pub struct MultiSessionDeviceSession {
+    pub session: SessionJson,
+    pub user: std.json.Value,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MultiSessionSetActiveInput {
+    pub session_token: str,
+}
+
+@derive(std.Json, Eq)
+pub struct MultiSessionListInput {}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MultiSessionRevokeInput {
+    pub session_token: str,
+}
+
+@derive(std.Json, Eq)
+pub struct MultiSessionStatusOutput {
+    pub status: bool,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MultiSessionSessionOutput {
+    pub session: SessionJson,
+    pub user: std.json.Value,
+}
+
+@derive(Eq)
+priv struct MultiCookie {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq)
+priv struct MultiSessionPair {
+    pub session: Session,
+    pub user: User,
+}
+
+pub fn multi_session_wire_name(config: Config) -> str {
+    let settings: CookieSettings = config.cookies.clone()
+    "${settings.secure_prefix}${settings.name}"
+}
+
+pub fn multi_session_cookie_name(config: Config, token: str) -> str {
+    "${multi_session_wire_name(config.clone())}_multi-${credential_ascii_lower(token.clone())}"
+}
+
+priv fn multi_session_request_cookies(call: Call) -> Vec<MultiCookie> {
+    let out: Vec<MultiCookie> = Vec.new<MultiCookie>()
+    let wire: str = match call.cookie {
+        .Some(value) => value.clone(),
+        .None => return out,
+    }
+    if wire.is_empty() {
+        return out
+    }
+    for part in wire.split(";") {
+        let trimmed: str = part.trim().clone()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            Option.Some(trimmed.find("=")?)
+        } catch {
+            _ => Option.None,
+        };
+        let eq: u64 = match eq_opt {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let name: str = trimmed[0u64..eq].trim().clone()
+        if name.is_empty() {
+            continue
+        }
+        let mut_raw: str = trimmed[eq + 1u64..trimmed.len].trim().clone()
+        if mut_raw.len >= 2u64
+            && mut_raw.byte(0u64) == 34u8
+            && mut_raw.byte(mut_raw.len - 1u64) == 34u8
+        {
+            mut_raw = mut_raw[1u64..mut_raw.len - 1u64].clone()
+        }
+        let found: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].name == name {
+                found = Option.Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(index) => out[index].value = mut_raw,
+            .None => out.push(MultiCookie { name: name.clone(), value: mut_raw.clone() }),
+        }
+    }
+    out
+}
+
+priv fn multi_session_cookie_value(call: Call, name: str) -> Option<str> {
+    for entry in multi_session_request_cookies(call) {
+        if entry.name == name {
+            return Option.Some(entry.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn multi_session_signed_cookie_value(
+    call: Call,
+    config: Config,
+    name: str,
+) -> Option<str> {
+    let raw: str = match multi_session_cookie_value(call, name) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let settings: CookieSettings = config.cookies.clone()
+    match read_signed(raw, settings.secret.clone()) {
+        .Some(value) => Option.Some(value),
+        .None => Option.None,
+    }
+}
+
+priv fn multi_session_cookie_tokens(call: Call, config: Config) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let settings: CookieSettings = config.cookies.clone()
+    for entry in multi_session_request_cookies(call) {
+        if !entry.name.contains("_multi-".clone()) {
+            continue
+        }
+        match read_signed(entry.value, settings.secret.clone()) {
+            .Some(token) => if !token.is_empty() {
+                out.push(token.clone())
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn multi_session_find_pairs(
+    config: Config,
+    tokens: Vec<str>,
+    only_active: bool,
+    now_ms: i64,
+) -> Result<Vec<MultiSessionPair>, AuthError> needs { sql.Db } {
+    let unique: Vec<str> = Vec.new<str>()
+    for token in tokens {
+        if !unique.contains(token.clone()) {
+            unique.push(token.clone())
+        }
+    }
+    let out: Vec<MultiSessionPair> = Vec.new<MultiSessionPair>()
+    for token in unique {
+        let session_result: Result<Option<Session>, AuthError> = try {
+            Result.Ok(find_session_by_token_with_config(
+                config.clone(),
+                token.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let session: Session = match session_result {
+            .Ok(.Some(value)) => value,
+            _ => continue,
+        };
+        if only_active {
+            let expires_ms: Option<i64> =
+                session_timestamp_ms(session.expires_at.clone())
+            let active: bool = match expires_ms {
+                .Some(ms) => ms > now_ms,
+                .None => false,
+            };
+            if !active {
+                continue
+            }
+        }
+        let user_result: Result<Option<User>, AuthError> = try {
+            Result.Ok(find_user_by_id_with_config(
+                config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match user_result {
+            .Ok(.Some(user)) => out.push(MultiSessionPair {
+                session: session,
+                user: user,
+            }),
+            _ => (),
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn multi_session_delete_tokens(
+    config: Config,
+    tokens: Vec<str>,
+) -> Result<(), AuthError> needs { sql.Db } {
+    for token in tokens {
+        let deleted: Result<(), AuthError> = try {
+            Result.Ok(delete_session_by_token_with_config(
+                config.clone(),
+                token.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match deleted {
+            .Ok(_) => (),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn multi_session_expire_header(
+    config: Config,
+    name: str,
+) -> Option<Header> {
+    let settings: CookieSettings = config.cookies.clone()
+    try {
+        Option.Some(serialize_resolved_cookie_header(
+            settings.clone(),
+            name,
+            "".clone(),
+            settings.session_attributes.clone(),
+            Option.Some(0u64),
+        )?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn multi_session_error(
+    status: u16,
+    code: str,
+    message: str,
+) -> Reply {
+    credential_error(status, code, message)
+}
+
+priv fn multi_session_parse_token_body(
+    call: Call,
+) -> Result<str, Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        let kind: str = body.root_kind.clone()
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${kind}".clone(),
+        ))
+    }
+    match body.field("sessionToken".clone()) {
+        .Text { value } => Result.Ok(value),
+        other => {
+            let kind: str = field_kind(other)
+            Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[body.sessionToken] Invalid input: expected string, received ${kind}".clone(),
+            ))
+        },
+    }
+}
+
+pub fn multi_session_list(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let has_cookie: bool = match call.cookie.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if !has_cookie {
+        return Reply.bytes(200u16, std.bytes.of_str("[]".clone()))
+            .with_added_header("Content-Type".clone(), "application/json".clone())
+    }
+    let tokens: Vec<str> = multi_session_cookie_tokens(call.clone(), config.clone())
+    if tokens.len() == 0u64 {
+        return Reply.bytes(200u16, std.bytes.of_str("[]".clone()))
+            .with_added_header("Content-Type".clone(), "application/json".clone())
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let pairs_result: Result<Vec<MultiSessionPair>, AuthError> = try {
+        Result.Ok(multi_session_find_pairs(
+            config.clone(),
+            tokens,
+            true,
+            now_ms,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let pairs: Vec<MultiSessionPair> = match pairs_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let unique: Vec<MultiSessionPair> = Vec.new<MultiSessionPair>()
+    for pair in pairs {
+        let mut_seen: bool = false
+        for existing in unique.clone() {
+            if existing.user.id == pair.user.id {
+                mut_seen = true
+            }
+        }
+        if !mut_seen {
+            unique.push(pair.clone())
+        }
+    }
+    let body: str = "["
+    let mut_count: u64 = 0u64
+    for pair in unique {
+        let session_text_result: Result<str, AuthError> = try {
+            Result.Ok(session_json_text(config.clone(), pair.session.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let session_text: str = match session_text_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let user_text_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_text(config.clone(), pair.user.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let user_text: str = match user_text_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let entry: str =
+            "{\"session\":${session_text},\"user\":${user_text}}"
+        if config.features.custom_session
+            && config.custom_session.enabled
+            && config.custom_session.mutate_list_device_sessions
+        {
+            let projected_result: Result<str, AuthError> = try {
+                Result.Ok(custom_session_project_entry(
+                    config.clone(),
+                    entry.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            entry = match projected_result {
+                .Ok(value) => value,
+                .Err(_) => return Reply.empty(500u16),
+            };
+        }
+        if mut_count > 0u64 {
+            body.push(",")
+        }
+        body.push(entry)
+        mut_count += 1u64
+    }
+    body.push("]")
+    Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+pub fn multi_session_set_active(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let settings: CookieSettings = config.cookies.clone()
+    let session_token: str = match multi_session_parse_token_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let cookie_name: str =
+        multi_session_cookie_name(config.clone(), session_token.clone())
+    let signed_token: str = match multi_session_signed_cookie_value(
+        call.clone(),
+        config.clone(),
+        cookie_name.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return multi_session_error(
+            401u16,
+            "INVALID_SESSION_TOKEN".clone(),
+            "Invalid session token".clone(),
+        ),
+    };
+    let session_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(find_session_by_token_with_config(
+            config.clone(),
+            signed_token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_opt: Option<Session> = match session_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let mut_session: Session = match session_opt {
+        .Some(value) => {
+            let expires_ms: Option<i64> =
+                session_timestamp_ms(value.expires_at.clone())
+            let active: bool = match expires_ms {
+                .Some(ms) => ms >= now_ms,
+                .None => false,
+            };
+            if !active {
+                let reply: Reply = multi_session_error(
+                    401u16,
+                    "INVALID_SESSION_TOKEN".clone(),
+                    "Invalid session token".clone(),
+                );
+                match multi_session_expire_header(
+                    config.clone(),
+                    cookie_name.clone(),
+                ) {
+                    .Some(header) => reply.headers.push(header.clone()),
+                    .None => (),
+                }
+                return reply
+            }
+            value
+        },
+        .None => {
+            let reply: Reply = multi_session_error(
+                401u16,
+                "INVALID_SESSION_TOKEN".clone(),
+                "Invalid session token".clone(),
+            );
+            match multi_session_expire_header(config.clone(), cookie_name.clone()) {
+                .Some(header) => reply.headers.push(header.clone()),
+                .None => (),
+            }
+            return reply
+        },
+    };
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            mut_session.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        _ => {
+            let reply: Reply = multi_session_error(
+                401u16,
+                "INVALID_SESSION_TOKEN".clone(),
+                "Invalid session token".clone(),
+            );
+            match multi_session_expire_header(config.clone(), cookie_name) {
+                .Some(header) => reply.headers.push(header.clone()),
+                .None => (),
+            }
+            return reply
+        },
+    };
+    let headers_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(lifecycle_session_cookie_headers(
+            call.clone(),
+            config.clone(),
+            mut_session.clone(),
+            user.clone(),
+            Option.None,
+            Option.None,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let headers: Vec<Header> = match headers_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let session_text_result: Result<str, AuthError> = try {
+        Result.Ok(session_json_text(config.clone(), mut_session.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_text: str = match session_text_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user_text_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_text: str = match user_text_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let body: str =
+        "{\"session\":${session_text},\"user\":${user_text}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    let _ = settings
+    reply
+}
+
+pub fn multi_session_revoke(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let session_token: str = match multi_session_parse_token_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Stored)
+    let current: SessionContext = match resolved.0 {
+        .Some(value) => value,
+        .None => {
+            let reply: Reply = multi_session_error(
+                401u16,
+                "UNAUTHORIZED".clone(),
+                "Unauthorized".clone(),
+            );
+            for header in resolved.1 {
+                reply.headers.push(header.clone())
+            }
+            return reply
+        },
+    };
+    let headers: Vec<Header> = resolved.1.clone()
+    let cookie_name: str =
+        multi_session_cookie_name(config.clone(), session_token.clone())
+    let signed_token: str = match multi_session_signed_cookie_value(
+        call.clone(),
+        config.clone(),
+        cookie_name.clone(),
+    ) {
+        .Some(value) => value,
+        .None => {
+            let reply: Reply = multi_session_error(
+                401u16,
+                "INVALID_SESSION_TOKEN".clone(),
+                "Invalid session token".clone(),
+            );
+            for header in headers {
+                reply.headers.push(header.clone())
+            }
+            return reply
+        },
+    };
+    let deleted: Result<(), AuthError> = try {
+        Result.Ok(delete_session_by_token_with_config(
+            config.clone(),
+            signed_token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match deleted {
+        .Ok(_) => (),
+        .Err(_) => {
+            let reply: Reply = Reply.empty(500u16);
+            for header in headers {
+                reply.headers.push(header.clone())
+            }
+            return reply
+        },
+    }
+    match multi_session_expire_header(config.clone(), cookie_name.clone()) {
+        .Some(header) => headers.push(header.clone()),
+        .None => (),
+    }
+    let is_active: bool = current.session.token == signed_token
+    if !is_active {
+        let reply: Reply = Reply.json(
+            200u16,
+            MultiSessionStatusOutput { status: true },
+        );
+        for header in headers {
+            reply.headers.push(header.clone())
+        }
+        return reply
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let tokens: Vec<str> = multi_session_cookie_tokens(call.clone(), config.clone())
+    let next_result: Result<Vec<MultiSessionPair>, AuthError> = try {
+        Result.Ok(multi_session_find_pairs(
+            config.clone(),
+            tokens,
+            true,
+            now_ms,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let pairs: Vec<MultiSessionPair> = match next_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            let reply: Reply = Reply.empty(500u16);
+            for header in headers {
+                reply.headers.push(header.clone())
+            }
+            return reply
+        },
+    };
+    if pairs.len() > 0u64 {
+        let next: MultiSessionPair = pairs[0u64].clone()
+        let next_headers_result: Result<Vec<Header>, AuthError> = try {
+            Result.Ok(lifecycle_session_cookie_headers(
+                call.clone(),
+                config.clone(),
+                next.session.clone(),
+                next.user.clone(),
+                Option.None,
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match next_headers_result {
+            .Ok(list) => for header in list {
+                headers.push(header.clone())
+            },
+            .Err(_) => return Reply.empty(500u16),
+        }
+    } else {
+        for header in delete_session_cookie_headers(
+            call.clone(),
+            config.clone(),
+            false,
+        ) {
+            headers.push(header.clone())
+        }
+    }
+    let reply: Reply = Reply.json(
+        200u16,
+        MultiSessionStatusOutput { status: true },
+    );
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+/// Plugin after hooks: maintain signed device cookies on session creation and
+/// clear all held device sessions/cookies on sign-out.
+pub fn multi_session_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { sql.Db } {
+    let config: Config = call.config.clone()
+    if !config.features.multi_session || !config.multi_session.enabled {
+        return reply
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    if relative == "/sign-out" {
+        let mut_headers: Vec<Header> = Vec.new<Header>()
+        let mut_tokens: Vec<str> = Vec.new<str>()
+        for entry in multi_session_request_cookies(call.clone()) {
+            if !entry.name.contains("_multi-".clone()) {
+                continue
+            }
+            match read_signed(entry.value, settings.secret.clone()) {
+                .Some(token) => if !token.is_empty() {
+                    mut_tokens.push(token)
+                    let lowered: str = credential_ascii_lower(entry.name.clone())
+                    let normalized: str = if lowered.starts_with("__secure-".clone()) {
+                        "__Secure-${lowered[9u64..lowered.len].clone()}"
+                    } else {
+                        lowered
+                    };
+                    match multi_session_expire_header(
+                        config.clone(),
+                        normalized,
+                    ) {
+                        .Some(header) => mut_headers.push(header.clone()),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if mut_tokens.len() > 0u64 {
+            let deleted: Result<(), AuthError> = try {
+                Result.Ok(multi_session_delete_tokens(
+                    config.clone(),
+                    mut_tokens,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            let _ = deleted
+        }
+        for header in mut_headers {
+            reply.headers.push(header.clone())
+        }
+        return reply
+    }
+    let session_name: str = multi_session_wire_name(config.clone())
+    let mut_new_token: Option<str> = Option.None
+    let mut_has_session: bool = false
+    for header in reply.headers.clone() {
+        if !header.name.eq_ignore_ascii_case("set-cookie") {
+            continue
+        }
+        if header.value.contains(session_name.clone()) {
+            mut_has_session = true
+        }
+        let parts: Vec<str> = header.value.split(";")
+        if parts.len() == 0u64 {
+            continue
+        }
+        let first: str = parts[0u64].clone()
+        let eq_opt: Option<u64> = try {
+            Option.Some(first.find("=")?)
+        } catch {
+            _ => Option.None,
+        };
+        let eq: u64 = match eq_opt {
+            .Some(value) => value,
+            .None => continue,
+        };
+        if eq == 0u64 || first[0u64..eq].trim() != session_name {
+            continue
+        }
+        let raw: str = first[eq + 1u64..first.len].trim().clone()
+        if raw.is_empty() {
+            continue
+        }
+        match read_signed(raw, settings.secret.clone()) {
+            .Some(token) => if !token.is_empty() {
+                mut_new_token = Option.Some(token)
+            },
+            .None => (),
+        }
+    }
+    if !mut_has_session {
+        return reply
+    }
+    let new_token: str = match mut_new_token {
+        .Some(value) => value,
+        .None => return reply,
+    };
+    let session_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(find_session_by_token_with_config(
+            config.clone(),
+            new_token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(.Some(value)) => value,
+        _ => return reply,
+    };
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            session.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        _ => return reply,
+    };
+    let cookie_name: str = multi_session_cookie_name(config.clone(), new_token.clone());
+    for header in reply.headers.clone() {
+        if !header.name.eq_ignore_ascii_case("set-cookie") {
+            continue
+        }
+        let parts: Vec<str> = header.value.split(";")
+        if parts.len() == 0u64 {
+            continue
+        }
+        let first: str = parts[0u64].clone()
+        let eq_opt: Option<u64> = try {
+            Option.Some(first.find("=")?)
+        } catch {
+            _ => Option.None,
+        };
+        match eq_opt {
+            .Some(eq) => if eq > 0u64 && first[0u64..eq].trim() == cookie_name {
+                return reply
+            },
+            .None => (),
+        }
+    }
+    if multi_session_cookie_value(call.clone(), cookie_name.clone()) is Option.Some { .. } {
+        return reply
+    }
+    let mut_multi_keys: u64 = 0u64
+    let mut_tokens_to_delete: Vec<str> = Vec.new<str>()
+    for entry in multi_session_request_cookies(call.clone()) {
+        if !entry.name.contains("_multi-".clone()) {
+            continue
+        }
+        mut_multi_keys += 1u64
+        match read_signed(entry.value, settings.secret.clone()) {
+            .Some(token) => {
+                let old_session_result: Result<Option<Session>, AuthError> = try {
+                    Result.Ok(find_session_by_token_with_config(
+                        config.clone(),
+                        token.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                match old_session_result {
+                    .Ok(.Some(old_session)) => if old_session.user_id == user.id {
+                        mut_tokens_to_delete.push(token)
+                        match multi_session_expire_header(
+                            config.clone(),
+                            entry.name.clone(),
+                        ) {
+                            .Some(header) => reply.headers.push(header.clone()),
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    if mut_tokens_to_delete.len() > 0u64 {
+        let deleted: Result<(), AuthError> = try {
+            Result.Ok(multi_session_delete_tokens(
+                config.clone(),
+                mut_tokens_to_delete.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let _ = deleted
+    }
+    let current_count: i64 = mut_multi_keys.to_i64()
+        - mut_tokens_to_delete.len().to_i64()
+        + if mut_has_session { 1i64 } else { 0i64 };
+    if current_count > config.multi_session.maximum_sessions.to_i64() {
+        return reply
+    }
+    let signed_value: str = sign_cookie(new_token.clone(), settings.secret.clone());
+    let header_result: Result<Header, AuthError> = try {
+        Result.Ok(serialize_resolved_cookie_header(
+            settings.clone(),
+            cookie_name.clone(),
+            signed_value,
+            settings.session_attributes.clone(),
+            settings.session_attributes.max_age,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match header_result {
+        .Ok(header) => reply.headers.push(header.clone()),
+        .Err(_) => (),
+    }
+    reply
+}
+
+pub fn multi_session_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.multi_session || !config.multi_session.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "multi-session feature is not enabled".clone(),
+        )
+    }
+    let list_op: Operation = Operation {
+        id: "listDeviceSessions".clone(),
+        method: .Get,
+        path: "/multi-session/list-device-sessions".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "MultiSessionListInput".clone(),
+        output_type: "MultiSessionListOutput".clone(),
+        handler: .Builtin,
+        ..Operation.default("listDeviceSessions", .Get, "/multi-session/list-device-sessions")
+    }
+    let set_active_op: Operation = Operation {
+        id: "setActiveSession".clone(),
+        method: .Post,
+        path: "/multi-session/set-active".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "MultiSessionSetActiveInput".clone(),
+        output_type: "MultiSessionSessionOutput".clone(),
+        validator: Option.Some("multi_session_setActiveSession_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_SESSION_TOKEN".clone(),
+                status: 401u16,
+                message: "Invalid session token".clone(),
+            },
+        ],
+        ..Operation.default("setActiveSession", .Post, "/multi-session/set-active")
+    }
+    let revoke_op: Operation = Operation {
+        id: "revokeDeviceSession".clone(),
+        method: .Post,
+        path: "/multi-session/revoke".clone(),
+        visibility: .Public,
+        policy: .Stored,
+        input_type: "MultiSessionRevokeInput".clone(),
+        output_type: "MultiSessionStatusOutput".clone(),
+        validator: Option.Some("multi_session_revokeDeviceSession_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_SESSION_TOKEN".clone(),
+                status: 401u16,
+                message: "Invalid session token".clone(),
+            },
+            ErrorSpec {
+                code: "UNAUTHORIZED".clone(),
+                status: 401u16,
+                message: "Unauthorized".clone(),
+            },
+        ],
+        ..Operation.default("revokeDeviceSession", .Post, "/multi-session/revoke")
+    }
+    let list_input: PublicType = PublicType {
+        name: "MultiSessionListInput".clone(),
+        fields: Vec.new<PublicField>(),
+    }
+    let set_active_input: PublicType = PublicType {
+        name: "MultiSessionSetActiveInput".clone(),
+        fields: [
+            PublicField { name: "sessionToken".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let revoke_input: PublicType = PublicType {
+        name: "MultiSessionRevokeInput".clone(),
+        fields: [
+            PublicField { name: "sessionToken".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let status_output: PublicType = PublicType {
+        name: "MultiSessionStatusOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    }
+    let session_output: PublicType = PublicType {
+        name: "MultiSessionSessionOutput".clone(),
+        fields: [
+            PublicField { name: "session".clone(), type_name: "SessionJson".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "json".clone(), optional: false },
+        ],
+    }
+    let device_session: PublicType = PublicType {
+        name: "MultiSessionDeviceSession".clone(),
+        fields: [
+            PublicField { name: "session".clone(), type_name: "SessionJson".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "json".clone(), optional: false },
+        ],
+    }
+    let list_output: PublicType = PublicType {
+        name: "MultiSessionListOutput".clone(),
+        fields: Vec.new<PublicField>(),
+        array: true,
+        item_type: Option.Some("MultiSessionDeviceSession".clone()),
+    }
+    Feature {
+        name: "multi_session".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [
+            list_input,
+            set_active_input,
+            revoke_input,
+            status_output,
+            session_output,
+            device_session,
+            list_output,
+        ],
+        validators: [
+            ValidatorSpec {
+                name: "multi_session_setActiveSession_json".clone(),
+                target: "setActiveSession".clone(),
+                kind: "json".clone(),
+            },
+            ValidatorSpec {
+                name: "multi_session_revokeDeviceSession_json".clone(),
+                target: "revokeDeviceSession".clone(),
+                kind: "json".clone(),
+            },
+        ],
+        operations: [list_op, set_active_op, revoke_op],
+        ..Feature.new("multi_session")
+    }
+}
+
+pub fn multi_session_operation(op_id: str) -> bool {
+    op_id == "listDeviceSessions"
+        || op_id == "setActiveSession"
+        || op_id == "revokeDeviceSession"
+}
+
+pub fn multi_session_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if op_id == "listDeviceSessions" {
+        multi_session_list(call)
+    } else if op_id == "setActiveSession" {
+        multi_session_set_active(call)
+    } else if op_id == "revokeDeviceSession" {
+        multi_session_revoke(call)
+    } else {
+        multi_session_error(404u16, "NOT_FOUND".clone(), "not found".clone())
+    }
+}
+
+pub fn multi_session_handle(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/multi-session/list-device-sessions" {
+        "listDeviceSessions".clone()
+    } else if relative == "/multi-session/set-active" {
+        "setActiveSession".clone()
+    } else if relative == "/multi-session/revoke" {
+        "revokeDeviceSession".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return multi_session_error(404u16, "NOT_FOUND".clone(), "not found".clone())
+    }
+    multi_session_handle_op(op_id, call)
+}

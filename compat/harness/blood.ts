@@ -30,6 +30,9 @@ import {
   parseEmailOtpConfig,
   parseMagicLinkConfig,
   parsePhoneNumberConfig,
+  parseMultiSessionConfig,
+  parseLastLoginMethodConfig,
+  parseCustomSessionConfig,
   resolvedUsernameNormalization,
   validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
@@ -877,7 +880,7 @@ function parseHostAdditionalFields(
       name,
       column: (fieldName as string | undefined) ?? name,
       type,
-      required: boolValue("required", false),
+      required: boolValue("required", true),
       input: boolValue("input", true),
       returned: boolValue("returned", true),
       unique: boolValue("unique", false),
@@ -2605,6 +2608,19 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
   return result;
 }
 
+function profileHasAdditionalFields(profile: Profile): boolean {
+  const options = profile.options as Record<string, unknown>;
+  for (const model of ["user", "session", "account", "verification"]) {
+    const raw = options[model];
+    if (!isRecord(raw)) continue;
+    const additional = raw.additionalFields;
+    if (isRecord(additional) && Object.keys(additional).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hostConfigToml(
   profile: Profile,
   includeProbeFixtures = true,
@@ -2647,6 +2663,19 @@ function hostConfigToml(
     profile.magicLink !== undefined
       ? parseMagicLinkConfig(profile.magicLink)
       : undefined;
+  const multiSessionConfig =
+    profile.multiSession !== undefined
+      ? parseMultiSessionConfig(profile.multiSession)
+      : undefined;
+  const lastLoginMethodConfig =
+    profile.lastLoginMethod !== undefined
+      ? parseLastLoginMethodConfig(profile.lastLoginMethod)
+      : undefined;
+  const customSessionConfig =
+    profile.customSession !== undefined
+      ? parseCustomSessionConfig(profile.customSession)
+      : undefined;
+  const additionalFieldsEnabled = profileHasAdditionalFields(profile);
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
@@ -3048,6 +3077,10 @@ function hostConfigToml(
     `email_otp = ${emailOtpConfig !== undefined ? "true" : "false"}`,
     `phone_number = ${phoneNumberConfig !== undefined ? "true" : "false"}`,
     `magic_link = ${magicLinkConfig !== undefined ? "true" : "false"}`,
+    `additional_fields = ${additionalFieldsEnabled ? "true" : "false"}`,
+    `multi_session = ${multiSessionConfig !== undefined ? "true" : "false"}`,
+    `last_login_method = ${lastLoginMethodConfig !== undefined ? "true" : "false"}`,
+    `custom_session = ${customSessionConfig !== undefined && customSessionConfig.enabled ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -3972,6 +4005,53 @@ function hostConfigToml(
               ? [magicLinkConfig.sendMagicLink.effect]
               : [],
           )}`,
+        ]
+      : []),
+    ...(multiSessionConfig !== undefined
+      ? [
+          "",
+          "[auth.multi_session]",
+          "enabled = true",
+          `maximum_sessions = ${multiSessionConfig.maximumSessions}`,
+        ]
+      : []),
+    ...(lastLoginMethodConfig !== undefined
+      ? (() => {
+          const policy = lastLoginMethodConfig.beforeStoreCookie;
+          return [
+            "",
+            "[auth.last_login_method]",
+            "enabled = true",
+            `cookie_name = ${tomlString(lastLoginMethodConfig.cookieName)}`,
+            `max_age = ${lastLoginMethodConfig.maxAge}`,
+            `store_in_database = ${lastLoginMethodConfig.storeInDatabase ? "true" : "false"}`,
+            `field_column = ${tomlString(lastLoginMethodConfig.schema?.user?.lastLoginMethod ?? "lastLoginMethod")}`,
+            `before_store_cookie_mode = ${tomlString(policy.mode)}`,
+            `before_store_cookie_methods = ${JSON.stringify(policy.mode === "allow_methods" || policy.mode === "deny_methods" ? policy.methods : [])}`,
+            ...lastLoginMethodConfig.customResolveMethod.flatMap((rule) => [
+              "",
+              "[[auth.last_login_method.resolver_rules]]",
+              `match = ${tomlString(rule.match)}`,
+              `value = ${tomlString(rule.value)}`,
+              `method = ${tomlString(rule.method)}`,
+            ]),
+          ];
+        })()
+      : []),
+    ...(customSessionConfig !== undefined && customSessionConfig.enabled
+      ? [
+          "",
+          "[auth.custom_session]",
+          "enabled = true",
+          `mutate_list_device_sessions = ${customSessionConfig.shouldMutateListDeviceSessionsEndpoint ? "true" : "false"}`,
+          `include_user = ${customSessionConfig.includeUser ? "true" : "false"}`,
+          `include_session = ${customSessionConfig.includeSession ? "true" : "false"}`,
+          ...customSessionConfig.fields.flatMap((field) => [
+            "",
+            "[[auth.custom_session.fields]]",
+            `name = ${tomlString(field.name)}`,
+            `source = ${tomlString(field.source)}`,
+          ]),
         ]
       : []),
     ...(usernameConfig !== undefined

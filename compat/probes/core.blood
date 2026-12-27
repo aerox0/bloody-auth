@@ -460,6 +460,14 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation.starts_with("phoneNumber.direct.")
         || operation.starts_with("magicLink.facade.")
         || operation.starts_with("magicLink.direct.")
+        || operation.starts_with("multiSession.facade.")
+        || operation.starts_with("multiSession.direct.")
+        || operation.starts_with("customSession.facade.")
+        || operation.starts_with("customSession.direct.")
+        || operation.starts_with("lastLoginMethod.facade.")
+        || operation.starts_with("lastLoginMethod.direct.")
+        || operation == "lastLoginMethod.describe"
+        || operation.starts_with("additionalFields.")
         || operation == "access.authorize"
 }
 
@@ -3248,6 +3256,17 @@ pub fn core_probe_execute(
     {
         return magic_link_direct_probe(auth, operation, input)
     }
+    if operation.starts_with("multiSession.facade.")
+        || operation.starts_with("multiSession.direct.")
+        || operation.starts_with("customSession.facade.")
+        || operation.starts_with("customSession.direct.")
+        || operation.starts_with("lastLoginMethod.facade.")
+        || operation.starts_with("lastLoginMethod.direct.")
+        || operation == "lastLoginMethod.describe"
+        || operation.starts_with("additionalFields.")
+    {
+        return session_direct_probe(auth, operation, input)
+    }
     if operation == "access.authorize" {
         return access_probe_authorize(auth, input)
     }
@@ -5393,4 +5412,227 @@ priv fn phone_number_direct_probe(
             Vec.new<bloody_auth.Header>(),
         ),
     }
+}
+
+
+@derive(std.Json)
+priv struct SessionRuleView {
+    @std.Json(rename: "match") pub match_kind: str,
+    pub value: str,
+    pub method: str,
+}
+
+@derive(std.Json)
+priv struct SessionCookiePolicyView {
+    pub mode: str,
+    pub methods: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LastLoginMethodDescriptionView {
+    pub cookie_name: str,
+    pub max_age: u64,
+    pub store_in_database: bool,
+    pub field_column: str,
+    pub resolver_rules: Vec<SessionRuleView>,
+    pub before_store_cookie: SessionCookiePolicyView,
+}
+
+priv fn last_login_method_probe_description(
+    auth: bloody_auth.Auth,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let config: bloody_auth.Config = auth.config.clone()
+    let settings: bloody_auth.LastLoginMethodSettings = config.last_login_method
+    let rules: Vec<SessionRuleView> = Vec.new<SessionRuleView>()
+    for rule in settings.resolver_rules {
+        let kind: str = match rule.match_kind {
+            .Exact => "exact".clone(),
+            .Prefix => "prefix".clone(),
+            .Contains => "contains".clone(),
+        };
+        rules.push(SessionRuleView {
+            match_kind: kind,
+            value: rule.value.clone(),
+            method: rule.method.clone(),
+        })
+    }
+    let mode: str = match settings.before_store_cookie.mode {
+        .Allow => "allow".clone(),
+        .Deny => "deny".clone(),
+        .Fail => "fail".clone(),
+        .AllowMethods => "allow_methods".clone(),
+        .DenyMethods => "deny_methods".clone(),
+    };
+    let view: LastLoginMethodDescriptionView = LastLoginMethodDescriptionView {
+        cookie_name: settings.cookie_name.clone(),
+        max_age: settings.max_age_seconds,
+        store_in_database: settings.store_in_database,
+        field_column: settings.field_column.clone(),
+        resolver_rules: rules,
+        before_store_cookie: SessionCookiePolicyView {
+            mode: mode,
+            methods: settings.before_store_cookie.methods.clone(),
+        },
+    };
+    linked_probe_facade_value(std.json.encode(view))
+}
+
+priv fn session_probe_token(body: std.json.Value) -> str {
+    match identity_field_value(body, "sessionToken".clone()) {
+        .Some(.Str { value }) => value.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn session_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    if operation == "additionalFields.declare" {
+        let declarations: Vec<bloody_auth.AdditionalFieldDeclaration> =
+            bloody_auth.api_additional_fields_declare(auth.config.clone())
+        return linked_probe_facade_value(std.json.encode(declarations))
+    }
+    if operation == "lastLoginMethod.describe" {
+        return last_login_method_probe_description(auth)
+    }
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let body: std.json.Value = two_factor_probe_body(input.clone())
+    if operation.starts_with("multiSession.facade.".clone()) {
+        let suffix: str = operation["multiSession.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "listDeviceSessions" || suffix == "listDevice" || suffix == "list" {
+                let value: Vec<bloody_auth.MultiSessionDeviceSession> =
+                    bloody_auth.api_multi_session_list(
+                        auth,
+                        ctx,
+                        bloody_auth.MultiSessionListInput {},
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "setActiveSession" || suffix == "setActive" {
+                let value: bloody_auth.MultiSessionSessionOutput =
+                    bloody_auth.api_multi_session_set_active(
+                        auth,
+                        ctx,
+                        bloody_auth.MultiSessionSetActiveInput {
+                            session_token: session_probe_token(body.clone()),
+                        },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "revokeDeviceSession" || suffix == "revoke" {
+                let value: bloody_auth.MultiSessionStatusOutput =
+                    bloody_auth.api_multi_session_revoke(
+                        auth,
+                        ctx,
+                        bloody_auth.MultiSessionRevokeInput {
+                            session_token: session_probe_token(body.clone()),
+                        },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error(
+                    "unknown multi-session facade operation",
+                )))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        }
+    }
+    if operation.starts_with("customSession.facade.".clone()) {
+        let suffix: str = operation["customSession.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "getSession" || suffix == "get" {
+                let value: Option<std.json.Value> =
+                    bloody_auth.api_custom_session_get(
+                        auth,
+                        ctx,
+                        bloody_auth.GetSessionInput {},
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error(
+                    "unknown custom-session facade operation",
+                )))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    if operation.starts_with("multiSession.direct.".clone())
+        || operation.starts_with("customSession.direct.".clone())
+    {
+        let op_id: str = if operation.starts_with("multiSession.direct.".clone()) {
+            let suffix: str =
+                operation["multiSession.direct.".len..operation.len].clone()
+            if suffix == "listDeviceSessions" || suffix == "listDevice" || suffix == "list" {
+                "listDeviceSessions".clone()
+            } else if suffix == "setActiveSession" || suffix == "setActive" {
+                "setActiveSession".clone()
+            } else if suffix == "revokeDeviceSession" || suffix == "revoke" {
+                "revokeDeviceSession".clone()
+            } else {
+                return Result.Err(identity_input_error(
+                    "unknown multi-session direct operation",
+                ))
+            }
+        } else {
+            let suffix: str =
+                operation["customSession.direct.".len..operation.len].clone()
+            if suffix == "getSession" || suffix == "get" {
+                "session.get".clone()
+            } else {
+                return Result.Err(identity_input_error(
+                    "unknown custom-session direct operation",
+                ))
+            }
+        };
+        let payload: str = body.encode()
+        let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(reply) => linked_probe_reply_envelope(reply),
+            .Err(err) => linked_probe_error_envelope(
+                err.status,
+                err.code.clone(),
+                err.message.clone(),
+                Vec.new<bloody_auth.Header>(),
+            ),
+        }
+    }
+    Result.Err(identity_input_error("unknown session direct operation"))
 }

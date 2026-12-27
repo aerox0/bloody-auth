@@ -61,6 +61,10 @@ pub const DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS: u64 = 300u64
 pub const DEFAULT_MAGIC_LINK_ALLOWED_ATTEMPTS: u64 = 1u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS: u64 = 60u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: u64 = 5u64
+pub const DEFAULT_MULTI_SESSION_MAXIMUM_SESSIONS: u64 = 5u64
+pub const DEFAULT_LAST_LOGIN_METHOD_COOKIE_NAME: str = "better-auth.last_used_login_method"
+pub const DEFAULT_LAST_LOGIN_METHOD_MAX_AGE_SECONDS: u64 = 2_592_000u64
+pub const DEFAULT_LAST_LOGIN_METHOD_FIELD_COLUMN: str = "lastLoginMethod"
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -799,6 +803,10 @@ pub struct Features {
     pub email_otp: bool = false,
     pub phone_number: bool = false,
     pub magic_link: bool = false,
+    pub additional_fields: bool = false,
+    pub multi_session: bool = false,
+    pub last_login_method: bool = false,
+    pub custom_session: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -945,6 +953,110 @@ pub fn MagicLinkSettings.default() -> MagicLinkSettings {
         send_magic_link_configured: false,
         send_magic_link_template: "".clone(),
         send_magic_link_effects: Vec.new<str>(),
+    }
+}
+
+/// Matched `multi-session` plugin options.
+@derive(Eq)
+pub struct MultiSessionSettings {
+    pub enabled: bool,
+    pub maximum_sessions: u64,
+}
+
+pub fn MultiSessionSettings.default() -> MultiSessionSettings {
+    MultiSessionSettings {
+        enabled: false,
+        maximum_sessions: DEFAULT_MULTI_SESSION_MAXIMUM_SESSIONS,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LastLoginMethodMatchKind {
+    Exact,
+    Prefix,
+    Contains,
+}
+
+@derive(Eq)
+pub struct LastLoginMethodResolverRule {
+    pub match_kind: LastLoginMethodMatchKind,
+    pub value: str,
+    pub method: str,
+}
+
+@derive(Copy, Eq)
+pub enum LastLoginMethodCookieMode {
+    Allow,
+    Deny,
+    Fail,
+    AllowMethods,
+    DenyMethods,
+}
+
+@derive(Eq)
+pub struct LastLoginMethodCookiePolicy {
+    pub mode: LastLoginMethodCookieMode,
+    pub methods: Vec<str>,
+}
+
+pub fn LastLoginMethodCookiePolicy.default() -> LastLoginMethodCookiePolicy {
+    LastLoginMethodCookiePolicy {
+        mode: .Allow,
+        methods: Vec.new<str>(),
+    }
+}
+
+/// Matched `last-login-method` plugin options. Upstream
+/// `customResolveMethod`/`beforeStoreCookie` callbacks are mapped to typed
+/// declarative rules and cookie policies instead of arbitrary JavaScript.
+@derive(Eq)
+pub struct LastLoginMethodSettings {
+    pub enabled: bool,
+    pub cookie_name: str,
+    pub max_age_seconds: u64,
+    pub store_in_database: bool,
+    pub field_column: str,
+    pub resolver_rules: Vec<LastLoginMethodResolverRule>,
+    pub before_store_cookie: LastLoginMethodCookiePolicy,
+}
+
+pub fn LastLoginMethodSettings.default() -> LastLoginMethodSettings {
+    LastLoginMethodSettings {
+        enabled: false,
+        cookie_name: DEFAULT_LAST_LOGIN_METHOD_COOKIE_NAME.clone(),
+        max_age_seconds: DEFAULT_LAST_LOGIN_METHOD_MAX_AGE_SECONDS,
+        store_in_database: false,
+        field_column: DEFAULT_LAST_LOGIN_METHOD_FIELD_COLUMN.clone(),
+        resolver_rules: Vec.new<LastLoginMethodResolverRule>(),
+        before_store_cookie: LastLoginMethodCookiePolicy.default(),
+    }
+}
+
+/// One declarative derived custom-session field.
+@derive(Eq)
+pub struct CustomSessionFieldSpec {
+    pub name: str,
+    pub source: str,
+}
+
+/// Matched `custom-session` plugin options. Upstream JavaScript callbacks are
+/// mapped to a declarative public user/session projection with derived fields.
+@derive(Eq)
+pub struct CustomSessionSettings {
+    pub enabled: bool,
+    pub mutate_list_device_sessions: bool,
+    pub include_user: bool,
+    pub include_session: bool,
+    pub fields: Vec<CustomSessionFieldSpec>,
+}
+
+pub fn CustomSessionSettings.default() -> CustomSessionSettings {
+    CustomSessionSettings {
+        enabled: false,
+        mutate_list_device_sessions: false,
+        include_user: true,
+        include_session: true,
+        fields: Vec.new<CustomSessionFieldSpec>(),
     }
 }
 
@@ -2576,6 +2688,9 @@ pub struct Config {
     pub email_otp: EmailOtpSettings = EmailOtpSettings.default(),
     pub phone_number: PhoneNumberSettings = PhoneNumberSettings.default(),
     pub magic_link: MagicLinkSettings = MagicLinkSettings.default(),
+    pub multi_session: MultiSessionSettings = MultiSessionSettings.default(),
+    pub last_login_method: LastLoginMethodSettings = LastLoginMethodSettings.default(),
+    pub custom_session: CustomSessionSettings = CustomSessionSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -2663,6 +2778,9 @@ pub fn Config.default() -> Config {
         email_otp: EmailOtpSettings.default(),
         phone_number: PhoneNumberSettings.default(),
         magic_link: MagicLinkSettings.default(),
+        multi_session: MultiSessionSettings.default(),
+        last_login_method: LastLoginMethodSettings.default(),
+        custom_session: CustomSessionSettings.default(),
     }
 }
 
@@ -5879,6 +5997,285 @@ priv fn validate_oauth_proxy(config: Config) -> () fails { AuthError } {
     }
 }
 
+/// Whether any configured model declares additional (non-core) fields.
+pub fn has_any_additional_fields(config: Config) -> bool {
+    for entry in config.models {
+        if entry.additional_fields.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Apply the config-aware last-login-method database field mapping when the
+/// plugin stores the method in the user table.
+pub fn apply_last_login_method_model_entries(
+    settings: LastLoginMethodSettings,
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    if !settings.enabled || !settings.store_in_database {
+        return models.clone()
+    }
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_seen: bool = false
+    for entry in models {
+        if entry.model == "user" {
+            mut_seen = true
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have: bool = false
+            for field in entry.additional_fields {
+                if field.name == "lastLoginMethod" {
+                    mut_have = true
+                }
+                fields.push(field.clone())
+            }
+            if !mut_have {
+                fields.push(AdditionalField {
+                    name: "lastLoginMethod".clone(),
+                    column: settings.field_column.clone(),
+                    field_type: .String,
+                    required: false,
+                    has_default: false,
+                    default_json: "".clone(),
+                    input: false,
+                    returned: true,
+                    unique: false,
+                    index: false,
+                    validator: Option.None,
+                    transform: Option.None,
+                })
+            }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !mut_seen {
+        let user_entry: ModelConfig = default_model_config("user", "user")
+        user_entry.additional_fields.push(AdditionalField {
+            name: "lastLoginMethod".clone(),
+            column: settings.field_column.clone(),
+            field_type: .String,
+            required: false,
+            has_default: false,
+            default_json: "".clone(),
+            input: false,
+            returned: true,
+            unique: false,
+            index: false,
+            validator: Option.None,
+            transform: Option.None,
+        })
+        out.push(user_entry)
+    }
+    out
+}
+
+/// Apply the config-aware last-login-method model/field mapping when enabled.
+pub fn apply_last_login_method_models(config: Config) -> Config {
+    if !config.features.last_login_method || !config.last_login_method.enabled {
+        return config.clone()
+    }
+    Config {
+        models: apply_last_login_method_model_entries(
+            config.last_login_method.clone(),
+            config.models.clone(),
+        ),
+        ..config.clone()
+    }
+}
+
+priv fn valid_last_login_method_cookie_name(name: str) -> bool {
+    if name.is_empty() || name.len > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 59u8 || b == 61u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_last_login_method_token(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_multi_session(config: Config) -> () fails { AuthError } {
+    let settings: MultiSessionSettings = config.multi_session
+    if config.features.multi_session != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: MultiSessionSettings = MultiSessionSettings.default()
+        if settings.maximum_sessions != defaults.maximum_sessions {
+            fail invalid_config()
+        }
+    }
+}
+
+priv fn validate_last_login_method(config: Config) -> () fails { AuthError } {
+    let settings: LastLoginMethodSettings = config.last_login_method
+    if config.features.last_login_method != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: LastLoginMethodSettings = LastLoginMethodSettings.default()
+        if settings.cookie_name != defaults.cookie_name
+            || settings.max_age_seconds != defaults.max_age_seconds
+            || settings.store_in_database != defaults.store_in_database
+            || settings.field_column != defaults.field_column
+            || settings.resolver_rules.len() != 0u64
+            || settings.before_store_cookie.mode != defaults.before_store_cookie.mode
+            || settings.before_store_cookie.methods.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if !valid_last_login_method_cookie_name(settings.cookie_name.clone())
+        || settings.max_age_seconds > MAX_COOKIE_MAX_AGE
+        || !valid_bounded_option_text(settings.field_column.clone(), 63u64)
+        || settings.field_column.is_empty()
+    {
+        fail invalid_config()
+    }
+    let col_i: u64 = 0u64
+    while col_i < settings.field_column.len {
+        let b: u8 = settings.field_column.byte(col_i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if col_i == 0u64 {
+            if !alpha && b != 95u8 {
+                fail invalid_config()
+            }
+        } else if !alpha && !digit && b != 95u8 {
+            fail invalid_config()
+        }
+        col_i += 1u64
+    }
+    for rule in settings.resolver_rules {
+        if rule.value.is_empty()
+            || rule.value.len > 512u64
+            || !valid_last_login_method_token(rule.value.clone(), 512u64)
+            || !valid_last_login_method_token(rule.method.clone(), 128u64)
+        {
+            fail invalid_config()
+        }
+    }
+    match settings.before_store_cookie.mode {
+        .AllowMethods | .DenyMethods => {
+            if settings.before_store_cookie.methods.len() == 0u64 {
+                fail invalid_config()
+            }
+            for method in settings.before_store_cookie.methods {
+                if !valid_last_login_method_token(method.clone(), 128u64) {
+                    fail invalid_config()
+                }
+            }
+        },
+        _ => if settings.before_store_cookie.methods.len() != 0u64 {
+            fail invalid_config()
+        },
+    }
+    if settings.store_in_database {
+        let mut_user: Option<ModelConfig> = Option.None
+        for entry in config.models {
+            if entry.model == "user" {
+                mut_user = Option.Some(entry.clone())
+            }
+        }
+        let user_model: ModelConfig = match mut_user {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        let mut_field: Option<AdditionalField> = Option.None
+        for field in user_model.additional_fields {
+            if field.name == "lastLoginMethod" {
+                mut_field = Option.Some(field.clone())
+            }
+        }
+        let field: AdditionalField = match mut_field {
+            .Some(value) => value,
+            .None => fail invalid_config(),
+        }
+        if !(field.field_type is FieldType.String)
+            || field.column != settings.field_column
+            || field.input
+            || !field.returned
+            || field.required
+            || field.has_default
+            || !field.default_json.is_empty()
+            || field.unique
+            || field.index
+            || field.validator is Option.Some { .. }
+            || field.transform is Option.Some { .. }
+        {
+            fail invalid_config()
+        }
+    }
+}
+
+priv fn validate_custom_session(config: Config) -> () fails { AuthError } {
+    let settings: CustomSessionSettings = config.custom_session
+    if config.features.custom_session != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: CustomSessionSettings = CustomSessionSettings.default()
+        if settings.mutate_list_device_sessions != defaults.mutate_list_device_sessions
+            || settings.include_user != defaults.include_user
+            || settings.include_session != defaults.include_session
+            || settings.fields.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    let mut_names: Vec<str> = Vec.new<str>()
+    for field in settings.fields {
+        if field.name.is_empty()
+            || field.name.len > 128u64
+            || field.name == "user"
+            || field.name == "session"
+            || !valid_last_login_method_token(field.name.clone(), 128u64)
+            || mut_names.contains(field.name.clone())
+            || field.source.is_empty()
+            || field.source.len > 256u64
+            || !valid_last_login_method_token(field.source.clone(), 256u64)
+        {
+            fail invalid_config()
+        }
+        let has_user: bool = field.source.starts_with("user.")
+        let has_session: bool = field.source.starts_with("session.")
+        if !has_user && !has_session {
+            fail invalid_config()
+        }
+        let prefix_len: u64 = if has_user { 5u64 } else { 8u64 }
+        if field.source.len <= prefix_len {
+            fail invalid_config()
+        }
+        mut_names.push(field.name.clone())
+    }
+}
+
 priv fn validate_generic_oauth(config: Config) -> () fails { AuthError } {
     let settings: GenericOAuthSettings = config.generic_oauth
     if config.features.generic_oauth != settings.enabled {
@@ -5948,6 +6345,9 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_email_otp(config.clone())?
     validate_phone_number(config.clone())?
     validate_magic_link(config.clone())?
+    validate_multi_session(config.clone())?
+    validate_last_login_method(config.clone())?
+    validate_custom_session(config.clone())?
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?

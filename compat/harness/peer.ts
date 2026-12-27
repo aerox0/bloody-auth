@@ -16,6 +16,9 @@ import {
   type ProfileEmailOtpConfig,
   type ProfileMagicLinkConfig,
   type ProfilePhoneNumberConfig,
+  type ProfileMultiSessionConfig,
+  type ProfileLastLoginMethodConfig,
+  type ProfileCustomSessionConfig,
   type ProfileOrganizationConfig,
   type ProfileAdminConfig,
   type ProfileAnonymousConfig,
@@ -264,6 +267,229 @@ async function loadReferenceMagicLinkFactory(
     throw new Error("Reference magic-link plugin is unavailable");
   }
   return factory;
+}
+
+type ReferenceMultiSessionFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceMultiSessionFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceMultiSessionFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/multi-session");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    multiSession?: ReferenceMultiSessionFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.multiSession ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.multiSession === "function"
+      ? (loaded.default.multiSession as ReferenceMultiSessionFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference multi-session plugin is unavailable");
+  }
+  return factory;
+}
+
+type ReferenceLastLoginMethodFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceLastLoginMethodFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceLastLoginMethodFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    lastLoginMethod?: ReferenceLastLoginMethodFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.lastLoginMethod ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.lastLoginMethod === "function"
+      ? (loaded.default.lastLoginMethod as ReferenceLastLoginMethodFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference last-login-method plugin is unavailable");
+  }
+  return factory;
+}
+
+type ReferenceCustomSessionFactory = (
+  fn: (session: unknown, ctx: unknown) => Promise<unknown> | unknown,
+  options?: Record<string, unknown>,
+  pluginOptions?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceCustomSessionFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceCustomSessionFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/custom-session");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    customSession?: ReferenceCustomSessionFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.customSession ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.customSession === "function"
+      ? (loaded.default.customSession as ReferenceCustomSessionFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference custom-session plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceMultiSessionPluginOptions(
+  config: ProfileMultiSessionConfig,
+): Record<string, unknown> {
+  return { maximumSessions: config.maximumSessions };
+}
+
+function referenceLastLoginMethodPluginOptions(
+  config: ProfileLastLoginMethodConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    cookieName: config.cookieName,
+    maxAge: config.maxAge,
+    storeInDatabase: config.storeInDatabase,
+  };
+  if (config.schema !== undefined) options.schema = config.schema;
+  if (config.customResolveMethod.length > 0) {
+    options.customResolveMethod = (ctx: unknown): string | null => {
+      const path =
+        isRecord(ctx) && typeof ctx.path === "string" ? ctx.path : "";
+      for (const rule of config.customResolveMethod) {
+        const matched =
+          rule.match === "exact"
+            ? path === rule.value
+            : rule.match === "prefix"
+              ? path.startsWith(rule.value)
+              : path.includes(rule.value);
+        if (matched) return rule.method;
+      }
+      return null;
+    };
+  }
+  const policy = config.beforeStoreCookie;
+  if (policy.mode !== "allow") {
+    options.beforeStoreCookie = (_ctx: unknown, method: string): boolean => {
+      if (policy.mode === "deny") return false;
+      if (policy.mode === "fail") {
+        throw new Error("last-login-method cookie policy failed");
+      }
+      if (policy.mode === "allow_methods") {
+        return policy.methods.includes(method);
+      }
+      return !policy.methods.includes(method);
+    };
+  }
+  return options;
+}
+
+const REFERENCE_PUBLIC_USER_KEYS = [
+  "name",
+  "email",
+  "emailVerified",
+  "image",
+  "createdAt",
+  "updatedAt",
+  "id",
+];
+const REFERENCE_PUBLIC_SESSION_KEYS = [
+  "expiresAt",
+  "token",
+  "createdAt",
+  "updatedAt",
+  "ipAddress",
+  "userAgent",
+  "userId",
+  "id",
+];
+
+function referenceAdditionalFieldSpecs(
+  profile: ReferenceProfile,
+  model: "user" | "session",
+): Record<string, Record<string, unknown>> {
+  const options = profile.options as Record<string, unknown>;
+  const modelOptions = isRecord(options[model]) ? options[model] : {};
+  const raw = modelOptions.additionalFields;
+  if (!isRecord(raw)) return {};
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [name, spec] of Object.entries(raw)) {
+    if (isRecord(spec)) out[name] = spec;
+  }
+  return out;
+}
+
+function referencePublicProjection(
+  profile: ReferenceProfile,
+  model: "user" | "session",
+  value: unknown,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isRecord(value)) return out;
+  const coreKeys =
+    model === "user"
+      ? REFERENCE_PUBLIC_USER_KEYS
+      : REFERENCE_PUBLIC_SESSION_KEYS;
+  for (const key of coreKeys) {
+    if (key in value && value[key] !== undefined) out[key] = value[key];
+  }
+  const specs = referenceAdditionalFieldSpecs(profile, model);
+  for (const [name, spec] of Object.entries(specs)) {
+    if (spec.returned === false) continue;
+    if (name in value && value[name] !== undefined) out[name] = value[name];
+  }
+  return out;
+}
+
+function referenceCustomSessionProject(
+  profile: ReferenceProfile,
+  payload: unknown,
+): Record<string, unknown> {
+  const config = profile.customSession;
+  if (!config) return {};
+  const source = isRecord(payload) ? payload : {};
+  const user = referencePublicProjection(profile, "user", source.user);
+  const session = referencePublicProjection(
+    profile,
+    "session",
+    source.session,
+  );
+  const out: Record<string, unknown> = {};
+  if (config.includeUser) out.user = user;
+  if (config.includeSession) out.session = session;
+  for (const field of config.fields) {
+    const dot = field.source.indexOf(".");
+    const scope = field.source.slice(0, dot);
+    const key = field.source.slice(dot + 1);
+    const container = scope === "user" ? user : session;
+    out[field.name] =
+      key in container && container[key] !== undefined
+        ? container[key]
+        : null;
+  }
+  return out;
+}
+
+function referenceCustomSessionPlugin(
+  factory: ReferenceCustomSessionFactory,
+  profile: ReferenceProfile,
+  options: Record<string, unknown>,
+  config: ProfileCustomSessionConfig,
+): unknown {
+  return factory(
+    async (session: unknown) => referenceCustomSessionProject(profile, session),
+    options,
+    {
+      shouldMutateListDeviceSessionsEndpoint:
+        config.shouldMutateListDeviceSessionsEndpoint,
+    },
+  );
 }
 
 function referenceRandomLetters(length: number): string {
@@ -1298,6 +1524,41 @@ export async function migrateReference(
           factory(referenceMagicLinkPluginOptions(config.magicLink)),
         ];
       }
+      if (config.multiSession !== undefined) {
+        const factory = await loadReferenceMultiSessionFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceMultiSessionPluginOptions(config.multiSession)),
+        ];
+      }
+      if (config.lastLoginMethod !== undefined) {
+        const factory = await loadReferenceLastLoginMethodFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceLastLoginMethodPluginOptions(config.lastLoginMethod)),
+        ];
+      }
+      if (config.customSession !== undefined && config.customSession.enabled) {
+        const factory = await loadReferenceCustomSessionFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          referenceCustomSessionPlugin(
+            factory,
+            config,
+            options,
+            config.customSession,
+          ),
+        ];
+      }
       if (config.twoFactor !== undefined) {
         const factory = await loadReferenceTwoFactorFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
@@ -1436,6 +1697,13 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const phoneNumber = reference.phoneNumber
       ? { schema: reference.phoneNumber.schema }
       : undefined;
+    const lastLoginMethod =
+      reference.lastLoginMethod && reference.lastLoginMethod.storeInDatabase
+        ? {
+            storeInDatabase: true,
+            schema: reference.lastLoginMethod.schema,
+          }
+        : undefined;
     return canonicalJson({
       schema: reference.schema,
       user: schemaModel(options.user),
@@ -1452,6 +1720,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       username,
       emailOtp,
       phoneNumber,
+      lastLoginMethod,
     });
   } catch {
     return null;
@@ -4077,6 +4346,15 @@ function applyReferenceOptionFixtures(
     }
     out.user = user;
   }
+  if (isRecord(options.session)) {
+    const session: Record<string, unknown> = { ...options.session };
+    if (session.additionalFields !== undefined) {
+      session.additionalFields = translateAdditionalFieldFixtures(
+        session.additionalFields,
+      );
+    }
+    out.session = session;
+  }
   if (isRecord(options.account)) {
     const account: Record<string, unknown> = { ...options.account };
     if (account.additionalFields !== undefined) {
@@ -5014,6 +5292,279 @@ async function runReferenceMagicLinkDirect(
       headers: errorHeaders,
     };
   }
+}
+
+function referenceSessionHeaderPairs(response: Response): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+  response.headers.forEach((value, key) => {
+    if (key.toLowerCase() !== "set-cookie") {
+      pairs.push([key.toLowerCase(), value]);
+    }
+  });
+  const cookies =
+    typeof response.headers.getSetCookie === "function"
+      ? response.headers.getSetCookie()
+      : [];
+  for (const cookie of cookies) pairs.push(["set-cookie", cookie]);
+  return pairs;
+}
+
+function referenceSessionHeaders(input: Record<string, unknown>): Headers {
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  if (isRecord(input.headers)) {
+    for (const [key, value] of Object.entries(input.headers)) {
+      if (typeof value === "string") headers.set(key, value);
+    }
+  }
+  return headers;
+}
+
+async function runReferenceMultiSessionDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("multiSession.facade.");
+  const prefix = isFacade ? "multiSession.facade." : "multiSession.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    listDeviceSessions: "listDeviceSessions",
+    listDevice: "listDeviceSessions",
+    list: "listDeviceSessions",
+    setActiveSession: "setActiveSession",
+    setActive: "setActiveSession",
+    revokeDeviceSession: "revokeDeviceSession",
+    revoke: "revokeDeviceSession",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown multi-session direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const body = isRecord(input.body) ? input.body : {};
+  const args: Record<string, unknown> =
+    methodName === "listDeviceSessions"
+      ? { headers, asResponse: true }
+      : { body, headers, asResponse: true };
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+async function runReferenceCustomSessionDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("customSession.facade.");
+  const prefix = isFacade ? "customSession.facade." : "customSession.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  if (suffix !== "getSession" && suffix !== "get") {
+    throw new Error(`Unknown custom-session direct operation: ${operation}`);
+  }
+  const method = authApi.getSession;
+  if (typeof method !== "function") {
+    throw new Error("Reference getSession API is unavailable");
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query)
+    ? input.query
+    : isRecord(input.body)
+      ? input.body
+      : {};
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (Object.keys(query).length > 0) args.query = query;
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+function referenceAdditionalFieldsDeclarations(
+  profile: ReferenceProfile,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const model of ["user", "session", "account", "verification"] as const) {
+    const specs = referenceAdditionalFieldSpecs(profile, model as "user" | "session");
+    if (model === "account" || model === "verification") {
+      const options = profile.options as Record<string, unknown>;
+      const modelOptions = isRecord(options[model]) ? options[model] : {};
+      const raw = modelOptions.additionalFields;
+      if (!isRecord(raw)) continue;
+      for (const [name, value] of Object.entries(raw)) {
+        if (!isRecord(value)) continue;
+        specs[name] = value;
+      }
+    }
+    for (const [name, spec] of Object.entries(specs)) {
+      const type = typeof spec.type === "string" ? spec.type : "";
+      if (type.length === 0) continue;
+      const hasDefault = Object.prototype.hasOwnProperty.call(spec, "defaultValue");
+      const entry: Record<string, unknown> = {
+        model,
+        name,
+        column: typeof spec.fieldName === "string" && spec.fieldName.length > 0 ? spec.fieldName : name,
+        type,
+        required: spec.required !== false,
+        input: spec.input !== false,
+        returned: spec.returned !== false,
+        hasDefault,
+        unique: spec.unique === true,
+        index: spec.index === true,
+      };
+      if (hasDefault) {
+        entry.defaultJson = JSON.stringify(spec.defaultValue);
+      }
+      if (isRecord(spec.validator) && typeof spec.validator.kind === "string") {
+        entry.validator = spec.validator.kind;
+      }
+      if (isRecord(spec.transform) && typeof spec.transform.kind === "string") {
+        entry.transform = spec.transform.kind;
+      }
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function referenceLastLoginMethodDescription(
+  profile: ReferenceProfile,
+): Record<string, unknown> {
+  const config = profile.lastLoginMethod;
+  if (!config) return {};
+  const policy = config.beforeStoreCookie;
+  return {
+    cookieName: config.cookieName,
+    maxAge: config.maxAge,
+    storeInDatabase: config.storeInDatabase,
+    fieldColumn: config.schema?.user?.lastLoginMethod ?? "lastLoginMethod",
+    resolverRules: config.customResolveMethod,
+    beforeStoreCookie: {
+      mode: policy.mode,
+      methods:
+        policy.mode === "allow_methods" || policy.mode === "deny_methods"
+          ? policy.methods
+          : [],
+    },
+  };
 }
 
 async function runReferenceEmailOtpDirect(
@@ -6198,6 +6749,51 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const multiSessionConfig = workerConfig.profile.multiSession;
+          if (multiSessionConfig) {
+            const multiSessionFactory =
+              await loadReferenceMultiSessionFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              multiSessionFactory(
+                referenceMultiSessionPluginOptions(multiSessionConfig),
+              ),
+            ];
+          }
+          const lastLoginMethodConfig = workerConfig.profile.lastLoginMethod;
+          if (lastLoginMethodConfig) {
+            const lastLoginMethodFactory =
+              await loadReferenceLastLoginMethodFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              lastLoginMethodFactory(
+                referenceLastLoginMethodPluginOptions(lastLoginMethodConfig),
+              ),
+            ];
+          }
+          const customSessionConfig = workerConfig.profile.customSession;
+          if (customSessionConfig && customSessionConfig.enabled) {
+            const customSessionFactory =
+              await loadReferenceCustomSessionFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              referenceCustomSessionPlugin(
+                customSessionFactory,
+                workerConfig.profile,
+                options,
+                customSessionConfig,
+              ),
+            ];
+          }
           const twoFactorConfig = workerConfig.profile.twoFactor;
           if (twoFactorConfig) {
             const twoFactorFactory =
@@ -6742,6 +7338,50 @@ async function runReferenceWorker(): Promise<void> {
               referenceFixtureConfig,
             );
             value = { ok: true };
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("multiSession.facade.") ||
+              message.operation.startsWith("multiSession.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceMultiSessionDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("customSession.facade.") ||
+              message.operation.startsWith("customSession.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceCustomSessionDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (message.operation === "additionalFields.declare") {
+            if (!activeProfile) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = {
+              ok: true,
+              status: 200,
+              value: referenceAdditionalFieldsDeclarations(activeProfile),
+            };
+          } else if (message.operation === "lastLoginMethod.describe") {
+            if (!activeProfile) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = {
+              ok: true,
+              status: 200,
+              value: referenceLastLoginMethodDescription(activeProfile),
+            };
           } else if (
             typeof message.operation === "string" &&
             (message.operation.startsWith("magicLink.facade.") ||

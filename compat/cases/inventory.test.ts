@@ -71,6 +71,19 @@ const magicLinkCoveredOperations = new Set([
   "signInMagicLink",
 ]);
 
+const multiSessionCoveredOperations = new Set([
+  "listDeviceSessions",
+  "revokeDeviceSession",
+  "setActiveSession",
+]);
+
+const customSessionCoveredOperations = new Set(["getSession"]);
+
+const additionalFieldsCoveredOperations = new Set([
+  "options.user.additionalFields",
+  "options.session.additionalFields",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -204,7 +217,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(135);
+    expect(coveredNonCore).toHaveLength(141);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -256,6 +269,15 @@ describe("versioned contract inventory", () => {
           (row.feature === "magic-link" &&
             row.mode === "http" &&
             magicLinkCoveredOperations.has(row.operation)) ||
+          (row.feature === "multi-session" &&
+            row.mode === "http" &&
+            multiSessionCoveredOperations.has(row.operation)) ||
+          (row.feature === "custom-session" &&
+            row.mode === "http" &&
+            customSessionCoveredOperations.has(row.operation)) ||
+          (row.feature === "core" &&
+            row.mode === "option" &&
+            additionalFieldsCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -307,6 +329,21 @@ describe("versioned contract inventory", () => {
               row.mode === "http" &&
               magicLinkCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "multi-session" &&
+              row.mode === "http" &&
+              multiSessionCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "custom-session" &&
+              row.mode === "http" &&
+              customSessionCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "core" &&
+              row.mode === "option" &&
+              additionalFieldsCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -335,6 +372,7 @@ describe("versioned contract inventory", () => {
         accounts?: string;
         codes?: string;
         magicLink?: string;
+        sessions?: string;
       };
       summary: {
         totalRows: number;
@@ -415,6 +453,14 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.magicLink).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.magicLink).toMatch(/withheld|rejected/i);
     expect(matrix.claimBoundary.magicLink).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/last-login-method/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/additional field/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/custom-session/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -428,8 +474,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(168);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 168);
+    expect(matrix.summary.coveredRows).toBe(174);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 174);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -720,6 +766,93 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/uncovered/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
+    }
+    const multiSessionRows = matrix.rows.filter(
+      (row) => row.feature === "multi-session",
+    );
+    expect(multiSessionRows).toHaveLength(7);
+    for (const row of multiSessionRows) {
+      if (row.mode === "http" && multiSessionCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("sessions");
+        expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const lastLoginMethodRows = matrix.rows.filter(
+      (row) => row.feature === "last-login-method",
+    );
+    expect(lastLoginMethodRows).toHaveLength(2);
+    for (const row of lastLoginMethodRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+    }
+    const customSessionRows = matrix.rows.filter(
+      (row) => row.feature === "custom-session",
+    );
+    expect(customSessionRows).toHaveLength(3);
+    for (const row of customSessionRows) {
+      if (row.mode === "http" && customSessionCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("sessions");
+        expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const additionalFieldsRows = matrix.rows.filter(
+      (row) => row.feature === "additional-fields",
+    );
+    expect(additionalFieldsRows).toHaveLength(1);
+    for (const row of additionalFieldsRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+    }
+    const additionalFieldsOptionRows = matrix.rows.filter(
+      (row) =>
+        row.feature === "core" &&
+        row.mode === "option" &&
+        additionalFieldsCoveredOperations.has(row.operation),
+    );
+    expect(additionalFieldsOptionRows).toHaveLength(2);
+    for (const row of additionalFieldsOptionRows) {
+      expect(row.status, row.operation).toBe("covered");
+      expect(row.planGate, row.operation).toBe("04");
+      expect(row.configs, row.operation).toContain("sessions");
+      expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+      expect(row.results, row.operation).toBe("passed");
+      expect(row.pairings, row.operation).toEqual(allPairings);
+      expect(row.hosts, row.operation).toEqual(allHosts);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+      expect(row.notes, row.operation).toMatch(/unaudited/i);
     }
     const usernameRows = matrix.rows.filter(
       (row) => row.feature === "username",

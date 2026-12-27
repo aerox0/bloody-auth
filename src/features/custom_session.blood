@@ -1,0 +1,302 @@
+namespace bloody_auth
+
+/// Declarative custom-session derived field declaration.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CustomSessionFieldDeclaration {
+    pub name: str,
+    pub source: str,
+}
+
+fn custom_session_parse_object(
+    json: str,
+) -> Result<(Vec<str>, Vec<std.json.Value>), AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(json.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let owned_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
+            let owned_values: Vec<std.json.Value> =
+                Vec.with_capacity<std.json.Value>(values.len())
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                owned_keys.push(keys[i].clone())
+                owned_values.push(values[i].clone())
+                i += 1u64
+            }
+            Result.Ok((owned_keys, owned_values))
+        },
+        _ => Result.Err(AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_custom_session".clone(),
+            "invalid custom session payload".clone(),
+        )),
+    }
+}
+
+fn custom_session_object_field(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    name: str,
+) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option.None
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            found = Option.Some(values[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Filter one user/session object to public core + `returned: true` declared
+/// additional fields, matching `parseUserOutput`/`parseSessionOutput`.
+pub fn custom_session_public_json(
+    config: Config,
+    model: str,
+    json: str,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => return Result.Ok("{}".clone()),
+    };
+    let (keys, values) = custom_session_parse_object(json)?
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        for field in resolved.fields.clone() {
+            if field.canonical == key && field.returned {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    key.clone(),
+                    values[i].clone().encode(),
+                )
+                break
+            }
+        }
+        i += 1u64
+    }
+    out.push("}")
+    Result.Ok(out)
+}
+
+/// Project `{user, session}` (or `{session, user}`) JSON through the typed
+/// declarative custom-session configuration. Hidden/returned=false fields are
+/// excluded before derived fields are read, so hidden values cannot leak.
+pub fn custom_session_project_from_objects(
+    config: Config,
+    user_json: str,
+    session_json: str,
+) -> Result<str, AuthError> {
+    let user_public: str =
+        custom_session_public_json(config.clone(), "user".clone(), user_json)?
+    let session_public: str =
+        custom_session_public_json(config.clone(), "session".clone(), session_json)?
+    let (user_keys, user_values) =
+        custom_session_parse_object(user_public.clone())?
+    let (session_keys, session_values) =
+        custom_session_parse_object(session_public.clone())?
+    let out: str = "{"
+    let first: bool = true
+    if config.custom_session.include_user {
+        first = json_object_entry(mut out, first, "user".clone(), user_public)
+    }
+    if config.custom_session.include_session {
+        first = json_object_entry(
+            mut out,
+            first,
+            "session".clone(),
+            session_public,
+        )
+    }
+    for field in config.custom_session.fields.clone() {
+        let is_user: bool = field.source.starts_with("user.".clone())
+        let prefix_len: u64 = if is_user { 5u64 } else { 8u64 }
+        let key: str = if field.source.len > prefix_len {
+            field.source[prefix_len..field.source.len].clone()
+        } else {
+            "".clone()
+        };
+        let value: Option<std.json.Value> = if is_user {
+            custom_session_object_field(
+                user_keys.clone(),
+                user_values.clone(),
+                key,
+            )
+        } else {
+            custom_session_object_field(
+                session_keys.clone(),
+                session_values.clone(),
+                key,
+            )
+        };
+        let rendered: str = match value {
+            .Some(entry) => entry.encode(),
+            .None => "null".clone(),
+        };
+        first = json_object_entry(mut out, first, field.name.clone(), rendered)
+    }
+    out.push("}")
+    Result.Ok(out)
+}
+
+/// Project one list-device-sessions entry `{session,user}` through the custom
+/// session projection.
+pub fn custom_session_project_entry(
+    config: Config,
+    entry_json: str,
+) -> Result<str, AuthError> {
+    let (keys, values) = custom_session_parse_object(entry_json)?
+    let user_json: str = match custom_session_object_field(
+        keys.clone(),
+        values.clone(),
+        "user".clone(),
+    ) {
+        .Some(value) => value.encode(),
+        .None => "{}".clone(),
+    };
+    let session_json: str = match custom_session_object_field(
+        keys,
+        values,
+        "session".clone(),
+    ) {
+        .Some(value) => value.encode(),
+        .None => "{}".clone(),
+    };
+    custom_session_project_from_objects(config, user_json, session_json)
+}
+
+/// Wrap `GET /get-session`: preserve status/headers/nulls/set-cookie cache
+/// semantics and project non-null sessions through the typed custom-session
+/// configuration.
+pub fn custom_session_get_session(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let inner: Reply = get_session(call.clone())
+    if inner.status != 200u16 {
+        return inner
+    }
+    let body_text: str = std.bytes.to_str(inner.body.view_of()) ?? ""
+    let trimmed: str = body_text.trim().clone()
+    if trimmed.is_empty() || trimmed == "null" {
+        return inner
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(trimmed.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    };
+    let (raw_keys, raw_values) = match root {
+        .Object { keys, values } => (keys, values),
+        _ => return Reply.empty(500u16),
+    };
+    let keys: Vec<str> = Vec.with_capacity<str>(raw_keys.len())
+    let values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(raw_values.len())
+    let key_i: u64 = 0u64
+    while key_i < raw_keys.len() && key_i < raw_values.len() {
+        keys.push(raw_keys[key_i].clone())
+        values.push(raw_values[key_i].clone())
+        key_i += 1u64
+    }
+    let user_json: str = match custom_session_object_field(
+        keys.clone(),
+        values.clone(),
+        "user".clone(),
+    ) {
+        .Some(value) => value.encode(),
+        .None => "{}".clone(),
+    };
+    let session_json: str = match custom_session_object_field(
+        keys,
+        values,
+        "session".clone(),
+    ) {
+        .Some(value) => value.encode(),
+        .None => "{}".clone(),
+    };
+    let projected_result: Result<str, AuthError> = try {
+        Result.Ok(custom_session_project_from_objects(
+            config.clone(),
+            user_json,
+            session_json,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let projected: str = match projected_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    Reply {
+        status: 200u16,
+        body: std.bytes.of_str(projected),
+        headers: inner.headers,
+    }
+}
+
+/// `custom-session` plugin feature: wraps the core GET `/get-session` route
+/// with a typed public projection and contributes declaration metadata only.
+pub fn custom_session_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.custom_session || !config.custom_session.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "custom-session feature is not enabled".clone(),
+        )
+    }
+    let declaration: PublicType = PublicType {
+        name: "CustomSessionFieldDeclaration".clone(),
+        fields: [
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "source".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let output: PublicType = PublicType {
+        name: "CustomSessionFieldsOutput".clone(),
+        fields: Vec.new<PublicField>(),
+        array: true,
+        item_type: Option.Some("CustomSessionFieldDeclaration".clone()),
+    }
+    Feature {
+        name: "custom_session".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [declaration, output],
+        operations: Vec.new<Operation>(),
+        ..Feature.new("custom_session")
+    }
+}
+
+pub fn custom_session_handle(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    if relative == "/get-session" && call.method is http.Method.Get {
+        return custom_session_get_session(call)
+    }
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}

@@ -437,7 +437,7 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                             name: name,
                             column: column,
                             field_type: resolved_type,
-                            required: opt_bool(item.clone(), "required", false)?,
+                            required: opt_bool(item.clone(), "required", true)?,
                             has_default: has_default,
                             default_json: default_json,
                             input: opt_bool(item.clone(), "input", true)?,
@@ -464,6 +464,7 @@ priv fn parse_models(
     organization: bloody_auth.OrganizationSettings,
     admin: bloody_auth.AdminSettings,
     username: bloody_auth.UsernameSettings,
+    last_login_method: bloody_auth.LastLoginMethodSettings,
 ) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
     let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
@@ -549,6 +550,12 @@ priv fn parse_models(
     }
     if features.phone_number {
         mut_models = bloody_auth.apply_phone_number_model_entries(mut_models)
+    }
+    if features.last_login_method {
+        mut_models = bloody_auth.apply_last_login_method_model_entries(
+            last_login_method,
+            mut_models,
+        )
     }
     mut_models
 }
@@ -2730,6 +2737,10 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "email_otp".clone(),
                 "phone_number".clone(),
                 "magic_link".clone(),
+                "additional_fields".clone(),
+                "multi_session".clone(),
+                "last_login_method".clone(),
+                "custom_session".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
@@ -2745,7 +2756,11 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 username: opt_bool(table.clone(), "username", defaults.username)?,
                 email_otp: opt_bool(table.clone(), "email_otp", defaults.email_otp)?,
                 phone_number: opt_bool(table.clone(), "phone_number", defaults.phone_number)?,
-                magic_link: opt_bool(table, "magic_link", defaults.magic_link)?,
+                magic_link: opt_bool(table.clone(), "magic_link", defaults.magic_link)?,
+                additional_fields: opt_bool(table.clone(), "additional_fields", defaults.additional_fields)?,
+                multi_session: opt_bool(table.clone(), "multi_session", defaults.multi_session)?,
+                last_login_method: opt_bool(table.clone(), "last_login_method", defaults.last_login_method)?,
+                custom_session: opt_bool(table, "custom_session", defaults.custom_session)?,
             }
         },
     }
@@ -3801,6 +3816,227 @@ priv fn parse_magic_link(
                     "send_magic_link_effects",
                     defaults.send_magic_link_effects,
                 )?,
+            }
+        },
+    }
+}
+
+priv fn parse_multi_session(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.MultiSessionSettings fails { HostError } {
+    let defaults: bloody_auth.MultiSessionSettings =
+        bloody_auth.MultiSessionSettings.default()
+    match table_field(auth, "multi_session")? {
+        .None => bloody_auth.MultiSessionSettings {
+            enabled: features.multi_session,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "maximum_sessions".clone(),
+            ], "auth.multi_session")?
+            bloody_auth.MultiSessionSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.multi_session)?,
+                maximum_sessions: opt_u64(
+                    table,
+                    "maximum_sessions",
+                    defaults.maximum_sessions,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_last_login_method(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.LastLoginMethodSettings fails { HostError } {
+    let defaults: bloody_auth.LastLoginMethodSettings =
+        bloody_auth.LastLoginMethodSettings.default()
+    match table_field(auth, "last_login_method")? {
+        .None => bloody_auth.LastLoginMethodSettings {
+            enabled: features.last_login_method,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "cookie_name".clone(),
+                "max_age".clone(),
+                "store_in_database".clone(),
+                "field_column".clone(),
+                "before_store_cookie_mode".clone(),
+                "before_store_cookie_methods".clone(),
+                "resolver_rules".clone(),
+            ], "auth.last_login_method")?
+            let rules: Vec<bloody_auth.LastLoginMethodResolverRule> =
+                Vec.new<bloody_auth.LastLoginMethodResolverRule>()
+            match table.get("resolver_rules") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "match".clone(),
+                                        "value".clone(),
+                                        "method".clone(),
+                                    ], "auth.last_login_method.resolver_rules")?
+                                    let match_text: str =
+                                        required_str(item.clone(), "match")?
+                                    let match_kind: bloody_auth.LastLoginMethodMatchKind =
+                                        if match_text == "exact" {
+                                            .Exact
+                                        } else if match_text == "prefix" {
+                                            .Prefix
+                                        } else if match_text == "contains" {
+                                            .Contains
+                                        } else {
+                                            fail invalid_config(
+                                                "unknown last_login_method resolver match",
+                                            )
+                                        }
+                                    rules.push(bloody_auth.LastLoginMethodResolverRule {
+                                        match_kind: match_kind,
+                                        value: required_str(item.clone(), "value")?,
+                                        method: required_str(item, "method")?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.last_login_method.resolver_rules entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "resolver_rules must be an array of tables",
+                    ),
+                },
+            }
+            let mode_text: str = opt_str(
+                table.clone(),
+                "before_store_cookie_mode",
+                "allow".clone(),
+            )?
+            let mode: bloody_auth.LastLoginMethodCookieMode = if mode_text == "allow" {
+                .Allow
+            } else if mode_text == "deny" {
+                .Deny
+            } else if mode_text == "fail" {
+                .Fail
+            } else if mode_text == "allow_methods" {
+                .AllowMethods
+            } else if mode_text == "deny_methods" {
+                .DenyMethods
+            } else {
+                fail invalid_config("unknown last_login_method cookie mode")
+            }
+            let methods: Vec<str> = opt_str_array(
+                table.clone(),
+                "before_store_cookie_methods",
+                Vec.new<str>(),
+            )?
+            bloody_auth.LastLoginMethodSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.last_login_method)?,
+                cookie_name: opt_str(
+                    table.clone(),
+                    "cookie_name",
+                    defaults.cookie_name.clone(),
+                )?,
+                max_age_seconds: opt_u64(
+                    table.clone(),
+                    "max_age",
+                    defaults.max_age_seconds,
+                )?,
+                store_in_database: opt_bool(
+                    table.clone(),
+                    "store_in_database",
+                    defaults.store_in_database,
+                )?,
+                field_column: opt_str(
+                    table.clone(),
+                    "field_column",
+                    defaults.field_column.clone(),
+                )?,
+                resolver_rules: rules,
+                before_store_cookie: bloody_auth.LastLoginMethodCookiePolicy {
+                    mode: mode,
+                    methods: methods,
+                },
+            }
+        },
+    }
+}
+
+priv fn parse_custom_session(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.CustomSessionSettings fails { HostError } {
+    let defaults: bloody_auth.CustomSessionSettings =
+        bloody_auth.CustomSessionSettings.default()
+    match table_field(auth, "custom_session")? {
+        .None => bloody_auth.CustomSessionSettings {
+            enabled: features.custom_session,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "mutate_list_device_sessions".clone(),
+                "include_user".clone(),
+                "include_session".clone(),
+                "fields".clone(),
+            ], "auth.custom_session")?
+            let fields: Vec<bloody_auth.CustomSessionFieldSpec> =
+                Vec.new<bloody_auth.CustomSessionFieldSpec>()
+            match table.get("fields") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "name".clone(),
+                                        "source".clone(),
+                                    ], "auth.custom_session.fields")?
+                                    fields.push(bloody_auth.CustomSessionFieldSpec {
+                                        name: required_str(item.clone(), "name")?,
+                                        source: required_str(item, "source")?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.custom_session.fields entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "custom_session.fields must be an array of tables",
+                    ),
+                },
+            }
+            bloody_auth.CustomSessionSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.custom_session)?,
+                mutate_list_device_sessions: opt_bool(
+                    table.clone(),
+                    "mutate_list_device_sessions",
+                    defaults.mutate_list_device_sessions,
+                )?,
+                include_user: opt_bool(
+                    table.clone(),
+                    "include_user",
+                    defaults.include_user,
+                )?,
+                include_session: opt_bool(
+                    table.clone(),
+                    "include_session",
+                    defaults.include_session,
+                )?,
+                fields: fields,
             }
         },
     }
@@ -4865,6 +5101,9 @@ pub fn load_settings(
         "email_otp".clone(),
         "phone_number".clone(),
         "magic_link".clone(),
+        "multi_session".clone(),
+        "last_login_method".clone(),
+        "custom_session".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -4913,6 +5152,12 @@ pub fn load_settings(
         parse_phone_number(auth.clone(), features.clone())?
     let magic_link: bloody_auth.MagicLinkSettings =
         parse_magic_link(auth.clone(), features.clone())?
+    let multi_session: bloody_auth.MultiSessionSettings =
+        parse_multi_session(auth.clone(), features.clone())?
+    let last_login_method: bloody_auth.LastLoginMethodSettings =
+        parse_last_login_method(auth.clone(), features.clone())?
+    let custom_session: bloody_auth.CustomSessionSettings =
+        parse_custom_session(auth.clone(), features.clone())?
     let generic_oauth: bloody_auth.GenericOAuthSettings =
         parse_generic_oauth(auth.clone(), features.clone())?
     let oauth_popup: bloody_auth.OAuthPopupSettings =
@@ -4959,7 +5204,7 @@ pub fn load_settings(
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
     let models: Vec<bloody_auth.ModelConfig> =
-        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone())?
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone(), last_login_method.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -5120,6 +5365,9 @@ pub fn load_settings(
         email_otp: email_otp,
         phone_number: phone_number,
         magic_link: magic_link,
+        multi_session: multi_session,
+        last_login_method: last_login_method,
+        custom_session: custom_session,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

@@ -283,6 +283,42 @@ pub fn public_user_json_with_canonical_extras(
     merge_json_objects(core, extra)?
 }
 
+fn signup_fill_additional_nulls(
+    config: Config,
+    model: str,
+    extra: str,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => return Result.Ok(extra.clone()),
+    };
+    let nulls: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.returned {
+            continue
+        }
+        if !json_object_contains_key(extra.clone(), field.canonical.clone()) {
+            first = json_object_entry(
+                mut nulls,
+                first,
+                field.canonical.clone(),
+                "null".clone(),
+            )
+        }
+    }
+    nulls.push("}")
+    if nulls == "{}" {
+        return Result.Ok(extra.clone())
+    }
+    let merged: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(extra, nulls)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    merged
+}
+
 pub fn public_synthetic_user_json_with_extras(
     config: Config,
     user: SignUpUser,
@@ -295,9 +331,17 @@ pub fn public_synthetic_user_json_with_extras(
     let extra: str = project_canonical_additional_output(
         additional_canonical,
         "user".clone(),
-        config,
+        config.clone(),
     )?
-    merge_json_objects(core, extra)?
+    let filled: str = match signup_fill_additional_nulls(
+        config.clone(),
+        "user".clone(),
+        extra,
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    merge_json_objects(core, filled)?
 }
 
 priv fn failed_create_user() -> Reply {
@@ -472,9 +516,20 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     let additional_fields: str = match additional_result {
         .Ok(value) => value,
         .Err(err) => {
+            if err.code == "VALIDATION_ERROR"
+                && err.message.starts_with("Invalid input for ".clone())
+            {
+                return failed_create_user()
+            }
             return credential_error(400u16, err.code.clone(), err.message.clone())
         },
     }
+    let additional_fields: str = strip_unsupplied_transformed_fields(
+        mut_extras_raw.clone(),
+        additional_fields.clone(),
+        "user".clone(),
+        config.clone(),
+    )
     let additional_fields: str = if config.features.username && config.username.enabled {
         username_normalize_canonical_fields(config.clone(), additional_fields)
     } else {
@@ -611,13 +666,18 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     }
 
     let body_has_phone: bool = phone_number_body_has_phone_json(mut_extras_raw.clone());
+    let additional_fields_merged: str = last_login_method_merge_create_fields_or(
+        config.clone(),
+        call.clone(),
+        additional_fields.clone(),
+    );
     if skip_auto_sign_in {
         let created: Result<User, AuthError> = try {
             Result.Ok(create_signup_identity_with_config(
                 config.clone(),
                 user.clone(),
                 encoded.clone(),
-                additional_fields.clone(),
+                additional_fields_merged.clone(),
                 body_has_phone,
             )?)
         } catch {
@@ -646,10 +706,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         email_otp_signup_hook(config.clone(), created_user.clone())
         if has_returned_additional(config.clone(), "user".clone()) {
             let user_json_result: Result<str, AuthError> = try {
-                Result.Ok(public_user_json_with_canonical_extras(
+                Result.Ok(public_user_json_text(
                     config.clone(),
                     created_user.clone(),
-                    additional_fields.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -676,7 +735,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         Result.Ok(create_signup_identity_with_session(
             user.clone(),
             encoded.clone(),
-            additional_fields.clone(),
+            additional_fields_merged.clone(),
             call.clone(),
             remember,
             body_has_phone,
@@ -759,10 +818,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     }
     let reply: Reply = if has_returned_additional(config.clone(), "user".clone()) {
         let user_json_result: Result<str, AuthError> = try {
-            Result.Ok(public_user_json_with_canonical_extras(
+            Result.Ok(public_user_json_text(
                 config.clone(),
                 created_pair.0.clone(),
-                additional_fields.clone(),
             )?)
         } catch {
             err => Result.Err(err)

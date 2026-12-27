@@ -588,6 +588,45 @@ export type ProfileMagicLinkConfig = {
   sendMagicLink?: ProfileOtpDeliveryConfig;
 };
 
+export type ProfileMultiSessionConfig = {
+  maximumSessions: number;
+};
+
+export type ProfileLastLoginMethodResolverRule = {
+  match: "exact" | "prefix" | "contains";
+  value: string;
+  method: string;
+};
+
+export type ProfileLastLoginMethodCookiePolicy =
+  | { mode: "allow" }
+  | { mode: "deny" }
+  | { mode: "fail" }
+  | { mode: "allow_methods"; methods: string[] }
+  | { mode: "deny_methods"; methods: string[] };
+
+export type ProfileLastLoginMethodConfig = {
+  cookieName: string;
+  maxAge: number;
+  storeInDatabase: boolean;
+  schema?: { user?: { lastLoginMethod?: string } };
+  customResolveMethod: ProfileLastLoginMethodResolverRule[];
+  beforeStoreCookie: ProfileLastLoginMethodCookiePolicy;
+};
+
+export type ProfileCustomSessionField = {
+  name: string;
+  source: string;
+};
+
+export type ProfileCustomSessionConfig = {
+  enabled: boolean;
+  shouldMutateListDeviceSessionsEndpoint: boolean;
+  includeUser: boolean;
+  includeSession: boolean;
+  fields: ProfileCustomSessionField[];
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -609,6 +648,9 @@ export type Profile = {
   emailOtp?: ProfileEmailOtpConfig;
   phoneNumber?: ProfilePhoneNumberConfig;
   magicLink?: ProfileMagicLinkConfig;
+  multiSession?: ProfileMultiSessionConfig;
+  lastLoginMethod?: ProfileLastLoginMethodConfig;
+  customSession?: ProfileCustomSessionConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -653,6 +695,9 @@ const PROFILE_KEYS = new Set([
   "emailOtp",
   "phoneNumber",
   "magicLink",
+  "multiSession",
+  "lastLoginMethod",
+  "customSession",
   "effects",
   "nodeEnv",
   "fixture",
@@ -679,6 +724,9 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "emailOtp",
   "phoneNumber",
   "magicLink",
+  "multiSession",
+  "lastLoginMethod",
+  "customSession",
   "effects",
   "nodeEnv",
 ]);
@@ -3391,6 +3439,278 @@ export function parseMagicLinkConfig(value: unknown): ProfileMagicLinkConfig {
   return config;
 }
 
+function profilePositiveIntegerValue(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    throw new TypeError(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+export function parseMultiSessionConfig(
+  value: unknown,
+): ProfileMultiSessionConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile multiSession must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["maximumSessions"]), "multiSession");
+  rejectCallbackValue(value, "multiSession");
+  const maximumSessions =
+    value.maximumSessions === undefined
+      ? 5
+      : profilePositiveIntegerValue(
+          value.maximumSessions,
+          "multiSession.maximumSessions",
+        );
+  return { maximumSessions };
+}
+
+export function parseLastLoginMethodConfig(
+  value: unknown,
+): ProfileLastLoginMethodConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile lastLoginMethod must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "cookieName",
+      "maxAge",
+      "storeInDatabase",
+      "schema",
+      "customResolveMethod",
+      "beforeStoreCookie",
+    ]),
+    "lastLoginMethod",
+  );
+  rejectCallbackValue(value, "lastLoginMethod");
+  const cookieName =
+    value.cookieName === undefined
+      ? "better-auth.last_used_login_method"
+      : profileOptionText(value.cookieName, "lastLoginMethod.cookieName", 256);
+  if (cookieName.length === 0) {
+    throw new TypeError("lastLoginMethod.cookieName must be a non-empty string");
+  }
+  if (/[;=\s\u0000-\u001f\u007f]/.test(cookieName)) {
+    throw new TypeError("lastLoginMethod.cookieName must be a cookie name token");
+  }
+  const maxAge =
+    value.maxAge === undefined
+      ? 60 * 60 * 24 * 30
+      : profilePositiveIntegerValue(value.maxAge, "lastLoginMethod.maxAge");
+  if (maxAge > 34_560_000) {
+    throw new TypeError("lastLoginMethod.maxAge exceeds the cookie limit");
+  }
+  let storeInDatabase = false;
+  if (value.storeInDatabase !== undefined) {
+    if (typeof value.storeInDatabase !== "boolean") {
+      throw new TypeError("lastLoginMethod.storeInDatabase must be a boolean");
+    }
+    storeInDatabase = value.storeInDatabase;
+  }
+  let schema: { user?: { lastLoginMethod?: string } } | undefined;
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("lastLoginMethod.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["user"]), "lastLoginMethod.schema");
+    if (value.schema.user !== undefined) {
+      if (!isPlainRecord(value.schema.user)) {
+        throw new TypeError("lastLoginMethod.schema.user must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.user,
+        new Set(["lastLoginMethod"]),
+        "lastLoginMethod.schema.user",
+      );
+      if (value.schema.user.lastLoginMethod !== undefined) {
+        const column = profileOptionText(
+          value.schema.user.lastLoginMethod,
+          "lastLoginMethod.schema.user.lastLoginMethod",
+          63,
+        );
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(column)) {
+          throw new TypeError(
+            "lastLoginMethod.schema.user.lastLoginMethod must be a column name",
+          );
+        }
+        schema = { user: { lastLoginMethod: column } };
+      } else {
+        schema = {};
+      }
+    } else {
+      schema = {};
+    }
+  }
+  const rules: ProfileLastLoginMethodResolverRule[] = [];
+  if (value.customResolveMethod !== undefined) {
+    if (!Array.isArray(value.customResolveMethod)) {
+      throw new TypeError(
+        "lastLoginMethod.customResolveMethod callbacks are not supported; use typed rules",
+      );
+    }
+    for (let index = 0; index < value.customResolveMethod.length; index += 1) {
+      const raw = value.customResolveMethod[index];
+      const label = `lastLoginMethod.customResolveMethod[${index}]`;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(raw, new Set(["match", "value", "method"]), label);
+      if (
+        raw.match !== "exact" &&
+        raw.match !== "prefix" &&
+        raw.match !== "contains"
+      ) {
+        throw new TypeError(`${label}.match is not supported`);
+      }
+      const matchValue = profileOptionText(raw.value, `${label}.value`, 512);
+      if (matchValue.length === 0) {
+        throw new TypeError(`${label}.value must be non-empty`);
+      }
+      const method = profileOptionText(raw.method, `${label}.method`, 128);
+      if (method.length === 0) {
+        throw new TypeError(`${label}.method must be non-empty`);
+      }
+      rules.push({ match: raw.match, value: matchValue, method });
+    }
+  }
+  let beforeStoreCookie: ProfileLastLoginMethodCookiePolicy = { mode: "allow" };
+  if (value.beforeStoreCookie !== undefined) {
+    if (!isPlainRecord(value.beforeStoreCookie)) {
+      throw new TypeError(
+        "lastLoginMethod.beforeStoreCookie callbacks are not supported; use a typed policy",
+      );
+    }
+    const policy = value.beforeStoreCookie;
+    assertKnownKeys(policy, new Set(["mode", "methods"]), "lastLoginMethod.beforeStoreCookie");
+    if (
+      policy.mode !== "allow" &&
+      policy.mode !== "deny" &&
+      policy.mode !== "fail" &&
+      policy.mode !== "allow_methods" &&
+      policy.mode !== "deny_methods"
+    ) {
+      throw new TypeError("lastLoginMethod.beforeStoreCookie.mode is not supported");
+    }
+    if (policy.mode === "allow_methods" || policy.mode === "deny_methods") {
+      if (!Array.isArray(policy.methods) || policy.methods.length === 0) {
+        throw new TypeError(
+          "lastLoginMethod.beforeStoreCookie.methods must be a non-empty string array",
+        );
+      }
+      const methods = policy.methods.map((entry, index) =>
+        profileOptionText(
+          entry,
+          `lastLoginMethod.beforeStoreCookie.methods[${index}]`,
+          128,
+        ),
+      );
+      if (methods.some((entry) => entry.length === 0)) {
+        throw new TypeError(
+          "lastLoginMethod.beforeStoreCookie.methods entries must be non-empty",
+        );
+      }
+      beforeStoreCookie = { mode: policy.mode, methods };
+    } else {
+      if (policy.methods !== undefined) {
+        throw new TypeError(
+          "lastLoginMethod.beforeStoreCookie.methods requires allow_methods or deny_methods",
+        );
+      }
+      beforeStoreCookie = { mode: policy.mode };
+    }
+  }
+  return {
+    cookieName,
+    maxAge,
+    storeInDatabase,
+    ...(schema !== undefined ? { schema } : {}),
+    customResolveMethod: rules,
+    beforeStoreCookie,
+  };
+}
+
+export function parseCustomSessionConfig(
+  value: unknown,
+): ProfileCustomSessionConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile customSession must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "enabled",
+      "shouldMutateListDeviceSessionsEndpoint",
+      "includeUser",
+      "includeSession",
+      "fields",
+    ]),
+    "customSession",
+  );
+  rejectCallbackValue(value, "customSession");
+  const bool = (key: string, fallback: boolean): boolean => {
+    const entry = value[key];
+    if (entry === undefined) return fallback;
+    if (typeof entry !== "boolean") {
+      throw new TypeError(`customSession.${key} must be a boolean`);
+    }
+    return entry;
+  };
+  const fields: ProfileCustomSessionField[] = [];
+  if (value.fields !== undefined) {
+    if (!Array.isArray(value.fields)) {
+      throw new TypeError("customSession.fields must be an array");
+    }
+    const seen = new Set<string>();
+    for (let index = 0; index < value.fields.length; index += 1) {
+      const raw = value.fields[index];
+      const label = `customSession.fields[${index}]`;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(raw, new Set(["name", "source"]), label);
+      const name = profileOptionText(raw.name, `${label}.name`, 128);
+      if (
+        name.length === 0 ||
+        name === "user" ||
+        name === "session" ||
+        /[\s\u0000-\u001f\u007f]/.test(name)
+      ) {
+        throw new TypeError(`${label}.name is invalid`);
+      }
+      if (seen.has(name)) {
+        throw new TypeError(`${label}.name is duplicated`);
+      }
+      seen.add(name);
+      const source = profileOptionText(raw.source, `${label}.source`, 256);
+      if (!source.startsWith("user.") && !source.startsWith("session.")) {
+        throw new TypeError(
+          `${label}.source must reference user.<field> or session.<field>`,
+        );
+      }
+      const target = source.slice(source.indexOf(".") + 1);
+      if (target.length === 0 || /[\s\u0000-\u001f\u007f]/.test(target)) {
+        throw new TypeError(`${label}.source is invalid`);
+      }
+      fields.push({ name, source });
+    }
+  }
+  return {
+    enabled: bool("enabled", true),
+    shouldMutateListDeviceSessionsEndpoint: bool(
+      "shouldMutateListDeviceSessionsEndpoint",
+      false,
+    ),
+    includeUser: bool("includeUser", true),
+    includeSession: bool("includeSession", true),
+    fields,
+  };
+}
+
 export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig {
   if (!isPlainRecord(value)) {
     throw new TypeError("Profile phoneNumber must be a plain object");
@@ -6033,6 +6353,15 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.magicLink !== undefined) {
     reference.magicLink = parseMagicLinkConfig(profile.magicLink);
   }
+  if (profile.multiSession !== undefined) {
+    reference.multiSession = parseMultiSessionConfig(profile.multiSession);
+  }
+  if (profile.lastLoginMethod !== undefined) {
+    reference.lastLoginMethod = parseLastLoginMethodConfig(profile.lastLoginMethod);
+  }
+  if (profile.customSession !== undefined) {
+    reference.customSession = parseCustomSessionConfig(profile.customSession);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -6084,6 +6413,11 @@ export function validateReferenceProfile(
     value.magicLink !== undefined
       ? parseMagicLinkConfig(value.magicLink)
       : undefined;
+  if (value.multiSession !== undefined) parseMultiSessionConfig(value.multiSession);
+  if (value.lastLoginMethod !== undefined) {
+    parseLastLoginMethodConfig(value.lastLoginMethod);
+  }
+  if (value.customSession !== undefined) parseCustomSessionConfig(value.customSession);
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

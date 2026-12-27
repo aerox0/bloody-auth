@@ -1,0 +1,178 @@
+namespace bloody_auth
+
+/// One declared additional field (user/session/account/verification model
+/// extension) exposed as typed declaration metadata. Mirrors the pinned
+/// `DBFieldAttribute` declaration surface without exposing hidden values.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct AdditionalFieldDeclaration {
+    pub model: str,
+    pub name: str,
+    pub column: str,
+    @std.Json(rename: "type") pub field_type: str,
+    pub required: bool,
+    pub input: bool,
+    pub returned: bool,
+    pub has_default: bool,
+    @std.Json(omit_empty: true) pub default_json: Option<str> = Option.None,
+    pub unique: bool,
+    pub index: bool,
+    @std.Json(omit_empty: true) pub validator: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub transform: Option<str> = Option.None,
+}
+
+pub fn additional_fields_enabled(config: Config) -> bool {
+    config.features.additional_fields || has_any_additional_fields(config.clone())
+}
+
+fn additional_fields_type_name(field_type: FieldType) -> str {
+    match field_type {
+        .String => "string".clone(),
+        .Uuid => "uuid".clone(),
+        .Integer => "integer".clone(),
+        .BigInt => "bigint".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "date".clone(),
+        .Json => "json".clone(),
+        .StringArray => "string[]".clone(),
+        .NumberArray => "number[]".clone(),
+    }
+}
+
+fn additional_fields_schema_type(field_type: FieldType) -> str {
+    match field_type {
+        .String | .Uuid => "text".clone(),
+        .Integer | .BigInt => "bigint".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "timestamp with time zone".clone(),
+        .Json => "jsonb".clone(),
+        .StringArray | .NumberArray => "text[]".clone(),
+    }
+}
+
+fn additional_fields_validator_name(field: AdditionalField) -> Option<str> {
+    match field.validator {
+        .Some(.Email) => Option.Some("email".clone()),
+        .None => Option.None,
+    }
+}
+
+fn additional_fields_transform_name(field: AdditionalField) -> Option<str> {
+    match field.transform {
+        .Some(.Lowercase) => Option.Some("lowercase".clone()),
+        .Some(.Uppercase) => Option.Some("uppercase".clone()),
+        .Some(.Trim) => Option.Some("trim".clone()),
+        .Some(.Prefix { .. }) => Option.Some("prefix".clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn additional_fields_declarations(
+    config: Config,
+) -> Vec<AdditionalFieldDeclaration> {
+    let out: Vec<AdditionalFieldDeclaration> =
+        Vec.new<AdditionalFieldDeclaration>()
+    for entry in config.models {
+        for field in entry.additional_fields {
+            let default_json: Option<str> = if field.has_default {
+                Option.Some(field.default_json.clone())
+            } else {
+                Option.None
+            }
+            out.push(AdditionalFieldDeclaration {
+                model: entry.model.clone(),
+                name: field.name.clone(),
+                column: field.column.clone(),
+                field_type: additional_fields_type_name(field.field_type),
+                required: field.required,
+                input: field.input,
+                returned: field.returned,
+                has_default: field.has_default,
+                default_json: default_json,
+                unique: field.unique,
+                index: field.index,
+                validator: additional_fields_validator_name(field.clone()),
+                transform: additional_fields_transform_name(field),
+            })
+        }
+    }
+    out
+}
+
+/// Core additional-field declaration metadata feature. The pinned
+/// `additional-fields` plugin only ships a client type helper; declarations
+/// are configured on the core user/session models and contribute no HTTP
+/// routes.
+pub fn additional_fields_feature(config: Config) -> Feature fails { AuthError } {
+    if !additional_fields_enabled(config.clone()) {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "additional-fields feature is not enabled".clone(),
+        )
+    }
+    let mut_exts: Vec<SchemaExtension> = Vec.new<SchemaExtension>()
+    for entry in config.models.clone() {
+        if entry.additional_fields.len() == 0u64 {
+            continue
+        }
+        let table: str = match resolved_model(config.clone(), entry.model.clone()) {
+            .Some(value) => value.table.clone(),
+            .None => entry.table.clone(),
+        }
+        let fields: Vec<SchemaField> = Vec.new<SchemaField>()
+        for field in entry.additional_fields {
+            fields.push(SchemaField {
+                name: field.column.clone(),
+                data_type: additional_fields_schema_type(field.field_type),
+                nullable: !field.required,
+            })
+        }
+        mut_exts.push(SchemaExtension {
+            table: table,
+            fields: fields,
+        })
+    }
+    let declaration: PublicType = PublicType {
+        name: "AdditionalFieldDeclaration".clone(),
+        fields: [
+            PublicField { name: "model".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "column".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "type".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "required".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "input".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "returned".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "hasDefault".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "defaultJson".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "unique".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "index".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "validator".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "transform".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let output: PublicType = PublicType {
+        name: "AdditionalFieldsOutput".clone(),
+        fields: Vec.new<PublicField>(),
+        array: true,
+        item_type: Option.Some("AdditionalFieldDeclaration".clone()),
+    }
+    Feature {
+        name: "additional_fields".clone(),
+        capabilities: [.Database],
+        schema_extensions: mut_exts,
+        public_types: [declaration, output],
+        operations: Vec.new<Operation>(),
+        ..Feature.new("additional_fields")
+    }
+}
+
+pub fn additional_fields_handle(call: Call) -> Reply {
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}
