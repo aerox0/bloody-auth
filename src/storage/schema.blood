@@ -376,11 +376,51 @@ priv fn table_spec_for(
             indexes.push(index(resolved.table.clone(), cols.view_of(), false))
         }
     }
-    if model == "account" || model == "session" {
+    if model == "account" || model == "session" || model == "twoFactor" {
         let user_id_col: str = match model_column(config, model.clone(), "userId") {
             .Some(value) => value,
             .None => "userId".clone(),
         }
+        foreign_keys.push(fk(resolved.table.clone(), user_id_col, user_table))
+    }
+    if model == "member" || model == "invitation" || model == "team" || model == "organizationRole" {
+        let org_table: str = match resolved_model(config.clone(), "organization".clone()) {
+            .Some(value) => value.table.clone(),
+            .None => "organization".clone(),
+        }
+        let org_id_col: str = match model_column(config, model.clone(), "organizationId".clone()) {
+            .Some(value) => value,
+            .None => "organizationId".clone(),
+        };
+        foreign_keys.push(fk(resolved.table.clone(), org_id_col, org_table))
+        if model == "member" {
+            let user_id_col: str = match model_column(config, model.clone(), "userId".clone()) {
+                .Some(value) => value,
+                .None => "userId".clone(),
+            };
+            foreign_keys.push(fk(resolved.table.clone(), user_id_col, user_table))
+        } else if model == "invitation" {
+            let inviter_col: str = match model_column(config, model.clone(), "inviterId".clone()) {
+                .Some(value) => value,
+                .None => "inviterId".clone(),
+            };
+            foreign_keys.push(fk(resolved.table.clone(), inviter_col, user_table))
+        }
+    }
+    if model == "teamMember" {
+        let team_table: str = match resolved_model(config.clone(), "team".clone()) {
+            .Some(value) => value.table.clone(),
+            .None => "team".clone(),
+        }
+        let team_id_col: str = match model_column(config, model.clone(), "teamId".clone()) {
+            .Some(value) => value,
+            .None => "teamId".clone(),
+        };
+        let user_id_col: str = match model_column(config, model.clone(), "userId".clone()) {
+            .Some(value) => value,
+            .None => "userId".clone(),
+        };
+        foreign_keys.push(fk(resolved.table.clone(), team_id_col, team_table))
         foreign_keys.push(fk(resolved.table.clone(), user_id_col, user_table))
     }
     Option.Some(make_table(
@@ -410,6 +450,42 @@ priv fn expected_tables(config: Config) -> Vec<TableSpec> {
     match table_spec_for(config.clone(), "session".clone(), user_table.clone()) {
         .Some(table) => tables.push(table),
         .None => (),
+    }
+    if config.features.two_factor {
+        match table_spec_for(config.clone(), "twoFactor".clone(), user_table.clone()) {
+            .Some(table) => tables.push(table),
+            .None => (),
+        }
+    }
+    if config.features.organization {
+        match table_spec_for(config.clone(), "organization".clone(), user_table.clone()) {
+            .Some(table) => tables.push(table),
+            .None => (),
+        }
+        match table_spec_for(config.clone(), "member".clone(), user_table.clone()) {
+            .Some(table) => tables.push(table),
+            .None => (),
+        }
+        match table_spec_for(config.clone(), "invitation".clone(), user_table.clone()) {
+            .Some(table) => tables.push(table),
+            .None => (),
+        }
+        if config.organization.dynamic_access_control_enabled {
+            match table_spec_for(config.clone(), "organizationRole".clone(), user_table.clone()) {
+                .Some(table) => tables.push(table),
+                .None => (),
+            }
+        }
+        if config.organization.teams_enabled {
+            match table_spec_for(config.clone(), "team".clone(), user_table.clone()) {
+                .Some(table) => tables.push(table),
+                .None => (),
+            }
+            match table_spec_for(config.clone(), "teamMember".clone(), user_table.clone()) {
+                .Some(table) => tables.push(table),
+                .None => (),
+            }
+        }
     }
     match table_spec_for(config.clone(), "user".clone(), user_table.clone()) {
         .Some(table) => tables.push(table),
@@ -703,6 +779,21 @@ priv fn has_expected_unique_index(
     false
 }
 
+priv fn static_add_default_matches(spec: ColumnSpec, actual_default: str) -> bool {
+    if spec.add_default_sql.is_empty() {
+        return false
+    }
+    let expected: str = ascii_lower(spec.add_default_sql.trim())
+    let actual: str = ascii_lower(actual_default.trim())
+    if actual == expected {
+        return true
+    }
+    if actual == "${expected}::text" {
+        return true
+    }
+    false
+}
+
 priv fn compare_schema(
     expected: Schema,
     tables: [str],
@@ -746,7 +837,12 @@ priv fn compare_schema(
                             )
                         }
                     } else if actual.has_default {
-                        drift.push("${key}: expected no default")
+                        if !static_add_default_matches(
+                            spec.clone(),
+                            actual.default_expr.clone(),
+                        ) {
+                            drift.push("${key}: expected no default")
+                        }
                     }
                     if actual.identity != spec.identity {
                         drift.push(

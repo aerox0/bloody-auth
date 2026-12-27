@@ -1,0 +1,176 @@
+namespace bloody_auth
+
+priv fn phone_number_test_config(settings: PhoneNumberSettings) -> Config {
+    let secret: str = "synthetic-phone-test-secret-0123456789"
+    let base: Config = Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            phone_number: settings.enabled,
+            ..Features.default()
+        },
+        phone_number: settings.clone(),
+        ..Config.default()
+    }
+    Config {
+        models: apply_phone_number_model_entries(base.models.clone()),
+        ..base
+    }
+}
+
+priv fn phone_validator_config(kind: PhoneNumberValidatorKind, value: str) -> Config {
+    phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        validator_kind: kind,
+        validator_value: value.clone(),
+        ..PhoneNumberSettings.default()
+    })
+}
+
+test "phone_number_validator_kinds_and_regex_subset" {
+    let any_config: Config = phone_validator_config(.Any, "".clone())
+    assert phone_number_validator_accepts(any_config, "anything".clone())
+    assert phone_number_validator_accepts(any_config, "".clone())
+
+    let prefix: Config = phone_validator_config(.Prefix, "+123".clone())
+    assert phone_number_validator_accepts(prefix.clone(), "+123456".clone())
+    assert !phone_number_validator_accepts(prefix, "0123".clone())
+
+    let suffix: Config = phone_validator_config(.Suffix, "99".clone())
+    assert phone_number_validator_accepts(suffix.clone(), "+15599".clone())
+    assert !phone_number_validator_accepts(suffix, "99+155".clone())
+
+    let exact: Config = phone_validator_config(.Exact, "+15551234567".clone())
+    assert phone_number_validator_accepts(exact.clone(), "+15551234567".clone())
+    assert !phone_number_validator_accepts(exact, "+15551234568".clone())
+
+    let chars: Config = phone_validator_config(.Chars, "0123456789".clone())
+    assert phone_number_validator_accepts(chars.clone(), "0123456789".clone())
+    assert !phone_number_validator_accepts(chars.clone(), "+123".clone())
+    assert !phone_number_validator_accepts(chars, "".clone())
+
+    let e164: Config = phone_validator_config(.E164, "".clone())
+    assert phone_number_validator_accepts(e164.clone(), "+1234567".clone())
+    assert !phone_number_validator_accepts(e164.clone(), "1234567".clone())
+    assert !phone_number_validator_accepts(e164.clone(), "+12345678901234567".clone())
+    assert !phone_number_validator_accepts(e164, "+123abc".clone())
+
+    let digits: Config = phone_validator_config(.Digits, "".clone())
+    assert phone_number_validator_accepts(digits.clone(), "123456".clone())
+    assert !phone_number_validator_accepts(digits.clone(), "+123456".clone())
+    assert !phone_number_validator_accepts(digits, "".clone())
+
+    let regex: Config = phone_validator_config(.Regex, "^\\+[0-9]{7,15}$".clone())
+    assert phone_number_validator_accepts(regex.clone(), "+1234567".clone())
+    assert phone_number_validator_accepts(regex.clone(), "+123456789012345".clone())
+    assert !phone_number_validator_accepts(regex.clone(), "+123".clone())
+    assert !phone_number_validator_accepts(regex.clone(), "1234567".clone())
+    assert !phone_number_validator_accepts(regex.clone(), "+1234567890123456".clone())
+    let class_range: Config = phone_validator_config(.Regex, "^\\+[1-9][0-9]{6,14}$".clone())
+    assert phone_number_validator_accepts(class_range.clone(), "+447700900123".clone())
+    assert !phone_number_validator_accepts(class_range.clone(), "+0555123456".clone())
+    assert !phone_number_validator_accepts(class_range, "+123".clone())
+}
+
+test "phone_number_custom_verify_modes_and_config_bounds" {
+    let default_mode: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        verify_otp_mode: .Default,
+        ..PhoneNumberSettings.default()
+    })
+    assert !phone_number_custom_verify(default_mode, "123456".clone())
+
+    let fixed: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        verify_otp_mode: .Fixed,
+        verify_otp_value: "654321".clone(),
+        ..PhoneNumberSettings.default()
+    })
+    assert phone_number_custom_verify(fixed.clone(), "654321".clone())
+    assert !phone_number_custom_verify(fixed, "123456".clone())
+
+    let prefix: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        verify_otp_mode: .Prefix,
+        verify_otp_value: "654".clone(),
+        ..PhoneNumberSettings.default()
+    })
+    assert phone_number_custom_verify(prefix.clone(), "654999".clone())
+    assert !phone_number_custom_verify(prefix, "123654".clone())
+
+    let large: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        otp_length: 17u64,
+        expires_in_seconds: 400_000_000u64,
+        allowed_attempts: 1001u64,
+        ..PhoneNumberSettings.default()
+    })
+    validate_config(large)?
+    let zero: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        otp_length: 0u64,
+        expires_in_seconds: 0u64,
+        ..PhoneNumberSettings.default()
+    })
+    validate_config(zero)?
+
+    let any_with_value: Config = phone_validator_config(.Any, "x".clone())
+    let rejected_any: bool = try {
+        validate_config(any_with_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_any
+    let prefix_missing: Config = phone_validator_config(.Prefix, "".clone())
+    let rejected_prefix: bool = try {
+        validate_config(prefix_missing)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_prefix
+    let default_verify_value: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        verify_otp_mode: .Default,
+        verify_otp_value: "654321".clone(),
+        ..PhoneNumberSettings.default()
+    })
+    let rejected_verify: bool = try {
+        validate_config(default_verify_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_verify
+    let fixed_missing: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        verify_otp_mode: .Fixed,
+        verify_otp_value: "".clone(),
+        ..PhoneNumberSettings.default()
+    })
+    let rejected_fixed: bool = try {
+        validate_config(fixed_missing)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_fixed
+    let temp_email_fixed_missing: Config = phone_number_test_config(PhoneNumberSettings {
+        enabled: true,
+        sign_up_on_verification: true,
+        temp_email_kind: .Fixed,
+        temp_email_value: "".clone(),
+        ..PhoneNumberSettings.default()
+    })
+    let rejected_temp: bool = try {
+        validate_config(temp_email_fixed_missing)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert rejected_temp
+}

@@ -266,21 +266,40 @@ pub fn public_user_json_text(
     merge_json_objects(core, extra)?
 }
 
-pub fn public_user_json_with_canonical_extras(
+fn signup_fill_additional_nulls(
     config: Config,
-    user: User,
-    additional_canonical: str,
-) -> str fails { AuthError } {
-    let core: str = std.json.encode(public_user_json_from_user(user.clone()))
-    if !has_returned_additional(config.clone(), "user".clone()) {
-        return core
+    model: str,
+    extra: str,
+) -> Result<str, AuthError> {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => return Result.Ok(extra.clone()),
+    };
+    let nulls: str = "{"
+    let first: bool = true
+    for field in resolved.fields {
+        if field.core || !field.returned {
+            continue
+        }
+        if !json_object_contains_key(extra.clone(), field.canonical.clone()) {
+            first = json_object_entry(
+                mut nulls,
+                first,
+                field.canonical.clone(),
+                "null".clone(),
+            )
+        }
     }
-    let extra: str = project_canonical_additional_output(
-        additional_canonical,
-        "user".clone(),
-        config,
-    )?
-    merge_json_objects(core, extra)?
+    nulls.push("}")
+    if nulls == "{}" {
+        return Result.Ok(extra.clone())
+    }
+    let merged: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(extra, nulls)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    merged
 }
 
 pub fn public_synthetic_user_json_with_extras(
@@ -295,9 +314,17 @@ pub fn public_synthetic_user_json_with_extras(
     let extra: str = project_canonical_additional_output(
         additional_canonical,
         "user".clone(),
-        config,
+        config.clone(),
     )?
-    merge_json_objects(core, extra)?
+    let filled: str = match signup_fill_additional_nulls(
+        config.clone(),
+        "user".clone(),
+        extra,
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    merge_json_objects(core, filled)?
 }
 
 priv fn failed_create_user() -> Reply {
@@ -308,7 +335,14 @@ priv fn signup_maybe_send_verification(
     config: Config,
     user: User,
     callback_url: Option<str>,
-) -> () needs { EmailServices, std.sys.Clock } {
+) -> () needs {
+    EmailServices,
+    std.sys.Clock,
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
+} {
     let should_send: bool = match config.email_verification.send_on_sign_up {
         .Some(value) => value,
         .None => config.email_password.require_email_verification,
@@ -393,8 +427,12 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     PasswordKdfBudget,
     CacheSigner,
     EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
+    http.Client,
 } {
     let config: Config = call.config.clone()
+    let endpoint_path: str = relative_path(call.path.clone(), call.base_path.clone())
     let fields: SignUpFields = match parse_credential_body(call.clone()) {
         .Ok(body) => signup_fields(body),
         .Err(reply) => return reply,
@@ -404,6 +442,21 @@ pub fn sign_up_email(call: Call) -> Reply needs {
             return credential_error(400u16, "VALIDATION_ERROR", message)
         },
         .None => (),
+    }
+    let mut_extras_raw: str = match signup_extra_fields_json(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    if config.features.username && config.username.enabled {
+        let hooked: Result<str, AuthError> = try {
+            Result.Ok(username_signup_hooks(config.clone(), mut_extras_raw.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match hooked {
+            .Ok(value) => mut_extras_raw = value,
+            .Err(err) => return credential_error(err.status, err.code.clone(), err.message.clone()),
+        }
     }
     if !config.features.email_and_password || config.email_password.disable_sign_up {
         return credential_error(
@@ -436,13 +489,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         return credential_error(400u16, "PASSWORD_TOO_LONG", "Password too long")
     }
 
-    let extras_raw: str = match signup_extra_fields_json(call.clone()) {
-        .Ok(value) => value,
-        .Err(reply) => return reply,
-    }
     let additional_result: Result<str, AuthError> = try {
         Result.Ok(project_additional_input(
-            extras_raw,
+            mut_extras_raw,
             "user".clone(),
             config.clone(),
         )?)
@@ -452,8 +501,32 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     let additional_fields: str = match additional_result {
         .Ok(value) => value,
         .Err(err) => {
+            if err.code == "VALIDATION_ERROR"
+                && err.message.starts_with("Invalid input for ".clone())
+            {
+                return failed_create_user()
+            }
             return credential_error(400u16, err.code.clone(), err.message.clone())
         },
+    }
+    let additional_fields: str = if config.features.username && config.username.enabled {
+        username_normalize_canonical_fields(config.clone(), additional_fields)
+    } else {
+        additional_fields
+    }
+    let additional_fields: str = if config.features.admin && config.admin.enabled {
+        let admin_defaults: str = "{\"role\":${json_quote(config.admin.default_role.clone())},\"banned\":false,\"banReason\":null,\"banExpires\":null}"
+        let merged_result: Result<str, AuthError> = try {
+            Result.Ok(merge_json_objects(additional_fields.clone(), admin_defaults)?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match merged_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        }
+    } else {
+        additional_fields
     }
 
     let generic_duplicate: bool =
@@ -473,9 +546,12 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     match existing {
         .Some(_) => {
             if generic_duplicate {
-                match try_hash_password(password.clone()) {
+                match password_hash_at(config.clone(), endpoint_path.clone(), password.clone()) {
                     .Ok(_) => (),
-                    .Err(_) => return Reply.empty(500u16),
+                    .Err(err) => match password_hash_error_reply(err) {
+                        .Some(reply) => return reply,
+                        .None => return Reply.empty(500u16),
+                    },
                 }
                 let now: str = format_iso_millis(std.sys.Clock.wall())
                 let id_result: Result<str, AuthError> = try {
@@ -527,9 +603,12 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         .None => (),
     }
 
-    let encoded: str = match try_hash_password(password.clone()) {
+    let encoded: str = match password_hash_at(config.clone(), endpoint_path.clone(), password.clone()) {
         .Ok(value) => value,
-        .Err(_) => return Reply.empty(500u16),
+        .Err(err) => match password_hash_error_reply(err) {
+            .Some(reply) => return reply,
+            .None => return Reply.empty(500u16),
+        },
     }
     let now: str = format_iso_millis(std.sys.Clock.wall())
     let user_id_result: Result<Option<str>, AuthError> = try {
@@ -571,32 +650,50 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         },
     }
 
+    let body_has_phone: bool = phone_number_body_has_phone_json(mut_extras_raw.clone());
+    let additional_fields_merged: str = last_login_method_merge_create_fields_or(
+        config.clone(),
+        call.clone(),
+        additional_fields.clone(),
+    );
     if skip_auto_sign_in {
         let created: Result<User, AuthError> = try {
-            Result.Ok(create_identity_with_config(
+            Result.Ok(create_signup_identity_with_config(
                 config.clone(),
                 user.clone(),
                 encoded.clone(),
-                additional_fields.clone(),
+                additional_fields_merged.clone(),
+                body_has_phone,
             )?)
         } catch {
             err => Result.Err(err)
         }
         let created_user: User = match created {
             .Ok(value) => value,
-            .Err(_) => return failed_create_user(),
+            .Err(err) => {
+                if err.code == "PHONE_NUMBER_CANNOT_BE_SET"
+                    || username_error_is_plugin_hook(err.clone())
+                {
+                    return credential_error(
+                        err.status,
+                        err.code.clone(),
+                        err.message.clone(),
+                    )
+                }
+                return failed_create_user()
+            },
         }
         signup_maybe_send_verification(
             config.clone(),
             created_user.clone(),
             optional_field_text(fields.callback_url.clone()),
         )
+        email_otp_signup_hook(config.clone(), created_user.clone())
         if has_returned_additional(config.clone(), "user".clone()) {
             let user_json_result: Result<str, AuthError> = try {
-                Result.Ok(public_user_json_with_canonical_extras(
+                Result.Ok(public_user_json_text(
                     config.clone(),
                     created_user.clone(),
-                    additional_fields.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -623,9 +720,10 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         Result.Ok(create_signup_identity_with_session(
             user.clone(),
             encoded.clone(),
-            additional_fields.clone(),
+            additional_fields_merged.clone(),
             call.clone(),
             remember,
+            body_has_phone,
         )?)
     } catch {
         err => Result.Err(err)
@@ -643,6 +741,22 @@ pub fn sign_up_email(call: Call) -> Reply needs {
             if err.code == "session_create_failed" {
                 return Reply.empty(500u16)
             }
+            if err.code == "BANNED_USER" {
+                return credential_error(
+                    err.status,
+                    err.code.clone(),
+                    err.message.clone(),
+                )
+            }
+            if err.code == "PHONE_NUMBER_CANNOT_BE_SET"
+                || username_error_is_plugin_hook(err.clone())
+            {
+                return credential_error(
+                    err.status,
+                    err.code.clone(),
+                    err.message.clone(),
+                )
+            }
             return failed_create_user()
         },
     }
@@ -651,6 +765,7 @@ pub fn sign_up_email(call: Call) -> Reply needs {
         created_pair.0.clone(),
         optional_field_text(fields.callback_url.clone()),
     )
+    email_otp_signup_hook(config.clone(), created_pair.0.clone())
     let had_marker: bool = request_has_dont_remember(
         call.clone(),
         config.cookies.clone(),
@@ -688,10 +803,9 @@ pub fn sign_up_email(call: Call) -> Reply needs {
     }
     let reply: Reply = if has_returned_additional(config.clone(), "user".clone()) {
         let user_json_result: Result<str, AuthError> = try {
-            Result.Ok(public_user_json_with_canonical_extras(
+            Result.Ok(public_user_json_text(
                 config.clone(),
                 created_pair.0.clone(),
-                additional_fields.clone(),
             )?)
         } catch {
             err => Result.Err(err)

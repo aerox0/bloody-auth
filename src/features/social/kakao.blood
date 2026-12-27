@@ -1,0 +1,129 @@
+namespace bloody_auth
+
+pub fn kakao(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "kakao".clone(), .Kakao, true)
+}
+
+pub fn kakao_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://kauth.kakao.com/oauth/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["account_email".clone(), "profile_image".clone(), "profile_nickname".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "login_hint".clone(), value: value }) },
+        .None => (),
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn kakao_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://kauth.kakao.com/oauth/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn kakao_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://kauth.kakao.com/oauth/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+priv fn kakao_profile_from_object(provider: Provider, data: std.json.Value) -> Profile fails { AuthError } {
+    let account: std.json.Value = social_json_object_value(data.clone(), "kakao_account".clone()) ?? .Null
+    let profile: std.json.Value = match social_json_object_value(account.clone(), "profile".clone()) {
+        .Some(value) => value,
+        .None => .Null,
+    };
+    let nickname: str = social_json_str(profile.clone(), "nickname".clone()) ?? "".clone()
+    let account_name: str = social_json_str(account.clone(), "name".clone()) ?? "".clone()
+    let name: str = if !nickname.is_empty() { nickname } else { account_name }
+    let email: Option<str> = social_json_str(account.clone(), "email".clone())
+    let image_value: Option<str> = social_json_str(profile.clone(), "profile_image_url".clone())
+    let image: Option<str> = match image_value {
+        .Some(value) => if value.is_empty() { social_json_str(profile.clone(), "thumbnail_image_url".clone()) } else { Option.Some(value) },
+        .None => social_json_str(profile.clone(), "thumbnail_image_url".clone()),
+    };
+    let valid: bool = social_parse_bool_field(account.clone(), "is_email_valid".clone()) ?? false
+    let verified_email: bool = social_parse_bool_field(account.clone(), "is_email_verified".clone()) ?? false
+    let verified: bool = valid && verified_email
+    let subject: str = social_js_string(social_json_get(data.clone(), "id".clone()))
+    social_profile(provider.options.clone(), name, email, image, verified, subject, data)?
+}
+
+pub fn kakao_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let access: str = social_access_token(tokens)?
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://kapi.kakao.com/v2/user/me".clone()
+    let data: std.json.Value = social_profile_get_json(provider.clone(), endpoint, access, Vec.new<KeyValue>())?
+    kakao_profile_from_object(provider, data)?
+}
+
+priv fn kakao_profile_from_id_token(provider: Provider, claims: std.json.Value) -> Profile fails { AuthError } {
+    let sub: str = social_json_str(claims.clone(), "sub".clone()) ?? "".clone()
+    let nickname: Option<str> = social_json_str(claims.clone(), "nickname".clone())
+    let picture: Option<str> = social_json_str(claims.clone(), "picture".clone())
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let profile_keys: buf<str> = std.buf.new<str>()
+    let profile_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    profile_keys.push("nickname".clone())
+    profile_values.push(match nickname { .Some(value) => .Str { value: value }, .None => .Null })
+    profile_keys.push("thumbnail_image_url".clone())
+    profile_values.push(match picture { .Some(value) => .Str { value: value }, .None => .Null })
+    let profile_obj: std.json.Value = .Object { keys: profile_keys, values: profile_values }
+    let account_keys: buf<str> = std.buf.new<str>()
+    let account_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    account_keys.push("email".clone())
+    account_values.push(match email { .Some(value) => .Str { value: value }, .None => .Null })
+    account_keys.push("profile".clone())
+    account_values.push(profile_obj)
+    let account_obj: std.json.Value = .Object { keys: account_keys, values: account_values }
+    let data_keys: buf<str> = std.buf.new<str>()
+    let data_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    data_keys.push("id".clone())
+    data_values.push(.Str { value: sub })
+    data_keys.push("kakao_account".clone())
+    data_values.push(account_obj)
+    let data: std.json.Value = .Object { keys: data_keys, values: data_values }
+    kakao_profile_from_object(provider, data)?
+}
+
+pub fn kakao_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.jwks_endpoint.clone() ?? "https://kauth.kakao.com/.well-known/jwks.json".clone()
+    let audiences: Vec<str> = Vec.new<str>()
+    audiences.push(options.client_id.clone())
+    for audience in options.additional_audiences.clone() {
+        audiences.push(audience.clone())
+    }
+    let claims_json: str = social_verify_rs256(
+        provider.clone(),
+        input.token.clone(),
+        endpoint,
+        ["https://kauth.kakao.com".clone()],
+        audiences,
+        0i64,
+    )?
+    if !social_verify_id_nonce(claims_json.clone(), input.nonce.clone(), false) {
+        fail social_id_token_invalid()
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    kakao_profile_from_id_token(provider, claims)?
+}
+
+pub fn kakao_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    kakao_profile(provider, tokens)?
+}

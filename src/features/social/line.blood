@@ -1,0 +1,109 @@
+namespace bloody_auth
+
+pub fn line(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "line".clone(), .Line, true)
+}
+
+pub fn line_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://access.line.me/oauth2/v2.1/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["openid".clone(), "profile".clone(), "email".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "login_hint".clone(), value: value }) },
+        .None => (),
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn line_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://api.line.me/oauth2/v2.1/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn line_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://api.line.me/oauth2/v2.1/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+priv fn line_profile_from_claims(provider: Provider, claims: std.json.Value) -> Profile fails { AuthError } {
+    let name: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let image: Option<str> = social_json_str(claims.clone(), "picture".clone())
+    let subject: str = social_js_string(social_json_get(claims.clone(), "sub".clone()))
+    social_profile(provider.options.clone(), name, email, image, false, subject, claims)?
+}
+
+pub fn line_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    match tokens.id_token.clone() {
+        .Some(token) => if !token.is_empty() {
+            match social_jwt_decode_payload(token) {
+                .Some(claims) => return line_profile_from_claims(provider, claims)?,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let access: str = social_access_token(tokens)?
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://api.line.me/oauth2/v2.1/userinfo".clone()
+    let data: std.json.Value = social_profile_get_json(provider.clone(), endpoint, access, Vec.new<KeyValue>())?
+    line_profile_from_claims(provider, data)?
+}
+
+pub fn line_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.verify_endpoint.clone() ?? "https://api.line.me/oauth2/v2.1/verify".clone()
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "id_token".clone(), value: input.token.clone() })
+    pairs.push(KeyValue { key: "client_id".clone(), value: options.client_id.clone() })
+    match input.nonce.clone() {
+        .Some(value) => if !value.is_empty() {
+            pairs.push(KeyValue { key: "nonce".clone(), value: value })
+        },
+        .None => (),
+    }
+    let response: http.ClientResponse = social_http_post_form(provider.clone(), endpoint, pairs, Vec.new<KeyValue>())?
+    let data: std.json.Value = match social_response_json(response, "invalid_token".clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail social_id_token_invalid(),
+    };
+    let aud: str = social_json_str(data.clone(), "aud".clone()) ?? "".clone()
+    if aud != options.client_id {
+        fail social_id_token_invalid()
+    }
+    let nonce_claim: Option<str> = social_json_str(data.clone(), "nonce".clone())
+    match input.nonce.clone() {
+        .Some(wanted) => if !wanted.is_empty() {
+            match nonce_claim.clone() {
+                .Some(found) => if found != wanted {
+                    fail social_id_token_invalid()
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let claims: std.json.Value = match social_jwt_decode_payload(input.token.clone()) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    line_profile_from_claims(provider, claims)?
+}
+
+pub fn line_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    line_profile(provider, tokens)?
+}

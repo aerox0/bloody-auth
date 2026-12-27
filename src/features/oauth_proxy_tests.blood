@@ -1,0 +1,749 @@
+namespace bloody_auth
+
+priv const PROXY_TEST_MAIN_SECRET: str = "synthetic-proxy-main-secret-0123456789"
+
+priv fn proxy_test_config() -> Config {
+    Config {
+        keys: KeyRing.single(PROXY_TEST_MAIN_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: PROXY_TEST_MAIN_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            oauth_proxy: true,
+            ..Features.default()
+        },
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            ..OAuthProxySettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn proxy_test_call(
+    config: Config,
+    host: str,
+    headers: Vec<Header>,
+) -> Call {
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: "".clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/social".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: host.clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        headers: headers.clone(),
+    }
+}
+
+test "oauth_proxy_skip_and_current_origin_resolution" {
+    let config: Config = proxy_test_config()
+    assert config.origin == "http://127.0.0.1"
+    let same: Call = proxy_test_call(
+        config.clone(),
+        "127.0.0.1".clone(),
+        Vec.new<Header>(),
+    )
+    assert oauth_proxy_should_skip(config.clone(), same.clone())
+
+    let header_skip: Call = proxy_test_call(
+        Config {
+            oauth_proxy: OAuthProxySettings {
+                production_url: Option.Some("https://production.example.test".clone()),
+                ..config.oauth_proxy.clone()
+            },
+            ..config.clone()
+        },
+        "preview.example.test".clone(),
+        [Header {
+            name: "X-Skip-OAuth-Proxy".clone(),
+            value: "1".clone(),
+        }],
+    )
+    assert oauth_proxy_should_skip(
+        Config {
+            oauth_proxy: OAuthProxySettings {
+                production_url: Option.Some("https://production.example.test".clone()),
+                ..config.oauth_proxy.clone()
+            },
+            ..config.clone()
+        },
+        header_skip,
+    )
+
+    let cross: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some("https://production.example.test".clone()),
+            current_url: Option.Some("http://preview.example.test".clone()),
+            ..OAuthProxySettings.default()
+        },
+        ..config.clone()
+    };
+    let cross_call: Call = proxy_test_call(cross.clone(), "whatever".clone(), Vec.new<Header>())
+    assert !oauth_proxy_should_skip(cross.clone(), cross_call.clone())
+    let (callback_url, redirect_base): (str, str) = oauth_proxy_before_authorize(
+        cross.clone(),
+        cross_call,
+        "github".clone(),
+        "/dashboard".clone(),
+    )
+    assert callback_url == "http://preview.example.test/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdashboard"
+    assert redirect_base == "https://production.example.test/api/auth"
+
+    let trusted_config: Config = Config {
+        trusted_origins: ["http://preview.example.test".clone()],
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some("https://login.example.test".clone()),
+            ..OAuthProxySettings.default()
+        },
+        ..config.clone()
+    };
+    let untrusted_call: Call = proxy_test_call(
+        trusted_config.clone(),
+        "untrusted.example".clone(),
+        Vec.new<Header>(),
+    )
+    let (untrusted_callback, _) = oauth_proxy_before_authorize(
+        trusted_config.clone(),
+        untrusted_call,
+        "github".clone(),
+        "/done".clone(),
+    )
+    assert untrusted_callback.starts_with("http://127.0.0.1/api/auth/callback/github/oauth-proxy?")
+    assert !untrusted_callback.contains("untrusted.example")
+    let trusted_call: Call = proxy_test_call(
+        trusted_config.clone(),
+        "preview.example.test".clone(),
+        Vec.new<Header>(),
+    )
+    let (trusted_callback, _) = oauth_proxy_before_authorize(
+        trusted_config.clone(),
+        trusted_call,
+        "github".clone(),
+        "/done".clone(),
+    )
+    assert trusted_callback.starts_with("http://preview.example.test/api/auth/callback/github/oauth-proxy?")
+
+    let vendor_config: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some("https://preview.vercel.example.test".clone()),
+            vendor_url: Option.Some("https://preview.vercel.example.test".clone()),
+            ..OAuthProxySettings.default()
+        },
+        ..config.clone()
+    };
+    let no_host: Call = proxy_test_call(vendor_config.clone(), "".clone(), Vec.new<Header>())
+    assert oauth_proxy_should_skip(vendor_config.clone(), no_host)
+    let vendor_origin: Call = proxy_test_call(
+        vendor_config.clone(),
+        "untrusted.example".clone(),
+        Vec.new<Header>(),
+    )
+    let (vendor_callback, _) = oauth_proxy_before_authorize(
+        vendor_config.clone(),
+        vendor_origin,
+        "github".clone(),
+        "/done".clone(),
+    )
+    assert vendor_callback.starts_with("https://preview.vercel.example.test/api/auth/callback/github/oauth-proxy?")
+
+    let skip_config: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            current_url: Option.Some("http://preview.example.test".clone()),
+            ..OAuthProxySettings.default()
+        },
+        ..config.clone()
+    };
+    let skip_call: Call = proxy_test_call(
+        skip_config.clone(),
+        "preview.example.test".clone(),
+        [Header { name: "x-skip-oauth-proxy".clone(), value: "yes".clone() }],
+    )
+    let (skip_callback, skip_base) = oauth_proxy_before_authorize(
+        skip_config.clone(),
+        skip_call,
+        "github".clone(),
+        "/done".clone(),
+    )
+    assert skip_callback == "/done"
+    assert skip_base == "http://127.0.0.1/api/auth"
+}
+
+test "oauth_proxy_after_callback_unwrap" {
+    let config: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some("https://prod.example.test".clone()),
+            ..OAuthProxySettings.default()
+        },
+        ..proxy_test_config()
+    };
+    let call: Call = proxy_test_call(config.clone(), "".clone(), Vec.new<Header>())
+    let same_origin: Reply = Reply.empty(302u16).with_header(
+        "Location".clone(),
+        "https://prod.example.test/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdashboard&profile=x".clone(),
+    )
+    let unwrapped: Reply = oauth_proxy_after_callback(
+        config.clone(),
+        call.clone(),
+        same_origin,
+    )
+    assert unwrapped.header("Location".clone()) == Option.Some("/dashboard".clone())
+    let cross: Reply = Reply.empty(302u16).with_header(
+        "Location".clone(),
+        "https://preview.example.test/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdashboard&profile=x".clone(),
+    )
+    let unchanged: Reply = oauth_proxy_after_callback(config.clone(), call.clone(), cross)
+    assert (unchanged.header("Location".clone()) ?? "").contains("preview.example.test")
+    let normal: Reply = Reply.empty(302u16).with_header(
+        "Location".clone(),
+        "/dashboard".clone(),
+    )
+    assert oauth_proxy_after_callback(config.clone(), call.clone(), normal).header("Location".clone()) == Option.Some("/dashboard".clone())
+    let legacy: Reply = Reply.empty(302u16).with_header(
+        "Location".clone(),
+        "https://prod.example.test/api/auth/oauth-proxy-callback?callbackURL=%2Fdone".clone(),
+    )
+    assert oauth_proxy_after_callback(config, call, legacy).header("Location".clone()) == Option.Some("/done".clone())
+}
+
+test "oauth_proxy_purpose_keys_dedicated_and_rotation" {
+    let main_config: Config = proxy_test_config()
+    let sealed_main: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            main_config.clone(),
+            "oauth-proxy-state".clone(),
+            "payload".clone(),
+        )?
+    }
+    assert !sealed_main.starts_with("$$ba$$")
+    assert oauth_proxy_open_purpose(
+        main_config.clone(),
+        "oauth-proxy-state".clone(),
+        sealed_main.clone(),
+    )? == "payload"
+
+    let dedicated_config: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            secret: Option.Some(KeyRing.single("synthetic-proxy-dedicated-secret".clone())),
+            ..main_config.oauth_proxy.clone()
+        },
+        ..main_config.clone()
+    };
+    let sealed_dedicated: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            dedicated_config.clone(),
+            "oauth-proxy-profile".clone(),
+            "profile-payload".clone(),
+        )?
+    }
+    assert oauth_proxy_open_purpose(
+        dedicated_config.clone(),
+        "oauth-proxy-profile".clone(),
+        sealed_dedicated.clone(),
+    )? == "profile-payload"
+    let wrong_main_open: AuthError = try {
+        let _ = oauth_proxy_open_purpose(
+            main_config.clone(),
+            "oauth-proxy-profile".clone(),
+            sealed_dedicated.clone(),
+        )?
+        AuthError.new(.Unsupported, 500u16, "no_error".clone(), "no error".clone())
+    } catch {
+        e => e
+    };
+    assert wrong_main_open.code == "envelope_authentication_failed"
+    let other_dedicated: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            secret: Option.Some(KeyRing.single("another-proxy-secret".clone())),
+            ..main_config.oauth_proxy.clone()
+        },
+        ..main_config.clone()
+    };
+    let wrong_dedicated: AuthError = try {
+        let _ = oauth_proxy_open_purpose(
+            other_dedicated,
+            "oauth-proxy-profile".clone(),
+            sealed_dedicated,
+        )?
+        AuthError.new(.Unsupported, 500u16, "no_error".clone(), "no error".clone())
+    } catch {
+        e => e
+    };
+    assert wrong_dedicated.code == "envelope_authentication_failed"
+
+    let versioned_keys: KeyRing = KeyRing.versioned(
+        KeyEntry { version: 2u64, secret: "versioned-secret-b-0123456789".clone() },
+        [KeyEntry { version: 1u64, secret: "versioned-secret-a-0123456789".clone() }],
+        Option.Some("versioned-legacy-0123456789".clone()),
+    );
+    let versioned_config: Config = Config {
+        keys: versioned_keys.clone(),
+        cookies: CookieSettings {
+            secret: versioned_keys.current.secret.clone(),
+            ..main_config.cookies.clone()
+        },
+        ..main_config.clone()
+    };
+    let sealed_versioned: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            versioned_config.clone(),
+            "oauth-proxy-package".clone(),
+            "package".clone(),
+        )?
+    }
+    assert sealed_versioned.starts_with("$$ba$$2$$")
+    let rotated_keys: KeyRing = KeyRing.versioned(
+        KeyEntry { version: 3u64, secret: "versioned-secret-c-0123456789".clone() },
+        [
+            KeyEntry { version: 2u64, secret: "versioned-secret-b-0123456789".clone() },
+            KeyEntry { version: 1u64, secret: "versioned-secret-a-0123456789".clone() },
+        ],
+        Option.Some("versioned-legacy-0123456789".clone()),
+    );
+    let rotated_config: Config = Config {
+        keys: rotated_keys.clone(),
+        cookies: CookieSettings {
+            secret: rotated_keys.current.secret.clone(),
+            ..versioned_config.cookies.clone()
+        },
+        ..versioned_config.clone()
+    };
+    assert oauth_proxy_open_purpose(
+        rotated_config.clone(),
+        "oauth-proxy-package".clone(),
+        sealed_versioned.clone(),
+    )? == "package"
+    let plain_config: Config = Config {
+        keys: KeyRing.single("versioned-secret-b-0123456789".clone()),
+        cookies: CookieSettings {
+            secret: "versioned-secret-b-0123456789".clone(),
+            ..versioned_config.cookies.clone()
+        },
+        ..versioned_config.clone()
+    };
+    let plain_rejected: AuthError = try {
+        let _ = oauth_proxy_open_purpose(
+            plain_config,
+            "oauth-proxy-package".clone(),
+            sealed_versioned.clone(),
+        )?
+        AuthError.new(.Unsupported, 500u16, "no_error".clone(), "no error".clone())
+    } catch {
+        e => e
+    };
+    assert plain_rejected.code == "invalid_envelope"
+
+    let dedicated_versioned: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            secret: Option.Some(versioned_keys.clone()),
+            ..versioned_config.oauth_proxy.clone()
+        },
+        ..versioned_config.clone()
+    };
+    let sealed_dedicated_versioned: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            dedicated_versioned.clone(),
+            "oauth-proxy-state".clone(),
+            "state".clone(),
+        )?
+    }
+    assert sealed_dedicated_versioned.starts_with("$$ba$$2$$")
+    let dedicated_rotated: Config = Config {
+        oauth_proxy: OAuthProxySettings {
+            secret: Option.Some(rotated_keys.clone()),
+            ..dedicated_versioned.oauth_proxy.clone()
+        },
+        ..dedicated_versioned.clone()
+    };
+    assert oauth_proxy_open_purpose(
+        dedicated_rotated,
+        "oauth-proxy-state".clone(),
+        sealed_dedicated_versioned,
+    )? == "state"
+}
+
+test "oauth_proxy_payload_schema_validation" {
+    let valid: str = "{\"userInfo\":{\"id\":\"123\",\"email\":\"user@example.test\",\"name\":\"User\",\"emailVerified\":true,\"image\":null,\"extra\":\"x\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"123\",\"accessToken\":\"a\",\"refreshToken\":null,\"idToken\":\"i\",\"accessTokenExpiresAt\":\"2026-01-01T00:00:00.000Z\",\"refreshTokenExpiresAt\":null,\"scope\":\"read:user,user:email\"},\"profile\":{\"login\":\"octocat\"},\"scopes\":[\"read:user\"],\"state\":\"state-1\",\"callbackURL\":\"/dashboard\",\"newUserURL\":\"/new\",\"errorURL\":\"/err\",\"disableSignUp\":false,\"timestamp\":1234567890,\"extraRoot\":true}"
+    assert oauth_proxy_payload_valid(valid.clone())
+    assert oauth_proxy_payload_valid("{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone())
+    for invalid in [
+        "null".clone(),
+        "{}".clone(),
+        "[]".clone(),
+        "{\"userInfo\":{},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\",\"image\":42},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\",\"emailVerified\":\"yes\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\",\"accessToken\":7},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"profile\":null,\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"scopes\":\"x\",\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"scopes\":[1],\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"\",\"callbackURL\":\"/d\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"newUserURL\":5,\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"errorURL\":5,\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"disableSignUp\":\"no\",\"timestamp\":1}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\"}".clone(),
+        "{\"userInfo\":{\"id\":\"1\",\"email\":\"a@b.test\",\"name\":\"A\"},\"account\":{\"providerId\":\"github\",\"accountId\":\"1\"},\"state\":\"s\",\"callbackURL\":\"/d\",\"timestamp\":\"1\"}".clone(),
+    ] {
+        assert !oauth_proxy_payload_valid(invalid)
+    }
+}
+
+test "oauth_proxy_feature_metadata_routes_and_validation" {
+    let disabled_rejected: bool = try {
+        let _ = oauth_proxy_feature(Config.default())?
+        false
+    } catch {
+        e => e.code == "invalid_feature"
+    }
+    assert disabled_rejected
+    let mismatch_rejected: bool = try {
+        let config: Config = Config {
+            features: Features {
+                oauth_proxy: true,
+                ..Features.default()
+            },
+            ..Config.default()
+        }
+        validate_config(config)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let config: Config = proxy_test_config()
+    validate_config(config.clone())?
+    let auth: Auth = configure(config.clone())?
+    let feature: Feature = oauth_proxy_feature(config.clone())?
+    assert feature.name == "oauth_proxy"
+    assert feature.operations.len() == 2u64
+    assert feature.operations[0u64].id == "oauthProxyCompletion"
+    assert feature.operations[0u64].path == "/callback/:id/oauth-proxy"
+    assert feature.operations[0u64].method is http.Method.Get
+    assert feature.operations[0u64].visibility is Visibility.Public
+    assert feature.operations[0u64].policy is Policy.Public
+    assert feature.operations[0u64].input_type == "OAuthProxyCompletionQueryInput"
+    assert feature.operations[0u64].output_type == "OAuthProxyCompletionOutput"
+    let has_forbidden: bool = false
+    for spec in feature.operations[0u64].errors.clone() {
+        if spec.code == "FORBIDDEN" {
+            has_forbidden = true
+        }
+    }
+    assert !has_forbidden
+    assert feature.operations[1u64].id == "oAuthProxy"
+    assert feature.operations[1u64].path == "/oauth-proxy-callback"
+    assert feature.operations[1u64].input_type == "OAuthProxyCompletionQueryInput"
+    let query_input_found: bool = false
+    let facade_input_found: bool = false
+    for public_type in feature.public_types.clone() {
+        if public_type.name == "OAuthProxyCompletionQueryInput" {
+            query_input_found = true
+            assert public_type.fields.len() == 2u64
+            assert public_type.fields[0u64].name == "callbackURL"
+            assert !public_type.fields[0u64].optional
+            assert public_type.fields[1u64].name == "profile"
+            assert public_type.fields[1u64].optional
+        }
+        if public_type.name == "OAuthProxyCompletionInput" {
+            facade_input_found = true
+        }
+    }
+    assert query_input_found
+    assert !facade_input_found
+
+    let dynamic: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/callback/github/oauth-proxy".clone(),
+    )
+    assert dynamic is Option.Some
+    assert (dynamic ?? (Operation.default("x", .Get, "/x"), Vec.new<RouteParam>())).0.id == "oauthProxyCompletion"
+    let params: Vec<RouteParam> = (dynamic ?? (Operation.default("x", .Get, "/x"), Vec.new<RouteParam>())).1
+    assert params.len() == 1u64 && params[0u64].value == "github"
+    let legacy: Option<Operation> = find_public_operation(
+        auth.clone(),
+        .Get,
+        "/api/auth/oauth-proxy-callback".clone(),
+    )
+    assert legacy is Option.Some
+    assert (legacy ?? Operation.default("x", .Get, "/x")).id == "oAuthProxy"
+    assert match_route_path(
+        "/callback/:id".clone(),
+        "/callback/github/oauth-proxy".clone(),
+    ).is_none()
+    assert match_route_path(
+        "/callback/:id/oauth-proxy".clone(),
+        "/callback/github/oauth-proxy".clone(),
+    ) is Option.Some
+
+    for good in [
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 0.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: -1.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 1.5,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            max_age: 86_401.0,
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            current_url: Option.Some(
+                "ftp://user:pass@preview.example.test/path?x=1#fragment".clone(),
+            ),
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some(
+                "HTTP://preview.example.test/prefix?x=1#fragment".clone(),
+            ),
+            ..OAuthProxySettings.default()
+        },
+    ] {
+        validate_config(Config {
+            oauth_proxy: good.clone(),
+            ..config.clone()
+        })?
+    }
+    for bad in [
+        OAuthProxySettings {
+            enabled: true,
+            current_url: Option.Some("not a url".clone()),
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            production_url: Option.Some("http://[::1".clone()),
+            ..OAuthProxySettings.default()
+        },
+        OAuthProxySettings {
+            enabled: true,
+            secret: Option.Some(KeyRing.single("".clone())),
+            ..OAuthProxySettings.default()
+        },
+    ] {
+        let rejected: bool = try {
+            validate_config(Config {
+                oauth_proxy: bad.clone(),
+                ..config.clone()
+            })?
+            false
+        } catch {
+            e => e.code == "invalid_config" || e.code == "invalid_key_ring"
+        }
+        assert rejected
+    }
+}
+
+test "oauth_proxy_option_urls_and_max_age_runtime_semantics" {
+    assert valid_proxy_url("ftp://preview.example.test".clone())
+    assert valid_proxy_url("http://preview.example.test/path?x=1#f".clone())
+    assert valid_proxy_url("HTTP://user:pass@preview.example.test/path".clone())
+    assert valid_proxy_url("HTTPS://preview.example.test".clone())
+    assert !valid_proxy_url("not a url".clone())
+    assert !valid_proxy_url("".clone())
+
+    let now: i64 = 1_000_000i64
+    let timestamp: f64 = 1_000.0
+    // Exact upstream check: age > maxAge || age < -10.
+    assert !oauth_proxy_payload_expired(now, timestamp, 999.0)
+    assert oauth_proxy_payload_expired(now, timestamp, 998.999)
+    // maxAge 0 rejects any positive age but accepts the exact timestamp.
+    assert !oauth_proxy_payload_expired(now, now.to_f64(), 0.0)
+    assert oauth_proxy_payload_expired(now, (now - 1i64).to_f64(), 0.0)
+    // Negative maxAge rejects even age 0 because 0 > negative.
+    assert oauth_proxy_payload_expired(now, now.to_f64(), -1.0)
+    // Fractional maxAge compares exactly in seconds.
+    assert !oauth_proxy_payload_expired(now, 999_600.0, 0.5)
+    assert oauth_proxy_payload_expired(now, 999_499.0, 0.5)
+    // Values above 86400 are honored without clamping.
+    assert !oauth_proxy_payload_expired(now, (now - 90_000_000i64).to_f64(), 100_000.0)
+    assert oauth_proxy_payload_expired(now, (now - 90_000_000i64).to_f64(), 86_401.0)
+    // Future skew is accepted up to exactly -10s and rejected below it.
+    assert !oauth_proxy_payload_expired(now, (now + 10_000i64).to_f64(), 60.0)
+    assert oauth_proxy_payload_expired(now, (now + 10_001i64).to_f64(), 60.0)
+}
+
+priv layer ProxyScopeLessProviderService: OAuthProviderService {
+    fn authorize(_provider: Provider, _input: Authorization) -> str fails { AuthError } {
+        "https://provider.example.test/authorize".clone()
+    }
+
+    fn exchange(_provider: Provider, _input: Exchange) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("scopeless-access".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            scopes_present: false,
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn profile(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        Profile {
+            name: "Scope Less".clone(),
+            email: Option.Some("scopeless@example.test".clone()),
+            image: Option.None,
+            email_verified: true,
+            data_json: "{}".clone(),
+            account_subject: "scopeless-subject".clone(),
+            user_fields_json: "{}".clone(),
+            account_fields_json: "{}".clone(),
+        }
+    }
+
+    fn refresh(_provider: Provider, _token: str) -> Tokens fails { AuthError } {
+        Tokens {
+            token_type: Option.Some("bearer".clone()),
+            access_token: Option.Some("scopeless-access".clone()),
+            refresh_token: Option.None,
+            access_token_expires_at: Option.None,
+            refresh_token_expires_at: Option.None,
+            scopes: Vec.new<str>(),
+            scopes_present: false,
+            id_token: Option.None,
+            raw_json: "{}".clone(),
+        }
+    }
+
+    fn verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+
+    fn user_info(_provider: Provider, _tokens: Tokens) -> Profile fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+
+    fn expected_issuer(_provider: Provider) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn logout_url(_provider: Provider, _input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        Option.None
+    }
+
+    fn refresh_with_context(_provider: Provider, _token: str, _ctx: RefreshContext) -> Tokens fails { AuthError } {
+        fail AuthError.new(.Unsupported, 400u16, "unsupported".clone(), "unsupported".clone())
+    }
+}
+
+test "oauth_proxy_before_callback_omits_scopes_for_scope_less_provider" {
+    let base: Config = proxy_test_config()
+    let config: Config = Config {
+        oauth: OAuthSettings {
+            github: Option.Some(GitHubProviderConfig {
+                client_id: "fixture-client".clone(),
+                client_secret: "fixture-secret".clone(),
+                ..GitHubProviderConfig.default()
+            }),
+            ..base.oauth.clone()
+        },
+        ..base.clone()
+    };
+    let state_plain: str = "{\"callbackURL\":\"http://localhost:3000/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdone\",\"codeVerifier\":\"verifier\",\"oauthState\":\"original-state\",\"expiresAt\":9999999999999}"
+    let state_cookie: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            config.clone(),
+            "oauth-proxy-state".clone(),
+            state_plain,
+        )?
+    }
+    let package_plain: str = "{\"state\":\"original-state\",\"stateCookie\":${json_quote(state_cookie)},\"isOAuthProxy\":true}"
+    let encrypted_package: str = provide { std.sys.Random.Fixed } {
+        oauth_proxy_seal_purpose(
+            config.clone(),
+            "oauth-proxy-package".clone(),
+            package_plain,
+        )?
+    }
+    let callback_map: Vec<KeyValue> = [
+        KeyValue { key: "state".clone(), value: encrypted_package },
+        KeyValue { key: "code".clone(), value: "code-value".clone() },
+    ]
+    let call: Call = proxy_test_call(config.clone(), "127.0.0.1".clone(), Vec.new<Header>())
+    let reply_opt: Option<Reply> = provide {
+        ProxyScopeLessProviderService,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+    } {
+        oauth_proxy_before_callback(
+            config.clone(),
+            call,
+            "github".clone(),
+            callback_map,
+        )
+    };
+    assert reply_opt is Option.Some
+    let reply: Reply = reply_opt ?? Reply.empty(500u16)
+    assert reply.status == 302u16
+    let location: str = reply.header("Location".clone()) ?? "".clone()
+    let marker: str = "profile=".clone()
+    let at: u64 = try {
+        location.find(marker)?
+    } catch {
+        _ => 0u64
+    };
+    assert at > 0u64
+    let profile_encoded: str = location[at + marker.len..location.len].clone()
+    let profile_encrypted: str = decode_form(profile_encoded)
+    let payload_text: str = oauth_proxy_open_purpose(
+        config,
+        "oauth-proxy-profile".clone(),
+        profile_encrypted,
+    )?
+    assert payload_text.contains("\"userInfo\"")
+    assert payload_text.contains("\"scopes\"") == false
+    assert payload_text.contains("\"scope\"") == false
+    assert payload_text.contains("\"providerId\":\"github\"")
+}

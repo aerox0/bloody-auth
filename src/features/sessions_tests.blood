@@ -1,0 +1,658 @@
+namespace bloody_auth
+
+priv fn sessions_test_base_config() -> Config {
+    let secret: str = "synthetic-sessions-unit-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+test "sessions_config_validates_multi_session_last_login_custom_session" {
+    let base: Config = sessions_test_base_config()
+    validate_config(base.clone())?
+
+    let multi: Config = Config {
+        features: Features {
+            multi_session: true,
+            ..base.features.clone()
+        },
+        multi_session: MultiSessionSettings {
+            enabled: true,
+            maximum_sessions: 0u64,
+        },
+        ..base.clone()
+    }
+    validate_config(multi.clone())?
+
+    let multi_mismatch: Config = Config {
+        features: Features {
+            multi_session: true,
+            ..base.features.clone()
+        },
+        multi_session: MultiSessionSettings {
+            enabled: false,
+            ..MultiSessionSettings.default()
+        },
+        ..base.clone()
+    }
+    let mismatch: bool = try {
+        validate_config(multi_mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch
+
+    let last_settings: LastLoginMethodSettings = LastLoginMethodSettings {
+        enabled: true,
+        store_in_database: true,
+        field_column: "login_method".clone(),
+        ..LastLoginMethodSettings.default()
+    }
+    let models: Vec<ModelConfig> =
+        apply_last_login_method_model_entries(last_settings.clone(), default_model_configs())
+    let last: Config = Config {
+        features: Features {
+            last_login_method: true,
+            ..base.features.clone()
+        },
+        last_login_method: last_settings.clone(),
+        models: models,
+        ..base.clone()
+    }
+    validate_config(last.clone())?
+    assert model_column(last.clone(), "user".clone(), "lastLoginMethod".clone()) is Option.Some(col) && col == "login_method"
+
+    let last_missing_field: Config = Config {
+        features: Features {
+            last_login_method: true,
+            ..base.features.clone()
+        },
+        last_login_method: last_settings.clone(),
+        models: default_model_configs(),
+        ..base.clone()
+    }
+    let missing_field: bool = try {
+        validate_config(last_missing_field)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_field
+
+    let bad_cookie: Config = Config {
+        features: Features {
+            last_login_method: true,
+            ..base.features.clone()
+        },
+        last_login_method: LastLoginMethodSettings {
+            enabled: true,
+            cookie_name: "bad;name".clone(),
+            ..LastLoginMethodSettings.default()
+        },
+        ..base.clone()
+    }
+    let bad_cookie_rejected: bool = try {
+        validate_config(bad_cookie)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_cookie_rejected
+
+    let custom: Config = Config {
+        features: Features {
+            custom_session: true,
+            ..base.features.clone()
+        },
+        custom_session: CustomSessionSettings {
+            enabled: true,
+            mutate_list_device_sessions: true,
+            include_user: true,
+            include_session: true,
+            fields: [CustomSessionFieldSpec {
+                name: "label".clone(),
+                source: "user.nickname".clone(),
+            }],
+        },
+        ..base.clone()
+    }
+    validate_config(custom.clone())?
+
+    let bad_custom: Config = Config {
+        features: Features {
+            custom_session: true,
+            ..base.features.clone()
+        },
+        custom_session: CustomSessionSettings {
+            enabled: true,
+            mutate_list_device_sessions: false,
+            include_user: true,
+            include_session: true,
+            fields: [CustomSessionFieldSpec {
+                name: "label".clone(),
+                source: "nickname".clone(),
+            }],
+        },
+        ..base.clone()
+    }
+    let bad_custom_rejected: bool = try {
+        validate_config(bad_custom)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert bad_custom_rejected
+}
+
+test "sessions_last_login_resolver_and_cookie_policy" {
+    let settings: LastLoginMethodSettings = LastLoginMethodSettings {
+        enabled: true,
+        ..LastLoginMethodSettings.default()
+    }
+    let config: Config = Config {
+        features: Features {
+            last_login_method: true,
+            ..Config.default().features.clone()
+        },
+        last_login_method: settings,
+        ..Config.default()
+    }
+    let base_call: Call = Call {
+        input: "{}".clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/email".clone(),
+        base_path: "/api/auth".clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: RequestPolicy.from_config(config.clone(), Vec.new<str>(), Option.None, Option.None, Option.None),
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        route_params: Vec.new<RouteParam>(),
+        headers: Vec.new<Header>(),
+    }
+    assert last_login_method_resolve(config.clone(), base_call.clone()) == Option.Some("email".clone())
+
+    let signup_call: Call = Call { path: "/api/auth/sign-up/email".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), signup_call) == Option.Some("email".clone())
+
+    let one_tap_call: Call = Call { path: "/api/auth/one-tap/callback".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), one_tap_call) == Option.Some("google".clone())
+
+    let magic_call: Call = Call { path: "/api/auth/magic-link/verify".clone(), method: http.Method.Get, ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), magic_call) == Option.Some("magic-link".clone())
+
+    let otp_call: Call = Call { path: "/api/auth/sign-in/email-otp".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), otp_call) == Option.Some("email-otp".clone())
+
+    let passkey_call: Call = Call { path: "/api/auth/passkey/verify-authentication".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), passkey_call) == Option.Some("passkey".clone())
+
+    let callback_call: Call = Call {
+        path: "/api/auth/callback/github".clone(),
+        route_params: [RouteParam { name: "id".clone(), value: "github".clone() }],
+        ..base_call.clone()
+    }
+    assert last_login_method_resolve(config.clone(), callback_call) == Option.Some("github".clone())
+
+    let username_call: Call = Call { path: "/api/auth/sign-in/username".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), username_call) is Option.None
+
+    let anonymous_call: Call = Call { path: "/api/auth/sign-in/anonymous".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), anonymous_call) is Option.None
+
+    let phone_call: Call = Call { path: "/api/auth/sign-in/phone-number".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), phone_call) is Option.None
+
+    let phone_verify_call: Call = Call { path: "/api/auth/phone-number/verify".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), phone_verify_call) is Option.None
+
+    let two_factor_call: Call = Call { path: "/api/auth/two-factor/verify-totp".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), two_factor_call) is Option.None
+
+    let two_factor_backup_call: Call = Call { path: "/api/auth/two-factor/verify-backup-code".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), two_factor_backup_call) is Option.None
+
+    let admin_impersonate_call: Call = Call { path: "/api/auth/admin/impersonate-user".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), admin_impersonate_call) is Option.None
+
+    let admin_stop_call: Call = Call { path: "/api/auth/admin/stop-impersonating".clone(), ..base_call.clone() }
+    assert last_login_method_resolve(config.clone(), admin_stop_call) is Option.None
+
+    let custom_config: Config = Config {
+        last_login_method: LastLoginMethodSettings {
+            enabled: true,
+            resolver_rules: [
+                LastLoginMethodResolverRule {
+                    match_kind: .Exact,
+                    value: "/sign-in/username".clone(),
+                    method: "username".clone(),
+                },
+                LastLoginMethodResolverRule {
+                    match_kind: .Prefix,
+                    value: "/callback/".clone(),
+                    method: "provider".clone(),
+                },
+            ],
+            ..LastLoginMethodSettings.default()
+        },
+        ..config.clone()
+    }
+    assert last_login_method_resolve(custom_config.clone(), username_call) == Option.Some("username".clone())
+    assert last_login_method_resolve(custom_config.clone(), callback_call.clone()) == Option.Some("provider".clone())
+    assert last_login_method_resolve(custom_config.clone(), base_call.clone()) == Option.Some("email".clone())
+
+    let allow_config: Config = Config {
+        last_login_method: LastLoginMethodSettings {
+            enabled: true,
+            before_store_cookie: LastLoginMethodCookiePolicy {
+                mode: .AllowMethods,
+                methods: ["email".clone()],
+            },
+            ..LastLoginMethodSettings.default()
+        },
+        ..config.clone()
+    }
+    assert last_login_method_policy_allows(allow_config.clone(), "email".clone())
+    assert !last_login_method_policy_allows(allow_config, "magic-link".clone())
+    let deny_config: Config = Config {
+        last_login_method: LastLoginMethodSettings {
+            enabled: true,
+            before_store_cookie: LastLoginMethodCookiePolicy {
+                mode: .DenyMethods,
+                methods: ["email".clone()],
+            },
+            ..LastLoginMethodSettings.default()
+        },
+        ..config.clone()
+    }
+    assert !last_login_method_policy_allows(deny_config.clone(), "email".clone())
+    assert last_login_method_policy_allows(deny_config, "magic-link".clone())
+    let fail_config: Config = Config {
+        last_login_method: LastLoginMethodSettings {
+            enabled: true,
+            before_store_cookie: LastLoginMethodCookiePolicy {
+                mode: .Fail,
+                methods: Vec.new<str>(),
+            },
+            ..LastLoginMethodSettings.default()
+        },
+        ..config.clone()
+    }
+    assert !last_login_method_policy_allows(fail_config, "email".clone())
+}
+
+test "sessions_last_login_create_fields_and_custom_session_projection" {
+    let user_fields: Vec<AdditionalField> = [
+        AdditionalField {
+            name: "nickname".clone(),
+            column: "nickname".clone(),
+            field_type: .String,
+            required: false,
+            has_default: false,
+            default_json: "".clone(),
+            input: true,
+            returned: true,
+            unique: false,
+            index: false,
+        },
+        AdditionalField {
+            name: "staffNote".clone(),
+            column: "staffNote".clone(),
+            field_type: .String,
+            required: false,
+            has_default: true,
+            default_json: "\"secret\"".clone(),
+            input: false,
+            returned: false,
+            unique: false,
+            index: false,
+        },
+    ]
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in default_model_configs() {
+        if entry.model == "user" {
+            models.push(ModelConfig {
+                additional_fields: user_fields.clone(),
+                ..entry.clone()
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    let settings: LastLoginMethodSettings = LastLoginMethodSettings {
+        enabled: true,
+        store_in_database: true,
+        ..LastLoginMethodSettings.default()
+    }
+    let models: Vec<ModelConfig> =
+        apply_last_login_method_model_entries(settings.clone(), models)
+    let config: Config = Config {
+        features: Features {
+            last_login_method: true,
+            custom_session: true,
+            ..Config.default().features.clone()
+        },
+        last_login_method: settings,
+        custom_session: CustomSessionSettings {
+            enabled: true,
+            mutate_list_device_sessions: false,
+            include_user: true,
+            include_session: true,
+            fields: [
+                CustomSessionFieldSpec {
+                    name: "label".clone(),
+                    source: "user.nickname".clone(),
+                },
+                CustomSessionFieldSpec {
+                    name: "leak".clone(),
+                    source: "user.staffNote".clone(),
+                },
+            ],
+        },
+        models: models,
+        ..Config.default()
+    }
+    let call: Call = Call {
+        input: "{}".clone(),
+        principal: Option.None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.None,
+        method: http.Method.Post,
+        path: "/api/auth/sign-in/email".clone(),
+        base_path: "/api/auth".clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: RequestPolicy.from_config(config.clone(), Vec.new<str>(), Option.None, Option.None, Option.None),
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        route_params: Vec.new<RouteParam>(),
+        headers: Vec.new<Header>(),
+    }
+    let create_fields: str = last_login_method_merge_create_fields_or(
+        config.clone(),
+        call,
+        "{\"nickname\":\"Ada\"}".clone(),
+    )
+    assert create_fields.contains("\"lastLoginMethod\":\"email\"")
+    assert create_fields.contains("\"nickname\":\"Ada\"")
+
+    let user_json: str = "{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"id\":\"u1\",\"nickname\":\"Ada\",\"staffNote\":\"secret\"}"
+    let session_json: str = "{\"expiresAt\":\"2026-02-01T00:00:00Z\",\"token\":\"tok\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"ipAddress\":null,\"userAgent\":null,\"userId\":\"u1\",\"id\":\"s1\"}"
+    let projected: str = custom_session_project_from_objects(
+        config.clone(),
+        user_json,
+        session_json,
+    )?
+    assert projected.contains("\"label\":\"Ada\"")
+    assert projected.contains("\"leak\":null")
+    assert projected.contains("\"user\":")
+    assert projected.contains("\"session\":")
+    assert !projected.contains("\"staffNote\"")
+    assert !projected.contains("secret")
+    let entry: str = custom_session_project_entry(
+        config.clone(),
+        "{\"session\":${session_json},\"user\":${user_json}}".clone(),
+    )?
+    assert entry.contains("\"label\":\"Ada\"")
+    assert !entry.contains("staffNote")
+
+    let declarations: Vec<AdditionalFieldDeclaration> =
+        additional_fields_declarations(config.clone())
+    let mut_found: bool = false
+    for declaration in declarations {
+        if declaration.model == "user" && declaration.name == "nickname" {
+            mut_found = true
+            assert declaration.returned
+            assert declaration.input
+            assert declaration.field_type == "string"
+        }
+        if declaration.model == "user" && declaration.name == "lastLoginMethod" {
+            assert !declaration.input
+            assert declaration.returned
+        }
+    }
+    assert mut_found
+    assert additional_fields_enabled(config.clone())
+    assert !additional_fields_enabled(Config.default())
+
+    let multi_config: Config = Config {
+        features: Features {
+            multi_session: true,
+            ..Config.default().features.clone()
+        },
+        multi_session: MultiSessionSettings {
+            enabled: true,
+            maximum_sessions: 5u64,
+        },
+        ..Config.default()
+    }
+    assert multi_session_cookie_name(multi_config, "AbC".clone()) == "better-auth.session_token_multi-abc"
+}
+
+test "sessions_additional_field_route_transform_helpers" {
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in default_model_configs() {
+        if entry.model == "user" {
+            models.push(ModelConfig {
+                additional_fields: [
+                    AdditionalField {
+                        name: "code".clone(),
+                        column: "code".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        transform: Option.Some(.Prefix { prefix: "X-".clone() }),
+                    },
+                    AdditionalField {
+                        name: "contact".clone(),
+                        column: "contact".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.Some(.Email),
+                        transform: Option.Some(.Lowercase),
+                    },
+                    AdditionalField {
+                        name: "validatedPrefix".clone(),
+                        column: "validated_prefix".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.Some(.Email),
+                        transform: Option.Some(.Prefix { prefix: "V-".clone() }),
+                    },
+                ],
+                ..entry.clone()
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    let config: Config = Config { models: models, ..Config.default() }
+    let projected: str = project_additional_input(
+        "{\"code\":\"abc\",\"contact\":\"Mixed@Example.TEST\",\"validatedPrefix\":\"ADA@Example.TEST\"}".clone(),
+        "user".clone(),
+        config.clone(),
+    )?
+    assert projected.contains("\"code\":\"X-abc\"")
+    assert projected.contains("\"contact\":\"Mixed@Example.TEST\"")
+    assert projected.contains("\"validatedPrefix\":\"ADA@Example.TEST\"")
+    assert !projected.contains("undefined")
+    let core_row: str = "{\"id\":\"u1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}"
+    let create_row: str = project_create_row(
+        merge_json_objects(core_row.clone(), projected.clone())?,
+        "user".clone(),
+        config.clone(),
+    )?
+    assert create_row.contains("\"code\":\"X-X-abc\"")
+    assert create_row.contains("\"contact\":\"mixed@example.test\"")
+    assert create_row.contains("\"validatedPrefix\":\"V-ADA@Example.TEST\"")
+    let missing_row: str = project_create_row(
+        core_row.clone(),
+        "user".clone(),
+        config.clone(),
+    )?
+    assert missing_row.contains("\"code\":\"X-undefined\"")
+    assert missing_row.contains("\"contact\":\"undefined\"")
+    assert missing_row.contains("\"validatedPrefix\":\"V-undefined\"")
+    let parsed_update: str = project_additional_update(
+        "{\"code\":\"abc\",\"contact\":\"Mixed@Example.TEST\",\"validatedPrefix\":\"ADA@Example.TEST\"}".clone(),
+        "user".clone(),
+        config.clone(),
+    )?
+    assert parsed_update.contains("\"code\":\"X-abc\"")
+    assert parsed_update.contains("\"contact\":\"Mixed@Example.TEST\"")
+    assert parsed_update.contains("\"validatedPrefix\":\"ADA@Example.TEST\"")
+    let adapted_update: str = project_persistence_update(
+        parsed_update,
+        "user".clone(),
+        config.clone(),
+    )?
+    assert adapted_update.contains("\"code\":\"X-X-abc\"")
+    assert adapted_update.contains("\"contact\":\"mixed@example.test\"")
+    assert adapted_update.contains("\"validated_prefix\":\"V-ADA@Example.TEST\"")
+}
+
+
+test "sessions_additional_declaration_and_schema_metadata_match_tables" {
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in default_model_configs() {
+        if entry.model == "user" {
+            models.push(ModelConfig {
+                additional_fields: [
+                    AdditionalField {
+                        name: "num".clone(),
+                        column: "num".clone(),
+                        field_type: .Integer,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "bignum".clone(),
+                        column: "bignum".clone(),
+                        field_type: .BigInt,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "tags".clone(),
+                        column: "tags".clone(),
+                        field_type: .StringArray,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+                ..entry.clone()
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    let config: Config = Config {
+        features: Features {
+            additional_fields: true,
+            ..Config.default().features.clone()
+        },
+        models: models,
+        ..sessions_test_base_config()
+    }
+    let declarations: Vec<AdditionalFieldDeclaration> =
+        additional_fields_declarations(config.clone())
+    for declaration in declarations {
+        if declaration.name == "num" {
+            assert declaration.field_type == "number"
+            assert !declaration.bigint
+        }
+        if declaration.name == "bignum" {
+            assert declaration.field_type == "number"
+            assert declaration.bigint
+        }
+        if declaration.name == "tags" {
+            assert declaration.field_type == "string[]"
+        }
+    }
+    let feature: Feature = additional_fields_feature(config.clone())?
+    let mut_found: bool = false
+    for extension in feature.schema_extensions {
+        if extension.table == "user" {
+            for field in extension.fields {
+                if field.name == "num" {
+                    assert field.data_type == "integer"
+                    mut_found = true
+                }
+                if field.name == "bignum" {
+                    assert field.data_type == "bigint"
+                }
+                if field.name == "tags" {
+                    assert field.data_type == "jsonb"
+                }
+            }
+        }
+    }
+    assert mut_found
+}

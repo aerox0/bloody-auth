@@ -15,6 +15,116 @@ const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const contractPath = resolve(compatRoot, "contracts/1.7.31.json");
 const cloneRoot = "../../better-auth";
 
+const adminCoveredOperations = new Set([
+  "setRole",
+  "getUser",
+  "createUser",
+  "adminUpdateUser",
+  "listUsers",
+  "listUserSessions",
+  "unbanUser",
+  "banUser",
+  "impersonateUser",
+  "stopImpersonating",
+  "revokeUserSession",
+  "revokeUserSessions",
+  "removeUser",
+  "setUserPassword",
+  "userHasPermission",
+]);
+
+const anonymousCoveredOperations = new Set([
+  "deleteAnonymousUser",
+  "signInAnonymous",
+]);
+
+const usernameCoveredOperations = new Set([
+  "isUsernameAvailable",
+  "signInUsername",
+]);
+
+const emailOtpCoveredOperations = new Set([
+  "changeEmailEmailOTP",
+  "checkVerificationOTP",
+  "createVerificationOTP",
+  "forgetPasswordEmailOTP",
+  "getVerificationOTP",
+  "requestEmailChangeEmailOTP",
+  "requestPasswordResetEmailOTP",
+  "resetPasswordEmailOTP",
+  "sendVerificationOTP",
+  "signInEmailOTP",
+  "verifyEmailOTP",
+]);
+
+const phoneNumberCoveredOperations = new Set([
+  "consumePhoneNumberOTP",
+  "requestPasswordResetPhoneNumber",
+  "resetPasswordPhoneNumber",
+  "sendPhoneNumberOTP",
+  "signInPhoneNumber",
+  "verifyPhoneNumber",
+]);
+
+const magicLinkCoveredOperations = new Set([
+  "magicLinkVerify",
+  "signInMagicLink",
+]);
+
+const multiSessionCoveredOperations = new Set([
+  "listDeviceSessions",
+  "revokeDeviceSession",
+  "setActiveSession",
+]);
+
+const customSessionCoveredOperations = new Set(["getSession"]);
+
+const additionalFieldsCoveredOperations = new Set([
+  "options.user.additionalFields",
+  "options.session.additionalFields",
+]);
+
+const organizationCoveredOperations = new Set([
+  "acceptInvitation",
+  "addTeamMember",
+  "createOrgRole",
+  "createTeam",
+  "deleteOrgRole",
+  "getOrgRole",
+  "listOrgRoles",
+  "listOrganizationTeams",
+  "listTeamMembers",
+  "listUserTeams",
+  "removeTeam",
+  "removeTeamMember",
+  "setActiveTeam",
+  "updateOrgRole",
+  "updateTeam",
+  "addMember",
+  "cancelInvitation",
+  "checkOrganizationSlug",
+  "createInvitation",
+  "createOrganization",
+  "deleteOrganization",
+  "getActiveMember",
+  "getActiveMemberRole",
+  "getFullOrganization",
+  "getInvitation",
+  "getOrganization",
+  "hasPermission",
+  "leaveOrganization",
+  "listInvitations",
+  "listMembers",
+  "listOrganizations",
+  "listUserInvitations",
+  "rejectInvitation",
+  "removeMember",
+  "setActiveOrganization",
+  "updateMemberRole",
+  "updateOrganization",
+]);
+
+
 describe("versioned contract inventory", () => {
   it("keeps hidden operations", async () => {
     const x = await inventory(cloneRoot);
@@ -100,6 +210,77 @@ describe("versioned contract inventory", () => {
     );
     expect(coreOperations).toHaveLength(33);
     expect(coreOperations.every((row) => row.status === "covered")).toBe(true);
+    const coveredNonCore = x.rows.filter(
+      (row) =>
+        !(
+          row.feature === "core" &&
+          (row.mode === "http" || row.mode === "library")
+        ) && row.status === "covered",
+    );
+    expect(coveredNonCore).toHaveLength(141);
+    const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
+    const redirectsProxyCoveredOperations = new Set([
+      "oAuthProxy",
+      "oauthProxyCompletion",
+    ]);
+    const isRedirectsCovered = (row: { feature: string; operation: string; mode: string }) =>
+      (row.feature === "oauth-popup" &&
+        row.mode === "http" &&
+        redirectsPopupCoveredOperations.has(row.operation)) ||
+      (row.feature === "oauth-proxy" &&
+        row.mode === "http" &&
+        redirectsProxyCoveredOperations.has(row.operation));
+    const twoFactorCoveredOperations = new Set([
+      "disableTwoFactor",
+      "enableTwoFactor",
+      "generateBackupCodes",
+      "generateTOTP",
+      "getTOTPURI",
+      "send2FaOTP",
+      "verifyBackupCode",
+      "verifyOTP",
+      "verifyTOTP",
+      "viewBackupCodes",
+    ]);
+    expect(
+      coveredNonCore.every(
+        (row) =>
+          row.feature === "social" ||
+          (row.feature === "one-tap" && row.operation === "oneTapCallback") ||
+          (row.feature === "two-factor" &&
+            twoFactorCoveredOperations.has(row.operation)) ||
+          (row.feature === "organization" &&
+            (row.mode === "http" || row.mode === "library") &&
+            organizationCoveredOperations.has(row.operation)) ||
+          (row.feature === "generic-oauth" && row.mode === "preset") ||
+          (row.feature === "admin" &&
+            row.mode === "http" &&
+            adminCoveredOperations.has(row.operation)) ||
+          (row.feature === "anonymous" &&
+            row.mode === "http" &&
+            anonymousCoveredOperations.has(row.operation)) ||
+          (row.feature === "username" &&
+            row.mode === "http" &&
+            usernameCoveredOperations.has(row.operation)) ||
+          (row.feature === "email-otp" &&
+            emailOtpCoveredOperations.has(row.operation)) ||
+          (row.feature === "phone-number" &&
+            phoneNumberCoveredOperations.has(row.operation)) ||
+          (row.feature === "magic-link" &&
+            row.mode === "http" &&
+            magicLinkCoveredOperations.has(row.operation)) ||
+          (row.feature === "multi-session" &&
+            row.mode === "http" &&
+            multiSessionCoveredOperations.has(row.operation)) ||
+          (row.feature === "custom-session" &&
+            row.mode === "http" &&
+            customSessionCoveredOperations.has(row.operation)) ||
+          (row.feature === "core" &&
+            row.mode === "option" &&
+            additionalFieldsCoveredOperations.has(row.operation)) ||
+          isRedirectsCovered(row),
+      ),
+    ).toBe(true);
     expect(
       x.rows
         .filter(
@@ -107,7 +288,63 @@ describe("versioned contract inventory", () => {
             !(
               row.feature === "core" &&
               (row.mode === "http" || row.mode === "library")
-            ),
+            ) &&
+            !(row.feature === "social") &&
+            !(row.feature === "one-tap" && row.operation === "oneTapCallback") &&
+            !(
+              row.feature === "two-factor" &&
+              twoFactorCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "organization" &&
+              (row.mode === "http" || row.mode === "library") &&
+              organizationCoveredOperations.has(row.operation)
+            ) &&
+            !(row.feature === "generic-oauth" && row.mode === "preset") &&
+            !(
+              row.feature === "admin" &&
+              row.mode === "http" &&
+              adminCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "anonymous" &&
+              row.mode === "http" &&
+              anonymousCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "username" &&
+              row.mode === "http" &&
+              usernameCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "email-otp" &&
+              emailOtpCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "phone-number" &&
+              phoneNumberCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "magic-link" &&
+              row.mode === "http" &&
+              magicLinkCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "multi-session" &&
+              row.mode === "http" &&
+              multiSessionCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "custom-session" &&
+              row.mode === "http" &&
+              customSessionCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "core" &&
+              row.mode === "option" &&
+              additionalFieldsCoveredOperations.has(row.operation)
+            ) &&
+            !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
     ).toBe(true);
@@ -126,6 +363,18 @@ describe("versioned contract inventory", () => {
         securityParity: boolean;
         sessionAuthority: string;
         cryptoReview: string;
+        scope: string;
+        socialProviderModes: string;
+        organization?: string;
+        genericOAuth?: string;
+        redirects?: string;
+        admin?: string;
+        accounts?: string;
+        codes?: string;
+        magicLink?: string;
+        sessions?: string;
+        checks?: string;
+        withheldByDesign?: string;
       };
       summary: {
         totalRows: number;
@@ -156,7 +405,7 @@ describe("versioned contract inventory", () => {
       }>;
     };
     expect(matrix.schema).toBe(1);
-    expect(matrix.plan).toBe("2026-12-23-03-core");
+    expect(matrix.plan).toBe("2026-12-23-04-identity-and-access");
     expect(matrix.betterAuth).toEqual({
       version: x.version,
       commit: x.commit,
@@ -166,6 +415,83 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.securityParity).toBe(false);
     expect(matrix.claimBoundary.sessionAuthority).toMatch(/disableCookieCache|authoritative/i);
     expect(matrix.claimBoundary.cryptoReview).toMatch(/unaudited|review/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/clientAssertion/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/private_key_jwt/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/not covered|withheld/i);
+    expect(matrix.claimBoundary.organization).toMatch(/37 organization/i);
+    expect(matrix.claimBoundary.organization).toMatch(/single-winner|single winner/i);
+    expect(matrix.claimBoundary.organization).toMatch(/teams|dynamic/i);
+    expect(matrix.claimBoundary.organization).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/10 generic-oauth/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/plugin-export|JS package exports/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.genericOAuth).toMatch(/not.*production|no production/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/popup/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/proxy/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/fixture-only/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.admin).toMatch(/15 admin/i);
+    expect(matrix.claimBoundary.admin).toMatch(/ban wins|ban-wins/i);
+    expect(matrix.claimBoundary.admin).toMatch(/impersonation/i);
+    expect(matrix.claimBoundary.admin).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.admin).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/4 anonymous\/username/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/guest|anonymous/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/normalization|username/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/negative\/fractional/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/standalone|withhold/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/unique index|trigger-synchronized/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/non-string/i);
+    expect(matrix.claimBoundary.accounts).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.codes).toMatch(/17 email-otp\/phone-number/i);
+    expect(matrix.claimBoundary.codes).toMatch(/purpose-scoped|purpose/i);
+    expect(matrix.claimBoundary.codes).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.codes).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.codes).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/2 magic-link/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/tagged|purpose/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/last-login-method/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/additional field/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/custom-session/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/fault-injected|fault injection/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/after-hook.*lookup/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/preserv/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/phone.*2FA.*admin|2FA.*admin/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/Unicode uppercase/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/client_secret_post/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/server_context_json/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/untested/i);
+    expect(matrix.claimBoundary.codes).toMatch(/verification\.update/i);
+    expect(matrix.claimBoundary.codes).toMatch(/empty 500/i);
+    expect(matrix.claimBoundary.organization).toMatch(/Hook data-return mutations are covered/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/link-session DB lookup errors propagate/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/state-generation failures retain/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/bearer/i);
+    expect(matrix.claimBoundary.codes).not.toMatch(/Plan 06 Task 6\.7/);
+    expect(matrix.claimBoundary.organization).not.toMatch(/Plan 06 Task 6\.7/);
+    expect(matrix.claimBoundary.redirects).not.toMatch(/Plan 06 Task 6\.9/);
+    expect(matrix.claimBoundary.sessions).not.toMatch(/Plan 06 Task 6\.9/);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/withheld/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/Plan 06 Task 6\.9/);
+    expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/verification\.update/);
+    expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/hook data/i);
+    expect(matrix.claimBoundary.checks).toMatch(/captcha/i);
+    expect(matrix.claimBoundary.checks).toMatch(/haveibeenpwned|have-i-been-pwned/i);
+    expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
+    expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -179,8 +505,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(33);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 33);
+    expect(matrix.summary.coveredRows).toBe(174);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 174);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -203,13 +529,13 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(entry?.planGate).toBe("03");
+        expect(["03", "04"]).toContain(entry?.planGate);
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
-        expect(entry?.notes).toMatch(/Plan 03/);
+        expect(entry?.notes).toMatch(/Plan 0[34]/);
       } else {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);
@@ -220,6 +546,409 @@ describe("versioned contract inventory", () => {
         expect(entry?.notes).toMatch(/uncovered/i);
       }
     }
+    const socialRows = matrix.rows.filter((row) => row.feature === "social");
+    expect(socialRows).toHaveLength(36);
+    expect(socialRows.every((row) => row.status === "covered")).toBe(true);
+    expect(
+      socialRows.every(
+        (row) =>
+          row.planGate === "04" &&
+          row.configs.includes("social") &&
+          row.cases.includes("compat/cases/social.test.ts") &&
+          row.results === "passed",
+      ),
+    ).toBe(true);
+    for (const provider of ["microsoft", "vercel"]) {
+      const row = socialRows.find((candidate) => candidate.operation === provider);
+      expect(row?.notes, provider).toMatch(/clientAssertion|private_key_jwt/i);
+      expect(row?.notes, provider).toMatch(/rejected|withheld/i);
+      expect(row?.notes, provider).toMatch(/not covered/i);
+    }
+    for (const provider of ["cloudflare", "cognito"]) {
+      const row = socialRows.find((candidate) => candidate.operation === provider);
+      expect(row?.notes, provider).toMatch(/secretless/i);
+    }
+    const cloudflareRow = socialRows.find(
+      (candidate) => candidate.operation === "cloudflare",
+    );
+    expect(cloudflareRow?.notes).toMatch(/client_secret_post/i);
+    expect(cloudflareRow?.notes).toMatch(/Vercel client_secret_post.*untested/i);
+    const oneTapCallback = matrix.rows.find(
+      (row) =>
+        row.feature === "one-tap" && row.operation === "oneTapCallback",
+    );
+    expect(oneTapCallback?.status).toBe("covered");
+    expect(oneTapCallback?.planGate).toBe("04");
+    expect(oneTapCallback?.cases).toContain("compat/cases/social.test.ts");
+    const oneTapPlugin = matrix.rows.find(
+      (row) => row.feature === "one-tap" && row.operation === "oneTap",
+    );
+    expect(oneTapPlugin?.status).toBe("uncovered");
+    const twoFactorRows = matrix.rows.filter(
+      (row) => row.feature === "two-factor",
+    );
+    expect(twoFactorRows).toHaveLength(15);
+    const twoFactorOperations = new Set([
+      "disableTwoFactor",
+      "enableTwoFactor",
+      "generateBackupCodes",
+      "generateTOTP",
+      "getTOTPURI",
+      "send2FaOTP",
+      "verifyBackupCode",
+      "verifyOTP",
+      "verifyTOTP",
+      "viewBackupCodes",
+    ]);
+    for (const row of twoFactorRows) {
+      if (twoFactorOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("two_factor");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/two_factor.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.2/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
+    const organizationRows = matrix.rows.filter(
+      (row) => row.feature === "organization",
+    );
+    expect(organizationRows).toHaveLength(45);
+    const organizationTask44Operations = new Set([
+      "addTeamMember",
+      "createOrgRole",
+      "createTeam",
+      "deleteOrgRole",
+      "getOrgRole",
+      "listOrgRoles",
+      "listOrganizationTeams",
+      "listTeamMembers",
+      "listUserTeams",
+      "removeTeam",
+      "removeTeamMember",
+      "setActiveTeam",
+      "updateOrgRole",
+      "updateTeam",
+    ]);
+    for (const row of organizationRows) {
+      const operationRow =
+        (row.mode === "http" || row.mode === "library") &&
+        organizationCoveredOperations.has(row.operation);
+      if (operationRow && organizationTask44Operations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("teams");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/teams.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.4/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else if (operationRow) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("organization");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/organization.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.3/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const genericOAuthRows = matrix.rows.filter(
+      (row) => row.feature === "generic-oauth",
+    );
+    expect(genericOAuthRows).toHaveLength(21);
+    for (const row of genericOAuthRows) {
+      if (row.mode === "preset") {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("generic_oauth");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/generic_oauth.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.5/);
+        expect(row.notes, row.operation).toMatch(/fixture-only/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const adminRows = matrix.rows.filter((row) => row.feature === "admin");
+    expect(adminRows).toHaveLength(18);
+    for (const row of adminRows) {
+      if (row.mode === "http" && adminCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("admin");
+        expect(row.cases, row.operation).toContain("compat/cases/admin.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.7/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const anonymousRows = matrix.rows.filter(
+      (row) => row.feature === "anonymous",
+    );
+    expect(anonymousRows).toHaveLength(5);
+    for (const row of anonymousRows) {
+      if (row.mode === "http" && anonymousCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("anonymous");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/accounts.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const emailOtpRows = matrix.rows.filter(
+      (row) => row.feature === "email-otp",
+    );
+    expect(emailOtpRows).toHaveLength(14);
+    for (const row of emailOtpRows) {
+      if (emailOtpCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("codes");
+        expect(row.cases, row.operation).toContain("compat/cases/codes.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
+    const phoneNumberRows = matrix.rows.filter(
+      (row) => row.feature === "phone-number",
+    );
+    expect(phoneNumberRows).toHaveLength(9);
+    for (const row of phoneNumberRows) {
+      if (phoneNumberCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("codes");
+        expect(row.cases, row.operation).toContain("compat/cases/codes.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
+    const magicLinkRows = matrix.rows.filter(
+      (row) => row.feature === "magic-link",
+    );
+    expect(magicLinkRows).toHaveLength(4);
+    for (const row of magicLinkRows) {
+      if (row.mode === "http" && magicLinkCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("magic_link");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/magic_link.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.10/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const multiSessionRows = matrix.rows.filter(
+      (row) => row.feature === "multi-session",
+    );
+    expect(multiSessionRows).toHaveLength(7);
+    for (const row of multiSessionRows) {
+      if (row.mode === "http" && multiSessionCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("sessions");
+        expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const lastLoginMethodRows = matrix.rows.filter(
+      (row) => row.feature === "last-login-method",
+    );
+    expect(lastLoginMethodRows).toHaveLength(2);
+    for (const row of lastLoginMethodRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+    }
+    const customSessionRows = matrix.rows.filter(
+      (row) => row.feature === "custom-session",
+    );
+    expect(customSessionRows).toHaveLength(3);
+    for (const row of customSessionRows) {
+      if (row.mode === "http" && customSessionCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("sessions");
+        expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+      }
+    }
+    const additionalFieldsRows = matrix.rows.filter(
+      (row) => row.feature === "additional-fields",
+    );
+    expect(additionalFieldsRows).toHaveLength(1);
+    for (const row of additionalFieldsRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
+    }
+    const additionalFieldsOptionRows = matrix.rows.filter(
+      (row) =>
+        row.feature === "core" &&
+        row.mode === "option" &&
+        additionalFieldsCoveredOperations.has(row.operation),
+    );
+    expect(additionalFieldsOptionRows).toHaveLength(2);
+    for (const row of additionalFieldsOptionRows) {
+      expect(row.status, row.operation).toBe("covered");
+      expect(row.planGate, row.operation).toBe("04");
+      expect(row.configs, row.operation).toContain("sessions");
+      expect(row.cases, row.operation).toContain("compat/cases/sessions.test.ts");
+      expect(row.results, row.operation).toBe("passed");
+      expect(row.pairings, row.operation).toEqual(allPairings);
+      expect(row.hosts, row.operation).toEqual(allHosts);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
+      expect(row.notes, row.operation).toMatch(/unaudited/i);
+    }
+    const captchaRows = matrix.rows.filter(
+      (row) => row.feature === "captcha",
+    );
+    expect(captchaRows).toHaveLength(1);
+    for (const row of captchaRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.mode, row.operation).toBe("plugin-export");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.pairings, row.operation).toEqual([]);
+      expect(row.hosts, row.operation).toEqual([]);
+      expect(row.cases, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JavaScript/i);
+    }
+    const haveIBeenPwnedRows = matrix.rows.filter(
+      (row) => row.feature === "haveibeenpwned",
+    );
+    expect(haveIBeenPwnedRows).toHaveLength(2);
+    for (const row of haveIBeenPwnedRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.mode, row.operation).toBe("plugin-export");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.pairings, row.operation).toEqual([]);
+      expect(row.hosts, row.operation).toEqual([]);
+      expect(row.cases, row.operation).toEqual([]);
+      expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
+      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/JavaScript/i);
+    }
+    const usernameRows = matrix.rows.filter(
+      (row) => row.feature === "username",
+    );
+    expect(usernameRows).toHaveLength(6);
+    for (const row of usernameRows) {
+      if (row.mode === "http" && usernameCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("username");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/accounts.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const accessRows = matrix.rows.filter((row) => row.feature === "access");
+    expect(accessRows).toHaveLength(2);
+    expect(accessRows.every((row) => row.status === "uncovered")).toBe(true);
   });
 
   it("inventories companion package subpath and client exports", async () => {

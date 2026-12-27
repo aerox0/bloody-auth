@@ -11,6 +11,16 @@ import { createServer, type Server } from "node:https";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  prefixFixturePath,
+  registerFixtureOrigin,
+  splitPairingPath,
+  unregisterFixtureOrigin,
+} from "./fixture-origins.js";
+import {
+  currentPairingId,
+  registerPairingCleanupForId,
+} from "./ownership.js";
 import { isRecord } from "./peer-common.js";
 
 const execFileAsync = promisify(execFile);
@@ -214,22 +224,82 @@ export type DeliverySink = {
 export async function startDeliverySink(
   options: DeliverySinkOptions,
 ): Promise<DeliverySink> {
-  const receipts: DeliveryReceipt[] = [];
-  let redirectedRequests = 0;
-  let attempts = 0;
+  const receiptEntries: Array<{
+    receipt: DeliveryReceipt;
+    pairingId: string | undefined;
+  }> = [];
+  const registeredPairings = new Set<string>();
+  let totalRedirectedRequests = 0;
+  let totalAttempts = 0;
+  const redirectedByPairing = new Map<string, number>();
+  const attemptsByPairing = new Map<string, number>();
   let origin = "";
   const sockets = new Set<Socket>();
   const pendingResponses = new Set<import("node:http").ServerResponse>();
   const behavior = options.behavior ?? "success";
 
+  const clearReceipts = (): void => {
+    const pairingId = currentPairingId();
+    if (!pairingId) {
+      receiptEntries.length = 0;
+      return;
+    }
+    for (let index = receiptEntries.length - 1; index >= 0; index -= 1) {
+      if (receiptEntries[index]!.pairingId === pairingId) {
+        receiptEntries.splice(index, 1);
+      }
+    }
+  };
+
+  const visibleReceipts = (): DeliveryReceipt[] => {
+    const pairingId = currentPairingId();
+    if (!pairingId) return receiptEntries.map((entry) => entry.receipt);
+    return receiptEntries
+      .filter((entry) => entry.pairingId === pairingId)
+      .map((entry) => entry.receipt);
+  };
+
   const handler = (
     request: import("node:http").IncomingMessage,
     response: import("node:http").ServerResponse,
   ): void => {
-    attempts += 1;
-    const path = request.url ?? "/";
+    totalAttempts += 1;
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(request.url ?? "/", origin || "https://localhost");
+    } catch {
+      requestUrl = new URL("/", "https://localhost");
+    }
+    const split = splitPairingPath(requestUrl.pathname);
+    const path = split.pathname;
+    const pairingId = split.pairingId || undefined;
+    if (pairingId && !registeredPairings.has(pairingId)) {
+      registeredPairings.add(pairingId);
+      registerPairingCleanupForId(pairingId, () => {
+        for (let index = receiptEntries.length - 1; index >= 0; index -= 1) {
+          if (receiptEntries[index]!.pairingId === pairingId) {
+            receiptEntries.splice(index, 1);
+          }
+        }
+        redirectedByPairing.delete(pairingId);
+        attemptsByPairing.delete(pairingId);
+        registeredPairings.delete(pairingId);
+      });
+    }
+    if (pairingId) {
+      attemptsByPairing.set(
+        pairingId,
+        (attemptsByPairing.get(pairingId) ?? 0) + 1,
+      );
+    }
     if (path === "/redirect-target") {
-      redirectedRequests += 1;
+      totalRedirectedRequests += 1;
+      if (pairingId) {
+        redirectedByPairing.set(
+          pairingId,
+          (redirectedByPairing.get(pairingId) ?? 0) + 1,
+        );
+      }
       request.resume();
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ redirected: true }));
@@ -244,7 +314,7 @@ export async function startDeliverySink(
     if (behavior === "redirect" || path === "/redirect") {
       request.resume();
       response.writeHead(302, {
-        location: `${origin}/redirect-target`,
+        location: `${origin}${prefixFixturePath("/redirect-target", pairingId ?? "")}`,
         "content-type": "application/json",
       });
       response.end(JSON.stringify({ redirect: true }));
@@ -302,13 +372,16 @@ export async function startDeliverySink(
         response.end(JSON.stringify({ error: "unauthorized" }));
         return;
       }
-      receipts.push({
-        channel,
-        recipient,
-        template,
-        body,
-        link,
-        authorized: true,
+      receiptEntries.push({
+        receipt: {
+          channel,
+          recipient,
+          template,
+          body,
+          link,
+          authorized: true,
+        },
+        pairingId,
       });
       response.writeHead(202, { "content-type": "application/json" });
       response.end(JSON.stringify({ accepted: true }));
@@ -339,24 +412,39 @@ export async function startDeliverySink(
     throw new Error("delivery sink did not bind to a TCP port");
   }
   origin = `https://localhost:${address.port}`;
+  registerFixtureOrigin(origin);
   return {
     url: origin,
-    receipts,
+    get receipts() {
+      return visibleReceipts();
+    },
     get redirectedRequests() {
-      return redirectedRequests;
+      const pairingId = currentPairingId();
+      return pairingId
+        ? (redirectedByPairing.get(pairingId) ?? 0)
+        : totalRedirectedRequests;
     },
     get attempts() {
-      return attempts;
+      const pairingId = currentPairingId();
+      return pairingId ? (attemptsByPairing.get(pairingId) ?? 0) : totalAttempts;
     },
-    clearReceipts() {
-      receipts.length = 0;
-    },
+    clearReceipts,
     clearCounters() {
-      receipts.length = 0;
-      redirectedRequests = 0;
-      attempts = 0;
+      const pairingId = currentPairingId();
+      if (!pairingId) {
+        receiptEntries.length = 0;
+        totalRedirectedRequests = 0;
+        totalAttempts = 0;
+        redirectedByPairing.clear();
+        attemptsByPairing.clear();
+        return;
+      }
+      clearReceipts();
+      redirectedByPairing.delete(pairingId);
+      attemptsByPairing.delete(pairingId);
     },
     async close() {
+      unregisterFixtureOrigin(origin);
       for (const response of pendingResponses) {
         try {
           response.destroy();

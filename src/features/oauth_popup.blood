@@ -1,0 +1,941 @@
+namespace bloody_auth
+
+pub const OAUTH_POPUP_DATA_ELEMENT_ID: str = "better-auth-oauth-popup"
+pub const OAUTH_POPUP_MESSAGE_TYPE: str = "better-auth:oauth-popup"
+pub const OAUTH_POPUP_MARKER_COOKIE: str = "oauth_popup"
+pub const OAUTH_POPUP_MARKER_MAX_AGE: u64 = 600u64
+pub const OAUTH_POPUP_SCRIPT_CSP_HASH: str =
+    "sha256-tIo2K8VBC9SnhvdZ+9GsGkQoZm+jm/JcxL+d+i8b8KQ="
+pub const OAUTH_POPUP_COMPLETE_SCRIPT: str =
+    "(function () {\n\tvar el = document.getElementById(\"better-auth-oauth-popup\");\n\tif (!el) return;\n\tvar payload;\n\ttry {\n\t\tpayload = JSON.parse(el.textContent || \"\");\n\t} catch (e) {\n\t\treturn;\n\t}\n\tvar target = window.opener || window.parent;\n\tif (target && target !== window) {\n\t\ttry {\n\t\t\ttarget.postMessage(\n\t\t\t\t{\n\t\t\t\t\ttype: payload.type,\n\t\t\t\t\tnonce: payload.nonce,\n\t\t\t\t\ttoken: payload.token,\n\t\t\t\t\tredirectTo: payload.redirectTo,\n\t\t\t\t\terror: payload.error,\n\t\t\t\t},\n\t\t\t\tpayload.targetOrigin,\n\t\t\t);\n\t\t} catch (e) {}\n\t}\n\twindow.close();\n})();\n"
+
+pub fn oauth_popup_script() -> str {
+    OAUTH_POPUP_COMPLETE_SCRIPT.clone()
+}
+
+pub fn oauth_popup_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.oauth_popup || !config.oauth_popup.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "oauth_popup feature is not enabled".clone(),
+        )
+    }
+    let operation: Operation = Operation {
+        id: "oauthPopupStart".clone(),
+        method: .Get,
+        path: "/oauth-popup/start".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OAuthPopupStartInput".clone(),
+        output_type: "OAuthPopupStartOutput".clone(),
+        handler: .Builtin,
+        hide_metadata: true,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_ORIGIN".clone(),
+                status: 403u16,
+                message: "Invalid origin".clone(),
+            },
+        ],
+        ..Operation.default("oauthPopupStart", .Get, "/oauth-popup/start")
+    }
+    let input: PublicType = PublicType {
+        name: "OAuthPopupStartInput".clone(),
+        fields: [
+            PublicField { name: "provider".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "popupOrigin".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "popupNonce".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "errorCallbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "newUserCallbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "scopes".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "requestSignUp".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "additionalData".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let output: PublicType = PublicType {
+        name: "OAuthPopupStartOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "u16".clone(), optional: false },
+            PublicField { name: "location".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "contentType".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "body".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    Feature {
+        name: "oauth_popup".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [input, output],
+        operations: [operation],
+        ..Feature.new("oauth_popup")
+    }
+}
+
+priv fn popup_internal_state_key(name: str) -> bool {
+    name == "callbackURL"
+        || name == "codeVerifier"
+        || name == "errorURL"
+        || name == "newUserURL"
+        || name == "expiresAt"
+        || name == "oauthState"
+        || name == "link"
+        || name == "requestSignUp"
+        || name == "idTokenNonce"
+        || name == "serverContext"
+}
+
+/// Escape `<`, U+2028 and U+2029 for safe embedding in an inline script data
+/// block, matching upstream `inlineJSON`.
+pub fn oauth_popup_inline_json(raw_json: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw_json.len {
+        let b: u8 = raw_json.byte(i)
+        if b == 60u8 {
+            out.push("\\u003c")
+            i += 1u64
+        } else if b == 226u8
+            && i + 2u64 < raw_json.len
+            && raw_json.byte(i + 1u64) == 128u8
+            && (raw_json.byte(i + 2u64) == 168u8 || raw_json.byte(i + 2u64) == 169u8)
+        {
+            if raw_json.byte(i + 2u64) == 168u8 {
+                out.push("\\u2028")
+            } else {
+                out.push("\\u2029")
+            }
+            i += 3u64
+        } else {
+            std.text.push_byte(mut out, b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn popup_error_json(code: str, description: Option<str>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(mut out, first, "code".clone(), json_quote(code))
+    match description {
+        .Some(text) => {
+            first = json_object_entry(mut out, first, "description".clone(), json_quote(text))
+        },
+        .None => (),
+    }
+    let _ = first
+    out.push("}")
+    out
+}
+
+/// Build the exact completion page data JSON for either a success or an error.
+pub fn oauth_popup_data_json(
+    popup_origin: str,
+    nonce: str,
+    token: Option<str>,
+    redirect_to: Option<str>,
+    error_code: Option<str>,
+    error_description: Option<str>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(
+        mut out,
+        first,
+        "type".clone(),
+        json_quote(OAUTH_POPUP_MESSAGE_TYPE.clone()),
+    )
+    first = json_object_entry(mut out, first, "targetOrigin".clone(), json_quote(popup_origin))
+    first = json_object_entry(mut out, first, "nonce".clone(), json_quote(nonce))
+    match error_code {
+        .Some(code) => {
+            first = json_object_entry(
+                mut out,
+                first,
+                "error".clone(),
+                popup_error_json(code, error_description),
+            )
+        },
+        .None => {
+            match token {
+                .Some(value) => {
+                    first = json_object_entry(mut out, first, "token".clone(), json_quote(value))
+                },
+                .None => (),
+            }
+            match redirect_to {
+                .Some(value) => {
+                    first = json_object_entry(mut out, first, "redirectTo".clone(), json_quote(value))
+                },
+                .None => (),
+            }
+        },
+    }
+    let _ = first
+    out.push("}")
+    out
+}
+
+/// Render the completion page response (status 200) with the pinned CSP hash
+/// and cache headers. Caller may append callback cookies.
+pub fn oauth_popup_completion_reply(
+    popup_origin: str,
+    nonce: str,
+    token: Option<str>,
+    redirect_to: Option<str>,
+    error_code: Option<str>,
+    error_description: Option<str>,
+) -> Reply {
+    let data_json: str = oauth_popup_data_json(
+        popup_origin,
+        nonce,
+        token,
+        redirect_to,
+        error_code,
+        error_description,
+    )
+    let inline: str = oauth_popup_inline_json(data_json)
+    let html: str = "<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>Completing sign-in</title></head>\n<body>\n<script type=\"application/json\" id=\"${OAUTH_POPUP_DATA_ELEMENT_ID}\">${inline}</script>\n<script>${OAUTH_POPUP_COMPLETE_SCRIPT}</script>\n</body>\n</html>"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(html))
+        .with_added_header("content-type".clone(), "text/html; charset=utf-8".clone())
+        .with_added_header(
+            "content-security-policy".clone(),
+            "default-src 'none'; script-src '${OAUTH_POPUP_SCRIPT_CSP_HASH}'; base-uri 'none'".clone(),
+        )
+        .with_added_header("cache-control".clone(), "no-store".clone())
+        .with_added_header("pragma".clone(), "no-cache".clone())
+    reply
+}
+
+/// Probe effect line for the once-per-process missing-bearer popup warning.
+/// Never includes tokens, cookies or secrets.
+pub fn oauth_popup_missing_bearer_effect_line(kind: str) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":\"oauthPopup.missingBearer\",\"data\":{\"warning\":"
+    out.push(json_quote(kind))
+    out.push(",\"message\":\"OAuth popup hands the session token back via postMessage, but the bearer plugin is not registered, so an embedded (cross-site iframe) app cannot authenticate with it. Add bearer() to your auth plugins.\"}}}")
+    out
+}
+
+/// Render the popup completion page and emit the upstream missing-bearer
+/// warning once per host when a session token is returned and no bearer plugin
+/// is registered. The warning channel carries no token/cookie values.
+pub fn oauth_popup_completion_reply_configured(
+    config: Config,
+    popup_origin: str,
+    nonce: str,
+    token: Option<str>,
+    redirect_to: Option<str>,
+    error_code: Option<str>,
+    error_description: Option<str>,
+) -> Reply needs { OAuthContext } {
+    let has_token: bool = match token.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if has_token && !config.oauth_popup.bearer_plugin_enabled {
+        OAuthContext.warn("missing_bearer".clone())
+    }
+    oauth_popup_completion_reply(
+        popup_origin,
+        nonce,
+        token,
+        redirect_to,
+        error_code,
+        error_description,
+    )
+}
+
+priv fn popup_marker_raw_name(settings: CookieSettings) -> str {
+    settings.popup_name.clone()
+}
+
+priv fn popup_marker_attributes(settings: CookieSettings, max_age: u64) -> CookieAttributes {
+    let base: CookieAttributes = settings.popup_attributes.clone()
+    let effective_max_age: u64 = if max_age == 0u64 {
+        0u64
+    } else {
+        match base.max_age {
+            .Some(configured) => configured,
+            .None => max_age,
+        }
+    };
+    CookieAttributes {
+        max_age: Option.Some(effective_max_age),
+        ..base
+    }
+}
+
+pub fn oauth_popup_marker_header(
+    settings: CookieSettings,
+    popup_origin: str,
+    popup_nonce: str,
+) -> Result<Header, AuthError> {
+    let raw_name: str = popup_marker_raw_name(settings.clone())
+    let out: str = "{"
+    let first: bool = true
+    let first2: bool = json_object_entry(
+        mut out,
+        first,
+        "popupOrigin".clone(),
+        json_quote(popup_origin),
+    )
+    let first3: bool = json_object_entry(
+        mut out,
+        first2,
+        "popupNonce".clone(),
+        json_quote(popup_nonce),
+    )
+    let _ = first3
+    out.push("}")
+    let wire: str = sign_cookie(out, settings.secret.clone())
+    let header: Result<Header, AuthError> = try {
+        Result.Ok(serialize_cookie_header(
+            settings.clone(),
+            raw_name,
+            wire,
+            popup_marker_attributes(settings, OAUTH_POPUP_MARKER_MAX_AGE),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    header
+}
+
+pub fn oauth_popup_expire_header(settings: CookieSettings) -> Result<Header, AuthError> {
+    let raw_name: str = popup_marker_raw_name(settings.clone())
+    let header: Result<Header, AuthError> = try {
+        Result.Ok(serialize_cookie_header(
+            settings.clone(),
+            raw_name,
+            "".clone(),
+            popup_marker_attributes(settings, 0u64),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    header
+}
+
+priv fn popup_query_field(
+    call: Call,
+    name: str,
+    required: bool,
+    mut errors: Vec<str>,
+) -> Option<str> {
+    let field: BodyField = email_query_field(call, name.clone())
+    match field {
+        .Text { value } => Option.Some(value),
+        .Missing => {
+            if required {
+                errors.push(
+                    "[query.${name}] Invalid input: expected string, received undefined".clone(),
+                )
+            }
+            Option.None
+        },
+        other => {
+            errors.push(
+                "[query.${name}] Invalid input: expected string, received ${field_kind(other)}".clone(),
+            )
+            Option.None
+        },
+    }
+}
+
+priv fn popup_filtered_additional_data(raw: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if !popup_internal_state_key(keys[i].clone()) {
+                    first = json_object_entry(
+                        mut out,
+                        first,
+                        keys[i].clone(),
+                        values[i].clone().encode(),
+                    )
+                }
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
+        // Match `Object.entries(parsed)` for arrays: spread numeric index keys.
+        .Some(.List { items }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            while i < items.len() {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    std.text.show(i),
+                    items[i].clone().encode(),
+                )
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
+        // Match `Object.entries(parsed)` for strings: spread scalar indices.
+        // Blood's UTF-8 JSON model cannot carry lone UTF-16 surrogates, so
+        // non-BMP scalars stay one entry (documented divergence).
+        .Some(.Str { value }) => {
+            let out: str = "{"
+            let first: bool = true
+            let i: u64 = 0u64
+            for cp: u32 in value.chars() {
+                let ch: str = ""
+                std.text.push_char(mut ch, std.text.Char(cp))
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    std.text.show(i),
+                    json_quote(ch),
+                )
+                i += 1u64
+            }
+            let _ = first
+            out.push("}")
+            out
+        },
+        _ => "{}".clone(),
+    }
+}
+
+priv fn popup_sign_in_failed_reply(
+    popup_origin: str,
+    popup_nonce: str,
+    headers: Vec<Header>,
+) -> Reply {
+    let reply: Reply = oauth_popup_completion_reply(
+        popup_origin,
+        popup_nonce,
+        Option.None,
+        Option.None,
+        Option.Some("popup_sign_in_failed".clone()),
+        Option.Some("Failed to start the OAuth flow.".clone()),
+    )
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+priv fn popup_redirect_error(
+    call: Call,
+    popup_origin: str,
+    popup_nonce: str,
+    url: Option<str>,
+    code: str,
+) -> Option<Reply> {
+    match url {
+        .None => Option.None,
+        .Some(value) => {
+            if value.is_empty() || is_trusted_origin_url(call, value.clone(), true) {
+                Option.None
+            } else {
+                Option.Some(oauth_popup_completion_reply(
+                    popup_origin,
+                    popup_nonce,
+                    Option.None,
+                    Option.None,
+                    Option.Some(code.clone()),
+                    Option.Some("Untrusted URL: ${value}".clone()),
+                ))
+            }
+        },
+    }
+}
+
+pub fn oauth_popup_handle(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    OAuthProviderService,
+    OAuthContext,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let errors: Vec<str> = Vec.new<str>()
+    let provider_id: Option<str> = popup_query_field(
+        call.clone(),
+        "provider".clone(),
+        true,
+        mut errors,
+    )
+    let popup_origin_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "popupOrigin".clone(),
+        true,
+        mut errors,
+    )
+    let popup_nonce_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "popupNonce".clone(),
+        false,
+        mut errors,
+    )
+    let callback_url_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "callbackURL".clone(),
+        false,
+        mut errors,
+    )
+    let error_url_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "errorCallbackURL".clone(),
+        false,
+        mut errors,
+    )
+    let new_user_url_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "newUserCallbackURL".clone(),
+        false,
+        mut errors,
+    )
+    let scopes_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "scopes".clone(),
+        false,
+        mut errors,
+    )
+    let request_sign_up_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "requestSignUp".clone(),
+        false,
+        mut errors,
+    )
+    let additional_opt: Option<str> = popup_query_field(
+        call.clone(),
+        "additionalData".clone(),
+        false,
+        mut errors,
+    )
+    if errors.len() > 0u64 {
+        return credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        )
+    }
+    let provider_id_value: str = provider_id ?? "".clone()
+    let popup_origin: str = popup_origin_opt ?? "".clone()
+    let popup_nonce: str = popup_nonce_opt ?? "".clone()
+    if !is_trusted_origin_url(call.clone(), popup_origin.clone(), false) {
+        return error_reply(AuthError.new(
+            .InvalidInput,
+            403u16,
+            "INVALID_ORIGIN".clone(),
+            "Invalid origin".clone(),
+        ))
+    }
+    match popup_redirect_error(
+        call.clone(),
+        popup_origin.clone(),
+        popup_nonce.clone(),
+        callback_url_opt.clone(),
+        "invalid_callback_url".clone(),
+    ) {
+        .Some(reply) => return reply,
+        .None => (),
+    }
+    match popup_redirect_error(
+        call.clone(),
+        popup_origin.clone(),
+        popup_nonce.clone(),
+        error_url_opt.clone(),
+        "invalid_error_callback_url".clone(),
+    ) {
+        .Some(reply) => return reply,
+        .None => (),
+    }
+    match popup_redirect_error(
+        call.clone(),
+        popup_origin.clone(),
+        popup_nonce.clone(),
+        new_user_url_opt.clone(),
+        "invalid_new_user_callback_url".clone(),
+    ) {
+        .Some(reply) => return reply,
+        .None => (),
+    }
+    let provider: Provider = match configured_provider(config.clone(), provider_id_value.clone()) {
+        .Some(value) => value,
+        .None => {
+            return oauth_popup_completion_reply(
+                popup_origin,
+                popup_nonce,
+                Option.None,
+                Option.None,
+                Option.Some("provider_not_found".clone()),
+                Option.Some("Unknown provider: ${provider_id_value}".clone()),
+            )
+        },
+    }
+    let callback_url: str = match callback_url_opt.clone() {
+        .Some(value) => if value.is_empty() { auth_base_url(config.clone()) } else { value },
+        .None => auth_base_url(config.clone()),
+    }
+    let additional_data_json: Option<str> = match additional_opt.clone() {
+        .Some(raw) => if raw.is_empty() {
+            Option.None
+        } else {
+            Option.Some(popup_filtered_additional_data(raw))
+        },
+        .None => Option.None,
+    }
+    let code_verifier: str = match oauth_random_string(OAUTH_CODE_VERIFIER_LENGTH) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                Vec.new<Header>(),
+            )
+        },
+    };
+    let id_token_nonce: Option<str> = if provider.options.requires_id_token_nonce {
+        match oauth_random_string(32u64) {
+            .Ok(value) => Option.Some(value),
+            .Err(_) => {
+                return popup_sign_in_failed_reply(
+                    popup_origin.clone(),
+                    popup_nonce.clone(),
+                    Vec.new<Header>(),
+                )
+            },
+        }
+    } else {
+        Option.None
+    };
+    let (generated_result, generated_headers): (
+        Result<OAuthStateGenerated, AuthError>,
+        Vec<Header>,
+    ) = oauth_generate_state_public_with_headers(
+        config.clone(),
+        callback_url,
+        code_verifier,
+        additional_data_json,
+        error_url_opt.clone(),
+        new_user_url_opt.clone(),
+        if (request_sign_up_opt.clone() ?? "").clone() == "true" {
+            Option.Some(true)
+        } else {
+            Option.None
+        },
+        id_token_nonce.clone(),
+    );
+    let generated: OAuthStateGenerated = match generated_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                generated_headers,
+            )
+        },
+    };
+    let mut_headers: Vec<Header> = generated.headers.clone()
+    let marker: Header = match oauth_popup_marker_header(
+        config.cookies.clone(),
+        popup_origin.clone(),
+        popup_nonce.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                mut_headers,
+            )
+        },
+    };
+    mut_headers.push(marker)
+    let mut_scopes: Vec<str> = Vec.new<str>()
+    match scopes_opt.clone() {
+        .Some(text) => if !text.is_empty() {
+            for part in text.split(",") {
+                mut_scopes.push(part.clone())
+            }
+        },
+        .None => (),
+    }
+    let authorization: Authorization = Authorization {
+        state: generated.state.clone(),
+        code_verifier: generated.code_verifier.clone(),
+        scopes: mut_scopes,
+        redirect_uri: "${auth_base_url(config.clone())}/callback/${provider.id}",
+        login_hint: Option.None,
+        additional_params: Vec.new<KeyValue>(),
+        id_token_nonce: id_token_nonce,
+        display: Option.None,
+    };
+    let url_result: Result<str, AuthError> = try {
+        Result.Ok(provider.authorize(authorization)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let provider_url: str = match url_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return popup_sign_in_failed_reply(
+                popup_origin.clone(),
+                popup_nonce.clone(),
+                mut_headers,
+            )
+        },
+    };
+    let reply: Reply = ctx_redirect(provider_url, 302u16)
+    for header in mut_headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+priv fn popup_parse_set_cookie_token(
+    raw_header: str,
+    session_name: str,
+) -> Option<str> {
+    let parts: Vec<str> = raw_header.split(";")
+    if parts.len() == 0u64 {
+        return Option.None
+    }
+    let first: str = parts[0u64].trim().clone()
+    let eq: Option<u64> = try {
+        Option.Some(first.find("=")?)
+    } catch {
+        _ => Option.None,
+    };
+    let at: u64 = match eq {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let name: str = first[0u64..at].trim().clone()
+    if name != session_name {
+        return Option.None
+    }
+    let raw_value: str = first[at + 1u64..first.len].trim().clone()
+    let unquoted: str = if raw_value.len >= 2u64
+        && raw_value.byte(0u64) == 34u8
+        && raw_value.byte(raw_value.len - 1u64) == 34u8
+    {
+        raw_value[1u64..raw_value.len - 1u64].clone()
+    } else {
+        raw_value
+    };
+    Option.Some(oauth_decode_cookie_value(unquoted))
+}
+
+pub fn oauth_popup_parse_cookie_token(
+    raw_header: str,
+    session_name: str,
+) -> Option<str> {
+    popup_parse_set_cookie_token(raw_header, session_name)
+}
+
+priv fn popup_query_param(location: str, name: str) -> Option<str> {
+    let question: Option<u64> = try {
+        Option.Some(location.find("?")?)
+    } catch {
+        _ => Option.None,
+    };
+    let start: u64 = match question {
+        .Some(at) => at + 1u64,
+        .None => return Option.None,
+    };
+    let end: u64 = location.len
+    let fragment_at: Option<u64> = .None
+    try {
+        fragment_at = Option.Some(location.find("#")?)
+    } catch {
+        _ => (),
+    }
+    match fragment_at {
+        .Some(at) => if at > start {
+            end = at
+        },
+        .None => (),
+    }
+    let query: str = location[start..end].clone()
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = decode_form(pair[0u64].clone())
+        if key == name {
+            let value: str = if pair.len() > 1u64 {
+                decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            };
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+pub fn oauth_popup_parse_marker(marker: str) -> Option<(str, str)> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(marker)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let origin_value: Option<str> = Option.None
+            let nonce_value: str = "".clone()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "popupOrigin" {
+                    match values[i].clone() {
+                        .Str { value } => origin_value = Option.Some(value),
+                        _ => return Option.None,
+                    }
+                } else if keys[i] == "popupNonce" {
+                    match values[i].clone() {
+                        .Str { value } => nonce_value = value,
+                        .Null => (),
+                        _ => return Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            match origin_value {
+                .Some(value) => Option.Some((value, nonce_value)),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Popup after-callback hook behavior: when a signed popup marker cookie is
+/// present on `/callback/` or `/oauth2/callback/`, replace the redirect with a
+/// completion page that posts the session token (or error) to the opener.
+pub fn oauth_popup_after_callback(
+    config: Config,
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { OAuthContext } {
+    if !config.features.oauth_popup || !config.oauth_popup.enabled {
+        return reply
+    }
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    if !relative.starts_with("/callback/") && !relative.starts_with("/oauth2/callback/") {
+        return reply
+    }
+    let redirect_to: str = match reply.header("Location".clone()) {
+        .Some(value) => value,
+        .None => return reply,
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let full_name: str = "${settings.secure_prefix}${popup_marker_raw_name(settings.clone())}"
+    let cookie_wire: Option<str> = match call.cookie.clone() {
+        .Some(wire) => cookie_value(wire, full_name),
+        .None => Option.None,
+    };
+    let marker: Option<str> = match cookie_wire {
+        .Some(raw) => read_signed(raw, settings.secret.clone()),
+        .None => Option.None,
+    };
+    let marker_text: str = match marker {
+        .Some(value) => value,
+        .None => return reply,
+    }
+    let expire_result: Result<Header, AuthError> = try {
+        Result.Ok(oauth_popup_expire_header(settings.clone())?)
+    } catch {
+        _ => Result.Err(AuthError.new(.Internal, 500u16, "internal".clone(), "internal".clone())),
+    };
+    let expire_header: Header = match expire_result {
+        .Ok(value) => value,
+        .Err(_) => return reply,
+    };
+    let parsed_marker: Option<(str, str)> = oauth_popup_parse_marker(marker_text)
+    let (popup_origin, popup_nonce): (str, str) = match parsed_marker {
+        .Some(value) => value,
+        .None => {
+            let failed: Reply = reply
+            failed.headers.push(expire_header)
+            return failed
+        },
+    }
+    let session_name: str = "${settings.secure_prefix}${settings.name}"
+    let mut_token: Option<str> = Option.None
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case("set-cookie".clone()) && mut_token is Option.None {
+            match popup_parse_set_cookie_token(header.value.clone(), session_name.clone()) {
+                .Some(value) => mut_token = Option.Some(value),
+                .None => (),
+            }
+        }
+    }
+    let token: str = mut_token.clone() ?? "".clone()
+    let mut_completion: Option<Reply> = Option.None
+    if !token.is_empty() {
+        mut_completion = Option.Some(oauth_popup_completion_reply_configured(
+            config.clone(),
+            popup_origin.clone(),
+            popup_nonce.clone(),
+            Option.Some(token.clone()),
+            Option.Some(redirect_to.clone()),
+            Option.None,
+            Option.None,
+        ))
+    } else {
+        match popup_query_param(redirect_to.clone(), "error".clone()) {
+            .Some(error_code) => if !error_code.is_empty() {
+                let description: Option<str> = popup_query_param(
+                    redirect_to.clone(),
+                    "error_description".clone(),
+                )
+                mut_completion = Option.Some(oauth_popup_completion_reply(
+                    popup_origin.clone(),
+                    popup_nonce.clone(),
+                    Option.None,
+                    Option.None,
+                    Option.Some(error_code),
+                    description,
+                ))
+            },
+            .None => (),
+        }
+    }
+    let completion: Reply = match mut_completion {
+        .Some(value) => value,
+        .None => {
+            let unchanged: Reply = reply
+            unchanged.headers.push(expire_header)
+            return unchanged
+        },
+    }
+    let out: Reply = completion
+    let marker_prefix: str = "${settings.secure_prefix}${popup_marker_raw_name(settings.clone())}="
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case("content-type") {
+            continue
+        }
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && header.value.starts_with(marker_prefix.clone())
+        {
+            continue
+        }
+        out.headers.push(header.clone())
+    }
+    out.headers.push(expire_header)
+    out
+}

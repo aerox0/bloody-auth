@@ -156,7 +156,7 @@ it("bounds concurrent derivations with the configured memory budget", async () =
 it("matches RFC 7914 and fixed-salt library vectors", { timeout: 300_000 }, () => {
   const run = spawnSync(
     "blood",
-    ["test", "--release", "src/crypto/password.blood"],
+    ["test", "--release", "src/crypto/password_tests.blood"],
     {
       cwd: repoRoot,
       encoding: "utf8",

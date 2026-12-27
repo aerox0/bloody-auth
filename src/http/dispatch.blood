@@ -109,6 +109,7 @@ pub struct Call {
     pub pending_headers: Vec<Header>,
     pub config: Config = Config.default(),
     pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
+    pub headers: Vec<Header> = Vec.new<Header>(),
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -216,7 +217,14 @@ priv struct ErrorBody {
     pub code: str,
 }
 
+/// Internal marker for generic thrown failures that upstream surfaces as an
+/// empty response body (for example `generateRandomString(0)`).
+pub const EMPTY_ERROR_BODY_CODE: str = "__bloody_empty_error_body"
+
 pub fn error_reply(err: AuthError) -> Reply {
+    if err.code == EMPTY_ERROR_BODY_CODE {
+        return Reply.empty(err.status)
+    }
     Reply.json(
         err.status,
         ErrorBody {
@@ -232,7 +240,11 @@ priv fn reply_to_response(move reply: Reply) -> http.Response {
     for h in move headers {
         out = out.with_added_header(h.name.clone(), h.value.clone())
     }
-    out.body = http.Body.Bytes(move body)
+    out.body = if body.len() == 0u64 {
+        http.Body.Empty
+    } else {
+        http.Body.Bytes(move body)
+    }
     out
 }
 
@@ -258,6 +270,74 @@ priv fn not_found() -> AuthError {
 
 priv fn internal_operation() -> AuthError {
     AuthError.new(.Internal, 500u16, "internal_operation", "operation is unavailable")
+}
+
+priv fn request_headers_from_raw(raw: [u8]) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new<Header>()
+    let n: u64 = raw.len
+    let mut_i: u64 = 0u64
+    // Skip request line.
+    while mut_i + 1u64 < n && !(raw[mut_i] == 13u8 && raw[mut_i + 1u64] == 10u8) {
+        mut_i += 1u64
+    }
+    if mut_i + 1u64 >= n {
+        return out
+    }
+    mut_i += 2u64
+    while mut_i < n {
+        if mut_i + 1u64 < n && raw[mut_i] == 13u8 && raw[mut_i + 1u64] == 10u8 {
+            break
+        }
+        let line_start: u64 = mut_i
+        while mut_i + 1u64 < n && !(raw[mut_i] == 13u8 && raw[mut_i + 1u64] == 10u8) {
+            mut_i += 1u64
+        }
+        if mut_i + 1u64 >= n {
+            break
+        }
+        let line_end: u64 = mut_i
+        mut_i += 2u64
+        let mut_colon: Option<u64> = Option.None
+        let mut_k: u64 = line_start
+        while mut_k < line_end {
+            if raw[mut_k] == 58u8 {
+                mut_colon = Option.Some(mut_k)
+                break
+            }
+            mut_k += 1u64
+        }
+        match mut_colon {
+            .Some(colon) => {
+                let name_text: Option<str> = try {
+                    Option.Some(std.bytes.to_str(raw[line_start..colon])?)
+                } catch {
+                    _ => Option.None,
+                };
+                let mut_value_start: u64 = colon + 1u64
+                while mut_value_start < line_end && (raw[mut_value_start] == 32u8 || raw[mut_value_start] == 9u8) {
+                    mut_value_start += 1u64
+                }
+                let mut_value_end: u64 = line_end
+                while mut_value_end > mut_value_start && (raw[mut_value_end - 1u64] == 32u8 || raw[mut_value_end - 1u64] == 9u8) {
+                    mut_value_end -= 1u64
+                }
+                let value_text: Option<str> = try {
+                    Option.Some(std.bytes.to_str(raw[mut_value_start..mut_value_end])?)
+                } catch {
+                    _ => Option.None,
+                };
+                match name_text {
+                    .Some(name) => match value_text {
+                        .Some(value) => out.push(Header { name: name, value: value }),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    out
 }
 
 pub fn find_operation(auth: Auth, op_id: str) -> Option<Operation> {
@@ -422,10 +502,13 @@ pub fn execute_operation(
     EmailServices,
     OAuthProviderService,
     OAuthContext,
+    OrganizationServices,
+    http.Client,
 } fails { AuthError } {
     validate_input(auth, op.clone(), call)?
     authorize_operation(op.clone(), call)?
-    match op.handler {
+    let hook_call: Call = call.clone()
+    let base_reply: Reply = match op.handler {
         .Builtin => {
             if op.id == "ok" {
                 ok_reply()
@@ -433,7 +516,15 @@ pub fn execute_operation(
                 sign_up_email(call)
             } else if op.id == "signin.email" {
                 sign_in_email(call)
-            } else if op.id == "session.get" || op.id == "session.post" {
+            } else if op.id == "session.get" {
+                if call.config.features.custom_session
+                    && call.config.custom_session.enabled
+                {
+                    custom_session_get_session(call)
+                } else {
+                    get_session(call)
+                }
+            } else if op.id == "session.post" {
                 get_session(call)
             } else if op.id == "signout" {
                 sign_out(call)
@@ -467,6 +558,10 @@ pub fn execute_operation(
                 reset_password(call)
             } else if op.id == "updateUser" {
                 update_user_route(call)
+            } else if op.id == "signInAnonymous" || op.id == "deleteAnonymousUser" {
+                anonymous_handle_op(op.id.clone(), call)
+            } else if op.id == "signInUsername" || op.id == "isUsernameAvailable" {
+                username_handle_op(op.id.clone(), call)
             } else if op.id == "updateSession" {
                 update_session_route(call)
             } else if op.id == "deleteUser" {
@@ -477,6 +572,26 @@ pub fn execute_operation(
                 oauth_begin(call)
             } else if op.id == "callbackOAuth" || op.id == "callbackOAuthPost" {
                 oauth_finish(call)
+            } else if op.id == "oneTapCallback" {
+                one_tap_handle(call)?
+            } else if op.id == "oauthPopupStart" {
+                oauth_popup_handle(call)?
+            } else if op.id == "oAuthProxy" || op.id == "oauthProxyCompletion" {
+                oauth_proxy_handle(call)?
+            } else if two_factor_operation(op.id.clone()) {
+                two_factor_handle_op(op.id.clone(), call)?
+            } else if email_otp_operation(op.id.clone()) {
+                email_otp_handle_op(op.id.clone(), call)
+            } else if phone_number_operation(op.id.clone()) {
+                phone_number_handle_op(op.id.clone(), call)
+            } else if magic_link_operation(op.id.clone()) {
+                magic_link_handle_op(op.id.clone(), call)
+            } else if multi_session_operation(op.id.clone()) {
+                multi_session_handle_op(op.id.clone(), call)
+            } else if admin_operation(op.id.clone()) {
+                admin_handle_op(op.id.clone(), call)
+            } else if organization_operation(op.id.clone()) {
+                organization_handle_op(op.id.clone(), call)?
             } else if op.id == "listUserAccounts" {
                 list_accounts(call)
             } else if op.id == "linkSocialAccount" {
@@ -494,7 +609,14 @@ pub fn execute_operation(
             }
         },
         .Custom => CustomOperations.execute(op.id.clone(), call)?,
+    };
+    if op.id == "callbackOAuth"
+        || op.id == "callbackOAuthPost"
+        || op.id == "oauthProxyCompletion"
+    {
+        return base_reply
     }
+    session_after_reply(hook_call, base_reply, Option.None)
 }
 
 pub fn dispatch_handle(
@@ -515,6 +637,8 @@ pub fn dispatch_handle(
     EmailServices,
     OAuthProviderService,
     OAuthContext,
+    OrganizationServices,
+    http.Client,
 } {
     let method: http.Method = req.method()
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
@@ -633,6 +757,7 @@ pub fn dispatch_handle(
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
         route_params: route_params,
+        headers: request_headers_from_raw(req.rx.view_of()),
     }
     let resolved: Option<str> = resolve_ip(call)
     match resolved {
@@ -651,6 +776,13 @@ pub fn dispatch_handle(
         },
         .Ok(.None) => (),
         .Err(err) => return reply_to_response(error_reply(err)),
+    }
+
+    if auth.config.features.captcha && auth.config.captcha.enabled {
+        match captcha_on_request(auth.config.clone(), call.clone()) {
+            .Some(reply) => return reply_to_response(move reply),
+            .None => (),
+        }
     }
 
     let op: Operation = match op_opt {
@@ -748,6 +880,8 @@ pub fn dispatch_invoke(
     EmailServices,
     OAuthProviderService,
     OAuthContext,
+    OrganizationServices,
+    http.Client,
 } fails { AuthError } {
     if !ctx.trusted {
         fail untrusted_context()

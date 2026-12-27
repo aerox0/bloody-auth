@@ -3,6 +3,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import type { Socket } from "node:net";
 import { generateDeliveryCertificates, type DeliveryCertificates } from "./delivery-sink.js";
+import {
+  prefixFixturePath,
+  registerFixtureOrigin,
+  splitPairingPath,
+  unregisterFixtureOrigin,
+} from "./fixture-origins.js";
+import { withPairingId } from "./ownership.js";
+import { pairingState } from "./pairing-state.js";
 import { isRecord } from "./peer-common.js";
 
 const AUTHORIZE_PATH = "/github/login/oauth/authorize";
@@ -147,6 +155,12 @@ function defaultProfile(): Record<string, unknown> {
   };
 }
 
+export function githubPeerProfile(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { ...defaultProfile(), ...overrides };
+}
+
 function defaultEmails(): GithubPeerEmail[] {
   return [
     {
@@ -239,23 +253,23 @@ export async function startGithubPeer(
   options: { clientId: string; clientSecret: string },
 ): Promise<GithubPeer> {
   const certificates: DeliveryCertificates = await generateDeliveryCertificates();
-  let behavior: GithubPeerBehavior = {
+  const behavior = pairingState((): GithubPeerBehavior => ({
     ...defaultBehavior(),
     expectedClientId: options.clientId,
     expectedClientSecret: options.clientSecret,
-  };
-  const authorizations: GithubAuthorization[] = [];
-  const tokenRequests: GithubTokenRequest[] = [];
-  const userRequests: GithubHeaderRequest[] = [];
-  const emailsRequests: GithubHeaderRequest[] = [];
-  const codes = new Map<string, StoredCode>();
-  const issuedCodes: string[] = [];
-  const accessTokens: string[] = [];
-  const refreshTokens: string[] = [];
-  let redirectTargetRequests = 0;
+  }));
+  const authorizations = pairingState((): GithubAuthorization[] => []);
+  const tokenRequests = pairingState((): GithubTokenRequest[] => []);
+  const userRequests = pairingState((): GithubHeaderRequest[] => []);
+  const emailsRequests = pairingState((): GithubHeaderRequest[] => []);
+  const codes = pairingState(() => new Map<string, StoredCode>());
+  const issuedCodes = pairingState((): string[] => []);
+  const accessTokens = pairingState((): string[] => []);
+  const refreshTokens = pairingState((): string[] => []);
+  const redirectTargetRequests = pairingState(() => ({ count: 0 }));
   let origin = "";
-  const validAccessTokens = new Set<string>();
-  const validRefreshTokens = new Set<string>();
+  const validAccessTokens = pairingState(() => new Set<string>());
+  const validRefreshTokens = pairingState(() => new Set<string>());
   const sockets = new Set<Socket>();
   const pendingResponses = new Set<ServerResponse>();
 
@@ -266,11 +280,14 @@ export async function startGithubPeer(
     } catch {
       throw new Error("github peer authorize URL is malformed");
     }
+    const split = splitPairingPath(parsed.pathname);
+    if (split.pairingId) parsed.pathname = split.pathname;
     if (parsed.origin !== origin || parsed.pathname !== AUTHORIZE_PATH) {
       throw new Error(
         `github authorize URL must target the controlled peer (got ${parsed.origin}${parsed.pathname})`,
       );
     }
+    const cleanUrl = parsed.toString();
     const query: Record<string, string> = {};
     for (const [key, value] of parsed.searchParams) query[key] = value;
     if (query.response_type !== "code") {
@@ -294,7 +311,7 @@ export async function startGithubPeer(
     const code = randomBytes(24).toString("hex");
     const authorization: GithubAuthorization = {
       code,
-      url,
+      url: cleanUrl,
       query,
       redirectUri: query.redirect_uri,
       clientId: query.client_id,
@@ -324,9 +341,11 @@ export async function startGithubPeer(
   ): Promise<void> => {
     const method = request.method ?? "GET";
     const parsed = new URL(request.url ?? "/", origin);
-    const path = parsed.pathname;
+    const split = splitPairingPath(parsed.pathname);
+    const path = split.pathname;
+    const pairingId = split.pairingId;
     if (path === REDIRECT_TARGET_PATH) {
-      redirectTargetRequests += 1;
+      redirectTargetRequests.count += 1;
       request.resume();
       sendJson(response, 200, { redirected: true });
       return;
@@ -421,7 +440,7 @@ export async function startGithubPeer(
       }
       if (behavior.tokenBehavior === "redirect") {
         response.writeHead(302, {
-          location: `${origin}${REDIRECT_TARGET_PATH}`,
+          location: `${origin}${prefixFixturePath(REDIRECT_TARGET_PATH, pairingId)}`,
           "content-type": "application/json",
         });
         response.end(JSON.stringify({ redirect: true }));
@@ -514,7 +533,9 @@ export async function startGithubPeer(
         return;
       }
       if (behavior.userBehavior === "redirect") {
-        response.writeHead(302, { location: `${origin}${REDIRECT_TARGET_PATH}` });
+        response.writeHead(302, {
+          location: `${origin}${prefixFixturePath(REDIRECT_TARGET_PATH, pairingId)}`,
+        });
         response.end();
         return;
       }
@@ -550,7 +571,9 @@ export async function startGithubPeer(
         return;
       }
       if (behavior.emailsBehavior === "redirect") {
-        response.writeHead(302, { location: `${origin}${REDIRECT_TARGET_PATH}` });
+        response.writeHead(302, {
+          location: `${origin}${prefixFixturePath(REDIRECT_TARGET_PATH, pairingId)}`,
+        });
         response.end();
         return;
       }
@@ -578,7 +601,17 @@ export async function startGithubPeer(
       keepAliveTimeout: 0,
     },
     (request, response) => {
-      Promise.resolve(handler(request, response)).catch(() => {
+      let pairingId = "";
+      try {
+        pairingId = splitPairingPath(
+          new URL(request.url ?? "/", "https://localhost").pathname,
+        ).pairingId;
+      } catch {
+        pairingId = "";
+      }
+      Promise.resolve(
+        withPairingId(pairingId, () => handler(request, response)),
+      ).catch(() => {
         if (!response.headersSent) {
           sendJson(response, 500, { message: "synthetic peer failure" });
         } else {
@@ -602,6 +635,7 @@ export async function startGithubPeer(
     throw new Error("github peer did not bind to a TCP port");
   }
   origin = `https://127.0.0.1:${address.port}`;
+  registerFixtureOrigin(origin);
   return {
     url: origin,
     caPath: certificates.caPath,
@@ -615,7 +649,7 @@ export async function startGithubPeer(
     userRequests,
     emailsRequests,
     get redirectTargetRequests() {
-      return redirectTargetRequests;
+      return redirectTargetRequests.count;
     },
     get issuedCodes() {
       return issuedCodes;
@@ -627,14 +661,13 @@ export async function startGithubPeer(
       return refreshTokens;
     },
     setBehavior(patch: Partial<GithubPeerBehavior>) {
-      behavior = { ...behavior, ...patch };
+      Object.assign(behavior, patch);
     },
     reset() {
-      behavior = {
-        ...defaultBehavior(),
+      Object.assign(behavior, defaultBehavior(), {
         expectedClientId: options.clientId,
         expectedClientSecret: options.clientSecret,
-      };
+      });
       authorizations.length = 0;
       tokenRequests.length = 0;
       userRequests.length = 0;
@@ -645,17 +678,18 @@ export async function startGithubPeer(
       refreshTokens.length = 0;
       validAccessTokens.clear();
       validRefreshTokens.clear();
-      redirectTargetRequests = 0;
+      redirectTargetRequests.count = 0;
     },
     clearRequests() {
       authorizations.length = 0;
       tokenRequests.length = 0;
       userRequests.length = 0;
       emailsRequests.length = 0;
-      redirectTargetRequests = 0;
+      redirectTargetRequests.count = 0;
     },
     authorizeFromUrl,
     async close() {
+      unregisterFixtureOrigin(origin);
       for (const pending of pendingResponses) {
         try {
           pending.destroy();

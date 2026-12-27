@@ -65,6 +65,13 @@ const SOURCES = {
     sha256: "9fe1a90bd32659d7953616283dc2bffaa165518aae9ace026040c42c559ba606",
     bytes: 740,
   },
+  specialCasing: {
+    name: "SpecialCasing.txt",
+    url: `${UCD_BASE}SpecialCasing.txt`,
+    mirrors: [`${UCD_MIRROR_BASE}SpecialCasing.txt`],
+    sha256: "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
+    bytes: 17049,
+  },
   license: {
     name: "unicode-license.txt",
     url: LICENSE_URL,
@@ -108,6 +115,8 @@ type ParsedUcd = {
   ccc: Map<number, number>;
   rawDecompositions: Map<number, RawDecomposition>;
   exclusions: Set<number>;
+  simpleUpper: Map<number, number>;
+  specialUpper: Map<number, number[]>;
 };
 
 type NormalizationCase = {
@@ -278,10 +287,13 @@ function parseHexRange(text: string): number[] {
 function parseUcd(
   unicodeDataText: string,
   derivedNormalizationPropsText: string,
+  specialCasingText: string,
 ): ParsedUcd {
   const assigned = new Set<number>();
   const ccc = new Map<number, number>();
   const rawDecompositions = new Map<number, RawDecomposition>();
+  const simpleUpper = new Map<number, number>();
+  const specialUpper = new Map<number, number[]>();
   let rangeStart: number | null = null;
   let rangeCcc: number | null = null;
 
@@ -294,6 +306,7 @@ function parseUcd(
     const name = fields[1] ?? "";
     const cccValue = parseInt(fields[3] ?? "", 10);
     const decomposition = fields[5] ?? "";
+    const uppercaseField = fields[12] ?? "";
     if (!Number.isInteger(cp)) throw new Error("malformed UnicodeData code point");
     if (name.endsWith(", First>")) {
       if (rangeStart !== null) throw new Error("nested UnicodeData range");
@@ -319,6 +332,13 @@ function parseUcd(
     }
     if (rangeStart !== null) throw new Error("UnicodeData range missing Last");
     assigned.add(cp);
+    if (uppercaseField.length > 0) {
+      const mapped = parseInt(uppercaseField, 16);
+      if (!Number.isInteger(mapped) || mapped < 0 || mapped > 0x10ffff) {
+        throw new Error(`malformed uppercase mapping for U+${fields[0]}`);
+      }
+      if (mapped !== cp) simpleUpper.set(cp, mapped);
+    }
     if (!Number.isInteger(cccValue)) {
       throw new Error(`malformed combining class for U+${fields[0]}`);
     }
@@ -363,7 +383,40 @@ function parseUcd(
     throw new Error("no Full_Composition_Exclusion entries parsed");
   }
 
-  return { assigned, ccc, rawDecompositions, exclusions };
+  for (const rawLine of specialCasingText.split("\n")) {
+    const code = (rawLine.split("#")[0] ?? "").trim();
+    if (code.length === 0) continue;
+    const fields = code.split(";").map((field) => field.trim());
+    if (fields.length < 5) {
+      throw new Error("malformed SpecialCasing line");
+    }
+    const condition = fields[4] ?? "";
+    if (condition.length > 0) continue;
+    const cp = parseInt(fields[0] ?? "", 16);
+    if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) {
+      throw new Error("malformed SpecialCasing code point");
+    }
+    const upper = (fields[3] ?? "")
+      .split(/\s+/)
+      .filter((token) => token.length > 0)
+      .map((token) => parseInt(token, 16));
+    if (
+      upper.length === 0 ||
+      upper.some((value) => !Number.isInteger(value) || value < 0 || value > 0x10ffff)
+    ) {
+      throw new Error("malformed SpecialCasing uppercase mapping");
+    }
+    specialUpper.set(cp, upper);
+  }
+
+  return {
+    assigned,
+    ccc,
+    rawDecompositions,
+    exclusions,
+    simpleUpper,
+    specialUpper,
+  };
 }
 
 function decomposeCodePoint(
@@ -394,6 +447,7 @@ type Tables = {
   decompEntries: Array<[number, number[]]>;
   composeEntries: Array<[number, number, number]>;
   cccEntries: Array<[number, number]>;
+  upperEntries: Array<[number, number[]]>;
   decompKeys: string;
   decompOffsets: string;
   decompValues: string;
@@ -401,6 +455,9 @@ type Tables = {
   composeValues: string;
   cccKeys: string;
   cccValues: string;
+  upperKeys: string;
+  upperOffsets: string;
+  upperValues: string;
 };
 
 function buildTables(parsed: ParsedUcd): Tables {
@@ -433,6 +490,24 @@ function buildTables(parsed: ParsedUcd): Tables {
     })
     .sort((left, right) => left[0] - right[0] || left[1] - right[1]);
 
+  const upperEntries: Array<[number, number[]]> = [];
+  const upperCandidates = new Set<number>([
+    ...parsed.simpleUpper.keys(),
+    ...parsed.specialUpper.keys(),
+  ]);
+  for (const cp of [...upperCandidates].sort((a, b) => a - b)) {
+    const special = parsed.specialUpper.get(cp);
+    if (special !== undefined) {
+      if (!(special.length === 1 && special[0] === cp)) {
+        upperEntries.push([cp, special]);
+      }
+      continue;
+    }
+    const simple = parsed.simpleUpper.get(cp);
+    if (simple !== undefined && simple !== cp) {
+      upperEntries.push([cp, [simple]]);
+    }
+  }
   const cccEntries: Array<[number, number]> = [...parsed.ccc.entries()].sort(
     (left, right) => left[0] - right[0],
   );
@@ -456,11 +531,21 @@ function buildTables(parsed: ParsedUcd): Tables {
     .join("");
   const cccKeys = cccEntries.map(([cp]) => hex(cp, 6)).join("");
   const cccValues = cccEntries.map(([, value]) => hex(value, 2)).join("");
+  const upperKeys = upperEntries.map(([cp]) => hex(cp, 6)).join("");
+  const upperOffsetsParts: string[] = [];
+  const upperValuesParts: string[] = [];
+  let upperCumulative = 0;
+  for (const [, targets] of upperEntries) {
+    upperCumulative += targets.length;
+    upperOffsetsParts.push(hex(upperCumulative, 5));
+    for (const target of targets) upperValuesParts.push(hex(target, 6));
+  }
 
   return {
     decompEntries,
     composeEntries,
     cccEntries,
+    upperEntries,
     decompKeys,
     decompOffsets: decompOffsetsParts.join(""),
     decompValues: decompValuesParts.join(""),
@@ -468,6 +553,9 @@ function buildTables(parsed: ParsedUcd): Tables {
     composeValues,
     cccKeys,
     cccValues,
+    upperKeys,
+    upperOffsets: upperOffsetsParts.join(""),
+    upperValues: upperValuesParts.join(""),
   };
 }
 
@@ -499,6 +587,7 @@ function renderDataFile(tables: Tables): string {
     `pub const DECOMP_COUNT: u64 = ${tables.decompEntries.length}u64`,
     `pub const COMPOSE_COUNT: u64 = ${tables.composeEntries.length}u64`,
     `pub const CCC_COUNT: u64 = ${tables.cccEntries.length}u64`,
+    `pub const UPPER_COUNT: u64 = ${tables.upperEntries.length}u64`,
     "",
     `pub const DECOMP_KEYS: str = "${tables.decompKeys}"`,
     `pub const DECOMP_OFFSETS: str = "${tables.decompOffsets}"`,
@@ -507,6 +596,9 @@ function renderDataFile(tables: Tables): string {
     `pub const COMPOSE_VALUES: str = "${tables.composeValues}"`,
     `pub const CCC_KEYS: str = "${tables.cccKeys}"`,
     `pub const CCC_VALUES: str = "${tables.cccValues}"`,
+    `pub const UPPER_KEYS: str = "${tables.upperKeys}"`,
+    `pub const UPPER_OFFSETS: str = "${tables.upperOffsets}"`,
+    `pub const UPPER_VALUES: str = "${tables.upperValues}"`,
     "",
   ];
   return lines.join("\n");
@@ -515,12 +607,13 @@ function renderDataFile(tables: Tables): string {
 export async function generateUnicodeData(): Promise<{
   dataPath: string;
   licensePath: string;
-  counts: { decomp: number; compose: number; ccc: number };
+  counts: { decomp: number; compose: number; ccc: number; upper: number };
 }> {
   const sources = await ensureUnicodeSources();
   const parsed = parseUcd(
     await readFile(sources.files.unicodeData.path, "utf8"),
     await readFile(sources.files.derivedNormalizationProps.path, "utf8"),
+    await readFile(sources.files.specialCasing.path, "utf8"),
   );
   const tables = buildTables(parsed);
   const rendered = renderDataFile(tables);
@@ -534,6 +627,7 @@ export async function generateUnicodeData(): Promise<{
       decomp: tables.decompEntries.length,
       compose: tables.composeEntries.length,
       ccc: tables.cccEntries.length,
+      upper: tables.upperEntries.length,
     },
   };
 }
@@ -822,7 +916,7 @@ export type UnicodeConformanceSummary = {
   nodeUnicode: string;
   nodeIcu: string;
   sources: UnicodeProvenance["sources"];
-  tables: { decomp: number; compose: number; ccc: number };
+  tables: { decomp: number; compose: number; ccc: number; upper: number };
   corpus: {
     lines: number;
     checks: number;
@@ -868,7 +962,11 @@ export async function verifyUnicodeConformance(): Promise<UnicodeConformanceSumm
     sources.files.normalizationTest.path,
     "utf8",
   );
-  const parsed = parseUcd(unicodeDataText, derivedText);
+  const parsed = parseUcd(
+    unicodeDataText,
+    derivedText,
+    await readFile(sources.files.specialCasing.path, "utf8"),
+  );
   const tables = buildTables(parsed);
   const expectedData = renderDataFile(tables);
   const actualData = await readFile(DATA_PATH, "utf8");
@@ -1039,6 +1137,7 @@ export async function verifyUnicodeConformance(): Promise<UnicodeConformanceSumm
       decomp: tables.decompEntries.length,
       compose: tables.composeEntries.length,
       ccc: tables.cccEntries.length,
+      upper: tables.upperEntries.length,
     },
     corpus: {
       lines: cases.length,

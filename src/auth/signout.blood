@@ -75,8 +75,29 @@ priv fn try_delete_signout_session(config: Config, token: str) -> bool needs { s
     }
 }
 
-priv fn signout_ok_reply(call: Call, config: Config) -> Reply {
-    let reply: Reply = Reply.json(200u16, SignOutOutput { success: true })
+priv fn signout_ok_reply(
+    call: Call,
+    config: Config,
+    provider_logout: Option<(str, bool)>,
+) -> Reply {
+    let reply: Reply = match provider_logout.clone() {
+        .Some(pair) => {
+            let base: Reply = Reply.json(
+                200u16,
+                SignOutOutput {
+                    success: true,
+                    url: Option.Some(pair.0.clone()),
+                    redirect: Option.Some(pair.1),
+                },
+            )
+            if pair.1 {
+                base.with_added_header("Location".clone(), pair.0.clone())
+            } else {
+                base
+            }
+        },
+        .None => Reply.json(200u16, SignOutOutput { success: true }),
+    }
     let out: Reply = reply
     let expired: Vec<Header> = delete_session_cookie_headers(call, config, false)
     let i: u64 = 0u64
@@ -87,29 +108,144 @@ priv fn signout_ok_reply(call: Call, config: Config) -> Reply {
     out
 }
 
-/// Mirror Better Auth `POST /sign-out` for the local-only fixture: validate the
-/// optional body, delete only the session row named by a valid signed session
-/// cookie (never all sessions for the user), tolerate missing, invalid,
-/// repeated or database-failing deletions like upstream, and always expire the
-/// session token, session_data and dont_remember cookies in upstream order.
-pub fn sign_out(call: Call) -> Reply needs { sql.Db } {
+priv fn signout_sort_accounts_desc(accounts: Vec<Account>) -> Vec<Account> {
+    let out: Vec<Account> = accounts.clone()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            let left_ms: i64 = session_timestamp_ms(out[i].updated_at.clone()) ?? 0i64
+            let right_ms: i64 = session_timestamp_ms(out[j].updated_at.clone()) ?? 0i64
+            if right_ms > left_ms {
+                let temp: Account = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = temp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Mirror Better Auth `POST /sign-out`: validate the optional body, delete only
+/// the session row named by a valid signed session cookie, expire the session
+/// cookies, and return the most recently updated configured provider logout URL
+/// when RP-initiated logout is available and enabled.
+pub fn sign_out(call: Call) -> Reply needs { sql.Db, OAuthProviderService } {
     let config: Config = call.config.clone()
     let settings: CookieSettings = config.cookies.clone()
     let fields: SignOutFields = match parse_credential_body(call.clone()) {
         .Ok(body) => signout_fields(body),
         .Err(reply) => return reply,
     }
-    match validate_signout_fields(fields) {
+    match validate_signout_fields(fields.clone()) {
         .Some(message) => {
             return credential_error(400u16, "VALIDATION_ERROR", message)
         },
         .None => (),
     }
+    let has_generic: bool = config.features.generic_oauth
+        && config.generic_oauth.enabled
+        && config.generic_oauth.providers.len() > 0u64
+    let mut_user_id: Option<str> = Option.None
     match session_token_from_cookie(call.clone(), settings.clone()) {
         .Some(token) => {
+            if has_generic {
+                let current: Option<Session> = try {
+                    find_session_by_token_with_config(config.clone(), token.clone())?
+                } catch {
+                    _ => Option.None,
+                };
+                match current {
+                    .Some(session) => mut_user_id = Option.Some(session.user_id.clone()),
+                    .None => (),
+                }
+            }
             let _ = try_delete_signout_session(config.clone(), token)
         },
         .None => (),
     }
-    signout_ok_reply(call, config)
+    let mut_provider_logout: Option<(str, bool)> = Option.None
+    if has_generic {
+        match mut_user_id.clone() {
+            .Some(user_id) => {
+                let accounts: Vec<Account> = try {
+                    find_accounts_by_user_with_config(config.clone(), user_id)?
+                } catch {
+                    _ => Vec.new<Account>(),
+                };
+                let mut_candidates: Vec<Account> = Vec.new<Account>()
+                for account in accounts {
+                    if config.generic_oauth.provider(account.provider_id.clone()) is Option.Some { .. } {
+                        mut_candidates.push(account.clone())
+                    }
+                }
+                let sorted: Vec<Account> = signout_sort_accounts_desc(mut_candidates)
+                let seen: Vec<str> = Vec.new<str>()
+                let base_url: str = auth_base_url(config.clone())
+                let callback_url: Option<str> = optional_field_text(fields.callback_url.clone())
+                let state: Option<str> = optional_field_text(fields.state.clone())
+                let mut_callback_invalid: bool = false
+                let post_logout_redirect_uri: Option<str> = match callback_url {
+                    .Some(value) => if value.is_empty() {
+                        Option.None
+                    } else {
+                        let resolved: Option<std.url.Url> = try {
+                            Option.Some(std.url.resolve(base_url.clone(), value.clone())?)
+                        } catch {
+                            _ => Option.None,
+                        };
+                        match resolved {
+                            .Some(url) => Option.Some(url.href()),
+                            .None => {
+                                mut_callback_invalid = true
+                                Option.None
+                            },
+                        }
+                    },
+                    .None => Option.None,
+                };
+                if !mut_callback_invalid {
+                    for account in sorted {
+                        if seen.contains(account.provider_id.clone()) {
+                            continue
+                        }
+                        seen.push(account.provider_id.clone())
+                        let provider: Provider = match configured_provider(
+                            config.clone(),
+                            account.provider_id.clone(),
+                        ) {
+                            .Some(value) => value,
+                            .None => continue,
+                        };
+                        let request: EndSessionRequest = EndSessionRequest {
+                            id_token: account.id_token.clone(),
+                            post_logout_redirect_uri: post_logout_redirect_uri.clone(),
+                            state: state.clone(),
+                            base_url: base_url.clone(),
+                        };
+                        let url_result: Option<str> = try {
+                            provider.logout_url(request)?
+                        } catch {
+                            _ => Option.None,
+                        };
+                        match url_result {
+                            .Some(url) => {
+                                let should_redirect: bool = match fields.disable_redirect.clone() {
+                                    .Boolean { value } => !value,
+                                    _ => true,
+                                };
+                                mut_provider_logout = Option.Some((url, should_redirect))
+                                break
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    signout_ok_reply(call, config, mut_provider_logout)
 }

@@ -1,0 +1,2736 @@
+namespace bloody_auth
+
+// Email OTP feature implementing the pinned Better Auth v1.7.31 `email-otp`
+// plugin: purpose-scoped verification identifiers, plain/hashed/encrypted and
+// typed custom storage modes, resend strategies, atomic attempt accounting,
+// sign-in/sign-up, email verification, password reset, email change, and the
+// server-only create/get verification OTP operations.
+
+@derive(std.Json, Eq)
+pub struct EmailOtpSuccessOutput {
+    pub success: bool,
+}
+
+@derive(std.Json, Eq)
+pub struct EmailOtpOtpOutput {
+    pub otp: Option<str>,
+}
+
+@derive(Eq)
+priv enum EmailOtpFailure {
+    MessageOnly { status: u16, message: str },
+    Coded { status: u16, code: str, message: str },
+}
+
+priv fn email_otp_failure_reply(failure: EmailOtpFailure) -> Reply {
+    match failure {
+        .MessageOnly { status, message } => {
+            Reply.bytes(
+                status,
+                std.bytes.of_str("{\"message\":${json_quote(message)}}"),
+            ).with_added_header("Content-Type".clone(), "application/json".clone())
+        },
+        .Coded { status, code, message } => {
+            credential_error(status, code, message)
+        },
+    }
+}
+
+priv fn email_otp_message_only_reply(status: u16, message: str) -> Reply {
+    Reply.bytes(
+        status,
+        std.bytes.of_str("{\"message\":${json_quote(message.clone())}}"),
+    ).with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn email_otp_json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+pub fn email_otp_identifier(type: str, email: str) -> str {
+    "${type}-otp-${email}"
+}
+
+// ---------------------------------------------------------------------------
+// OTP storage primitives
+// ---------------------------------------------------------------------------
+
+priv fn email_otp_constant_time_equal(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < a.len {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+pub fn email_otp_default_hash(otp: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(otp)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+pub fn email_otp_custom_hash(otp: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(otp)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn email_otp_custom_encrypt(otp: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(otp)
+    "custom:${std.enc.base64_str(bytes.view_of(), .UrlNoPad)}"
+}
+
+priv fn email_otp_custom_decrypt(stored: str) -> Option<str> {
+    if !stored.starts_with("custom:".clone()) {
+        return Option.None
+    }
+    let raw: str = stored["custom:".len..stored.len].clone()
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw_bytes.view_of(), .UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    match decoded {
+        .Some(bytes) => {
+            let text: Option<str> = try {
+                Option.Some(std.bytes.to_str(bytes.view_of())?)
+            } catch {
+                _ => Option.None,
+            };
+            text
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn email_otp_store_value(
+    config: Config,
+    otp: str,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match config.email_otp.store_otp {
+        .Plain => Result.Ok(otp.clone()),
+        .Hashed => Result.Ok(email_otp_default_hash(otp)),
+        .Encrypted => {
+            let sealed: Result<str, AuthError> = try {
+                Result.Ok(seal(otp, config.keys.clone())?)
+            } catch {
+                err => Result.Err(err)
+            };
+            sealed
+        },
+        .CustomHashSha256Hex => Result.Ok(email_otp_custom_hash(otp)),
+        .CustomEncrypted => Result.Ok(email_otp_custom_encrypt(otp)),
+    }
+}
+
+pub fn email_otp_verify_stored(
+    config: Config,
+    stored: str,
+    otp: str,
+) -> Result<bool, AuthError> {
+    match config.email_otp.store_otp {
+        .Plain => Result.Ok(email_otp_constant_time_equal(otp, stored)),
+        .Hashed => Result.Ok(email_otp_constant_time_equal(
+            email_otp_default_hash(otp),
+            stored,
+        )),
+        .Encrypted => {
+            let opened: Result<str, AuthError> = try {
+                Result.Ok(open_sealed(stored, config.keys.clone())?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match opened {
+                .Ok(value) => Result.Ok(email_otp_constant_time_equal(value, otp)),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .CustomHashSha256Hex => Result.Ok(email_otp_constant_time_equal(
+            email_otp_custom_hash(otp),
+            stored,
+        )),
+        .CustomEncrypted => match email_otp_custom_decrypt(stored) {
+            .Some(value) => Result.Ok(email_otp_constant_time_equal(value, otp)),
+            .None => Result.Ok(false),
+        },
+    }
+}
+
+priv fn email_otp_retrieve_plain(
+    config: Config,
+    stored: str,
+) -> Result<Option<str>, AuthError> {
+    match config.email_otp.store_otp {
+        .Plain => Result.Ok(Option.Some(stored.clone())),
+        .Hashed | .CustomHashSha256Hex => Result.Ok(Option.None),
+        .Encrypted => {
+            let opened: Result<str, AuthError> = try {
+                Result.Ok(open_sealed(stored, config.keys.clone())?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match opened {
+                .Ok(value) => Result.Ok(Option.Some(value)),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .CustomEncrypted => Result.Ok(email_otp_custom_decrypt(stored)),
+    }
+}
+
+priv fn email_otp_split_at_last_colon(input: str) -> (str, str) {
+    if input.is_empty() {
+        return (input.clone(), "".clone())
+    }
+    let mut_i: u64 = input.len
+    let mut_found: Option<u64> = Option.None
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if input.byte(mut_i) == 58u8 {
+            mut_found = Option.Some(mut_i)
+            break
+        }
+    }
+    match mut_found {
+        .Some(idx) => (
+            input[0u64..idx].clone(),
+            input[idx + 1u64..input.len].clone(),
+        ),
+        .None => (input.clone(), "".clone()),
+    }
+}
+
+priv fn email_otp_parse_attempts(text: str) -> i64 {
+    if text.is_empty() {
+        return 0i64
+    }
+    // JS parseInt reads a leading optional sign and decimal digits.
+    let mut_i: u64 = 0u64
+    let mut_neg: bool = false
+    if text.byte(0u64) == 45u8 {
+        mut_neg = true
+        mut_i = 1u64
+    } else if text.byte(0u64) == 43u8 {
+        mut_i = 1u64
+    }
+    let digits: str = ""
+    while mut_i < text.len {
+        let b: u8 = text.byte(mut_i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        std.text.push_byte(mut digits, b)
+        mut_i += 1u64
+    }
+    if digits.is_empty() {
+        return 0i64
+    }
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(digits.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => if mut_neg { -value } else { value },
+        .None => 0i64,
+    }
+}
+
+priv fn email_otp_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn email_otp_iso_after_seconds(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+priv fn email_otp_expired(row: Verification) -> bool needs { std.sys.Clock } {
+    match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(ms) => ms < email_otp_now_ms(),
+        .None => true,
+    }
+}
+
+priv fn email_otp_effective_allowed_attempts(config: Config) -> i64 {
+    if config.email_otp.allowed_attempts == 0u64 {
+        3i64
+    } else {
+        config.email_otp.allowed_attempts.to_i64()
+    }
+}
+
+priv fn email_otp_generate_otp(
+    config: Config,
+    email: str,
+    otp_type: str,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    let _ = email
+    let _ = otp_type
+    match config.email_otp.generate_kind {
+        .Default => {
+            if config.email_otp.otp_length == 0u64 {
+                // Upstream generateRandomString(0) throws "Length must be a
+                // positive integer." instead of issuing an empty OTP.
+                return Result.Err(AuthError.new(
+                    .Internal,
+                    500u16,
+                    EMPTY_ERROR_BODY_CODE.clone(),
+                    "Internal Server Error".clone(),
+                ))
+            }
+            let outcome: Result<str, AuthError> = try {
+                Result.Ok(two_factor_random_string(
+                    config.email_otp.otp_length,
+                    .Digits,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            outcome
+        },
+        .Fixed => Result.Ok(config.email_otp.generate_value.clone()),
+        .Prefix => {
+            let prefix: str = config.email_otp.generate_value.clone()
+            let remaining: u64 = if prefix.len >= config.email_otp.otp_length {
+                0u64
+            } else {
+                config.email_otp.otp_length - prefix.len
+            };
+            if remaining == 0u64 {
+                return Result.Ok(prefix)
+            }
+            let suffix: Result<str, AuthError> = try {
+                Result.Ok(two_factor_random_string(remaining, .Digits)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match suffix {
+                .Ok(value) => Result.Ok("${prefix}${value}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Suffix => {
+            let suffix: str = config.email_otp.generate_value.clone()
+            let remaining: u64 = if suffix.len >= config.email_otp.otp_length {
+                0u64
+            } else {
+                config.email_otp.otp_length - suffix.len
+            };
+            if remaining == 0u64 {
+                return Result.Ok(suffix)
+            }
+            let prefix: Result<str, AuthError> = try {
+                Result.Ok(two_factor_random_string(remaining, .Digits)?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match prefix {
+                .Ok(value) => Result.Ok("${value}${suffix}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+pub fn email_otp_issue_otp(
+    config: Config,
+    identifier: str,
+    email: str,
+    otp_type: str,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let otp: str = match email_otp_generate_otp(config.clone(), email.clone(), otp_type.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let stored: str = match email_otp_store_value(config.clone(), otp.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let verification: Verification = Verification {
+        id: "".clone(),
+        identifier: identifier.clone(),
+        value: "${stored}:0",
+        expires_at: email_otp_iso_after_seconds(config.email_otp.expires_in_seconds),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    };
+    let deleted: Result<bool, AuthError> = try {
+        Result.Ok(delete_verification_by_identifier_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match deleted {
+        .Ok(_) => (),
+        .Err(err) => return Result.Err(err),
+    }
+    let saved: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), verification.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match saved {
+        .Ok(.None) => Result.Ok(Option.None),
+        .Ok(.Some(row)) => {
+            if row.value == verification.value {
+                return Result.Ok(Option.Some(otp))
+            }
+            let reused: Result<Option<str>, AuthError> =
+                email_otp_try_reuse_otp(config.clone(), identifier.clone());
+            match reused {
+                .Ok(.Some(value)) => return Result.Ok(Option.Some(value)),
+                .Ok(.None) => (),
+                .Err(err) => return Result.Err(err),
+            }
+            let now_iso: str = format_iso_millis(std.sys.Clock.wall())
+            let update_json: str =
+                "{\"value\":${json_quote(verification.value.clone())},\"expiresAt\":${json_quote(verification.expires_at.clone())},\"createdAt\":${json_quote(now_iso.clone())},\"updatedAt\":${json_quote(now_iso)}}"
+            let updated: Result<bool, AuthError> = try {
+                Result.Ok(update_verification_fields_with_config(
+                    config.clone(),
+                    row.id.clone(),
+                    update_json,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match updated {
+                .Ok(true) => Result.Ok(Option.Some(otp)),
+                .Ok(false) => Result.Ok(Option.None),
+                .Err(err) => Result.Err(err.clone()),
+            }
+        },
+        .Err(err) => Result.Err(err),
+    }
+}
+
+pub fn email_otp_try_reuse_otp(
+    config: Config,
+    identifier: str,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let existing: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let row: Verification = match existing {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return Result.Ok(Option.None),
+        .Err(err) => return Result.Err(err),
+    };
+    if email_otp_expired(row.clone()) {
+        return Result.Ok(Option.None)
+    }
+    let parts: (str, str) = email_otp_split_at_last_colon(row.value.clone())
+    let stored_otp_value: str = parts.0
+    let attempts: i64 = email_otp_parse_attempts(parts.1)
+    let allowed: i64 = email_otp_effective_allowed_attempts(config.clone())
+    if attempts >= allowed {
+        return Result.Ok(Option.None)
+    }
+    let plain: Result<Option<str>, AuthError> =
+        email_otp_retrieve_plain(config.clone(), stored_otp_value);
+    let plain_otp: str = match plain {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return Result.Ok(Option.None),
+        .Err(err) => return Result.Err(err),
+    };
+    let now_iso: str = format_iso_millis(std.sys.Clock.wall())
+    let new_expiry: str =
+        email_otp_iso_after_seconds(config.email_otp.expires_in_seconds)
+    let update_json: str =
+        "{\"expiresAt\":${json_quote(new_expiry)},\"updatedAt\":${json_quote(now_iso)}}"
+    let updated: Result<bool, AuthError> = try {
+        Result.Ok(update_verification_fields_with_config(
+            config.clone(),
+            row.id.clone(),
+            update_json,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match updated {
+        .Ok(true) => Result.Ok(Option.Some(plain_otp)),
+        .Ok(false) => Result.Ok(Option.None),
+        .Err(err) => Result.Err(err.clone()),
+    }
+}
+
+priv fn email_otp_resolve_otp(
+    config: Config,
+    email: str,
+    otp_type: str,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let identifier: str = email_otp_identifier(otp_type.clone(), email.clone())
+    if config.email_otp.resend_strategy == "reuse" {
+        let reused: Result<Option<str>, AuthError> =
+            email_otp_try_reuse_otp(config.clone(), identifier.clone());
+        match reused {
+            .Ok(.Some(value)) => return Result.Ok(Option.Some(value)),
+            .Ok(.None) => (),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    email_otp_issue_otp(config.clone(), identifier, email, otp_type)
+}
+
+priv fn email_otp_atomic_verify(
+    config: Config,
+    identifier: str,
+    provided_otp: str,
+    success_disposition: str,
+) -> Result<(), EmailOtpFailure> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let existing: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match existing {
+        .Ok(.Some(row)) => {
+            if email_otp_expired(row) {
+                return Result.Err(EmailOtpFailure.Coded {
+                    status: 400u16,
+                    code: "OTP_EXPIRED".clone(),
+                    message: "OTP expired".clone(),
+                })
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => {
+            return Result.Err(EmailOtpFailure.Coded {
+                status: 500u16,
+                code: "INTERNAL_SERVER_ERROR".clone(),
+                message: "Internal Server Error".clone(),
+            })
+        },
+    }
+    let consumed: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let consumed_row: Verification = match consumed {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return Result.Err(EmailOtpFailure.Coded {
+                status: 400u16,
+                code: "INVALID_OTP".clone(),
+                message: "Invalid OTP".clone(),
+            })
+        },
+        .Err(_) => {
+            return Result.Err(EmailOtpFailure.Coded {
+                status: 500u16,
+                code: "INTERNAL_SERVER_ERROR".clone(),
+                message: "Internal Server Error".clone(),
+            })
+        },
+    };
+    let parts: (str, str) = email_otp_split_at_last_colon(consumed_row.value.clone())
+    let otp_value: str = parts.0
+    let used_attempts: i64 = email_otp_parse_attempts(parts.1)
+    let allowed_attempts: i64 = email_otp_effective_allowed_attempts(config.clone())
+    if used_attempts >= allowed_attempts {
+        return Result.Err(EmailOtpFailure.Coded {
+            status: 403u16,
+            code: "TOO_MANY_ATTEMPTS".clone(),
+            message: "Too many attempts".clone(),
+        })
+    }
+    let verified: Result<bool, AuthError> =
+        email_otp_verify_stored(config.clone(), otp_value.clone(), provided_otp.clone());
+    let matched: bool = match verified {
+        .Ok(value) => value,
+        .Err(_) => {
+            return Result.Err(EmailOtpFailure.Coded {
+                status: 500u16,
+                code: "INTERNAL_SERVER_ERROR".clone(),
+                message: "Internal Server Error".clone(),
+            })
+        },
+    };
+    if !matched {
+        let next_value: str = "${otp_value}:${used_attempts + 1i64}"
+        let restored: Result<Option<Verification>, AuthError> = try {
+            Result.Ok(restore_verification_with_config(
+                config.clone(),
+                Verification {
+                    id: "".clone(),
+                    identifier: identifier.clone(),
+                    value: next_value,
+                    expires_at: consumed_row.expires_at.clone(),
+                    created_at: consumed_row.created_at.clone(),
+                    updated_at: "".clone(),
+                },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match restored {
+            .Ok(_) => (),
+            .Err(_) => {
+                return Result.Err(EmailOtpFailure.Coded {
+                    status: 500u16,
+                    code: "INTERNAL_SERVER_ERROR".clone(),
+                    message: "Internal Server Error".clone(),
+                })
+            },
+        }
+        return Result.Err(EmailOtpFailure.Coded {
+            status: 400u16,
+            code: "INVALID_OTP".clone(),
+            message: "Invalid OTP".clone(),
+        })
+    }
+    if success_disposition == "consume" {
+        return Result.Ok(())
+    }
+    let restored: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(restore_verification_with_config(
+            config.clone(),
+            Verification {
+                id: "".clone(),
+                identifier: identifier.clone(),
+                value: consumed_row.value.clone(),
+                expires_at: consumed_row.expires_at.clone(),
+                created_at: consumed_row.created_at.clone(),
+                updated_at: "".clone(),
+            },
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let restored_row: Option<Verification> = match restored {
+        .Ok(value) => value,
+        .Err(_) => {
+            return Result.Err(EmailOtpFailure.MessageOnly {
+                status: 500u16,
+                message: "Unable to complete OTP verification".clone(),
+            })
+        },
+    };
+    match restored_row {
+        .None => Result.Err(EmailOtpFailure.MessageOnly {
+            status: 500u16,
+            message: "Unable to complete OTP verification".clone(),
+        }),
+        .Some(row) => if row.value != consumed_row.value {
+            Result.Err(EmailOtpFailure.Coded {
+                status: 400u16,
+                code: "INVALID_OTP".clone(),
+                message: "Invalid OTP".clone(),
+            })
+        } else {
+            Result.Ok(())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery and hooks
+// ---------------------------------------------------------------------------
+
+priv fn email_otp_deliver(
+    config: Config,
+    email: str,
+    otp: str,
+    otp_type: str,
+) -> Result<(), AuthError> needs { EmailServices, std.sys.Clock } {
+    if !config.email_otp.send_otp_configured {
+        return Result.Err(email_otp_auth_error(
+            400u16,
+            "send email verification is not implemented".clone(),
+        ))
+    }
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "email_otp".clone(),
+        user: User {
+            id: "".clone(),
+            name: email.clone(),
+            email: email.clone(),
+            email_verified: false,
+            image: Option.None,
+            created_at: "".clone(),
+            updated_at: "".clone(),
+        },
+        recipient: email.clone(),
+        url: "".clone(),
+        token: otp.clone(),
+        template: config.email_otp.send_otp_template.clone(),
+        effect_names: config.email_otp.send_otp_effects.clone(),
+        new_email: Option.None,
+        user_json: "".clone(),
+        channel: "email".clone(),
+        otp_type: otp_type.clone(),
+    };
+    // Upstream awaits delivery through `runInBackgroundOrAwait`, which logs
+    // and swallows delivery callback failures so the route still succeeds.
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(EmailServices.send(request)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let _ = outcome
+    Result.Ok(())
+}
+
+priv fn email_otp_auth_error(status: u16, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, "EMAIL_OTP_ERROR".clone(), message)
+}
+
+priv fn email_otp_failed_to_create_verification() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "FAILED_TO_CREATE_VERIFICATION".clone(),
+        "Unable to create verification".clone(),
+    )
+}
+
+priv fn email_otp_run_hooks(
+    config: Config,
+    kind: str,
+    user: User,
+) -> Result<(), AuthError> needs { EmailServices } {
+    let effects: Vec<str> = if kind == "before" {
+        config.email_verification.before_hook_effects.clone()
+    } else {
+        config.email_verification.after_hook_effects.clone()
+    };
+    for effect_name in effects {
+        let outcome: Result<(), AuthError> = try {
+            Result.Ok(EmailServices.hook(
+                kind.clone(),
+                effect_name.clone(),
+                user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    Result.Ok(())
+}
+
+/// Internal action shared by `sendVerificationOTP` and the override of the
+/// core email-verification delivery hook.
+pub fn email_otp_send_verification_action(
+    config: Config,
+    email_raw: str,
+    otp_type: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    if !config.email_otp.send_otp_configured {
+        return Result.Err(email_otp_auth_error(
+            400u16,
+            "send email verification is not implemented".clone(),
+        ))
+    }
+    let email: str = credential_ascii_lower(email_raw)
+    if !valid_email(email.clone()) {
+        return Result.Err(email_otp_auth_error(400u16, "Invalid email".clone()))
+    }
+    let identifier: str = email_otp_identifier(otp_type.clone(), email.clone())
+    let otp_opt: Result<Option<str>, AuthError> =
+        email_otp_resolve_otp(config.clone(), email.clone(), otp_type.clone());
+    let otp: Option<str> = match otp_opt {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let should_send: bool =
+        otp_type == "sign-in" && !config.email_otp.disable_sign_up
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: Option<User> = match user_opt {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    if user.is_none() && !should_send {
+        let deleted: Result<bool, AuthError> = try {
+            Result.Ok(delete_verification_by_identifier_with_config(
+                config.clone(),
+                identifier,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match deleted {
+            .Ok(_) => return Result.Ok(()),
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    let otp_value: str = match otp {
+        .Some(value) => value,
+        .None => {
+            if !should_send {
+                return Result.Ok(())
+            }
+            return Result.Err(email_otp_failed_to_create_verification())
+        },
+    };
+    let recipient: str = match user.clone() {
+        .Some(value) => value.email.clone(),
+        .None => email.clone(),
+    };
+    email_otp_deliver(config.clone(), recipient, otp_value, otp_type)
+}
+
+/// After-sign-up hook when `sendVerificationOnSignUp` is enabled and the
+/// default email verification is not overridden. A vetoed code is ignored so
+/// sign-up still succeeds.
+pub fn email_otp_signup_hook(
+    config: Config,
+    user: User,
+) -> () needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    if !config.features.email_otp
+        || !config.email_otp.enabled
+        || !config.email_otp.send_verification_on_sign_up
+        || config.email_otp.override_default_email_verification
+    {
+        return
+    }
+    let email: str = credential_ascii_lower(user.email.clone())
+    let identifier: str =
+        email_otp_identifier("email-verification".clone(), email.clone())
+    let issued: Result<Option<str>, AuthError> =
+        email_otp_issue_otp(config.clone(), identifier, email.clone(), "email-verification".clone());
+    match issued {
+        .Ok(.Some(otp)) => {
+            let delivered: Result<(), AuthError> =
+                email_otp_deliver(config.clone(), user.email.clone(), otp, "email-verification".clone());
+            match delivered {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Send the OTP-based verification email replacing core link verification
+/// when `overrideDefaultEmailVerification` is enabled.
+pub fn email_otp_override_send_verification(
+    config: Config,
+    email: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    // Upstream wraps the overridden verification send in
+    // `runInBackgroundOrAwait`, which logs and swallows action/delivery errors
+    // so the surrounding verification request still succeeds.
+    let outcome: Result<(), AuthError> = email_otp_send_verification_action(
+        config,
+        email,
+        "email-verification".clone(),
+    );
+    let _ = outcome
+    Result.Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Body parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn email_otp_validation_error(message: str) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), message)
+}
+
+priv fn email_otp_valid_type(value: str) -> bool {
+    value == "email-verification"
+        || value == "sign-in"
+        || value == "forget-password"
+        || value == "change-email"
+}
+
+priv fn email_otp_validate_type(
+    mut errors: Vec<str>,
+    body: ParsedBody,
+) -> () {
+    match body.field("type".clone()) {
+        .Text { value } => if !email_otp_valid_type(value) {
+            errors.push(
+                "[body.type] Invalid option: expected one of \"email-verification\"|\"sign-in\"|\"forget-password\"|\"change-email\"".clone(),
+            )
+        },
+        other => errors.push(
+            "[body.type] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+}
+
+priv fn email_otp_validate_required(
+    mut errors: Vec<str>,
+    body: ParsedBody,
+    name: str,
+) -> () {
+    match body.field(name.clone()) {
+        .Text { .. } => (),
+        other => errors.push(
+            "[body.${name}] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+}
+
+priv fn email_otp_validate_optional_string(
+    mut errors: Vec<str>,
+    body: ParsedBody,
+    name: str,
+) -> () {
+    match body.field(name.clone()) {
+        .Missing | .Text { .. } => (),
+        other => errors.push(
+            "[body.${name}] Invalid input: expected string, received ${field_kind(other)}",
+        ),
+    }
+}
+
+priv fn email_otp_parse_body(call: Call) -> Result<ParsedBody, Reply> {
+    let body: ParsedBody = match parse_credential_body(call) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(email_otp_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ))
+    }
+    Result.Ok(body)
+}
+
+priv fn email_otp_extra_fields_json(
+    call: Call,
+) -> Result<str, AuthError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out_keys: Vec<str> = Vec.new<str>()
+            let out_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "email" && key != "otp" && key != "name" && key != "image" {
+                    out_keys.push(key)
+                    out_values.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            let out: str = "{"
+            let first: bool = true
+            let j: u64 = 0u64
+            while j < out_keys.len() && j < out_values.len() {
+                first = json_object_entry(
+                    mut out,
+                    first,
+                    out_keys[j].clone(),
+                    out_values[j].clone().encode(),
+                )
+                j += 1u64
+            }
+            let _ = first
+            out.push("}")
+            Result.Ok(out)
+        },
+        _ => Result.Ok("{}".clone()),
+    }
+}
+
+priv fn email_otp_session_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+    remember: bool,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    // Upstream setSessionCookie receives no explicit remember choice from
+    // email-otp routes, so an existing signed dont_remember marker forces a
+    // session-only cookie/cache and is re-set rather than cleared.
+    let effective_remember: bool = remember && !had_marker
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        effective_remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_headers: Vec<Header> = set_session_cache_headers(
+        call,
+        config,
+        session,
+        user,
+        now_ms,
+        !effective_remember,
+        headers.clone(),
+    )?
+    let out: Vec<Header> = headers
+    for header in cache_headers {
+        out.push(header.clone())
+    }
+    Result.Ok(out)
+}
+
+priv fn email_otp_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    let out: Reply = reply
+    for header in headers {
+        out.headers.push(header.clone())
+    }
+    out
+}
+
+priv fn email_otp_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration
+// ---------------------------------------------------------------------------
+
+pub fn email_otp_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.email_otp || !config.email_otp.enabled {
+        fail email_otp_auth_error(
+            400u16,
+            "email-otp feature is not enabled".clone(),
+        )
+    }
+    let limit_window: u64 = if config.email_otp.rate_limit_window_seconds == 0u64 {
+        DEFAULT_EMAIL_OTP_RATE_LIMIT_WINDOW_SECONDS
+    } else {
+        config.email_otp.rate_limit_window_seconds
+    }
+    let limit_max: u64 = if config.email_otp.rate_limit_max_requests == 0u64 {
+        DEFAULT_EMAIL_OTP_RATE_LIMIT_MAX_REQUESTS
+    } else {
+        config.email_otp.rate_limit_max_requests
+    }
+    let mut_ops: Vec<Operation> = Vec.new<Operation>()
+    mut_ops.push(Operation {
+        id: "sendVerificationOTP".clone(),
+        method: .Post,
+        path: "/email-otp/send-verification-otp".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpSendVerificationInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_send_verification_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "FAILED_TO_CREATE_VERIFICATION".clone(), status: 500u16, message: "Unable to create verification".clone() },
+            ErrorSpec { code: "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED".clone(), status: 403u16, message: "Cross-site navigation login blocked. This request appears to be a CSRF attack.".clone() },
+            ErrorSpec { code: "INVALID_ORIGIN".clone(), status: 403u16, message: "Invalid origin".clone() },
+            ErrorSpec { code: "MISSING_OR_NULL_ORIGIN".clone(), status: 403u16, message: "Missing or null Origin".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/send-verification-otp".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("sendVerificationOTP", .Post, "/email-otp/send-verification-otp")
+    })
+    mut_ops.push(Operation {
+        id: "createVerificationOTP".clone(),
+        method: .Post,
+        path: "".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "EmailOtpCreateVerificationInput".clone(),
+        output_type: "EmailOtpOtpString".clone(),
+        validator: Option.Some("email_otp_create_verification_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "FAILED_TO_CREATE_VERIFICATION".clone(), status: 500u16, message: "Unable to create verification".clone() },
+        ],
+        ..Operation.default("createVerificationOTP", .Post, "")
+    })
+    mut_ops.push(Operation {
+        id: "getVerificationOTP".clone(),
+        method: .Get,
+        path: "".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "EmailOtpGetVerificationInput".clone(),
+        output_type: "EmailOtpOtpOutput".clone(),
+        validator: Option.Some("email_otp_get_verification_json".clone()),
+        handler: .Builtin,
+        ..Operation.default("getVerificationOTP", .Get, "")
+    })
+    mut_ops.push(Operation {
+        id: "checkVerificationOTP".clone(),
+        method: .Post,
+        path: "/email-otp/check-verification-otp".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpCheckVerificationInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_check_verification_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "USER_NOT_FOUND".clone(), status: 400u16, message: "User not found".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/check-verification-otp".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("checkVerificationOTP", .Post, "/email-otp/check-verification-otp")
+    })
+    mut_ops.push(Operation {
+        id: "verifyEmailOTP".clone(),
+        method: .Post,
+        path: "/email-otp/verify-email".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpVerifyEmailInput".clone(),
+        output_type: "EmailOtpVerifyOutput".clone(),
+        validator: Option.Some("email_otp_verify_email_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "USER_NOT_FOUND".clone(), status: 400u16, message: "User not found".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/verify-email".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("verifyEmailOTP", .Post, "/email-otp/verify-email")
+    })
+    mut_ops.push(Operation {
+        id: "signInEmailOTP".clone(),
+        method: .Post,
+        path: "/sign-in/email-otp".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpSignInInput".clone(),
+        output_type: "EmailOtpSignInOutput".clone(),
+        validator: Option.Some("email_otp_sign_in_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "ASYNC_VALIDATION_NOT_SUPPORTED".clone(), status: 500u16, message: "Async validation is not supported".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/sign-in/email-otp".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("signInEmailOTP", .Post, "/sign-in/email-otp")
+    })
+    mut_ops.push(Operation {
+        id: "requestPasswordResetEmailOTP".clone(),
+        method: .Post,
+        path: "/email-otp/request-password-reset".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpRequestPasswordResetInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_request_password_reset_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/request-password-reset".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("requestPasswordResetEmailOTP", .Post, "/email-otp/request-password-reset")
+    })
+    mut_ops.push(Operation {
+        id: "forgetPasswordEmailOTP".clone(),
+        method: .Post,
+        path: "/forget-password/email-otp".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpForgetPasswordInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_forget_password_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/forget-password/email-otp".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("forgetPasswordEmailOTP", .Post, "/forget-password/email-otp")
+    })
+    mut_ops.push(Operation {
+        id: "resetPasswordEmailOTP".clone(),
+        method: .Post,
+        path: "/email-otp/reset-password".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "EmailOtpResetPasswordInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_reset_password_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "PASSWORD_TOO_SHORT".clone(), status: 400u16, message: "Password too short".clone() },
+            ErrorSpec { code: "PASSWORD_TOO_LONG".clone(), status: 400u16, message: "Password too long".clone() },
+            ErrorSpec { code: "USER_NOT_FOUND".clone(), status: 400u16, message: "User not found".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/reset-password".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("resetPasswordEmailOTP", .Post, "/email-otp/reset-password")
+    })
+    mut_ops.push(Operation {
+        id: "requestEmailChangeEmailOTP".clone(),
+        method: .Post,
+        path: "/email-otp/request-email-change".clone(),
+        visibility: .Public,
+        policy: .Stored,
+        input_type: "EmailOtpRequestEmailChangeInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_request_email_change_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/request-email-change".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("requestEmailChangeEmailOTP", .Post, "/email-otp/request-email-change")
+    })
+    mut_ops.push(Operation {
+        id: "changeEmailEmailOTP".clone(),
+        method: .Post,
+        path: "/email-otp/change-email".clone(),
+        visibility: .Public,
+        policy: .Stored,
+        input_type: "EmailOtpChangeEmailInput".clone(),
+        output_type: "EmailOtpSuccessOutput".clone(),
+        validator: Option.Some("email_otp_change_email_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec { code: "INVALID_EMAIL".clone(), status: 400u16, message: "Invalid email".clone() },
+            ErrorSpec { code: "INVALID_OTP".clone(), status: 400u16, message: "Invalid OTP".clone() },
+            ErrorSpec { code: "OTP_EXPIRED".clone(), status: 400u16, message: "OTP expired".clone() },
+            ErrorSpec { code: "TOO_MANY_ATTEMPTS".clone(), status: 403u16, message: "Too many attempts".clone() },
+            ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+            ErrorSpec { code: "USER_NOT_FOUND".clone(), status: 400u16, message: "User not found".clone() },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/email-otp/change-email".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("changeEmailEmailOTP", .Post, "/email-otp/change-email")
+    })
+    let types: Vec<PublicType> = email_otp_public_types()
+    let validators: Vec<ValidatorSpec> = email_otp_validators()
+    Feature {
+        name: "email_otp".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: types,
+        validators: validators,
+        operations: mut_ops,
+        ..Feature.new("email_otp")
+    }
+}
+
+priv fn email_otp_public_types() -> Vec<PublicType> {
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "EmailOtpSendVerificationInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "type".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpCreateVerificationInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "type".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpGetVerificationInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "type".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpOtpString".clone(),
+        fields: Vec.new<PublicField>(),
+    })
+    types.push(PublicType {
+        name: "EmailOtpOtpOutput".clone(),
+        fields: [
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpCheckVerificationInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "type".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpVerifyEmailInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpSignInInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "image".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpRequestPasswordResetInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpForgetPasswordInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpResetPasswordInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "password".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpRequestEmailChangeInput".clone(),
+        fields: [
+            PublicField { name: "newEmail".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpChangeEmailInput".clone(),
+        fields: [
+            PublicField { name: "newEmail".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "otp".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpSuccessOutput".clone(),
+        fields: [
+            PublicField { name: "success".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpVerifyOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "user".clone(), type_name: "EmailOtpUser".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpSignInOutput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "EmailOtpUser".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "EmailOtpUser".clone(),
+        fields: [
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "emailVerified".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "image".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "updatedAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types
+}
+
+priv fn email_otp_validators() -> Vec<ValidatorSpec> {
+    [
+        ValidatorSpec { name: "email_otp_send_verification_json".clone(), target: "sendVerificationOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_create_verification_json".clone(), target: "createVerificationOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_get_verification_json".clone(), target: "getVerificationOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_check_verification_json".clone(), target: "checkVerificationOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_verify_email_json".clone(), target: "verifyEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_sign_in_json".clone(), target: "signInEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_request_password_reset_json".clone(), target: "requestPasswordResetEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_forget_password_json".clone(), target: "forgetPasswordEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_reset_password_json".clone(), target: "resetPasswordEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_request_email_change_json".clone(), target: "requestEmailChangeEmailOTP".clone(), kind: "json".clone() },
+        ValidatorSpec { name: "email_otp_change_email_json".clone(), target: "changeEmailEmailOTP".clone(), kind: "json".clone() },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// POST /email-otp/send-verification-otp
+pub fn email_otp_send_verification(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_type(mut errors, body.clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    if !config.email_otp.send_otp_configured {
+        return email_otp_message_only_reply(
+            400u16,
+            "send email verification is not implemented".clone(),
+        )
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    let otp_type: str = field_text(body.field("type".clone()))
+    if otp_type == "change-email" {
+        return email_otp_message_only_reply(400u16, "Invalid OTP type".clone())
+    }
+    let outcome: Result<(), AuthError> =
+        email_otp_send_verification_action(config.clone(), email, otp_type);
+    match outcome {
+        .Ok(()) => Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// Server-only createVerificationOTP.
+pub fn email_otp_create_verification(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_type(mut errors, body.clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    let otp_type: str = field_text(body.field("type".clone()))
+    let identifier: str = email_otp_identifier(otp_type.clone(), email.clone())
+    let issued: Result<Option<str>, AuthError> = try {
+        Result.Ok(email_otp_issue_otp(
+            config.clone(),
+            identifier,
+            email,
+            otp_type,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match issued {
+        .Ok(.Some(otp)) => Reply.json(200u16, otp),
+        .Ok(.None) => credential_error(
+            500u16,
+            "FAILED_TO_CREATE_VERIFICATION".clone(),
+            "Unable to create verification".clone(),
+        ),
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// Server-only GET getVerificationOTP.
+pub fn email_otp_get_verification(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let email_field: BodyField = email_query_field(call.clone(), "email".clone())
+    let type_field: BodyField = email_query_field(call.clone(), "type".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    match email_field.clone() {
+        .Text { .. } => (),
+        other => errors.push(
+            "[query.email] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    match type_field.clone() {
+        .Text { value } => if !email_otp_valid_type(value) {
+            errors.push(
+                "[query.type] Invalid option: expected one of \"email-verification\"|\"sign-in\"|\"forget-password\"|\"change-email\"".clone(),
+            )
+        },
+        other => errors.push(
+            "[query.type] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(email_field))
+    let otp_type: str = field_text(type_field)
+    let identifier: str = email_otp_identifier(otp_type, email);
+    let found: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config.clone(), identifier)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let row: Option<Verification> = match found {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    match row {
+        .None => Reply.json(200u16, EmailOtpOtpOutput { otp: Option.None }),
+        .Some(value) => {
+            if email_otp_expired(value.clone()) {
+                return Reply.json(200u16, EmailOtpOtpOutput { otp: Option.None })
+            }
+            if config.email_otp.store_otp is EmailOtpStoreMode.Hashed
+                || config.email_otp.store_otp is EmailOtpStoreMode.CustomHashSha256Hex
+            {
+                return email_otp_message_only_reply(
+                    400u16,
+                    "OTP is hashed, cannot return the plain text OTP".clone(),
+                )
+            }
+            let parts: (str, str) = email_otp_split_at_last_colon(value.value.clone())
+            let stored_otp: str = parts.0
+            let retrieved: Result<Option<str>, AuthError> =
+                email_otp_retrieve_plain(config.clone(), stored_otp);
+            match retrieved {
+                .Ok(.Some(otp)) => Reply.json(200u16, EmailOtpOtpOutput { otp: Option.Some(otp) }),
+                .Ok(.None) => Reply.json(200u16, EmailOtpOtpOutput { otp: Option.None }),
+                .Err(_) => Reply.empty(500u16),
+            }
+        },
+    }
+}
+
+/// POST /email-otp/check-verification-otp
+pub fn email_otp_check_verification(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_type(mut errors, body.clone())
+    email_otp_validate_required(mut errors, body.clone(), "otp".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    let otp_type: str = field_text(body.field("type".clone()))
+    let otp: str = field_text(body.field("otp".clone()))
+    let identifier: str = email_otp_identifier(otp_type, email.clone());
+    match email_otp_atomic_verify(
+        config.clone(),
+        identifier,
+        otp,
+        "restore".clone(),
+    ) {
+        .Ok(()) => (),
+        .Err(failure) => return email_otp_failure_reply(failure),
+    }
+    let user: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match user {
+        .Ok(.Some(_)) => Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+        .Ok(.None) => credential_error(400u16, "USER_NOT_FOUND".clone(), "User not found".clone()),
+        .Err(_) => Reply.empty(500u16),
+    }
+}
+
+/// POST /email-otp/verify-email
+pub fn email_otp_verify_email(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_required(mut errors, body.clone(), "otp".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    let otp: str = field_text(body.field("otp".clone()))
+    let identifier: str =
+        email_otp_identifier("email-verification".clone(), email.clone())
+    match email_otp_atomic_verify(config.clone(), identifier, otp, "consume".clone()) {
+        .Ok(()) => (),
+        .Err(failure) => return email_otp_failure_reply(failure),
+    }
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: User = match user_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return credential_error(400u16, "USER_NOT_FOUND".clone(), "User not found".clone()),
+        .Err(_) => return Reply.empty(500u16),
+    };
+    match email_otp_run_hooks(config.clone(), "before".clone(), user.clone()) {
+        .Ok(()) => (),
+        .Err(err) => return error_reply(err),
+    }
+    let update_json: str =
+        "{\"email\":${json_quote(email.clone())},\"emailVerified\":true}"
+    let updated_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(update_user_with_config_context(
+            config.clone(),
+            user.id.clone(),
+            update_json,
+            "/email-otp/verify-email".clone(),
+            Option.None,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let updated: User = match updated_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return credential_error(400u16, "USER_NOT_FOUND".clone(), "User not found".clone()),
+        .Err(_) => return Reply.empty(500u16),
+    };
+    match email_otp_run_hooks(config.clone(), "after".clone(), updated.clone()) {
+        .Ok(()) => (),
+        .Err(err) => return error_reply(err),
+    };
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), updated.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    if config.email_verification.auto_sign_in_after_verification {
+        let session_result: Result<Session, AuthError> =
+            try_issue_session(updated.id.clone(), call.clone());
+        let session: Session = match session_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let header_result: Result<Vec<Header>, AuthError> = email_otp_session_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            updated.clone(),
+            true,
+        );
+        let headers: Vec<Header> = match header_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let reply: Reply = email_otp_json_text_reply(
+            200u16,
+            "{\"status\":true,\"token\":${json_quote(session.token.clone())},\"user\":${user_json}}",
+        );
+        return email_otp_append_headers(reply, headers)
+    }
+    let (session_ctx, session_headers): (Option<SessionContext>, Vec<Header>) =
+        optional_session_context(call.clone())
+    let mut_headers: Vec<Header> = session_headers
+    match session_ctx {
+        .Some(context) => {
+            if updated.email_verified && context.user.id == updated.id {
+                let dont_remember: bool = request_has_dont_remember(
+                    call.clone(),
+                    config.cookies.clone(),
+                )
+                let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+                let cache_user: User = User {
+                    email_verified: true,
+                    ..context.user.clone()
+                }
+                let cache_outcome: Result<Vec<Header>, AuthError> =
+                    set_session_cache_headers(
+                        call.clone(),
+                        config.clone(),
+                        context.session.clone(),
+                        cache_user,
+                        now_ms,
+                        dont_remember,
+                        mut_headers.clone(),
+                    );
+                match cache_outcome {
+                    .Ok(list) => {
+                        for header in list {
+                            mut_headers.push(header.clone())
+                        }
+                    },
+                    .Err(_) => return Reply.empty(500u16),
+                }
+            }
+        },
+        .None => (),
+    }
+    let reply: Reply = email_otp_json_text_reply(
+        200u16,
+        "{\"status\":true,\"token\":null,\"user\":${user_json}}",
+    );
+    email_otp_append_headers(reply, mut_headers)
+}
+
+/// POST /sign-in/email-otp
+pub fn email_otp_sign_in(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_required(mut errors, body.clone(), "otp".clone())
+    email_otp_validate_optional_string(mut errors, body.clone(), "name".clone())
+    email_otp_validate_optional_string(mut errors, body.clone(), "image".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    let otp: str = field_text(body.field("otp".clone()))
+    let name: str = optional_field_text(body.field("name".clone())) ?? "".clone()
+    let image: Option<str> = optional_field_text(body.field("image".clone()))
+    let identifier: str = email_otp_identifier("sign-in".clone(), email.clone())
+    match email_otp_atomic_verify(config.clone(), identifier, otp, "consume".clone()) {
+        .Ok(()) => (),
+        .Err(failure) => return email_otp_failure_reply(failure),
+    }
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let existing: Option<User> = match user_opt {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: User = match existing {
+        .Some(value) => {
+            if value.email_verified {
+                value
+            } else {
+                // Adopt the account: strip unproven links/sessions and mark
+                // the email verified inside one transaction.
+                let promoted: Result<Option<User>, AuthError> = try {
+                    let outcome: Option<User> =
+                        sql.tx(|mut tx: sql.Tx| -> Option<User> {
+                            provide { sql.InTx(tx.id()) } {
+                                let current: Option<User> =
+                                    find_user_by_id_with_config(
+                                        config.clone(),
+                                        value.id.clone(),
+                                    )?
+                                let row: User = match current {
+                                    .Some(found) => found,
+                                    .None => fail email_otp_auth_error(
+                                        500u16,
+                                        "Internal Server Error".clone(),
+                                    ),
+                                };
+                                if row.email_verified {
+                                    Option.Some(row)
+                                } else {
+                                    let accounts: Vec<Account> =
+                                        find_accounts_by_user_with_config(
+                                            config.clone(),
+                                            row.id.clone(),
+                                        )?
+                                    for account in accounts {
+                                        let _ = delete_user_account_with_config(
+                                            config.clone(),
+                                            row.id.clone(),
+                                            account.id.clone(),
+                                        )?
+                                    }
+                                    delete_sessions_by_user_with_config(
+                                        config.clone(),
+                                        row.id.clone(),
+                                    )?
+                                    update_user_with_config_context(
+                                        config.clone(),
+                                        row.id.clone(),
+                                        "{\"emailVerified\":true}".clone(),
+                                        "/sign-in/email-otp".clone(),
+                                        Option.None,
+                                    )?
+                                }
+                            }
+                        })?
+                    Result.Ok(outcome)
+                } catch {
+                    AuthError { cause, status, code, message } => Result.Err(AuthError {
+                        cause: cause,
+                        status: status,
+                        code: code,
+                        message: message,
+                    }),
+                    _ => Result.Err(email_otp_auth_error(
+                        500u16,
+                        "Internal Server Error".clone(),
+                    )),
+                };
+                match promoted {
+                    .Ok(.Some(row)) => row,
+                    .Ok(.None) => {
+                        return credential_error(
+                            400u16,
+                            "INVALID_OTP".clone(),
+                            "Invalid OTP".clone(),
+                        )
+                    },
+                    .Err(err) => {
+                        if err.status >= 500u16 {
+                            return Reply.empty(500u16)
+                        }
+                        return error_reply(err)
+                    },
+                }
+            }
+        },
+        .None => {
+            if config.email_otp.disable_sign_up {
+                return credential_error(400u16, "INVALID_OTP".clone(), "Invalid OTP".clone())
+            }
+            match validate_user_info_assert(config.clone(), "create-user".clone(), "".clone()) {
+                .Ok(()) => (),
+                .Err(err) => return error_reply(err),
+            }
+            let extra_result: Result<str, AuthError> =
+                email_otp_extra_fields_json(call.clone());
+            let extra_raw: str = match extra_result {
+                .Ok(value) => value,
+                .Err(err) => return error_reply(err),
+            };
+            let reject_phone: bool = phone_number_body_has_phone_json(extra_raw.clone());
+            let projected_result: Result<str, AuthError> = try {
+                Result.Ok(project_additional_input(
+                    extra_raw,
+                    "user".clone(),
+                    config.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            let fields_json: str = match projected_result {
+                .Ok(value) => value,
+                .Err(err) => return error_reply(err),
+            };
+            let now: str = format_iso_millis(std.sys.Clock.wall());
+            let candidate: User = User {
+                id: "".clone(),
+                name: name.clone(),
+                email: email.clone(),
+                email_verified: true,
+                image: image.clone(),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            let create_fields: str = last_login_method_merge_create_fields_or(
+                config.clone(),
+                call.clone(),
+                fields_json,
+            )
+            let created: Result<User, AuthError> = try {
+                Result.Ok(create_admin_identity_with_config(
+                    config.clone(),
+                    candidate,
+                    create_fields,
+                    Option.None,
+                    reject_phone,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match created {
+                .Ok(value) => value,
+                .Err(err) => {
+                    if err.status >= 400u16 && err.status < 500u16 {
+                        return error_reply(err)
+                    }
+                    return credential_error(
+                        500u16,
+                        "FAILED_TO_CREATE_USER".clone(),
+                        "Failed to create user".clone(),
+                    )
+                },
+            }
+        },
+    };
+    let session_result: Result<Session, AuthError> =
+        try_issue_session(user.id.clone(), call.clone());
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            if err.code == "BANNED_USER" {
+                return error_reply(err)
+            }
+            return Reply.empty(500u16)
+        },
+    };
+    let header_result: Result<Vec<Header>, AuthError> = email_otp_session_headers(
+        call.clone(),
+        config.clone(),
+        session.clone(),
+        user.clone(),
+        true,
+    );
+    let headers: Vec<Header> = match header_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let reply: Reply = email_otp_json_text_reply(
+        200u16,
+        "{\"token\":${json_quote(session.token.clone())},\"user\":${user_json}}",
+    );
+    email_otp_append_headers(reply, headers)
+}
+
+/// POST /email-otp/request-password-reset and deprecated
+/// POST /forget-password/email-otp.
+pub fn email_otp_request_password_reset(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    let identifier: str =
+        email_otp_identifier("forget-password".clone(), email.clone())
+    let resolved: Result<Option<str>, AuthError> =
+        email_otp_resolve_otp(config.clone(), email.clone(), "forget-password".clone());
+    let otp_opt: Option<str> = match resolved {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: Option<User> = match user_opt {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let target_user: User = match user {
+        .Some(value) => value,
+        .None => {
+            let deleted: Result<bool, AuthError> = try {
+                Result.Ok(delete_verification_by_identifier_with_config(
+                    config.clone(),
+                    identifier,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match deleted {
+                .Ok(_) => return Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+                .Err(_) => return Reply.empty(500u16),
+            }
+        },
+    };
+    let otp: str = match otp_opt {
+        .Some(value) => value,
+        .None => return Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+    };
+    if !config.email_otp.send_otp_configured {
+        // Upstream calls an undefined sendVerificationOTP callback here, which
+        // surfaces as an empty 500 after the user/veto checks above.
+        return Reply.empty(500u16)
+    }
+    let delivered: Result<(), AuthError> = email_otp_deliver(
+        config.clone(),
+        target_user.email.clone(),
+        otp,
+        "forget-password".clone(),
+    );
+    match delivered {
+        .Ok(()) => Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// POST /email-otp/reset-password
+pub fn email_otp_reset_password(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    EmailServices,
+    http.Client,
+} {
+    let config: Config = call.config.clone()
+    let endpoint_path: str = relative_path(call.path.clone(), call.base_path.clone())
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "email".clone())
+    email_otp_validate_required(mut errors, body.clone(), "otp".clone())
+    email_otp_validate_required(mut errors, body.clone(), "password".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let email: str = credential_ascii_lower(field_text(body.field("email".clone())))
+    if !valid_email(email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    let otp: str = field_text(body.field("otp".clone()))
+    let password: str = field_text(body.field("password".clone()))
+    let units: u64 = utf16_length(password.clone())
+    if units < effective_min_password(config.email_password.clone()) {
+        return credential_error(400u16, "PASSWORD_TOO_SHORT".clone(), "Password too short".clone())
+    }
+    if units > effective_max_password(config.email_password.clone()) {
+        return credential_error(400u16, "PASSWORD_TOO_LONG".clone(), "Password too long".clone())
+    }
+    let identifier: str =
+        email_otp_identifier("forget-password".clone(), email.clone())
+    match email_otp_atomic_verify(
+        config.clone(),
+        identifier.clone(),
+        otp.clone(),
+        "restore".clone(),
+    ) {
+        .Ok(()) => (),
+        .Err(failure) => return email_otp_failure_reply(failure),
+    }
+    let user_opt: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(config.clone(), email.clone())?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let user: User = match user_opt {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return credential_error(400u16, "USER_NOT_FOUND".clone(), "User not found".clone()),
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let encoded: str = match password_hash_at(config.clone(), endpoint_path.clone(), password) {
+        .Ok(value) => value,
+        .Err(err) => match password_hash_error_reply(err) {
+            .Some(reply) => return reply,
+            .None => return Reply.empty(500u16),
+        },
+    };
+    let tx_attempt: Result<(), AuthError> = try {
+        let _ = sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let consume_outcome: Result<(), EmailOtpFailure> =
+                    email_otp_atomic_verify(
+                        config.clone(),
+                        identifier.clone(),
+                        otp.clone(),
+                        "consume".clone(),
+                    );
+                match consume_outcome {
+                    .Ok(()) => (),
+                    .Err(failure) => {
+                        match failure {
+                            .Coded { status, code, message } => {
+                                let cause: ErrorCause = if status >= 500u16 {
+                                    .Internal
+                                } else {
+                                    .InvalidInput
+                                };
+                                fail AuthError.new(cause, status, code, message)
+                            },
+                            .MessageOnly { status, message } => {
+                                fail AuthError.new(.Internal, status, "__email_otp_message_only".clone(), message)
+                            },
+                        }
+                    },
+                }
+                if config.email_password.revoke_sessions_on_password_reset {
+                    delete_sessions_by_user_with_config(
+                        config.clone(),
+                        user.id.clone(),
+                    )?
+                }
+                let account_opt: Option<Account> =
+                    find_credential_account_with_config(
+                        config.clone(),
+                        user.id.clone(),
+                    )?
+                match account_opt {
+                    .Some(account) => {
+                        let updated: Option<Account> =
+                            update_credential_account_password_with_config(
+                                config.clone(),
+                                account.id.clone(),
+                                encoded.clone(),
+                            )?
+                        match updated {
+                            .Some(_) => (),
+                            .None => fail email_otp_auth_error(
+                                500u16,
+                                "Internal Server Error".clone(),
+                            ),
+                        }
+                    },
+                    .None => {
+                        let _created: Account = link_credential_account_with_config(
+                            config.clone(),
+                            user.id.clone(),
+                            encoded.clone(),
+                        )?
+                    },
+                }
+            }
+        })?
+        Result.Ok(())
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(email_otp_auth_error(500u16, "Internal Server Error".clone())),
+    };
+    match tx_attempt {
+        .Ok(()) => (),
+        .Err(err) => {
+            if err.code == "INVALID_OTP"
+                || err.code == "OTP_EXPIRED"
+                || err.code == "TOO_MANY_ATTEMPTS"
+            {
+                return error_reply(err)
+            }
+            if err.code == "__email_otp_message_only" {
+                return email_otp_message_only_reply(err.status, err.message.clone())
+            }
+            return Reply.empty(500u16)
+        },
+    }
+    let hook_effects: Vec<str> = config.email_password.on_password_reset_effects.clone()
+    for effect_name in hook_effects {
+        let outcome: Result<(), AuthError> = try {
+            Result.Ok(EmailServices.hook(
+                "onPasswordReset".clone(),
+                effect_name.clone(),
+                user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(()) => (),
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    if !user.email_verified {
+        let updated: Result<Option<User>, AuthError> = try {
+            Result.Ok(update_user_with_config_context(
+                config.clone(),
+                user.id.clone(),
+                "{\"emailVerified\":true}".clone(),
+                "/email-otp/reset-password".clone(),
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match updated {
+            .Ok(_) => (),
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    Reply.json(200u16, EmailOtpSuccessOutput { success: true })
+}
+
+/// POST /email-otp/request-email-change
+pub fn email_otp_request_email_change(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "newEmail".clone())
+    email_otp_validate_optional_string(mut errors, body.clone(), "otp".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Stored)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(email_otp_request_email_change_inner(
+            call.clone(),
+            config.clone(),
+            context,
+            body,
+        )?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+    };
+    let reply: Reply = match outcome {
+        .Ok(value) => value,
+        .Err(err) => error_reply(err),
+    };
+    email_otp_prepend_headers(reply, session_headers)
+}
+
+priv fn email_otp_request_email_change_inner(
+    call: Call,
+    config: Config,
+    context: SessionContext,
+    body: ParsedBody,
+) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} fails { AuthError } {
+    if !config.email_otp.change_email_enabled {
+        return email_otp_message_only_reply(
+            400u16,
+            "Change email with OTP is disabled".clone(),
+        )
+    }
+    let email: str = credential_ascii_lower(context.user.email.clone())
+    let new_email: str =
+        credential_ascii_lower(field_text(body.field("newEmail".clone())))
+    if !valid_email(new_email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    if new_email == email {
+        return email_otp_message_only_reply(400u16, "Email is the same".clone())
+    }
+    if config.email_otp.change_email_verify_current_email {
+        let otp_field: BodyField = body.field("otp".clone())
+        let otp_value: Option<str> = optional_field_text(otp_field)
+        match otp_value {
+            .None | .Some("") => {
+                return email_otp_message_only_reply(
+                    400u16,
+                    "OTP is required to verify current email".clone(),
+                )
+            },
+            .Some(otp) => {
+                let verify_identifier: str =
+                    email_otp_identifier("email-verification".clone(), email.clone())
+                match email_otp_atomic_verify(
+                    config.clone(),
+                    verify_identifier,
+                    otp,
+                    "consume".clone(),
+                ) {
+                    .Ok(()) => (),
+                    .Err(failure) => return email_otp_failure_reply(failure),
+                }
+            },
+        }
+    }
+    let identifier: str = email_otp_identifier(
+        "change-email".clone(),
+        "${context.user.id}:${new_email}",
+    )
+    let otp_opt: Option<str> = email_otp_issue_otp(
+        config.clone(),
+        identifier.clone(),
+        new_email.clone(),
+        "change-email".clone(),
+    )?
+    let existing: Option<User> =
+        find_user_by_email_with_config(config.clone(), new_email.clone())?
+    match existing {
+        .Some(_) => {
+            let _ = delete_verification_by_identifier_with_config(
+                config.clone(),
+                identifier,
+            )?
+            Reply.json(200u16, EmailOtpSuccessOutput { success: true })
+        },
+        .None => {
+            let otp: str = match otp_opt {
+                .Some(value) => value,
+                .None => return Reply.json(200u16, EmailOtpSuccessOutput { success: true }),
+            }
+            if !config.email_otp.send_otp_configured {
+                // Upstream calls an undefined sendVerificationOTP callback here,
+                // which surfaces as an empty 500 after the user/veto checks.
+                return Reply.empty(500u16)
+            }
+            email_otp_deliver(
+                config.clone(),
+                new_email,
+                otp,
+                "change-email".clone(),
+            )?
+            Reply.json(200u16, EmailOtpSuccessOutput { success: true })
+        },
+    }
+}
+
+/// POST /email-otp/change-email
+pub fn email_otp_change_email(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let body: ParsedBody = match email_otp_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let errors: Vec<str> = Vec.new<str>()
+    email_otp_validate_required(mut errors, body.clone(), "newEmail".clone())
+    email_otp_validate_required(mut errors, body.clone(), "otp".clone())
+    if errors.len() > 0u64 {
+        return email_otp_validation_error(join_errors(errors))
+    }
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Stored)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(email_otp_change_email_inner(
+            call.clone(),
+            config.clone(),
+            context,
+            body,
+        )?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+    };
+    let reply: Reply = match outcome {
+        .Ok(value) => value,
+        .Err(err) => error_reply(err),
+    };
+    email_otp_prepend_headers(reply, session_headers)
+}
+
+priv fn email_otp_change_email_inner(
+    call: Call,
+    config: Config,
+    context: SessionContext,
+    body: ParsedBody,
+) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} fails { AuthError } {
+    if !config.email_otp.change_email_enabled {
+        return email_otp_message_only_reply(
+            400u16,
+            "Change email with OTP is disabled".clone(),
+        )
+    }
+    let email: str = credential_ascii_lower(context.user.email.clone())
+    let new_email: str =
+        credential_ascii_lower(field_text(body.field("newEmail".clone())))
+    let otp: str = field_text(body.field("otp".clone()))
+    if !valid_email(new_email.clone()) {
+        return credential_error(400u16, "INVALID_EMAIL".clone(), "Invalid email".clone())
+    }
+    if new_email == email {
+        return email_otp_message_only_reply(400u16, "Email is the same".clone())
+    }
+    let identifier: str = email_otp_identifier(
+        "change-email".clone(),
+        "${context.user.id}:${new_email}",
+    )
+    match email_otp_atomic_verify(config.clone(), identifier, otp, "consume".clone()) {
+        .Ok(()) => (),
+        .Err(failure) => return email_otp_failure_reply(failure),
+    }
+    let current_opt: Option<User> =
+        find_user_by_email_with_config(config.clone(), email)?
+    let current_user: User = match current_opt {
+        .Some(value) => value,
+        .None => return credential_error(400u16, "USER_NOT_FOUND".clone(), "User not found".clone()),
+    };
+    let existing: Option<User> =
+        find_user_by_email_with_config(config.clone(), new_email.clone())?
+    match existing {
+        .Some(_) => return email_otp_message_only_reply(400u16, "Email already in use".clone()),
+        .None => (),
+    }
+    email_otp_run_hooks(config.clone(), "before".clone(), current_user.clone())?
+    let update_json: str =
+        "{\"email\":${json_quote(new_email.clone())},\"emailVerified\":true}"
+    let updated_opt: Option<User> = update_user_with_config_context(
+        config.clone(),
+        current_user.id.clone(),
+        update_json,
+        "/email-otp/change-email".clone(),
+        Option.None,
+    )?
+    let updated: User = match updated_opt {
+        .Some(value) => value,
+        .None => return credential_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
+    };
+    email_otp_run_hooks(config.clone(), "after".clone(), updated.clone())?
+    let headers: Vec<Header> = email_otp_session_headers(
+        call.clone(),
+        config.clone(),
+        context.session.clone(),
+        updated.clone(),
+        true,
+    )?
+    let reply: Reply = Reply.json(200u16, EmailOtpSuccessOutput { success: true });
+    email_otp_append_headers(reply, headers)
+}
+
+/// Dispatch for public and trusted email-otp operation IDs.
+pub fn email_otp_handle_op(
+    op_id: str,
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+    http.Client,
+} {
+    if op_id == "sendVerificationOTP" {
+        email_otp_send_verification(call)
+    } else if op_id == "createVerificationOTP" {
+        email_otp_create_verification(call)
+    } else if op_id == "getVerificationOTP" {
+        email_otp_get_verification(call)
+    } else if op_id == "checkVerificationOTP" {
+        email_otp_check_verification(call)
+    } else if op_id == "verifyEmailOTP" {
+        email_otp_verify_email(call)
+    } else if op_id == "signInEmailOTP" {
+        email_otp_sign_in(call)
+    } else if op_id == "requestPasswordResetEmailOTP" {
+        email_otp_request_password_reset(call)
+    } else if op_id == "forgetPasswordEmailOTP" {
+        email_otp_request_password_reset(call)
+    } else if op_id == "resetPasswordEmailOTP" {
+        email_otp_reset_password(call)
+    } else if op_id == "requestEmailChangeEmailOTP" {
+        email_otp_request_email_change(call)
+    } else if op_id == "changeEmailEmailOTP" {
+        email_otp_change_email(call)
+    } else {
+        error_reply(email_otp_auth_error(404u16, "not found".clone()))
+    }
+}
+
+pub fn email_otp_operation(op_id: str) -> bool {
+    op_id == "sendVerificationOTP"
+        || op_id == "createVerificationOTP"
+        || op_id == "getVerificationOTP"
+        || op_id == "checkVerificationOTP"
+        || op_id == "verifyEmailOTP"
+        || op_id == "signInEmailOTP"
+        || op_id == "requestPasswordResetEmailOTP"
+        || op_id == "forgetPasswordEmailOTP"
+        || op_id == "resetPasswordEmailOTP"
+        || op_id == "requestEmailChangeEmailOTP"
+        || op_id == "changeEmailEmailOTP"
+}
+
+pub fn email_otp_handle(call: Call) -> Reply needs {
+    http.Client,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/email-otp/send-verification-otp" {
+        "sendVerificationOTP".clone()
+    } else if relative == "/email-otp/check-verification-otp" {
+        "checkVerificationOTP".clone()
+    } else if relative == "/email-otp/verify-email" {
+        "verifyEmailOTP".clone()
+    } else if relative == "/sign-in/email-otp" {
+        "signInEmailOTP".clone()
+    } else if relative == "/email-otp/request-password-reset" {
+        "requestPasswordResetEmailOTP".clone()
+    } else if relative == "/forget-password/email-otp" {
+        "forgetPasswordEmailOTP".clone()
+    } else if relative == "/email-otp/reset-password" {
+        "resetPasswordEmailOTP".clone()
+    } else if relative == "/email-otp/request-email-change" {
+        "requestEmailChangeEmailOTP".clone()
+    } else if relative == "/email-otp/change-email" {
+        "changeEmailEmailOTP".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(email_otp_auth_error(404u16, "not found".clone()))
+    }
+    email_otp_handle_op(op_id, call)
+}

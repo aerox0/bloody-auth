@@ -177,6 +177,25 @@ export const sessionCacheAccountProfile: Profile = sessionCacheProfileFor({
   account: { storeAccountCookie: true },
 });
 
+export const sessionCacheAccountZeroMaxAgeProfile: Profile = sessionCacheProfileFor({
+  id: "session-cache-account-zero-max-age",
+  cookieCache: {
+    enabled: true,
+    strategy: "jwe",
+    maxAge: 300,
+    version: "1",
+    refreshCache: false,
+  },
+  account: { storeAccountCookie: true },
+  advanced: {
+    cookies: {
+      account_data: {
+        attributes: { maxAge: 0 },
+      },
+    },
+  },
+});
+
 export const sessionCacheRotatedProfile: Profile = sessionCacheProfileFor({
   id: "session-cache-rotated",
   cookieCache: {

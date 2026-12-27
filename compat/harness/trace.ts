@@ -561,7 +561,7 @@ type RecorderOptions = {
   profile: Profile;
   databaseUrl: string;
   db: Pool;
-  page: Page;
+  page?: Page;
   origin: string;
 };
 
@@ -657,7 +657,9 @@ class Recorder implements PairRecorder {
     if (!started) throw new Error("Unknown SDK trace action");
     this.pendingSdk.delete(input.id);
     const after = await snapshotDatabase(this.options.db, this.options.profile);
-    const cookies = await browserCookies(this.options.page, this.options.origin);
+    const cookies = this.options.page
+      ? await browserCookies(this.options.page, this.options.origin)
+      : {};
     started.action.cookies = cookies;
     started.action.database = diffSnapshots(started.before, after);
     if (input.ok) {
@@ -732,6 +734,9 @@ class Recorder implements PairRecorder {
 
   async installSdkCapture(): Promise<void> {
     const page = this.options.page;
+    if (!page) {
+      throw new Error("SDK capture requires a browser page");
+    }
     await page.exposeFunction("__bloodyTraceSdkStart", async (input: unknown) => {
       if (
         !isRecord(input) ||
@@ -908,7 +913,9 @@ class Recorder implements PairRecorder {
 
   async snapshot(): Promise<Trace> {
     const database = await snapshotDatabase(this.options.db, this.options.profile);
-    const cookies = await browserCookies(this.options.page, this.options.origin);
+    const cookies = this.options.page
+      ? await browserCookies(this.options.page, this.options.origin)
+      : {};
     const trace: Trace = {
       actions: this.actions,
       final: { cookies, database },

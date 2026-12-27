@@ -124,6 +124,33 @@ priv fn opt_u64(
     }
 }
 
+priv fn parse_admin_roles(
+    table: toml.Value,
+    fallback: Vec<str>,
+) -> Vec<str> fails { HostError } {
+    match table.get("admin_roles") {
+        .None => fallback,
+        .Some(.Array { items }) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for item in items {
+                match item {
+                    .Str { v } => out.push(v.clone()),
+                    _ => fail invalid_config("admin_roles must be a string or an array of strings"),
+                }
+            }
+            out
+        },
+        .Some(.Str { v }) => {
+            let out: Vec<str> = Vec.new<str>()
+            for part in v.split(",") {
+                out.push(part.clone())
+            }
+            out
+        },
+        _ => fail invalid_config("admin_roles must be a string or an array of strings"),
+    }
+}
+
 priv fn opt_str_array(
     table: toml.Value,
     key: str,
@@ -157,6 +184,56 @@ priv fn opt_bool(
         .Some(value) => match value {
             .Bool { v } => v,
             _ => fail invalid_config("${key} must be a boolean"),
+        },
+    }
+}
+
+priv fn opt_bool_option(
+    table: toml.Value,
+    key: str,
+) -> Option<bool> fails { HostError } {
+    match table.get(key) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Bool { v } => Option.Some(v),
+            _ => fail invalid_config("${key} must be a boolean"),
+        },
+    }
+}
+
+priv fn opt_u64_option(
+    table: toml.Value,
+    key: str,
+) -> Option<u64> fails { HostError } {
+    match table.get(key) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Int { v } => {
+                if v < 0i64 {
+                    fail invalid_config("${key} must be non-negative")
+                }
+                Option.Some(v.to_u64())
+            },
+            _ => fail invalid_config("${key} must be an integer"),
+        },
+    }
+}
+
+priv fn opt_f64_option(
+    table: toml.Value,
+    key: str,
+) -> Option<f64> fails { HostError } {
+    match table.get(key) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Int { v } => Option.Some(v.to_f64()),
+            .Float { v } => {
+                if !v.is_finite() {
+                    fail invalid_config("${key} must be a finite number")
+                }
+                Option.Some(v)
+            },
+            _ => fail invalid_config("${key} must be a number"),
         },
     }
 }
@@ -360,7 +437,7 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
                             name: name,
                             column: column,
                             field_type: resolved_type,
-                            required: opt_bool(item.clone(), "required", false)?,
+                            required: opt_bool(item.clone(), "required", true)?,
                             has_default: has_default,
                             default_json: default_json,
                             input: opt_bool(item.clone(), "input", true)?,
@@ -380,10 +457,18 @@ priv fn parse_additional_fields(value: toml.Value) -> Vec<bloody_auth.Additional
     out
 }
 
-priv fn parse_models(auth: toml.Value) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
+priv fn parse_models(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+    two_factor_table: str,
+    organization: bloody_auth.OrganizationSettings,
+    admin: bloody_auth.AdminSettings,
+    username: bloody_auth.UsernameSettings,
+    last_login_method: bloody_auth.LastLoginMethodSettings,
+) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
-    match auth.get("models") {
-        .None => return models,
+    let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
+        .None => models,
         .Some(value) => match value {
             .Array { items } => {
                 let seen: Vec<str> = Vec.new<str>()
@@ -441,7 +526,38 @@ priv fn parse_models(auth: toml.Value) -> Vec<bloody_auth.ModelConfig> fails { H
             },
             _ => fail invalid_config("auth.models must be an array of tables"),
         },
+    };
+    let mut_models: Vec<bloody_auth.ModelConfig> = parsed.clone()
+    if features.two_factor {
+        for entry in parsed.clone() {
+            if entry.model == "twoFactor" && entry.table != two_factor_table {
+                fail invalid_config("auth.models twoFactor table must match auth.two_factor.table")
+            }
+        }
+        mut_models = bloody_auth.apply_two_factor_model_entries(parsed, two_factor_table)
     }
+    if features.organization {
+        mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
+    }
+    if features.admin {
+        mut_models = bloody_auth.apply_admin_model_entries(mut_models)
+    }
+    if features.anonymous {
+        mut_models = bloody_auth.apply_anonymous_model_entries(mut_models)
+    }
+    if features.username {
+        mut_models = bloody_auth.apply_username_model_entries(username, mut_models)
+    }
+    if features.phone_number {
+        mut_models = bloody_auth.apply_phone_number_model_entries(mut_models)
+    }
+    if features.last_login_method {
+        mut_models = bloody_auth.apply_last_login_method_model_entries(
+            last_login_method,
+            mut_models,
+        )
+    }
+    mut_models
 }
 
 priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fails { HostError } {
@@ -1265,6 +1381,7 @@ priv fn parse_cookies(
                 "dont_remember_name".clone(),
                 "state_name".clone(),
                 "oauth_state_name".clone(),
+                "oauth_popup_name".clone(),
                 "secure_prefix".clone(),
                 "session_token".clone(),
                 "session_data".clone(),
@@ -1272,6 +1389,7 @@ priv fn parse_cookies(
                 "dont_remember".clone(),
                 "state".clone(),
                 "oauth_state".clone(),
+                "oauth_popup".clone(),
             ], "auth.cookies")?
             let session_attributes: bloody_auth.CookieAttributes =
                 defaults.session_attributes.clone()
@@ -1345,6 +1463,18 @@ priv fn parse_cookies(
                     )?
                 },
             }
+            let popup_attributes: bloody_auth.CookieAttributes =
+                defaults.popup_attributes.clone()
+            match table_field(table.clone(), "oauth_popup")? {
+                .None => (),
+                .Some(sub) => {
+                    popup_attributes = parse_cookie_attributes(
+                        sub,
+                        popup_attributes,
+                        "auth.cookies.oauth_popup",
+                    )?
+                },
+            }
             bloody_auth.CookieSettings {
                 name: opt_str(table.clone(), "session_token_name", defaults.name)?,
                 dont_remember_name: opt_str(
@@ -1368,6 +1498,11 @@ priv fn parse_cookies(
                     "oauth_state_name",
                     defaults.oauth_state_name,
                 )?,
+                popup_name: opt_str(
+                    table.clone(),
+                    "oauth_popup_name",
+                    defaults.popup_name,
+                )?,
                 secure_prefix: opt_str(table.clone(), "secure_prefix", defaults.secure_prefix)?,
                 secret: defaults.secret,
                 session_attributes: session_attributes,
@@ -1376,6 +1511,7 @@ priv fn parse_cookies(
                 account_data_attributes: account_data_attributes,
                 state_attributes: state_attributes,
                 oauth_state_attributes: oauth_state_attributes,
+                popup_attributes: popup_attributes,
             }
         },
     }
@@ -1513,6 +1649,7 @@ priv fn parse_validate_user_info(
 ) -> bloody_auth.ValidateUserInfoRule fails { HostError } {
     check_keys(table.clone(), [
         "action".clone(),
+        "method".clone(),
         "provider_id".clone(),
         "error_code".clone(),
         "error_description".clone(),
@@ -1523,7 +1660,8 @@ priv fn parse_validate_user_info(
         provider_id: opt_str(table.clone(), "provider_id", "".clone())?,
         error_code: opt_str(table.clone(), "error_code", "".clone())?,
         error_description: opt_str(table.clone(), "error_description", "".clone())?,
-        throw_message: opt_str(table, "throw_message", "".clone())?,
+        throw_message: opt_str(table.clone(), "throw_message", "".clone())?,
+        method: opt_str(table, "method", "".clone())?,
     }
 }
 
@@ -1741,6 +1879,706 @@ priv fn parse_github_provider(
     }
 }
 
+
+priv fn opt_str_option(
+    table: toml.Value,
+    key: str,
+) -> Option<str> fails { HostError } {
+    let text: str = opt_str(table, key.clone(), "".clone())?
+    if text.is_empty() {
+        Option.None
+    } else {
+        Option.Some(text)
+    }
+}
+
+priv fn oauth_provider_allowed_keys(id: str) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    for key in [
+        "client_id_env".clone(),
+        "client_secret_env".clone(),
+        "client_key_env".clone(),
+        "authorization_endpoint_env".clone(),
+        "token_endpoint_env".clone(),
+        "user_endpoint_env".clone(),
+        "emails_endpoint_env".clone(),
+        "jwks_endpoint_env".clone(),
+        "verify_endpoint_env".clone(),
+        "photo_endpoint_env".clone(),
+        "debug_token_endpoint_env".clone(),
+        "refresh_endpoint_env".clone(),
+        "disable_default_scope".clone(),
+        "scope".clone(),
+        "prompt".clone(),
+        "disable_implicit_sign_up".clone(),
+        "disable_sign_up".clone(),
+        "require_email_verification".clone(),
+        "override_user_info_on_sign_in".clone(),
+        "issuer".clone(),
+        "endpoint_issuer".clone(),
+        "requires_id_token_nonce".clone(),
+        "disable_id_token_sign_in".clone(),
+        "timeout_ms".clone(),
+        "max_response_bytes".clone(),
+        "user_field_mappings".clone(),
+        "account_field_mappings".clone(),
+    ] {
+        if id == "tiktok" && key == "client_id_env" {
+            continue
+        }
+        keys.push(key.clone())
+    }
+    if id == "apple" {
+        keys.push("app_bundle_identifier".clone())
+        keys.push("audience".clone())
+    } else if id == "google" {
+        keys.push("hd".clone())
+        keys.push("access_type".clone())
+        keys.push("display".clone())
+        keys.push("include_granted_scopes".clone())
+    } else if id == "microsoft" {
+        keys.push("tenant_id".clone())
+        keys.push("authority".clone())
+        keys.push("disable_profile_photo".clone())
+        keys.push("profile_photo_size".clone())
+    } else if id == "cognito" {
+        keys.push("domain".clone())
+        keys.push("region".clone())
+        keys.push("user_pool_id".clone())
+        keys.push("require_client_secret".clone())
+        keys.push("identity_provider".clone())
+    } else if id == "facebook" {
+        keys.push("fields".clone())
+        keys.push("config_id".clone())
+    } else if id == "dropbox" {
+        keys.push("access_type".clone())
+    } else if id == "reddit" {
+        keys.push("duration".clone())
+    } else if id == "twitch" {
+        keys.push("claims".clone())
+    } else if id == "discord" {
+        keys.push("permissions".clone())
+    } else if id == "vk" {
+        keys.push("scheme".clone())
+    } else if id == "wechat" {
+        keys.push("lang".clone())
+        keys.push("platform_type".clone())
+    } else if id == "paypal" {
+        keys.push("environment".clone())
+    } else if id == "salesforce" {
+        keys.push("environment".clone())
+        keys.push("login_url".clone())
+    } else if id == "cloudflare" || id == "vercel" {
+        keys.push("token_endpoint_auth".clone())
+    } else if id == "zoom" {
+        keys.push("pkce".clone())
+    } else if id == "paybin" || id == "gitlab" {
+        // endpoint_issuer is already in the common key list.
+    }
+    keys
+}
+
+priv fn parse_oauth_provider(
+    table: toml.Value,
+    id: str,
+) -> bloody_auth.OAuthProviderConfig needs { std.sys.Env } fails { HostError } {
+    check_keys(
+        table.clone(),
+        oauth_provider_allowed_keys(id.clone()),
+        "auth.oauth.${id}",
+    )?
+    let label: str = "auth.oauth.${id}"
+    let cfg: bloody_auth.OAuthProviderConfig =
+        bloody_auth.oauth_provider_base(id.clone())
+    // Client credentials.
+    if id == "tiktok" {
+        let key_env: str = required_str(table.clone(), "client_key_env")?
+        let secret_env: str = required_str(table.clone(), "client_secret_env")?
+        cfg.client_key = Option.Some(resolve_env_required(key_env, "missing_oauth_config")?)
+        cfg.client_secret = resolve_env_required(secret_env, "missing_oauth_config")?
+        cfg.client_id = "".clone()
+    } else {
+        let id_env: str = required_str(table.clone(), "client_id_env")?
+        if bloody_auth.oauth_provider_allows_secretless(id.clone()) {
+            cfg.client_id = resolve_env_required(id_env, "missing_oauth_config")?
+            match opt_str_option(table.clone(), "client_secret_env".clone())? {
+                .Some(name) => cfg.client_secret = resolve_env_required(name, "missing_oauth_config")?,
+                .None => cfg.client_secret = "".clone(),
+            }
+        } else {
+            let secret_env: str = required_str(table.clone(), "client_secret_env")?
+            cfg.client_id = resolve_env_required(id_env, "missing_oauth_config")?
+            cfg.client_secret = resolve_env_required(secret_env, "missing_oauth_config")?
+        }
+    }
+    match opt_str_option(table.clone(), "client_key_env".clone())? {
+        .Some(name) => cfg.client_key = Option.Some(resolve_env_required(name, "missing_oauth_config")?),
+        .None => (),
+    }
+    // Endpoint env overrides; pinned defaults are applied below.
+    let authorization_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "authorization_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !authorization_endpoint.is_empty() { cfg.authorization_endpoint = authorization_endpoint }
+    let token_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "token_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !token_endpoint.is_empty() { cfg.token_endpoint = token_endpoint }
+    let user_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "user_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !user_endpoint.is_empty() { cfg.user_endpoint = Option.Some(user_endpoint) }
+    let emails_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "emails_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !emails_endpoint.is_empty() { cfg.emails_endpoint = Option.Some(emails_endpoint) }
+    let jwks_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "jwks_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !jwks_endpoint.is_empty() { cfg.jwks_endpoint = Option.Some(jwks_endpoint) }
+    let verify_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "verify_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !verify_endpoint.is_empty() { cfg.verify_endpoint = Option.Some(verify_endpoint) }
+    let photo_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "photo_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !photo_endpoint.is_empty() { cfg.photo_endpoint = Option.Some(photo_endpoint) }
+    let debug_token_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "debug_token_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !debug_token_endpoint.is_empty() { cfg.debug_token_endpoint = Option.Some(debug_token_endpoint) }
+    let refresh_endpoint: str = resolve_endpoint_env(
+        table.clone(),
+        "refresh_endpoint_env".clone(),
+        "".clone(),
+    )?
+    if !refresh_endpoint.is_empty() { cfg.refresh_endpoint = Option.Some(refresh_endpoint) }
+    let defaults: bloody_auth.OAuthProviderConfig =
+        bloody_auth.oauth_provider_base(id.clone())
+    cfg.scopes = opt_str_array(table.clone(), "scope".clone(), defaults.scopes)?
+    cfg.disable_default_scope = opt_bool(
+        table.clone(),
+        "disable_default_scope",
+        defaults.disable_default_scope,
+    )?
+    cfg.prompt = opt_str_option(table.clone(), "prompt".clone())?
+    cfg.disable_implicit_sign_up = opt_bool(
+        table.clone(),
+        "disable_implicit_sign_up",
+        defaults.disable_implicit_sign_up,
+    )?
+    cfg.disable_sign_up = opt_bool(
+        table.clone(),
+        "disable_sign_up",
+        defaults.disable_sign_up,
+    )?
+    cfg.require_email_verification = opt_bool(
+        table.clone(),
+        "require_email_verification",
+        defaults.require_email_verification,
+    )?
+    cfg.override_user_info_on_sign_in = opt_bool(
+        table.clone(),
+        "override_user_info_on_sign_in",
+        defaults.override_user_info_on_sign_in,
+    )?
+    let parsed_issuer: Option<str> = opt_str_option(table.clone(), "issuer".clone())?
+    let parsed_endpoint_issuer: Option<str> = opt_str_option(table.clone(), "endpoint_issuer".clone())?
+    if id == "gitlab" || id == "paybin" {
+        // Pinned GitLab/Paybin use `issuer` as the OAuth server base URL, not
+        // as the RFC 9207 callback issuer parameter.
+        cfg.endpoint_issuer = match parsed_endpoint_issuer {
+            .Some(value) => Option.Some(value),
+            .None => parsed_issuer,
+        }
+        // Pinned GitLab/Paybin expose no RFC 9207 callback issuer; the
+        // provider-level `issuer` option is only the server base URL.
+        cfg.issuer = Option.None
+    } else {
+        cfg.issuer = parsed_issuer
+        cfg.endpoint_issuer = parsed_endpoint_issuer
+    }
+    cfg.requires_id_token_nonce = opt_bool(
+        table.clone(),
+        "requires_id_token_nonce",
+        defaults.requires_id_token_nonce,
+    )?
+    cfg.disable_id_token_sign_in = opt_bool(
+        table.clone(),
+        "disable_id_token_sign_in",
+        defaults.disable_id_token_sign_in,
+    )?
+    cfg.timeout_ms = opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?
+    cfg.max_response_bytes = opt_u64(
+        table.clone(),
+        "max_response_bytes",
+        defaults.max_response_bytes,
+    )?
+    cfg.user_field_mappings = match table.get("user_field_mappings") {
+        .None => Vec.new<bloody_auth.OAuthFieldMapping>(),
+        .Some(value) => parse_oauth_mappings(value.clone(), "${label}.user_field_mappings")?,
+    }
+    cfg.account_field_mappings = match table.get("account_field_mappings") {
+        .None => Vec.new<bloody_auth.OAuthFieldMapping>(),
+        .Some(value) => parse_oauth_mappings(value.clone(), "${label}.account_field_mappings")?,
+    }
+    if id == "apple" {
+        cfg.app_bundle_identifier = opt_str_option(table.clone(), "app_bundle_identifier".clone())?
+        cfg.additional_audiences = opt_str_array(table.clone(), "audience".clone(), Vec.new<str>())?
+    } else if id == "google" {
+        cfg.hd = opt_str_option(table.clone(), "hd".clone())?
+        cfg.access_type = opt_str_option(table.clone(), "access_type".clone())?
+        cfg.display = opt_str_option(table.clone(), "display".clone())?
+        cfg.include_granted_scopes = opt_bool(table.clone(), "include_granted_scopes", true)?
+    } else if id == "microsoft" {
+        cfg.tenant_id = opt_str_option(table.clone(), "tenant_id".clone())?
+        cfg.authority = opt_str_option(table.clone(), "authority".clone())?
+        cfg.disable_profile_photo = opt_bool(table.clone(), "disable_profile_photo", false)?
+        match table.get("profile_photo_size") {
+            .None => cfg.profile_photo_size = Option.None,
+            .Some(_) => cfg.profile_photo_size = Option.Some(opt_u64(table.clone(), "profile_photo_size", 48u64)?),
+        }
+    } else if id == "cognito" {
+        cfg.domain = opt_str_option(table.clone(), "domain".clone())?
+        cfg.aws_region = opt_str_option(table.clone(), "region".clone())?
+        cfg.user_pool_id = opt_str_option(table.clone(), "user_pool_id".clone())?
+        cfg.require_client_secret = opt_bool(table.clone(), "require_client_secret", false)?
+        cfg.identity_provider = opt_str_option(table.clone(), "identity_provider".clone())?
+    } else if id == "facebook" {
+        cfg.fields = opt_str_array(table.clone(), "fields".clone(), Vec.new<str>())?
+        cfg.config_id = opt_str_option(table.clone(), "config_id".clone())?
+    } else if id == "dropbox" {
+        cfg.access_type = opt_str_option(table.clone(), "access_type".clone())?
+    } else if id == "reddit" {
+        cfg.duration = opt_str_option(table.clone(), "duration".clone())?
+    } else if id == "twitch" {
+        cfg.claims = opt_str_array(table.clone(), "claims".clone(), Vec.new<str>())?
+    } else if id == "discord" {
+        cfg.permissions = opt_str_option(table.clone(), "permissions".clone())?
+    } else if id == "vk" {
+        cfg.scheme = opt_str_option(table.clone(), "scheme".clone())?
+    } else if id == "wechat" {
+        cfg.lang = opt_str_option(table.clone(), "lang".clone())?
+        cfg.platform_type = opt_str_option(table.clone(), "platform_type".clone())?
+    } else if id == "paypal" {
+        cfg.environment = opt_str_option(table.clone(), "environment".clone())?
+    } else if id == "salesforce" {
+        cfg.environment = opt_str_option(table.clone(), "environment".clone())?
+        cfg.login_url = opt_str_option(table.clone(), "login_url".clone())?
+    } else if id == "cloudflare" || id == "vercel" {
+        cfg.token_endpoint_auth = opt_str_option(table.clone(), "token_endpoint_auth".clone())?
+    } else if id == "zoom" {
+        cfg.pkce = opt_bool(table.clone(), "pkce", true)?
+    }
+    bloody_auth.oauth_apply_provider_defaults(cfg)
+}
+
+priv fn parse_string_map(
+    table: toml.Value,
+    label: str,
+) -> Vec<bloody_auth.KeyValue> fails { HostError } {
+    let out: Vec<bloody_auth.KeyValue> = Vec.new<bloody_auth.KeyValue>()
+    match table {
+        .Table { entries } => {
+            for entry in entries {
+                match entry.value {
+                    .Str { v } => out.push(bloody_auth.KeyValue {
+                        key: entry.key.clone(),
+                        value: v.clone(),
+                    }),
+                    _ => fail invalid_config("${label} values must be strings"),
+                }
+            }
+        },
+        _ => fail invalid_config("${label} must be a table"),
+    }
+    out
+}
+
+priv fn parse_generic_token_fixture(
+    table: toml.Value,
+) -> bloody_auth.GenericOAuthTokenFixture fails { HostError } {
+    check_keys(table.clone(), [
+        "access_token".clone(),
+        "refresh_token".clone(),
+        "id_token".clone(),
+        "token_type".clone(),
+        "expires_in".clone(),
+        "scope".clone(),
+        "fail".clone(),
+        "effect".clone(),
+    ], "auth.generic_oauth.providers.get_token")?
+    let expires_in: Option<i64> = match table.get("expires_in") {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Int { v } => Option.Some(v),
+            _ => fail invalid_config("expires_in must be an integer"),
+        },
+    };
+    bloody_auth.GenericOAuthTokenFixture {
+        access_token: opt_str_option(table.clone(), "access_token".clone())?,
+        refresh_token: opt_str_option(table.clone(), "refresh_token".clone())?,
+        id_token: opt_str_option(table.clone(), "id_token".clone())?,
+        token_type: opt_str_option(table.clone(), "token_type".clone())?,
+        expires_in: expires_in,
+        scopes: opt_str_array(table.clone(), "scope".clone(), Vec.new<str>())?,
+        scopes_present: table.clone().get("scope") is Option.Some { .. },
+        fail: opt_bool(table.clone(), "fail", false)?,
+        effect: opt_str_option(table, "effect".clone())?,
+    }
+}
+
+priv fn parse_generic_userinfo_fixture(
+    table: toml.Value,
+) -> bloody_auth.GenericOAuthUserInfoFixture fails { HostError } {
+    check_keys(table.clone(), [
+        "profile_json".clone(),
+        "null_result".clone(),
+        "effect".clone(),
+    ], "auth.generic_oauth.providers.get_user_info")?
+    bloody_auth.GenericOAuthUserInfoFixture {
+        profile_json: opt_str(table.clone(), "profile_json", "{}".clone())?,
+        null_result: opt_bool(table.clone(), "null_result", false)?,
+        effect: opt_str_option(table, "effect".clone())?,
+    }
+}
+
+priv fn parse_generic_map_fixture(
+    table: toml.Value,
+) -> bloody_auth.GenericOAuthMapFixture fails { HostError } {
+    check_keys(table.clone(), [
+        "name".clone(),
+        "email".clone(),
+        "image".clone(),
+        "email_verified".clone(),
+        "fields_json".clone(),
+        "effect".clone(),
+    ], "auth.generic_oauth.providers.map_profile_to_user")?
+    bloody_auth.GenericOAuthMapFixture {
+        name: opt_str_option(table.clone(), "name".clone())?,
+        email: opt_str_option(table.clone(), "email".clone())?,
+        image: opt_str_option(table.clone(), "image".clone())?,
+        email_verified: opt_bool_option(table.clone(), "email_verified".clone())?,
+        fields_json: opt_str(table.clone(), "fields_json", "{}".clone())?,
+        effect: opt_str_option(table, "effect".clone())?,
+    }
+}
+
+priv fn parse_generic_refresh_fixture(
+    table: toml.Value,
+) -> bloody_auth.GenericOAuthRefreshParamsFixture fails { HostError } {
+    check_keys(table.clone(), [
+        "kind".clone(),
+        "header".clone(),
+        "prefix".clone(),
+        "param".clone(),
+        "effect".clone(),
+        "params".clone(),
+    ], "auth.generic_oauth.providers.refresh_token_params_fixture")?
+    let params: Vec<bloody_auth.KeyValue> =
+        match table.get("params") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(
+                value,
+                "auth.generic_oauth.providers.refresh_token_params_fixture.params",
+            )?,
+        };
+    bloody_auth.GenericOAuthRefreshParamsFixture {
+        kind: opt_str(table.clone(), "kind", "none".clone())?,
+        header: opt_str_option(table.clone(), "header".clone())?,
+        prefix: opt_str_option(table.clone(), "prefix".clone())?,
+        param: opt_str_option(table.clone(), "param".clone())?,
+        params: params,
+        effect: opt_str_option(table, "effect".clone())?,
+    }
+}
+
+priv fn resolve_generic_endpoint_env(
+    table: toml.Value,
+    key: str,
+) -> Option<str> needs { std.sys.Env } fails { HostError } {
+    match opt_str_option(table, key)? {
+        .Some(name) => {
+            let value: str = resolve_env_required(name, "missing_oauth_config")?
+            if !valid_https_endpoint(value.clone()) {
+                fail HostError.new(
+                    "invalid_oauth_config",
+                    "invalid OAuth provider configuration",
+                )
+            }
+            Option.Some(value)
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn parse_generic_oauth_provider(
+    table: toml.Value,
+) -> bloody_auth.GenericOAuthProviderConfig needs { std.sys.Env } fails { HostError } {
+    check_keys(table.clone(), [
+        "provider_id".clone(),
+        "preset".clone(),
+        "name".clone(),
+        "domain".clone(),
+        "issuer".clone(),
+        "tenant_id".clone(),
+        "client_id_env".clone(),
+        "client_secret_env".clone(),
+        "discovery_url_env".clone(),
+        "authorization_url_env".clone(),
+        "token_url_env".clone(),
+        "user_info_url_env".clone(),
+        "end_session_endpoint_env".clone(),
+        "post_logout_redirect_uri".clone(),
+        "disable_provider_logout".clone(),
+        "require_id_token_verification".clone(),
+        "scope".clone(),
+        "redirect_uri".clone(),
+        "response_type".clone(),
+        "response_mode".clone(),
+        "prompt".clone(),
+        "pkce".clone(),
+        "access_type".clone(),
+        "access_token_expires_in".clone(),
+        "authorization_url_params".clone(),
+        "token_url_params".clone(),
+        "refresh_token_params".clone(),
+        "refresh_token_params_fixture".clone(),
+        "disable_implicit_sign_up".clone(),
+        "disable_sign_up".clone(),
+        "authentication".clone(),
+        "discovery_headers".clone(),
+        "authorization_headers".clone(),
+        "override_user_info".clone(),
+        "require_email_verification".clone(),
+        "allow_idp_initiated".clone(),
+        "disable_id_token_nonce_binding".clone(),
+        "token_endpoint_auth".clone(),
+        "client_assertion_static".clone(),
+        "client_assertion_private_key_jwk_env".clone(),
+        "client_assertion_kid".clone(),
+        "account_subject_source".clone(),
+        "account_subject_field".clone(),
+        "account_subject_effect".clone(),
+        "get_token".clone(),
+        "get_user_info".clone(),
+        "map_profile_to_user".clone(),
+        "timeout_ms".clone(),
+        "max_response_bytes".clone(),
+    ], "auth.generic_oauth.providers")?
+    let provider_id: str = required_str(table.clone(), "provider_id")?
+    let preset: str = opt_str(table.clone(), "preset", "".clone())?
+    let client_id_env: str = required_str(table.clone(), "client_id_env")?
+    let client_id: str = resolve_env_required(client_id_env, "missing_oauth_config")?
+    let client_secret: str = match opt_str_option(table.clone(), "client_secret_env".clone())? {
+        .Some(name) => resolve_env_required(name, "missing_oauth_config")?,
+        .None => "".clone(),
+    };
+    let discovery_url: Option<str> = resolve_generic_endpoint_env(
+        table.clone(),
+        "discovery_url_env".clone(),
+    )?
+    let authorization_url: Option<str> = resolve_generic_endpoint_env(
+        table.clone(),
+        "authorization_url_env".clone(),
+    )?
+    let token_url: Option<str> = resolve_generic_endpoint_env(
+        table.clone(),
+        "token_url_env".clone(),
+    )?
+    let user_info_url: Option<str> = resolve_generic_endpoint_env(
+        table.clone(),
+        "user_info_url_env".clone(),
+    )?
+    let end_session_endpoint: Option<str> = resolve_generic_endpoint_env(
+        table.clone(),
+        "end_session_endpoint_env".clone(),
+    )?
+    let scopes: Vec<str> = match table.get("scope") {
+        .None => bloody_auth.generic_oauth_preset_default_scopes(preset.clone()),
+        .Some(_) => opt_str_array(table.clone(), "scope".clone(), Vec.new<str>())?,
+    };
+    let authorization_url_params: Vec<bloody_auth.KeyValue> =
+        match table.get("authorization_url_params") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(value, "auth.generic_oauth.providers.authorization_url_params")?,
+        };
+    let token_url_params: Vec<bloody_auth.KeyValue> =
+        match table.get("token_url_params") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(value, "auth.generic_oauth.providers.token_url_params")?,
+        };
+    let refresh_token_params: Vec<bloody_auth.KeyValue> =
+        match table.get("refresh_token_params") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(value, "auth.generic_oauth.providers.refresh_token_params")?,
+        };
+    let discovery_headers: Vec<bloody_auth.KeyValue> =
+        match table.get("discovery_headers") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(value, "auth.generic_oauth.providers.discovery_headers")?,
+        };
+    let authorization_headers: Vec<bloody_auth.KeyValue> =
+        match table.get("authorization_headers") {
+            .None => Vec.new<bloody_auth.KeyValue>(),
+            .Some(value) => parse_string_map(value, "auth.generic_oauth.providers.authorization_headers")?,
+        };
+    let refresh_fixture: Option<bloody_auth.GenericOAuthRefreshParamsFixture> =
+        match table_field(table.clone(), "refresh_token_params_fixture")? {
+            .Some(value) => Option.Some(parse_generic_refresh_fixture(value)?),
+            .None => Option.None,
+        };
+    let get_token: Option<bloody_auth.GenericOAuthTokenFixture> =
+        match table_field(table.clone(), "get_token")? {
+            .Some(value) => Option.Some(parse_generic_token_fixture(value)?),
+            .None => Option.None,
+        };
+    let get_user_info: Option<bloody_auth.GenericOAuthUserInfoFixture> =
+        match table_field(table.clone(), "get_user_info")? {
+            .Some(value) => Option.Some(parse_generic_userinfo_fixture(value)?),
+            .None => Option.None,
+        };
+    let map_profile: Option<bloody_auth.GenericOAuthMapFixture> =
+        match table_field(table.clone(), "map_profile_to_user")? {
+            .Some(value) => Option.Some(parse_generic_map_fixture(value)?),
+            .None => Option.None,
+        };
+    let jwk: Option<str> = match opt_str_option(table.clone(), "client_assertion_private_key_jwk_env".clone())? {
+        .Some(name) => Option.Some(resolve_env_required(name, "missing_oauth_config")?),
+        .None => Option.None,
+    };
+    let defaults: bloody_auth.GenericOAuthProviderConfig =
+        bloody_auth.GenericOAuthProviderConfig.default()
+    let cfg: bloody_auth.GenericOAuthProviderConfig = bloody_auth.GenericOAuthProviderConfig {
+        provider_id: provider_id,
+        preset: preset,
+        name: opt_str(table.clone(), "name", "".clone())?,
+        domain: opt_str_option(table.clone(), "domain".clone())?,
+        issuer: opt_str_option(table.clone(), "issuer".clone())?,
+        tenant_id: opt_str_option(table.clone(), "tenant_id".clone())?,
+        client_id: client_id,
+        client_secret: client_secret,
+        discovery_url: discovery_url,
+        require_id_token_verification: opt_bool(table.clone(), "require_id_token_verification", defaults.require_id_token_verification)?,
+        authorization_url: authorization_url,
+        token_url: token_url,
+        user_info_url: user_info_url,
+        end_session_endpoint: end_session_endpoint,
+        post_logout_redirect_uri: opt_str_option(table.clone(), "post_logout_redirect_uri".clone())?,
+        disable_provider_logout: opt_bool(table.clone(), "disable_provider_logout", defaults.disable_provider_logout)?,
+        token_endpoint_auth: opt_str_option(table.clone(), "token_endpoint_auth".clone())?,
+        scopes: scopes,
+        redirect_uri: opt_str_option(table.clone(), "redirect_uri".clone())?,
+        response_type: opt_str_option(table.clone(), "response_type".clone())?,
+        response_mode: opt_str_option(table.clone(), "response_mode".clone())?,
+        prompt: opt_str_option(table.clone(), "prompt".clone())?,
+        pkce: opt_bool(table.clone(), "pkce", defaults.pkce)?,
+        access_type: opt_str_option(table.clone(), "access_type".clone())?,
+        access_token_expires_in: opt_u64_option(table.clone(), "access_token_expires_in".clone())?,
+        authorization_url_params: authorization_url_params,
+        token_url_params: token_url_params,
+        refresh_token_params: refresh_token_params,
+        refresh_token_params_fixture: refresh_fixture,
+        disable_implicit_sign_up: opt_bool(table.clone(), "disable_implicit_sign_up", defaults.disable_implicit_sign_up)?,
+        disable_sign_up: opt_bool(table.clone(), "disable_sign_up", defaults.disable_sign_up)?,
+        authentication: opt_str_option(table.clone(), "authentication".clone())?,
+        discovery_headers: discovery_headers,
+        authorization_headers: authorization_headers,
+        override_user_info: opt_bool(table.clone(), "override_user_info", defaults.override_user_info)?,
+        require_email_verification: opt_bool(table.clone(), "require_email_verification", defaults.require_email_verification)?,
+        allow_idp_initiated: opt_bool(table.clone(), "allow_idp_initiated", defaults.allow_idp_initiated)?,
+        disable_id_token_nonce_binding: opt_bool(table.clone(), "disable_id_token_nonce_binding", defaults.disable_id_token_nonce_binding)?,
+        account_subject_source: opt_str(table.clone(), "account_subject_source", defaults.account_subject_source)?,
+        account_subject_field: opt_str_option(table.clone(), "account_subject_field".clone())?,
+        account_subject_effect: opt_str_option(table.clone(), "account_subject_effect".clone())?,
+        client_assertion_static: opt_str_option(table.clone(), "client_assertion_static".clone())?,
+        client_assertion_private_key_jwk: jwk,
+        client_assertion_kid: opt_str_option(table.clone(), "client_assertion_kid".clone())?,
+        get_token: get_token,
+        get_user_info: get_user_info,
+        map_profile_to_user: map_profile,
+        timeout_ms: opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?,
+        max_response_bytes: opt_u64(table, "max_response_bytes", defaults.max_response_bytes)?,
+    }
+    bloody_auth.generic_oauth_apply_preset(cfg)
+}
+
+priv fn parse_generic_oauth(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.GenericOAuthSettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.GenericOAuthSettings =
+        bloody_auth.GenericOAuthSettings.default()
+    match table_field(auth, "generic_oauth")? {
+        .None => bloody_auth.GenericOAuthSettings {
+            enabled: features.generic_oauth,
+            providers: Vec.new<bloody_auth.GenericOAuthProviderConfig>(),
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "providers".clone(),
+            ], "auth.generic_oauth")?
+            let providers: Vec<bloody_auth.GenericOAuthProviderConfig> =
+                Vec.new<bloody_auth.GenericOAuthProviderConfig>()
+            match table.get("providers") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => providers.push(parse_generic_oauth_provider(item.clone())?),
+                                _ => fail invalid_config("auth.generic_oauth.providers entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.generic_oauth.providers must be an array of tables"),
+                },
+            }
+            bloody_auth.GenericOAuthSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.generic_oauth)?,
+                providers: providers,
+            }
+        },
+    }
+}
+
+priv fn parse_one_tap(auth: toml.Value) -> bloody_auth.OneTapSettings fails { HostError } {
+    let defaults: bloody_auth.OneTapSettings = bloody_auth.OneTapSettings.default()
+    match table_field(auth, "one_tap")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "client_id".clone(),
+                "disable_sign_up".clone(),
+            ], "auth.one_tap")?
+            bloody_auth.OneTapSettings {
+                enabled: opt_bool(table.clone(), "enabled", defaults.enabled)?,
+                client_id: opt_str_option(table.clone(), "client_id".clone())?,
+                disable_sign_up: opt_bool(table.clone(), "disable_sign_up", defaults.disable_sign_up)?,
+            }
+        },
+    }
+}
+
 priv fn parse_oauth(auth: toml.Value) -> ParsedOAuth needs { std.sys.Env } fails { HostError } {
     let defaults: ParsedOAuth = ParsedOAuth {
         settings: bloody_auth.OAuthSettings.default(),
@@ -1751,17 +2589,55 @@ priv fn parse_oauth(auth: toml.Value) -> ParsedOAuth needs { std.sys.Env } fails
     match table_field(auth, "oauth")? {
         .None => defaults,
         .Some(table) => {
-            check_keys(table.clone(), [
-                "github".clone(),
-                "allow_private_ips".clone(),
-                "trust_roots_env".clone(),
-                "server_context_json".clone(),
-            ], "auth.oauth")?
+            let oauth_keys: Vec<str> = Vec.new<str>()
+            oauth_keys.push("allow_private_ips".clone())
+            oauth_keys.push("trust_roots_env".clone())
+            oauth_keys.push("server_context_json".clone())
+            for provider_key in [
+                "apple".clone(), "atlassian".clone(), "cloudflare".clone(),
+                "cognito".clone(), "discord".clone(), "dropbox".clone(),
+                "facebook".clone(), "figma".clone(), "github".clone(),
+                "gitlab".clone(), "google".clone(), "huggingface".clone(),
+                "kakao".clone(), "kick".clone(), "line".clone(),
+                "linear".clone(), "linkedin".clone(), "microsoft".clone(),
+                "naver".clone(), "notion".clone(), "paybin".clone(),
+                "paypal".clone(), "polar".clone(), "railway".clone(),
+                "reddit".clone(), "roblox".clone(), "salesforce".clone(),
+                "slack".clone(), "spotify".clone(), "tiktok".clone(),
+                "twitch".clone(), "twitter".clone(), "vercel".clone(),
+                "vk".clone(), "wechat".clone(), "zoom".clone(),
+            ] {
+                oauth_keys.push(provider_key.clone())
+            }
+            check_keys(table.clone(), oauth_keys, "auth.oauth")?
             let github: Option<bloody_auth.GitHubProviderConfig> =
                 match table_field(table.clone(), "github")? {
                     .Some(sub) => Option.Some(parse_github_provider(sub)?),
                     .None => Option.None,
                 }
+            let providers: Vec<bloody_auth.OAuthProviderConfig> =
+                Vec.new<bloody_auth.OAuthProviderConfig>()
+            for provider_id in [
+                "apple".clone(), "atlassian".clone(), "cloudflare".clone(),
+                "cognito".clone(), "discord".clone(), "dropbox".clone(),
+                "facebook".clone(), "figma".clone(), "gitlab".clone(),
+                "google".clone(), "huggingface".clone(), "kakao".clone(),
+                "kick".clone(), "line".clone(), "linear".clone(),
+                "linkedin".clone(), "microsoft".clone(), "naver".clone(),
+                "notion".clone(), "paybin".clone(), "paypal".clone(),
+                "polar".clone(), "railway".clone(), "reddit".clone(),
+                "roblox".clone(), "salesforce".clone(), "slack".clone(),
+                "spotify".clone(), "tiktok".clone(), "twitch".clone(),
+                "twitter".clone(), "vercel".clone(), "vk".clone(),
+                "wechat".clone(), "zoom".clone(),
+            ] {
+                match table_field(table.clone(), provider_id.clone())? {
+                    .Some(sub) => providers.push(parse_oauth_provider(sub, provider_id)?),
+                    .None => (),
+                }
+            }
+            // Supported static OAuth server-context setting for both embedded
+            // and standalone hosts: must be a JSON object bounded to 64 KiB.
             let server_context_text: str = opt_str(
                 table.clone(),
                 "server_context_json",
@@ -1784,7 +2660,10 @@ priv fn parse_oauth(auth: toml.Value) -> ParsedOAuth needs { std.sys.Env } fails
                 }
             }
             ParsedOAuth {
-                settings: bloody_auth.OAuthSettings { github: github },
+                settings: bloody_auth.OAuthSettings {
+                    github: github,
+                    providers: providers,
+                },
                 allow_private_ips: opt_bool(
                     table.clone(),
                     "allow_private_ips",
@@ -1837,6 +2716,217 @@ priv fn resolve_oauth_runtime(
     }
 }
 
+priv fn parse_captcha_provider_name(
+    text: str,
+) -> bloody_auth.CaptchaProvider fails { HostError } {
+    if text == "cloudflare-turnstile" {
+        .CloudflareTurnstile
+    } else if text == "google-recaptcha" {
+        .GoogleRecaptcha
+    } else if text == "hcaptcha" {
+        .HCaptcha
+    } else if text == "captchafox" {
+        .CaptchaFox
+    } else if text == "vercel-botid" {
+        .VercelBotId
+    } else {
+        fail invalid_config("unknown captcha provider")
+    }
+}
+
+priv fn parse_captcha_botid_validation(
+    text: str,
+) -> bloody_auth.CaptchaBotIdValidation fails { HostError } {
+    if text == "default" {
+        .Default
+    } else if text == "allow" {
+        .Allow
+    } else if text == "deny" {
+        .Deny
+    } else if text == "verified_bot" {
+        .VerifiedBot
+    } else {
+        fail invalid_config("unknown captcha botid validation")
+    }
+}
+
+priv fn parse_captcha(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.CaptchaSettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.CaptchaSettings =
+        bloody_auth.CaptchaSettings.default()
+    match table_field(auth, "captcha")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "provider".clone(),
+                "secret_key_env".clone(),
+                "endpoints".clone(),
+                "site_verify_url_env".clone(),
+                "site_verify_url_override".clone(),
+                "expected_action".clone(),
+                "allowed_hostnames".clone(),
+                "min_score".clone(),
+                "site_key".clone(),
+                "timeout_ms".clone(),
+                "botid_endpoint_env".clone(),
+                "botid_endpoint".clone(),
+                "botid_token_env".clone(),
+                "botid_validation".clone(),
+                "botid_verified_bot_name".clone(),
+                "botid_verified_bot_category".clone(),
+            ], "auth.captcha")?
+            let provider: bloody_auth.CaptchaProvider =
+                parse_captcha_provider_name(required_str(table.clone(), "provider")?)?
+            let secret_key: str = match opt_str_option(table.clone(), "secret_key_env".clone())? {
+                .Some(name) => resolve_env_required(name, "missing_check_config")?,
+                .None => "".clone(),
+            };
+            let mut_endpoints: Vec<str> = opt_str_array(
+                table.clone(),
+                "endpoints".clone(),
+                defaults.endpoints.clone(),
+            )?
+            if mut_endpoints.len() == 0u64 {
+                mut_endpoints = defaults.endpoints.clone()
+            }
+            let direct_verify_url: str = opt_str(
+                table.clone(),
+                "site_verify_url_override".clone(),
+                "".clone(),
+            )?
+            let verify_env: str = opt_str(
+                table.clone(),
+                "site_verify_url_env".clone(),
+                "".clone(),
+            )?
+            if !direct_verify_url.is_empty() && !verify_env.is_empty() {
+                fail invalid_config("site_verify_url_override and site_verify_url_env cannot both be set")
+            }
+            let site_verify_url_override: Option<str> = if !verify_env.is_empty() {
+                let value: str = resolve_env_required(verify_env, "missing_check_config")?
+                if !valid_https_endpoint(value.clone()) {
+                    fail invalid_config("invalid captcha site verify URL")
+                }
+                Option.Some(value)
+            } else if !direct_verify_url.is_empty() {
+                Option.Some(direct_verify_url)
+            } else {
+                Option.None
+            };
+            let min_score: f64 = match opt_f64_option(table.clone(), "min_score".clone())? {
+                .Some(value) => value,
+                .None => defaults.min_score,
+            };
+            let botid_endpoint: str = match opt_str_option(table.clone(), "botid_endpoint_env".clone())? {
+                .Some(name) => {
+                    let value: str = resolve_env_required(name, "missing_check_config")?
+                    if !valid_https_endpoint(value.clone()) {
+                        fail invalid_config("invalid captcha botid endpoint")
+                    }
+                    value
+                },
+                .None => match opt_str_option(table.clone(), "botid_endpoint".clone())? {
+                    .Some(value) => value,
+                    .None => defaults.botid_endpoint.clone(),
+                },
+            };
+            let botid_token: str = match opt_str_option(table.clone(), "botid_token_env".clone())? {
+                .Some(name) => resolve_env_required(name, "missing_check_config")?,
+                .None => "".clone(),
+            };
+            let botid_validation: bloody_auth.CaptchaBotIdValidation =
+                parse_captcha_botid_validation(opt_str(
+                    table.clone(),
+                    "botid_validation".clone(),
+                    "default".clone(),
+                )?)?
+            bloody_auth.CaptchaSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.captcha)?,
+                provider: provider,
+                secret_key: secret_key,
+                endpoints: mut_endpoints,
+                site_verify_url_override: site_verify_url_override,
+                expected_action: opt_str_option(table.clone(), "expected_action".clone())?,
+                allowed_hostnames: opt_str_array(
+                    table.clone(),
+                    "allowed_hostnames".clone(),
+                    defaults.allowed_hostnames.clone(),
+                )?,
+                min_score: min_score,
+                site_key: opt_str_option(table.clone(), "site_key".clone())?,
+                timeout_ms: opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?,
+                botid_endpoint: botid_endpoint,
+                botid_token: botid_token,
+                botid_validation: botid_validation,
+                botid_verified_bot_name: opt_str_option(
+                    table.clone(),
+                    "botid_verified_bot_name".clone(),
+                )?,
+                botid_verified_bot_category: opt_str_option(
+                    table,
+                    "botid_verified_bot_category".clone(),
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_haveibeenpwned(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.HaveIBeenPwnedSettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.HaveIBeenPwnedSettings =
+        bloody_auth.HaveIBeenPwnedSettings.default()
+    match table_field(auth, "haveibeenpwned")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "custom_password_compromised_message".clone(),
+                "paths".clone(),
+                "endpoint_env".clone(),
+                "endpoint".clone(),
+                "timeout_ms".clone(),
+            ], "auth.haveibeenpwned")?
+            let endpoint: str = match opt_str_option(table.clone(), "endpoint_env".clone())? {
+                .Some(name) => {
+                    let value: str = resolve_env_required(name, "missing_check_config")?
+                    if !valid_https_endpoint(value.clone()) {
+                        fail invalid_config("invalid haveibeenpwned endpoint")
+                    }
+                    value
+                },
+                .None => match opt_str_option(table.clone(), "endpoint".clone())? {
+                    .Some(value) => value,
+                    .None => defaults.endpoint.clone(),
+                },
+            };
+            let paths: Vec<str> = match table.get("paths") {
+                .None => defaults.paths.clone(),
+                .Some(_) => opt_str_array(
+                    table.clone(),
+                    "paths".clone(),
+                    defaults.paths.clone(),
+                )?,
+            };
+            bloody_auth.HaveIBeenPwnedSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.haveibeenpwned)?,
+                custom_password_compromised_message: opt_str(
+                    table.clone(),
+                    "custom_password_compromised_message",
+                    defaults.custom_password_compromised_message.clone(),
+                )?,
+                paths: paths,
+                endpoint: endpoint,
+                timeout_ms: opt_u64(table, "timeout_ms", defaults.timeout_ms)?,
+            }
+        },
+    }
+}
+
 priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
     let defaults: bloody_auth.Features = bloody_auth.Features.default()
     match table_field(auth, "features")? {
@@ -1846,11 +2936,1643 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "email_and_password".clone(),
                 "email_verification".clone(),
                 "session_cache".clone(),
+                "two_factor".clone(),
+                "organization".clone(),
+                "generic_oauth".clone(),
+                "oauth_popup".clone(),
+                "oauth_proxy".clone(),
+                "admin".clone(),
+                "anonymous".clone(),
+                "username".clone(),
+                "email_otp".clone(),
+                "phone_number".clone(),
+                "magic_link".clone(),
+                "additional_fields".clone(),
+                "multi_session".clone(),
+                "last_login_method".clone(),
+                "custom_session".clone(),
+                "captcha".clone(),
+                "haveibeenpwned".clone(),
             ], "auth.features")?
             bloody_auth.Features {
-                email_and_password: opt_bool(table, "email_and_password", defaults.email_and_password)?,
-                email_verification: opt_bool(table, "email_verification", defaults.email_verification)?,
-                session_cache: opt_bool(table, "session_cache", defaults.session_cache)?,
+                email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
+                email_verification: opt_bool(table.clone(), "email_verification", defaults.email_verification)?,
+                session_cache: opt_bool(table.clone(), "session_cache", defaults.session_cache)?,
+                two_factor: opt_bool(table.clone(), "two_factor", defaults.two_factor)?,
+                organization: opt_bool(table.clone(), "organization", defaults.organization)?,
+                generic_oauth: opt_bool(table.clone(), "generic_oauth", defaults.generic_oauth)?,
+                oauth_popup: opt_bool(table.clone(), "oauth_popup", defaults.oauth_popup)?,
+                oauth_proxy: opt_bool(table.clone(), "oauth_proxy", defaults.oauth_proxy)?,
+                admin: opt_bool(table.clone(), "admin", defaults.admin)?,
+                anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
+                username: opt_bool(table.clone(), "username", defaults.username)?,
+                email_otp: opt_bool(table.clone(), "email_otp", defaults.email_otp)?,
+                phone_number: opt_bool(table.clone(), "phone_number", defaults.phone_number)?,
+                magic_link: opt_bool(table.clone(), "magic_link", defaults.magic_link)?,
+                additional_fields: opt_bool(table.clone(), "additional_fields", defaults.additional_fields)?,
+                multi_session: opt_bool(table.clone(), "multi_session", defaults.multi_session)?,
+                last_login_method: opt_bool(table.clone(), "last_login_method", defaults.last_login_method)?,
+                custom_session: opt_bool(table.clone(), "custom_session", defaults.custom_session)?,
+                captcha: opt_bool(table.clone(), "captcha", defaults.captcha)?,
+                haveibeenpwned: opt_bool(table, "haveibeenpwned", defaults.haveibeenpwned)?,
+            }
+        },
+    }
+}
+
+priv fn parse_oauth_popup(auth: toml.Value) -> bloody_auth.OAuthPopupSettings fails { HostError } {
+    let defaults: bloody_auth.OAuthPopupSettings = bloody_auth.OAuthPopupSettings.default()
+    match table_field(auth, "oauth_popup")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), ["enabled".clone(), "bearer_plugin_enabled".clone()], "auth.oauth_popup")?
+            bloody_auth.OAuthPopupSettings {
+                enabled: opt_bool(table.clone(), "enabled", defaults.enabled)?,
+                bearer_plugin_enabled: opt_bool(
+                    table,
+                    "bearer_plugin_enabled",
+                    defaults.bearer_plugin_enabled,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn resolve_proxy_option(
+    table: toml.Value,
+    direct_key: str,
+    env_key: str,
+) -> Option<str> needs { std.sys.Env } fails { HostError } {
+    let direct: str = opt_str(table.clone(), direct_key.clone(), "".clone())?
+    let env_name: str = opt_str(table, env_key.clone(), "".clone())?
+    if !direct.is_empty() && !env_name.is_empty() {
+        fail invalid_config("${direct_key} and ${env_key} cannot both be set")
+    }
+    if !env_name.is_empty() {
+        let value: str = resolve_env_required(env_name, "missing_oauth_config")?
+        return Option.Some(value)
+    }
+    if direct.is_empty() {
+        Option.None
+    } else {
+        Option.Some(direct)
+    }
+}
+
+priv fn resolve_proxy_vendor_url() -> Option<str> needs { std.sys.Env } {
+    // Match pinned `getVendorBaseURL`: the first truthy vendor environment
+    // variable wins, VERCEL_URL is always prefixed with `https://`, and an
+    // invalid winning URL falls back to baseURL instead of trying later vars.
+    match std.sys.Env.var("VERCEL_URL".clone()) {
+        .Some(value) => if !value.is_empty() {
+            let candidate: str = "https://${value}"
+            if bloody_auth.valid_proxy_url(candidate.clone()) {
+                return Option.Some(candidate)
+            }
+            return Option.None
+        },
+        .None => (),
+    }
+    for name in [
+        "NETLIFY_URL".clone(),
+        "RENDER_URL".clone(),
+        "AWS_LAMBDA_FUNCTION_NAME".clone(),
+        "GOOGLE_CLOUD_FUNCTION_NAME".clone(),
+        "AZURE_FUNCTION_NAME".clone(),
+    ] {
+        match std.sys.Env.var(name) {
+            .Some(value) => if !value.is_empty() {
+                if bloody_auth.valid_proxy_url(value.clone()) {
+                    return Option.Some(value)
+                }
+                return Option.None
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn parse_proxy_secret(value: str) -> bloody_auth.KeyRing fails { HostError } {
+    if value.trim().is_empty() {
+        fail HostError.new("missing_oauth_config", "missing required environment value")
+    }
+    bloody_auth.KeyRing.single(value)
+}
+
+priv fn parse_oauth_proxy(
+    auth: toml.Value,
+) -> bloody_auth.OAuthProxySettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.OAuthProxySettings =
+        bloody_auth.OAuthProxySettings.default()
+    match table_field(auth, "oauth_proxy")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "current_url".clone(),
+                "current_url_env".clone(),
+                "production_url".clone(),
+                "production_url_env".clone(),
+                "max_age".clone(),
+                "secret_env".clone(),
+                "secrets_env".clone(),
+            ], "auth.oauth_proxy")?
+            let enabled: bool = opt_bool(table.clone(), "enabled", defaults.enabled)?
+            let current_url: Option<str> = resolve_proxy_option(
+                table.clone(),
+                "current_url".clone(),
+                "current_url_env".clone(),
+            )?
+            let production_url: Option<str> = resolve_proxy_option(
+                table.clone(),
+                "production_url".clone(),
+                "production_url_env".clone(),
+            )?
+            let max_age: f64 = match table.clone().get("max_age") {
+                .None => defaults.max_age,
+                .Some(.Int { v }) => v.to_f64(),
+                .Some(.Float { v }) => v,
+                _ => fail invalid_config("max_age must be a number"),
+            }
+            let secret_env: str = opt_str(table.clone(), "secret_env", "".clone())?
+            let secrets_env: str = opt_str(table, "secrets_env", "".clone())?
+            if !secret_env.is_empty() && !secrets_env.is_empty() {
+                fail invalid_config("secret_env and secrets_env cannot both be set")
+            }
+            let secret: Option<bloody_auth.KeyRing> = if !secrets_env.is_empty() {
+                let value: str = resolve_env_required(
+                    secrets_env,
+                    "missing_oauth_config",
+                )?
+                Option.Some(parse_secrets(value)?)
+            } else if secret_env.is_empty() {
+                Option.None
+            } else {
+                let value: str = resolve_env_required(
+                    secret_env,
+                    "missing_oauth_config",
+                )?
+                Option.Some(parse_proxy_secret(value)?)
+            }
+            let vendor_url: Option<str> = if enabled {
+                resolve_proxy_vendor_url()
+            } else {
+                Option.None
+            }
+            bloody_auth.OAuthProxySettings {
+                enabled: enabled,
+                current_url: current_url,
+                production_url: production_url,
+                max_age: max_age,
+                secret: secret,
+                vendor_url: vendor_url,
+            }
+        },
+    }
+}
+
+priv fn parse_otp_store_mode(text: str) -> bloody_auth.OtpStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "hashed" {
+        .Hashed
+    } else if text == "encrypted" {
+        .Encrypted
+    } else {
+        fail invalid_config("unknown otp_store mode")
+    }
+}
+
+priv fn parse_backup_store_mode(text: str) -> bloody_auth.BackupCodeStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "encrypted" {
+        .Encrypted
+    } else {
+        fail invalid_config("unknown backup_store mode")
+    }
+}
+
+priv fn parse_two_factor(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.TwoFactorSettings fails { HostError } {
+    let defaults: bloody_auth.TwoFactorSettings =
+        bloody_auth.TwoFactorSettings.default()
+    match table_field(auth, "two_factor")? {
+        .None => bloody_auth.TwoFactorSettings {
+            enabled: features.two_factor,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "issuer".clone(),
+                "table".clone(),
+                "skip_verification_on_enable".clone(),
+                "allow_passwordless".clone(),
+                "two_factor_cookie_max_age".clone(),
+                "trust_device_max_age".clone(),
+                "totp_digits".clone(),
+                "totp_period".clone(),
+                "totp_disable".clone(),
+                "totp_allow_passwordless".clone(),
+                "otp_configured".clone(),
+                "otp_period".clone(),
+                "otp_digits".clone(),
+                "otp_allowed_attempts".clone(),
+                "otp_store".clone(),
+                "otp_delivery_channel".clone(),
+                "otp_delivery_template".clone(),
+                "otp_delivery_effects".clone(),
+                "backup_store".clone(),
+                "backup_amount".clone(),
+                "backup_length".clone(),
+                "backup_allow_passwordless".clone(),
+                "account_lockout_enabled".clone(),
+                "account_lockout_max_failed_attempts".clone(),
+                "account_lockout_duration_seconds".clone(),
+            ], "auth.two_factor")?
+            bloody_auth.TwoFactorSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.two_factor)?,
+                issuer: opt_str(table.clone(), "issuer", defaults.issuer)?,
+                table: opt_str(table.clone(), "table", defaults.table)?,
+                skip_verification_on_enable: opt_bool(
+                    table.clone(),
+                    "skip_verification_on_enable",
+                    defaults.skip_verification_on_enable,
+                )?,
+                allow_passwordless: opt_bool(
+                    table.clone(),
+                    "allow_passwordless",
+                    defaults.allow_passwordless,
+                )?,
+                two_factor_cookie_max_age: opt_u64(
+                    table.clone(),
+                    "two_factor_cookie_max_age",
+                    defaults.two_factor_cookie_max_age,
+                )?,
+                trust_device_max_age: opt_u64(
+                    table.clone(),
+                    "trust_device_max_age",
+                    defaults.trust_device_max_age,
+                )?,
+                totp_digits: opt_u64(table.clone(), "totp_digits", defaults.totp_digits)?,
+                totp_period: opt_u64(table.clone(), "totp_period", defaults.totp_period)?,
+                totp_disable: opt_bool(table.clone(), "totp_disable", defaults.totp_disable)?,
+                totp_allow_passwordless: opt_bool_option(
+                    table.clone(),
+                    "totp_allow_passwordless",
+                )?,
+                otp_configured: opt_bool(
+                    table.clone(),
+                    "otp_configured",
+                    defaults.otp_configured,
+                )?,
+                otp_period_minutes: opt_u64(
+                    table.clone(),
+                    "otp_period",
+                    defaults.otp_period_minutes,
+                )?,
+                otp_digits: opt_u64(table.clone(), "otp_digits", defaults.otp_digits)?,
+                otp_allowed_attempts: opt_u64(
+                    table.clone(),
+                    "otp_allowed_attempts",
+                    defaults.otp_allowed_attempts,
+                )?,
+                otp_store_mode: parse_otp_store_mode(opt_str(
+                    table.clone(),
+                    "otp_store",
+                    "plain".clone(),
+                )?)?,
+                otp_delivery_channel: opt_str(
+                    table.clone(),
+                    "otp_delivery_channel",
+                    defaults.otp_delivery_channel,
+                )?,
+                otp_delivery_template: opt_str(
+                    table.clone(),
+                    "otp_delivery_template",
+                    defaults.otp_delivery_template,
+                )?,
+                otp_delivery_effects: opt_str_array(
+                    table.clone(),
+                    "otp_delivery_effects",
+                    Vec.new<str>(),
+                )?,
+                backup_store_mode: parse_backup_store_mode(opt_str(
+                    table.clone(),
+                    "backup_store",
+                    "encrypted".clone(),
+                )?)?,
+                backup_amount: opt_u64(
+                    table.clone(),
+                    "backup_amount",
+                    defaults.backup_amount,
+                )?,
+                backup_length: opt_u64(
+                    table.clone(),
+                    "backup_length",
+                    defaults.backup_length,
+                )?,
+                backup_allow_passwordless: opt_bool_option(
+                    table.clone(),
+                    "backup_allow_passwordless",
+                )?,
+                account_lockout_enabled: opt_bool(
+                    table.clone(),
+                    "account_lockout_enabled",
+                    defaults.account_lockout_enabled,
+                )?,
+                account_lockout_max_failed_attempts: opt_u64(
+                    table.clone(),
+                    "account_lockout_max_failed_attempts",
+                    defaults.account_lockout_max_failed_attempts,
+                )?,
+                account_lockout_duration_seconds: opt_u64(
+                    table,
+                    "account_lockout_duration_seconds",
+                    defaults.account_lockout_duration_seconds,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_access_statements(
+    value: toml.Value,
+    label: str,
+) -> Vec<bloody_auth.AccessStatement> fails { HostError } {
+    let out: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+    match value {
+        .Array { items } => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), ["resource".clone(), "actions".clone()], label)?
+                        out.push(bloody_auth.AccessStatement {
+                            resource: required_str(item.clone(), "resource")?,
+                            actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                        })
+                    },
+                    _ => fail invalid_config("${label} entries must be tables"),
+                }
+            }
+        },
+        _ => fail invalid_config("${label} must be an array of tables"),
+    }
+    out
+}
+
+priv fn parse_organization(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.OrganizationSettings fails { HostError } {
+    let defaults: bloody_auth.OrganizationSettings =
+        bloody_auth.OrganizationSettings.default()
+    match table_field(auth, "organization")? {
+        .None => bloody_auth.OrganizationSettings {
+            enabled: features.organization,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "allow_user_to_create_organization".clone(),
+                "organization_limit".clone(),
+                "creator_role".clone(),
+                "membership_limit".clone(),
+                "invitation_expires_in".clone(),
+                "invitation_limit".clone(),
+                "cancel_pending_invitations_on_reinvite".clone(),
+                "require_email_verification_on_invitation".clone(),
+                "disable_organization_deletion".clone(),
+                "send_invitation_email".clone(),
+                "invitation_template".clone(),
+                "invitation_effects".clone(),
+                "statements".clone(),
+                "role_statements".clone(),
+                "hooks".clone(),
+                "teams_enabled".clone(),
+                "teams_default_team_enabled".clone(),
+                "teams_maximum_teams".clone(),
+                "teams_maximum_members_per_team".clone(),
+                "teams_allow_removing_all_teams".clone(),
+                "dynamic_access_control_enabled".clone(),
+                "dynamic_maximum_roles_per_organization".clone(),
+            ], "auth.organization")?
+            let mut_statements: Vec<bloody_auth.AccessStatement> =
+                Vec.new<bloody_auth.AccessStatement>()
+            match table.get("statements") {
+                .None => (),
+                .Some(value) => mut_statements = parse_access_statements(value, "auth.organization.statements")?,
+            }
+            let mut_roles: Vec<bloody_auth.AccessRoleDefinition> =
+                Vec.new<bloody_auth.AccessRoleDefinition>()
+            match table.get("role_statements") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["role".clone(), "resource".clone(), "actions".clone()], "auth.organization.role_statements")?
+                                    let role_name: str = required_str(item.clone(), "role")?
+                                    let statement: bloody_auth.AccessStatement = bloody_auth.AccessStatement {
+                                        resource: required_str(item.clone(), "resource")?,
+                                        actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                                    }
+                                    let found: Option<u64> = Option.None
+                                    let ri: u64 = 0u64
+                                    while ri < mut_roles.len() {
+                                        if mut_roles[ri].name == role_name {
+                                            found = Option.Some(ri)
+                                        }
+                                        ri += 1u64
+                                    }
+                                    match found {
+                                        .Some(index) => {
+                                            let existing: Vec<bloody_auth.AccessStatement> = mut_roles[index].statements.clone()
+                                            existing.push(statement)
+                                            mut_roles[index] = bloody_auth.AccessRoleDefinition {
+                                                name: role_name.clone(),
+                                                statements: existing,
+                                            }
+                                        },
+                                        .None => {
+                                            let list: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+                                            list.push(statement)
+                                            mut_roles.push(bloody_auth.AccessRoleDefinition {
+                                                name: role_name,
+                                                statements: list,
+                                            })
+                                        },
+                                    }
+                                },
+                                _ => fail invalid_config("auth.organization.role_statements entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.organization.role_statements must be an array of tables"),
+                },
+            }
+            let mut_hooks: Vec<bloody_auth.OrganizationHookEffect> =
+                Vec.new<bloody_auth.OrganizationHookEffect>()
+            match table.get("hooks") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["kind".clone(), "name".clone(), "veto_value".clone(), "data_json".clone()], "auth.organization.hooks")?
+                                    let veto_text: str = opt_str(item.clone(), "veto_value", "".clone())?
+                                    let veto: Option<str> = if veto_text.is_empty() {
+                                        Option.None
+                                    } else {
+                                        Option.Some(veto_text)
+                                    };
+                                    let data_text: str = opt_str(item.clone(), "data_json", "".clone())?
+                                    let data_json: Option<str> = if data_text.is_empty() {
+                                        Option.None
+                                    } else {
+                                        let parsed: Result<std.json.Value, std.json.Bad> = try {
+                                            Result.Ok(std.json.Value.parse(data_text.clone())?)
+                                        } catch {
+                                            _ => fail invalid_config("data_json must be valid JSON")
+                                        };
+                                        match parsed {
+                                            .Ok(.Object { .. }) => Option.Some(data_text),
+                                            _ => fail invalid_config("data_json must be a JSON object"),
+                                        }
+                                    };
+                                    mut_hooks.push(bloody_auth.OrganizationHookEffect {
+                                        kind: required_str(item.clone(), "kind")?,
+                                        name: required_str(item, "name")?,
+                                        veto_value: veto,
+                                        data_json: data_json,
+                                    })
+                                },
+                                _ => fail invalid_config("auth.organization.hooks entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.organization.hooks must be an array of tables"),
+                },
+            }
+            bloody_auth.OrganizationSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.organization)?,
+                allow_user_to_create_organization: opt_bool(table.clone(), "allow_user_to_create_organization", defaults.allow_user_to_create_organization)?,
+                organization_limit: opt_u64_option(table.clone(), "organization_limit")?,
+                creator_role: opt_str(table.clone(), "creator_role", defaults.creator_role)?,
+                membership_limit: opt_u64(table.clone(), "membership_limit", defaults.membership_limit)?,
+                invitation_expires_in_seconds: opt_u64(table.clone(), "invitation_expires_in", defaults.invitation_expires_in_seconds)?,
+                invitation_limit: opt_u64(table.clone(), "invitation_limit", defaults.invitation_limit)?,
+                cancel_pending_invitations_on_reinvite: opt_bool(table.clone(), "cancel_pending_invitations_on_reinvite", defaults.cancel_pending_invitations_on_reinvite)?,
+                require_email_verification_on_invitation: opt_bool_option(table.clone(), "require_email_verification_on_invitation")?,
+                disable_organization_deletion: opt_bool(table.clone(), "disable_organization_deletion", defaults.disable_organization_deletion)?,
+                send_invitation_email: opt_bool(table.clone(), "send_invitation_email", defaults.send_invitation_email)?,
+                invitation_template: opt_str(table.clone(), "invitation_template", defaults.invitation_template)?,
+                invitation_effects: opt_str_array(table.clone(), "invitation_effects", Vec.new<str>())?,
+                hooks: mut_hooks,
+                statements: mut_statements,
+                roles: mut_roles,
+                teams_enabled: opt_bool(table.clone(), "teams_enabled", defaults.teams_enabled)?,
+                teams_default_team_enabled: opt_bool(table.clone(), "teams_default_team_enabled", defaults.teams_default_team_enabled)?,
+                teams_maximum_teams: opt_u64_option(table.clone(), "teams_maximum_teams")?,
+                teams_maximum_members_per_team: opt_u64_option(table.clone(), "teams_maximum_members_per_team")?,
+                teams_allow_removing_all_teams: opt_bool(table.clone(), "teams_allow_removing_all_teams", defaults.teams_allow_removing_all_teams)?,
+                dynamic_access_control_enabled: opt_bool(table.clone(), "dynamic_access_control_enabled", defaults.dynamic_access_control_enabled)?,
+                dynamic_maximum_roles_per_organization: opt_u64_option(table.clone(), "dynamic_maximum_roles_per_organization")?,
+            }
+        },
+    }
+}
+
+priv fn parse_admin(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.AdminSettings fails { HostError } {
+    let defaults: bloody_auth.AdminSettings =
+        bloody_auth.AdminSettings.default()
+    match table_field(auth, "admin")? {
+        .None => bloody_auth.AdminSettings {
+            enabled: features.admin,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "default_role".clone(),
+                "admin_roles".clone(),
+                "default_ban_reason".clone(),
+                "default_ban_expires_in".clone(),
+                "impersonation_session_duration".clone(),
+                "banned_user_message".clone(),
+                "allow_impersonating_admins".clone(),
+                "admin_user_ids".clone(),
+                "statements".clone(),
+                "role_statements".clone(),
+            ], "auth.admin")?
+            let mut_statements: Vec<bloody_auth.AccessStatement> =
+                Vec.new<bloody_auth.AccessStatement>()
+            match table.get("statements") {
+                .None => (),
+                .Some(value) => mut_statements = parse_access_statements(value, "auth.admin.statements")?,
+            }
+            let mut_roles: Vec<bloody_auth.AccessRoleDefinition> =
+                Vec.new<bloody_auth.AccessRoleDefinition>()
+            match table.get("role_statements") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), ["role".clone(), "resource".clone(), "actions".clone()], "auth.admin.role_statements")?
+                                    let role_name: str = required_str(item.clone(), "role")?
+                                    let statement: bloody_auth.AccessStatement = bloody_auth.AccessStatement {
+                                        resource: required_str(item.clone(), "resource")?,
+                                        actions: opt_str_array(item, "actions", Vec.new<str>())?,
+                                    }
+                                    let found: Option<u64> = Option.None
+                                    let ri: u64 = 0u64
+                                    while ri < mut_roles.len() {
+                                        if mut_roles[ri].name == role_name {
+                                            found = Option.Some(ri)
+                                        }
+                                        ri += 1u64
+                                    }
+                                    match found {
+                                        .Some(index) => {
+                                            let existing: Vec<bloody_auth.AccessStatement> = mut_roles[index].statements.clone()
+                                            existing.push(statement)
+                                            mut_roles[index] = bloody_auth.AccessRoleDefinition {
+                                                name: role_name.clone(),
+                                                statements: existing,
+                                            }
+                                        },
+                                        .None => {
+                                            let list: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+                                            list.push(statement)
+                                            mut_roles.push(bloody_auth.AccessRoleDefinition {
+                                                name: role_name,
+                                                statements: list,
+                                            })
+                                        },
+                                    }
+                                },
+                                _ => fail invalid_config("auth.admin.role_statements entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.admin.role_statements must be an array of tables"),
+                },
+            }
+            let admin_roles: Vec<str> = parse_admin_roles(
+                table.clone(),
+                defaults.admin_roles.clone(),
+            )?
+            let admin_roles_explicit: bool = match table.get("admin_roles") {
+                .None => false,
+                .Some(_) => true,
+            }
+            let ban_reason_text: str = opt_str(
+                table.clone(),
+                "default_ban_reason",
+                "".clone(),
+            )?
+            let default_ban_reason: Option<str> = if ban_reason_text.is_empty() {
+                Option.None
+            } else {
+                Option.Some(ban_reason_text)
+            }
+            bloody_auth.AdminSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.admin)?,
+                default_role: opt_str(table.clone(), "default_role", defaults.default_role)?,
+                admin_roles: admin_roles,
+                admin_roles_explicit: admin_roles_explicit,
+                default_ban_reason: default_ban_reason,
+                default_ban_expires_in: opt_f64_option(table.clone(), "default_ban_expires_in")?,
+                impersonation_session_duration: opt_f64_option(table.clone(), "impersonation_session_duration")?,
+                banned_user_message: opt_str(table.clone(), "banned_user_message", defaults.banned_user_message)?,
+                allow_impersonating_admins: opt_bool(table.clone(), "allow_impersonating_admins", defaults.allow_impersonating_admins)?,
+                admin_user_ids: opt_str_array(table.clone(), "admin_user_ids", Vec.new<str>())?,
+                statements: mut_statements,
+                roles: mut_roles,
+            }
+        },
+    }
+}
+
+priv fn parse_anonymous(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.AnonymousSettings fails { HostError } {
+    let defaults: bloody_auth.AnonymousSettings =
+        bloody_auth.AnonymousSettings.default()
+    match table_field(auth, "anonymous")? {
+        .None => bloody_auth.AnonymousSettings {
+            enabled: features.anonymous,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "email_domain_name".clone(),
+                "disable_delete_anonymous_user".clone(),
+                "generate_name_kind".clone(),
+                "generate_name_value".clone(),
+                "generate_random_email_kind".clone(),
+                "generate_random_email_value".clone(),
+                "generate_random_email_domain".clone(),
+                "on_link_account_effects".clone(),
+            ], "auth.anonymous")?
+            let name_kind_text: str = opt_str(
+                table.clone(),
+                "generate_name_kind",
+                "default".clone(),
+            )?
+            let name_kind: bloody_auth.AnonymousNameKind =
+                if name_kind_text == "default" {
+                    .Default
+                } else if name_kind_text == "fixed" {
+                    .Fixed
+                } else if name_kind_text == "prefix" {
+                    .Prefix
+                } else {
+                    fail invalid_config("unknown anonymous generate_name_kind")
+                }
+            let email_kind_text: str = opt_str(
+                table.clone(),
+                "generate_random_email_kind",
+                "default".clone(),
+            )?
+            let email_kind: bloody_auth.AnonymousEmailKind =
+                if email_kind_text == "default" {
+                    .Default
+                } else if email_kind_text == "fixed" {
+                    .Fixed
+                } else if email_kind_text == "prefix" {
+                    .Prefix
+                } else {
+                    fail invalid_config("unknown anonymous generate_random_email_kind")
+                }
+            let domain_text: str = opt_str(
+                table.clone(),
+                "email_domain_name",
+                "".clone(),
+            )?
+            let email_domain_name: Option<str> = if domain_text.is_empty() {
+                Option.None
+            } else {
+                Option.Some(domain_text)
+            }
+            bloody_auth.AnonymousSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.anonymous)?,
+                email_domain_name: email_domain_name,
+                disable_delete_anonymous_user: opt_bool(
+                    table.clone(),
+                    "disable_delete_anonymous_user",
+                    defaults.disable_delete_anonymous_user,
+                )?,
+                generate_name: bloody_auth.AnonymousNameGenerator {
+                    kind: name_kind,
+                    value: opt_str(table.clone(), "generate_name_value", "".clone())?,
+                },
+                generate_random_email: bloody_auth.AnonymousEmailGenerator {
+                    kind: email_kind,
+                    value: opt_str(table.clone(), "generate_random_email_value", "".clone())?,
+                    domain: opt_str(table.clone(), "generate_random_email_domain", "".clone())?,
+                },
+                on_link_account_effects: opt_str_array(
+                    table.clone(),
+                    "on_link_account_effects",
+                    Vec.new<str>(),
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_username_replacements(
+    table: toml.Value,
+    key: str,
+    label: str,
+) -> Vec<bloody_auth.NormalizationReplacement> fails { HostError } {
+    let out: Vec<bloody_auth.NormalizationReplacement> =
+        Vec.new<bloody_auth.NormalizationReplacement>()
+    match table.get(key) {
+        .None => (),
+        .Some(value) => match value {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Table { .. } => {
+                            check_keys(
+                                item.clone(),
+                                ["from".clone(), "to".clone()],
+                                label.clone(),
+                            )?
+                            out.push(bloody_auth.NormalizationReplacement {
+                                from: required_str(item.clone(), "from")?,
+                                to: required_str(item.clone(), "to")?,
+                            })
+                        },
+                        _ => fail invalid_config("${label} entries must be tables"),
+                    }
+                }
+            },
+            _ => fail invalid_config("${label} must be an array of tables"),
+        },
+    }
+    out
+}
+
+priv fn parse_username_normalization(
+    table: toml.Value,
+    prefix: str,
+    defaults: bloody_auth.UsernameNormalization,
+) -> bloody_auth.UsernameNormalization fails { HostError } {
+    let kind_key: str = "${prefix}_normalization_kind".clone()
+    let lower_key: str = "${prefix}_normalization_lowercase".clone()
+    let remove_key: str = "${prefix}_normalization_remove_chars".clone()
+    let repl_key: str = "${prefix}_normalization_replacements".clone()
+    let default_kind: str = match defaults.kind {
+        .DefaultLowercase => "lowercase".clone(),
+        .None => "none".clone(),
+        .Rule => "rule".clone(),
+    }
+    let kind_text: str = opt_str(table.clone(), kind_key, default_kind)?
+    let kind: bloody_auth.NormalizationKind = if kind_text == "lowercase" {
+        .DefaultLowercase
+    } else if kind_text == "none" {
+        .None
+    } else if kind_text == "rule" {
+        .Rule
+    } else {
+        fail invalid_config("unknown username normalization kind")
+    }
+    let default_lowercase: bool = match defaults.kind {
+        .DefaultLowercase => true,
+        .None => false,
+        .Rule => defaults.lowercase,
+    }
+    let label: str = "auth.username.${repl_key}".clone()
+    let replacements: Vec<bloody_auth.NormalizationReplacement> =
+        if table.get(repl_key.clone()) is .Some { .. } {
+            parse_username_replacements(table.clone(), repl_key, label)?
+        } else {
+            defaults.replacements.clone()
+        }
+    bloody_auth.UsernameNormalization {
+        kind: kind,
+        lowercase: opt_bool(table.clone(), lower_key, default_lowercase)?,
+        remove_chars: opt_str(table.clone(), remove_key, defaults.remove_chars)?,
+        replacements: replacements,
+    }
+}
+
+priv fn parse_username(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.UsernameSettings fails { HostError } {
+    let defaults: bloody_auth.UsernameSettings =
+        bloody_auth.UsernameSettings.default()
+    match table_field(auth, "username")? {
+        .None => bloody_auth.UsernameSettings {
+            enabled: features.username,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "min_username_length".clone(),
+                "max_username_length".clone(),
+                "username_validator_kind".clone(),
+                "username_validator_value".clone(),
+                "display_username_validator_kind".clone(),
+                "display_username_validator_value".clone(),
+                "username_normalization_kind".clone(),
+                "username_normalization_lowercase".clone(),
+                "username_normalization_remove_chars".clone(),
+                "username_normalization_replacements".clone(),
+                "display_username_normalization_kind".clone(),
+                "display_username_normalization_lowercase".clone(),
+                "display_username_normalization_remove_chars".clone(),
+                "display_username_normalization_replacements".clone(),
+                "username_validation_order".clone(),
+                "display_username_validation_order".clone(),
+                "immutable_username".clone(),
+                "display_username".clone(),
+            ], "auth.username")?
+            let validator_kind_text: str = opt_str(
+                table.clone(),
+                "username_validator_kind",
+                "default".clone(),
+            )?
+            let validator_kind: bloody_auth.UsernameValidatorKind =
+                if validator_kind_text == "default" {
+                    .Default
+                } else if validator_kind_text == "prefix" {
+                    .Prefix
+                } else if validator_kind_text == "chars" {
+                    .Chars
+                } else {
+                    fail invalid_config("unknown username_validator_kind")
+                }
+            let display_validator_text: str = opt_str(
+                table.clone(),
+                "display_username_validator_kind",
+                "none".clone(),
+            )?
+            let display_validator_kind: bloody_auth.UsernameValidatorKind =
+                if display_validator_text == "none" {
+                    .None
+                } else if display_validator_text == "prefix" {
+                    .Prefix
+                } else if display_validator_text == "chars" {
+                    .Chars
+                } else {
+                    fail invalid_config("unknown display_username_validator_kind")
+                }
+            let username_order: str = opt_str(
+                table.clone(),
+                "username_validation_order",
+                "pre-normalization".clone(),
+            )?
+            let display_order: str = opt_str(
+                table.clone(),
+                "display_username_validation_order",
+                "pre-normalization".clone(),
+            )?
+            let username_post: bool = if username_order == "post-normalization" {
+                true
+            } else if username_order == "pre-normalization" {
+                false
+            } else {
+                fail invalid_config("unknown username_validation_order")
+            }
+            let display_post: bool = if display_order == "post-normalization" {
+                true
+            } else if display_order == "pre-normalization" {
+                false
+            } else {
+                fail invalid_config("unknown display_username_validation_order")
+            }
+            bloody_auth.UsernameSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.username)?,
+                min_username_length: opt_u64(
+                    table.clone(),
+                    "min_username_length",
+                    defaults.min_username_length,
+                )?,
+                max_username_length: opt_u64(
+                    table.clone(),
+                    "max_username_length",
+                    defaults.max_username_length,
+                )?,
+                username_validator: bloody_auth.UsernameValidator {
+                    kind: validator_kind,
+                    value: opt_str(table.clone(), "username_validator_value", "".clone())?,
+                },
+                display_username_validator: bloody_auth.UsernameValidator {
+                    kind: display_validator_kind,
+                    value: opt_str(
+                        table.clone(),
+                        "display_username_validator_value",
+                        "".clone(),
+                    )?,
+                },
+                username_normalization: parse_username_normalization(
+                    table.clone(),
+                    "username".clone(),
+                    defaults.username_normalization.clone(),
+                )?,
+                display_username_normalization: parse_username_normalization(
+                    table.clone(),
+                    "display_username".clone(),
+                    defaults.display_username_normalization.clone(),
+                )?,
+                username_validation_post: username_post,
+                display_username_validation_post: display_post,
+                immutable_username: opt_bool(
+                    table.clone(),
+                    "immutable_username",
+                    defaults.immutable_username,
+                )?,
+                include_display_username: opt_bool(
+                    table.clone(),
+                    "display_username",
+                    defaults.include_display_username,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_value_generator_kind(
+    text: str,
+    label: str,
+) -> bloody_auth.ValueGeneratorKind fails { HostError } {
+    if text == "default" {
+        .Default
+    } else if text == "fixed" {
+        .Fixed
+    } else if text == "prefix" {
+        .Prefix
+    } else if text == "suffix" {
+        .Suffix
+    } else {
+        fail invalid_config("unknown ${label}")
+    }
+}
+
+priv fn parse_email_otp_store_mode(
+    text: str,
+) -> bloody_auth.EmailOtpStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "hashed" {
+        .Hashed
+    } else if text == "encrypted" {
+        .Encrypted
+    } else if text == "custom_hash" {
+        .CustomHashSha256Hex
+    } else if text == "custom_encrypt" {
+        .CustomEncrypted
+    } else {
+        fail invalid_config("unknown email OTP store mode")
+    }
+}
+
+priv fn parse_magic_link_store_mode(
+    text: str,
+) -> bloody_auth.MagicLinkStoreMode fails { HostError } {
+    if text == "plain" {
+        .Plain
+    } else if text == "hashed" {
+        .Hashed
+    } else if text == "custom_hash" {
+        .CustomHashSha256Hex
+    } else {
+        fail invalid_config("unknown magic link store mode")
+    }
+}
+
+priv fn parse_magic_link(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.MagicLinkSettings fails { HostError } {
+    let defaults: bloody_auth.MagicLinkSettings =
+        bloody_auth.MagicLinkSettings.default()
+    match table_field(auth, "magic_link")? {
+        .None => bloody_auth.MagicLinkSettings {
+            enabled: features.magic_link,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "expires_in".clone(),
+                "allowed_attempts".clone(),
+                "disable_sign_up".clone(),
+                "rate_limit_window".clone(),
+                "rate_limit_max".clone(),
+                "generate_kind".clone(),
+                "generate_value".clone(),
+                "store_token".clone(),
+                "send_magic_link_configured".clone(),
+                "send_magic_link_template".clone(),
+                "send_magic_link_effects".clone(),
+            ], "auth.magic_link")?
+            let generate_kind: bloody_auth.ValueGeneratorKind =
+                parse_value_generator_kind(
+                    opt_str(table.clone(), "generate_kind", "default".clone())?,
+                    "magic_link generate_kind",
+                )?
+            bloody_auth.MagicLinkSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.magic_link)?,
+                expires_in_seconds: opt_u64(
+                    table.clone(),
+                    "expires_in",
+                    defaults.expires_in_seconds,
+                )?,
+                allowed_attempts: opt_u64(
+                    table.clone(),
+                    "allowed_attempts",
+                    defaults.allowed_attempts,
+                )?,
+                disable_sign_up: opt_bool(
+                    table.clone(),
+                    "disable_sign_up",
+                    defaults.disable_sign_up,
+                )?,
+                rate_limit_window_seconds: opt_u64(
+                    table.clone(),
+                    "rate_limit_window",
+                    defaults.rate_limit_window_seconds,
+                )?,
+                rate_limit_max_requests: opt_u64(
+                    table.clone(),
+                    "rate_limit_max",
+                    defaults.rate_limit_max_requests,
+                )?,
+                generate_kind: generate_kind,
+                generate_value: opt_str(
+                    table.clone(),
+                    "generate_value",
+                    "".clone(),
+                )?,
+                store_token: parse_magic_link_store_mode(opt_str(
+                    table.clone(),
+                    "store_token",
+                    "plain".clone(),
+                )?)?,
+                send_magic_link_configured: opt_bool(
+                    table.clone(),
+                    "send_magic_link_configured",
+                    defaults.send_magic_link_configured,
+                )?,
+                send_magic_link_template: opt_str(
+                    table.clone(),
+                    "send_magic_link_template",
+                    "".clone(),
+                )?,
+                send_magic_link_effects: opt_str_array(
+                    table,
+                    "send_magic_link_effects",
+                    defaults.send_magic_link_effects,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_multi_session(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.MultiSessionSettings fails { HostError } {
+    let defaults: bloody_auth.MultiSessionSettings =
+        bloody_auth.MultiSessionSettings.default()
+    match table_field(auth, "multi_session")? {
+        .None => bloody_auth.MultiSessionSettings {
+            enabled: features.multi_session,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "maximum_sessions".clone(),
+            ], "auth.multi_session")?
+            bloody_auth.MultiSessionSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.multi_session)?,
+                maximum_sessions: opt_u64(
+                    table,
+                    "maximum_sessions",
+                    defaults.maximum_sessions,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_last_login_method(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.LastLoginMethodSettings fails { HostError } {
+    let defaults: bloody_auth.LastLoginMethodSettings =
+        bloody_auth.LastLoginMethodSettings.default()
+    match table_field(auth, "last_login_method")? {
+        .None => bloody_auth.LastLoginMethodSettings {
+            enabled: features.last_login_method,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "cookie_name".clone(),
+                "max_age".clone(),
+                "store_in_database".clone(),
+                "field_column".clone(),
+                "before_store_cookie_mode".clone(),
+                "before_store_cookie_methods".clone(),
+                "resolver_rules".clone(),
+            ], "auth.last_login_method")?
+            let rules: Vec<bloody_auth.LastLoginMethodResolverRule> =
+                Vec.new<bloody_auth.LastLoginMethodResolverRule>()
+            match table.get("resolver_rules") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "match".clone(),
+                                        "value".clone(),
+                                        "method".clone(),
+                                    ], "auth.last_login_method.resolver_rules")?
+                                    let match_text: str =
+                                        required_str(item.clone(), "match")?
+                                    let match_kind: bloody_auth.LastLoginMethodMatchKind =
+                                        if match_text == "exact" {
+                                            .Exact
+                                        } else if match_text == "prefix" {
+                                            .Prefix
+                                        } else if match_text == "contains" {
+                                            .Contains
+                                        } else {
+                                            fail invalid_config(
+                                                "unknown last_login_method resolver match",
+                                            )
+                                        }
+                                    rules.push(bloody_auth.LastLoginMethodResolverRule {
+                                        match_kind: match_kind,
+                                        value: required_str(item.clone(), "value")?,
+                                        method: required_str(item, "method")?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.last_login_method.resolver_rules entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "resolver_rules must be an array of tables",
+                    ),
+                },
+            }
+            let mode_text: str = opt_str(
+                table.clone(),
+                "before_store_cookie_mode",
+                "allow".clone(),
+            )?
+            let mode: bloody_auth.LastLoginMethodCookieMode = if mode_text == "allow" {
+                .Allow
+            } else if mode_text == "deny" {
+                .Deny
+            } else if mode_text == "fail" {
+                .Fail
+            } else if mode_text == "allow_methods" {
+                .AllowMethods
+            } else if mode_text == "deny_methods" {
+                .DenyMethods
+            } else {
+                fail invalid_config("unknown last_login_method cookie mode")
+            }
+            let methods: Vec<str> = opt_str_array(
+                table.clone(),
+                "before_store_cookie_methods",
+                Vec.new<str>(),
+            )?
+            bloody_auth.LastLoginMethodSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.last_login_method)?,
+                cookie_name: opt_str(
+                    table.clone(),
+                    "cookie_name",
+                    defaults.cookie_name.clone(),
+                )?,
+                max_age_seconds: opt_u64(
+                    table.clone(),
+                    "max_age",
+                    defaults.max_age_seconds,
+                )?,
+                store_in_database: opt_bool(
+                    table.clone(),
+                    "store_in_database",
+                    defaults.store_in_database,
+                )?,
+                field_column: opt_str(
+                    table.clone(),
+                    "field_column",
+                    defaults.field_column.clone(),
+                )?,
+                resolver_rules: rules,
+                before_store_cookie: bloody_auth.LastLoginMethodCookiePolicy {
+                    mode: mode,
+                    methods: methods,
+                },
+            }
+        },
+    }
+}
+
+priv fn parse_custom_session(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.CustomSessionSettings fails { HostError } {
+    let defaults: bloody_auth.CustomSessionSettings =
+        bloody_auth.CustomSessionSettings.default()
+    match table_field(auth, "custom_session")? {
+        .None => bloody_auth.CustomSessionSettings {
+            enabled: features.custom_session,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "mutate_list_device_sessions".clone(),
+                "include_user".clone(),
+                "include_session".clone(),
+                "fields".clone(),
+            ], "auth.custom_session")?
+            let fields: Vec<bloody_auth.CustomSessionFieldSpec> =
+                Vec.new<bloody_auth.CustomSessionFieldSpec>()
+            match table.get("fields") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "name".clone(),
+                                        "source".clone(),
+                                    ], "auth.custom_session.fields")?
+                                    fields.push(bloody_auth.CustomSessionFieldSpec {
+                                        name: required_str(item.clone(), "name")?,
+                                        source: required_str(item, "source")?,
+                                    })
+                                },
+                                _ => fail invalid_config(
+                                    "auth.custom_session.fields entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "custom_session.fields must be an array of tables",
+                    ),
+                },
+            }
+            bloody_auth.CustomSessionSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.custom_session)?,
+                mutate_list_device_sessions: opt_bool(
+                    table.clone(),
+                    "mutate_list_device_sessions",
+                    defaults.mutate_list_device_sessions,
+                )?,
+                include_user: opt_bool(
+                    table.clone(),
+                    "include_user",
+                    defaults.include_user,
+                )?,
+                include_session: opt_bool(
+                    table.clone(),
+                    "include_session",
+                    defaults.include_session,
+                )?,
+                fields: fields,
+            }
+        },
+    }
+}
+
+priv fn parse_email_otp(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.EmailOtpSettings fails { HostError } {
+    let defaults: bloody_auth.EmailOtpSettings =
+        bloody_auth.EmailOtpSettings.default()
+    match table_field(auth, "email_otp")? {
+        .None => bloody_auth.EmailOtpSettings {
+            enabled: features.email_otp,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "otp_length".clone(),
+                "expires_in".clone(),
+                "generate_kind".clone(),
+                "generate_value".clone(),
+                "send_verification_on_sign_up".clone(),
+                "disable_sign_up".clone(),
+                "allowed_attempts".clone(),
+                "store_otp".clone(),
+                "resend_strategy".clone(),
+                "change_email_enabled".clone(),
+                "change_email_verify_current_email".clone(),
+                "override_default_email_verification".clone(),
+                "rate_limit_window".clone(),
+                "rate_limit_max".clone(),
+                "send_otp_configured".clone(),
+                "send_otp_template".clone(),
+                "send_otp_effects".clone(),
+            ], "auth.email_otp")?
+            let generate_kind: bloody_auth.ValueGeneratorKind =
+                parse_value_generator_kind(
+                    opt_str(table.clone(), "generate_kind", "default".clone())?,
+                    "email_otp generate_kind",
+                )?
+            bloody_auth.EmailOtpSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.email_otp)?,
+                otp_length: opt_u64(
+                    table.clone(),
+                    "otp_length",
+                    defaults.otp_length,
+                )?,
+                expires_in_seconds: opt_u64(
+                    table.clone(),
+                    "expires_in",
+                    defaults.expires_in_seconds,
+                )?,
+                generate_kind: generate_kind,
+                generate_value: opt_str(table.clone(), "generate_value", "".clone())?,
+                send_verification_on_sign_up: opt_bool(
+                    table.clone(),
+                    "send_verification_on_sign_up",
+                    defaults.send_verification_on_sign_up,
+                )?,
+                disable_sign_up: opt_bool(
+                    table.clone(),
+                    "disable_sign_up",
+                    defaults.disable_sign_up,
+                )?,
+                allowed_attempts: opt_u64(
+                    table.clone(),
+                    "allowed_attempts",
+                    defaults.allowed_attempts,
+                )?,
+                store_otp: parse_email_otp_store_mode(opt_str(
+                    table.clone(),
+                    "store_otp",
+                    "plain".clone(),
+                )?)?,
+                resend_strategy: opt_str(
+                    table.clone(),
+                    "resend_strategy",
+                    defaults.resend_strategy,
+                )?,
+                change_email_enabled: opt_bool(
+                    table.clone(),
+                    "change_email_enabled",
+                    defaults.change_email_enabled,
+                )?,
+                change_email_verify_current_email: opt_bool(
+                    table.clone(),
+                    "change_email_verify_current_email",
+                    defaults.change_email_verify_current_email,
+                )?,
+                override_default_email_verification: opt_bool(
+                    table.clone(),
+                    "override_default_email_verification",
+                    defaults.override_default_email_verification,
+                )?,
+                rate_limit_window_seconds: opt_u64(
+                    table.clone(),
+                    "rate_limit_window",
+                    defaults.rate_limit_window_seconds,
+                )?,
+                rate_limit_max_requests: opt_u64(
+                    table.clone(),
+                    "rate_limit_max",
+                    defaults.rate_limit_max_requests,
+                )?,
+                send_otp_configured: opt_bool(
+                    table.clone(),
+                    "send_otp_configured",
+                    defaults.send_otp_configured,
+                )?,
+                send_otp_template: opt_str(
+                    table.clone(),
+                    "send_otp_template",
+                    defaults.send_otp_template,
+                )?,
+                send_otp_effects: opt_str_array(
+                    table,
+                    "send_otp_effects",
+                    defaults.send_otp_effects,
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_phone_validator_kind(
+    text: str,
+) -> bloody_auth.PhoneNumberValidatorKind fails { HostError } {
+    if text == "any" {
+        .Any
+    } else if text == "prefix" {
+        .Prefix
+    } else if text == "suffix" {
+        .Suffix
+    } else if text == "exact" {
+        .Exact
+    } else if text == "chars" {
+        .Chars
+    } else if text == "e164" {
+        .E164
+    } else if text == "digits" {
+        .Digits
+    } else if text == "regex" {
+        .Regex
+    } else {
+        fail invalid_config("unknown phone_number validator_kind")
+    }
+}
+
+priv fn parse_phone_verify_mode(
+    text: str,
+) -> bloody_auth.PhoneVerifyMode fails { HostError } {
+    if text == "default" {
+        .Default
+    } else if text == "fixed" {
+        .Fixed
+    } else if text == "prefix" {
+        .Prefix
+    } else {
+        fail invalid_config("unknown phone_number verify_otp_mode")
+    }
+}
+
+priv fn parse_phone_number(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.PhoneNumberSettings fails { HostError } {
+    let defaults: bloody_auth.PhoneNumberSettings =
+        bloody_auth.PhoneNumberSettings.default()
+    match table_field(auth, "phone_number")? {
+        .None => bloody_auth.PhoneNumberSettings {
+            enabled: features.phone_number,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "otp_length".clone(),
+                "expires_in".clone(),
+                "allowed_attempts".clone(),
+                "send_otp_configured".clone(),
+                "send_otp_template".clone(),
+                "send_otp_effects".clone(),
+                "send_password_reset_configured".clone(),
+                "send_password_reset_template".clone(),
+                "send_password_reset_effects".clone(),
+                "validator_kind".clone(),
+                "validator_value".clone(),
+                "require_verification".clone(),
+                "sign_up_on_verification".clone(),
+                "temp_email_kind".clone(),
+                "temp_email_value".clone(),
+                "temp_name_kind".clone(),
+                "temp_name_value".clone(),
+                "verify_otp_mode".clone(),
+                "verify_otp_value".clone(),
+                "callback_on_verification_effects".clone(),
+            ], "auth.phone_number")?
+            bloody_auth.PhoneNumberSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.phone_number)?,
+                otp_length: opt_u64(
+                    table.clone(),
+                    "otp_length",
+                    defaults.otp_length,
+                )?,
+                expires_in_seconds: opt_u64(
+                    table.clone(),
+                    "expires_in",
+                    defaults.expires_in_seconds,
+                )?,
+                allowed_attempts: opt_u64(
+                    table.clone(),
+                    "allowed_attempts",
+                    defaults.allowed_attempts,
+                )?,
+                send_otp_configured: opt_bool(
+                    table.clone(),
+                    "send_otp_configured",
+                    defaults.send_otp_configured,
+                )?,
+                send_otp_template: opt_str(
+                    table.clone(),
+                    "send_otp_template",
+                    defaults.send_otp_template,
+                )?,
+                send_otp_effects: opt_str_array(
+                    table.clone(),
+                    "send_otp_effects",
+                    defaults.send_otp_effects,
+                )?,
+                send_password_reset_configured: opt_bool(
+                    table.clone(),
+                    "send_password_reset_configured",
+                    defaults.send_password_reset_configured,
+                )?,
+                send_password_reset_template: opt_str(
+                    table.clone(),
+                    "send_password_reset_template",
+                    defaults.send_password_reset_template,
+                )?,
+                send_password_reset_effects: opt_str_array(
+                    table.clone(),
+                    "send_password_reset_effects",
+                    defaults.send_password_reset_effects,
+                )?,
+                validator_kind: parse_phone_validator_kind(opt_str(
+                    table.clone(),
+                    "validator_kind",
+                    "any".clone(),
+                )?)?,
+                validator_value: opt_str(
+                    table.clone(),
+                    "validator_value",
+                    defaults.validator_value,
+                )?,
+                require_verification: opt_bool(
+                    table.clone(),
+                    "require_verification",
+                    defaults.require_verification,
+                )?,
+                sign_up_on_verification: opt_bool(
+                    table.clone(),
+                    "sign_up_on_verification",
+                    defaults.sign_up_on_verification,
+                )?,
+                temp_email_kind: parse_value_generator_kind(
+                    opt_str(
+                        table.clone(),
+                        "temp_email_kind",
+                        "prefix".clone(),
+                    )?,
+                    "phone_number temp_email_kind",
+                )?,
+                temp_email_value: opt_str(
+                    table.clone(),
+                    "temp_email_value",
+                    defaults.temp_email_value,
+                )?,
+                temp_name_kind: parse_value_generator_kind(
+                    opt_str(
+                        table.clone(),
+                        "temp_name_kind",
+                        "default".clone(),
+                    )?,
+                    "phone_number temp_name_kind",
+                )?,
+                temp_name_value: opt_str(
+                    table.clone(),
+                    "temp_name_value",
+                    defaults.temp_name_value,
+                )?,
+                verify_otp_mode: parse_phone_verify_mode(opt_str(
+                    table.clone(),
+                    "verify_otp_mode",
+                    "default".clone(),
+                )?)?,
+                verify_otp_value: opt_str(
+                    table.clone(),
+                    "verify_otp_value",
+                    defaults.verify_otp_value,
+                )?,
+                callback_on_verification_effects: opt_str_array(
+                    table,
+                    "callback_on_verification_effects",
+                    defaults.callback_on_verification_effects,
+                )?,
             }
         },
     }
@@ -2067,6 +4789,7 @@ priv fn parse_change_email(
 priv struct HookEffectPair {
     pub name: str,
     pub veto_value: Option<str>,
+    pub data_json: Option<str>,
 }
 
 priv fn parse_hook_effect_pairs(
@@ -2082,6 +4805,7 @@ priv fn parse_hook_effect_pairs(
                         check_keys(item.clone(), [
                             "name".clone(),
                             "veto_value".clone(),
+                            "data_json".clone(),
                         ], label)?
                         let name: str = required_str(item.clone(), "name")?
                         let veto: Option<str> = match item.get("veto_value") {
@@ -2095,9 +4819,29 @@ priv fn parse_hook_effect_pairs(
                                 _ => fail invalid_config("veto_value must be a string"),
                             },
                         }
+                        let data_json: Option<str> = match item.get("data_json") {
+                            .None => Option.None,
+                            .Some(data_value) => match data_value {
+                                .Str { v } => if v.is_empty() {
+                                    fail invalid_config("data_json must be non-empty")
+                                } else {
+                                    let parsed: Result<std.json.Value, std.json.Bad> = try {
+                                        Result.Ok(std.json.Value.parse(v.clone())?)
+                                    } catch {
+                                        _ => fail invalid_config("data_json must be valid JSON")
+                                    };
+                                    match parsed {
+                                        .Ok(.Object { .. }) => Option.Some(v.clone()),
+                                        _ => fail invalid_config("data_json must be a JSON object"),
+                                    }
+                                },
+                                _ => fail invalid_config("data_json must be a string"),
+                            },
+                        }
                         out.push(HookEffectPair {
                             name: name,
                             veto_value: veto,
+                            data_json: data_json,
                         })
                     },
                     _ => fail invalid_config("${label} entries must be tables"),
@@ -2136,6 +4880,7 @@ priv fn parse_verification_hook_effects(
         out.push(bloody_auth.VerificationHookEffect {
             name: pair.name.clone(),
             veto_value: pair.veto_value.clone(),
+            data_json: pair.data_json.clone(),
         })
     }
     out
@@ -2167,6 +4912,8 @@ priv fn parse_verification_hooks(
                 "create_after".clone(),
                 "delete_before".clone(),
                 "delete_after".clone(),
+                "update_before".clone(),
+                "update_after".clone(),
             ], "auth.verification_hooks")?
             bloody_auth.VerificationHookSettings {
                 create_before: parse_verification_hook_field(
@@ -2182,8 +4929,16 @@ priv fn parse_verification_hooks(
                     "delete_before".clone(),
                 )?,
                 delete_after: parse_verification_hook_field(
-                    table,
+                    table.clone(),
                     "delete_after".clone(),
+                )?,
+                update_before: parse_verification_hook_field(
+                    table.clone(),
+                    "update_before".clone(),
+                )?,
+                update_after: parse_verification_hook_field(
+                    table,
+                    "update_after".clone(),
                 )?,
             }
         },
@@ -2483,6 +5238,8 @@ priv fn reject_plugins(auth: toml.Value) -> () fails { HostError } {
 /// non-empty probe-only setting at startup; embedded probe hosts keep fixtures.
 pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError } {
     let config: bloody_auth.Config = settings.config
+    // `auth.oauth.server_context_json` is a supported static production
+    // setting (not a probe fixture), so standalone hosts accept it.
     let has_fixture: bool =
         config.email_verification.verification_effects.len() > 0u64
         || config.email_verification.before_hook_effects.len() > 0u64
@@ -2497,8 +5254,20 @@ pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError 
         || config.verification_hooks.create_after.len() > 0u64
         || config.verification_hooks.delete_before.len() > 0u64
         || config.verification_hooks.delete_after.len() > 0u64
+        || config.verification_hooks.update_before.len() > 0u64
+        || config.verification_hooks.update_after.len() > 0u64
         || config.identity_hooks.after_create.len() > 0u64
         || config.delivery.effects.len() > 0u64
+        || config.two_factor.otp_delivery_effects.len() > 0u64
+        || config.organization.hooks.len() > 0u64
+        || config.organization.invitation_effects.len() > 0u64
+        || config.anonymous.on_link_account_effects.len() > 0u64
+        || config.email_otp.send_otp_effects.len() > 0u64
+        || config.phone_number.send_otp_effects.len() > 0u64
+        || config.phone_number.send_password_reset_effects.len() > 0u64
+        || config.phone_number.callback_on_verification_effects.len() > 0u64
+        || config.magic_link.send_magic_link_effects.len() > 0u64
+        || config.generic_oauth.has_probe_fixtures()
     if has_fixture {
         fail HostError.new(
             "probe_only_config",
@@ -2586,6 +5355,23 @@ pub fn load_settings(
         "account".clone(),
         "user".clone(),
         "oauth".clone(),
+        "one_tap".clone(),
+        "two_factor".clone(),
+        "organization".clone(),
+        "generic_oauth".clone(),
+        "oauth_popup".clone(),
+        "oauth_proxy".clone(),
+        "admin".clone(),
+        "anonymous".clone(),
+        "username".clone(),
+        "email_otp".clone(),
+        "phone_number".clone(),
+        "magic_link".clone(),
+        "multi_session".clone(),
+        "last_login_method".clone(),
+        "custom_session".clone(),
+        "captcha".clone(),
+        "haveibeenpwned".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -2618,11 +5404,44 @@ pub fn load_settings(
     let authority: bloody_auth.Authority = parse_authority(required_str(auth, "authority")?)?
     reject_plugins(auth)?
     let features: bloody_auth.Features = parse_features(auth)?
+    let two_factor: bloody_auth.TwoFactorSettings =
+        parse_two_factor(auth.clone(), features.clone())?
+    let organization: bloody_auth.OrganizationSettings =
+        parse_organization(auth.clone(), features.clone())?
+    let admin: bloody_auth.AdminSettings =
+        parse_admin(auth.clone(), features.clone())?
+    let anonymous: bloody_auth.AnonymousSettings =
+        parse_anonymous(auth.clone(), features.clone())?
+    let username: bloody_auth.UsernameSettings =
+        parse_username(auth.clone(), features.clone())?
+    let email_otp: bloody_auth.EmailOtpSettings =
+        parse_email_otp(auth.clone(), features.clone())?
+    let phone_number: bloody_auth.PhoneNumberSettings =
+        parse_phone_number(auth.clone(), features.clone())?
+    let magic_link: bloody_auth.MagicLinkSettings =
+        parse_magic_link(auth.clone(), features.clone())?
+    let multi_session: bloody_auth.MultiSessionSettings =
+        parse_multi_session(auth.clone(), features.clone())?
+    let last_login_method: bloody_auth.LastLoginMethodSettings =
+        parse_last_login_method(auth.clone(), features.clone())?
+    let custom_session: bloody_auth.CustomSessionSettings =
+        parse_custom_session(auth.clone(), features.clone())?
+    let captcha: bloody_auth.CaptchaSettings =
+        parse_captcha(auth.clone(), features.clone())?
+    let haveibeenpwned: bloody_auth.HaveIBeenPwnedSettings =
+        parse_haveibeenpwned(auth.clone(), features.clone())?
+    let generic_oauth: bloody_auth.GenericOAuthSettings =
+        parse_generic_oauth(auth.clone(), features.clone())?
+    let oauth_popup: bloody_auth.OAuthPopupSettings =
+        parse_oauth_popup(auth.clone())?
+    let oauth_proxy: bloody_auth.OAuthProxySettings =
+        parse_oauth_proxy(auth.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
     let parsed_account: ParsedAccount = parse_account(auth.clone())?
     let parsed_oauth: ParsedOAuth = parse_oauth(auth.clone())?
+    let one_tap: bloody_auth.OneTapSettings = parse_one_tap(auth.clone())?
     let validate_user_info: Option<bloody_auth.ValidateUserInfoRule> = parse_user(auth.clone())?
     let email_password: bloody_auth.EmailPassword = parse_email_password(auth.clone())?
     let email_verification: bloody_auth.EmailVerificationSettings =
@@ -2656,7 +5475,8 @@ pub fn load_settings(
         parse_id_generation(opt_str(auth, "id_generation", "text".clone())?)?
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
-    let models: Vec<bloody_auth.ModelConfig> = parse_models(auth.clone())?
+    let models: Vec<bloody_auth.ModelConfig> =
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone(), last_login_method.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -2804,7 +5624,24 @@ pub fn load_settings(
         encrypt_oauth_tokens: parsed_account.encrypt_oauth_tokens,
         account_linking: parsed_account.account_linking,
         oauth: parsed_oauth.settings.clone(),
+        one_tap: one_tap,
         validate_user_info: validate_user_info,
+        two_factor: two_factor,
+        organization: organization,
+        generic_oauth: generic_oauth,
+        oauth_popup: oauth_popup,
+        oauth_proxy: oauth_proxy,
+        admin: admin,
+        anonymous: anonymous,
+        username: username,
+        email_otp: email_otp,
+        phone_number: phone_number,
+        magic_link: magic_link,
+        multi_session: multi_session,
+        last_login_method: last_login_method,
+        custom_session: custom_session,
+        captcha: captcha,
+        haveibeenpwned: haveibeenpwned,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

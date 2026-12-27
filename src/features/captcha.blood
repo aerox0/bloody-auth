@@ -1,0 +1,1004 @@
+namespace bloody_auth
+
+// CAPTCHA request middleware implementing the pinned Better Auth v1.7.31
+// `captcha` plugin for all five provider entries: Cloudflare Turnstile,
+// Google reCAPTCHA, hCaptcha, CaptchaFox and Vercel BotID.
+
+pub const CAPTCHA_MISSING_RESPONSE_CODE: str = "MISSING_RESPONSE"
+pub const CAPTCHA_MISSING_RESPONSE_MESSAGE: str = "Missing CAPTCHA response"
+pub const CAPTCHA_VERIFICATION_FAILED_CODE: str = "VERIFICATION_FAILED"
+pub const CAPTCHA_VERIFICATION_FAILED_MESSAGE: str = "Captcha verification failed"
+pub const CAPTCHA_UNKNOWN_ERROR_CODE: str = "UNKNOWN_ERROR"
+pub const CAPTCHA_UNKNOWN_ERROR_MESSAGE: str = "Something went wrong"
+pub const CAPTCHA_SERVICE_UNAVAILABLE_MESSAGE: str = "CAPTCHA service unavailable"
+pub const CAPTCHA_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+
+pub fn captcha_provider_name(provider: CaptchaProvider) -> str {
+    match provider {
+        .CloudflareTurnstile => "cloudflare-turnstile".clone(),
+        .GoogleRecaptcha => "google-recaptcha".clone(),
+        .HCaptcha => "hcaptcha".clone(),
+        .CaptchaFox => "captchafox".clone(),
+        .VercelBotId => "vercel-botid".clone(),
+    }
+}
+
+pub fn captcha_site_verify_url(provider: CaptchaProvider) -> str {
+    match provider {
+        .CloudflareTurnstile => "https://challenges.cloudflare.com/turnstile/v0/siteverify".clone(),
+        .GoogleRecaptcha => "https://www.google.com/recaptcha/api/siteverify".clone(),
+        .HCaptcha => "https://api.hcaptcha.com/siteverify".clone(),
+        .CaptchaFox => "https://api.captchafox.com/siteverify".clone(),
+        .VercelBotId => "".clone(),
+    }
+}
+
+priv fn captcha_error_reply(status: u16, code: str, message: str) -> Reply {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    error_reply(AuthError.new(cause, status, code, message))
+}
+
+priv fn captcha_unknown_error() -> Reply {
+    captcha_error_reply(
+        500u16,
+        CAPTCHA_UNKNOWN_ERROR_CODE.clone(),
+        CAPTCHA_UNKNOWN_ERROR_MESSAGE.clone(),
+    )
+}
+
+priv fn captcha_service_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "captcha_service_unavailable".clone(),
+        CAPTCHA_SERVICE_UNAVAILABLE_MESSAGE.clone(),
+    )
+}
+
+fn captcha_strip_trailing_slashes(text: str) -> str {
+    let end: u64 = text.len
+    while end > 1u64 && text.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let out: str = text[0u64..end].clone()
+    if out.is_empty() {
+        "/".clone()
+    } else {
+        out
+    }
+}
+
+/// Mirror upstream `normalizePathname(request.url, basePath)`: WHATWG URL
+/// dot-segment resolution, trailing slash removal, and base-path stripping at
+/// a path-segment boundary only.
+pub fn captcha_normalize_pathname(request_path: str, base_path: str) -> str {
+    let mut_path: str = request_path.clone()
+    let resolved: Option<std.url.Url> = try {
+        Option.Some(std.url.parse("https://better-auth.invalid${request_path}")?)
+    } catch {
+        _ => Option.None,
+    };
+    match resolved {
+        .Some(value) => {
+            let href: str = value.href()
+            let origin: str = value.origin()
+            if href.starts_with(origin.clone()) && href.len >= origin.len {
+                mut_path = href[origin.len..href.len].clone()
+                let q: Option<u64> = try {
+                    Option.Some(mut_path.find("?")?)
+                } catch {
+                    _ => Option.None,
+                };
+                match q {
+                    .Some(at) => mut_path = mut_path[0u64..at].clone(),
+                    .None => (),
+                }
+                let h: Option<u64> = try {
+                    Option.Some(mut_path.find("#")?)
+                } catch {
+                    _ => Option.None,
+                };
+                match h {
+                    .Some(at) => mut_path = mut_path[0u64..at].clone(),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let pathname: str = captcha_strip_trailing_slashes(mut_path)
+    let normalized_base: str = captcha_strip_trailing_slashes(base_path.clone())
+    if normalized_base == "/" {
+        return pathname
+    }
+    if pathname == normalized_base {
+        return "/".clone()
+    }
+    if pathname.len > normalized_base.len
+        && pathname.starts_with(normalized_base.clone())
+        && pathname.byte(normalized_base.len) == 47u8
+    {
+        let rest: str = captcha_strip_trailing_slashes(
+            pathname[normalized_base.len..pathname.len].clone(),
+        )
+        return rest
+    }
+    pathname
+}
+
+pub fn captcha_header_value(call: Call, name: str) -> Option<str> {
+    for header in call.headers.clone() {
+        if header.name.eq_ignore_ascii_case(name) {
+            return Option.Some(header.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn captcha_remote_ip(call: Call) -> Option<str> {
+    if call.remote_addr.is_empty() {
+        Option.None
+    } else {
+        Option.Some(call.remote_addr.clone())
+    }
+}
+
+// Port of pinned `utils/wildcard.ts` (wildcard-match with default separator
+// true): `/` and `\` are separators, explicit pattern separators match one or
+// more sample separators, `*`/`?` stay within a segment, `**` crosses
+// segments, backslash escapes the next pattern character, and a trailing
+// pattern slash requires a trailing separator.
+@derive(Copy, Eq)
+priv enum CaptchaWcQuant {
+    One,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+@derive(Copy, Eq)
+priv enum CaptchaWcSep {
+    None,
+    Required,
+    Optional,
+}
+
+@derive(Copy, Eq)
+priv enum CaptchaWcEdgeKind {
+    Epsilon,
+    Sep,
+    NonSep,
+    Literal { byte: u8 },
+}
+
+@derive(Eq)
+priv struct CaptchaWcEdge {
+    pub kind: CaptchaWcEdgeKind,
+    pub to: u64,
+}
+
+@derive(Eq)
+priv struct CaptchaWcNfa {
+    pub edges: Vec<Vec<CaptchaWcEdge>>,
+}
+
+priv fn captcha_wc_new_state(mut nfa: CaptchaWcNfa) -> u64 {
+    let id: u64 = nfa.edges.len()
+    let row: Vec<CaptchaWcEdge> = Vec.new<CaptchaWcEdge>()
+    nfa.edges.push(row)
+    id
+}
+
+priv fn captcha_wc_add(
+    mut nfa: CaptchaWcNfa,
+    from: u64,
+    kind: CaptchaWcEdgeKind,
+    to: u64,
+) {
+    nfa.edges[from].push(CaptchaWcEdge { kind: kind, to: to })
+}
+
+priv fn captcha_wc_append_quant(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    kind: CaptchaWcEdgeKind,
+    quant: CaptchaWcQuant,
+) -> u64 {
+    let start: u64 = captcha_wc_new_state(mut nfa)
+    let end: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, start)
+    match quant {
+        .One => {
+            captcha_wc_add(mut nfa, start, kind, end)
+        },
+        .ZeroOrMore => {
+            captcha_wc_add(mut nfa, start, .Epsilon, end)
+            let middle: u64 = captcha_wc_new_state(mut nfa)
+            captcha_wc_add(mut nfa, start, kind, middle)
+            captcha_wc_add(mut nfa, middle, .Epsilon, start)
+            captcha_wc_add(mut nfa, middle, .Epsilon, end)
+        },
+        .OneOrMore => {
+            let middle: u64 = captcha_wc_new_state(mut nfa)
+            captcha_wc_add(mut nfa, start, kind, middle)
+            captcha_wc_add(mut nfa, middle, .Epsilon, start)
+            captcha_wc_add(mut nfa, middle, .Epsilon, end)
+        },
+    }
+    end
+}
+
+priv fn captcha_wc_append_fragment(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    frag_start: u64,
+    frag_end: u64,
+) -> u64 {
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, frag_start)
+    frag_end
+}
+
+priv fn captcha_wc_append_sep(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    sep: CaptchaWcSep,
+) -> u64 {
+    match sep {
+        .None => mut_end,
+        .Required => captcha_wc_append_quant(mut nfa, mut_end, .Sep, .OneOrMore),
+        .Optional => captcha_wc_append_quant(mut nfa, mut_end, .Sep, .ZeroOrMore),
+    }
+}
+
+priv fn captcha_wc_append_starred_group(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    sep: CaptchaWcSep,
+) -> u64 {
+    let inner_start: u64 = captcha_wc_new_state(mut nfa)
+    let mut_inner_end: u64 = inner_start
+    mut_inner_end = captcha_wc_append_quant(
+        mut nfa,
+        mut_inner_end,
+        .NonSep,
+        .ZeroOrMore,
+    )
+    mut_inner_end = captcha_wc_append_sep(mut nfa, mut_inner_end, sep)
+    let star_start: u64 = captcha_wc_new_state(mut nfa)
+    let star_end: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, star_start, .Epsilon, star_end)
+    captcha_wc_add(mut nfa, star_start, .Epsilon, inner_start)
+    captcha_wc_add(mut nfa, mut_inner_end, .Epsilon, inner_start)
+    captcha_wc_add(mut nfa, mut_inner_end, .Epsilon, star_end)
+    captcha_wc_append_fragment(mut nfa, mut_end, star_start, star_end)
+}
+
+priv fn captcha_wc_build(pattern: str) -> CaptchaWcNfa {
+    let nfa: CaptchaWcNfa = CaptchaWcNfa { edges: Vec.new<Vec<CaptchaWcEdge>>() }
+    let start: u64 = captcha_wc_new_state(mut nfa)
+    let mut_end: u64 = start
+    let segments: Vec<str> = pattern.split("/")
+    let count: u64 = segments.len()
+    let mut_s: u64 = 0u64
+    while mut_s < count {
+        let segment: str = segments[mut_s].clone()
+        if segment.is_empty() && mut_s > 0u64 {
+            mut_s += 1u64
+            continue
+        }
+        let next_segment: str = if mut_s + 1u64 < count {
+            segments[mut_s + 1u64].clone()
+        } else {
+            "".clone()
+        };
+        let sep: CaptchaWcSep = if mut_s + 1u64 == count {
+            .Optional
+        } else if next_segment != "**" {
+            .Required
+        } else {
+            .None
+        };
+        if segment == "**" {
+            match sep {
+                .None => (),
+                _ => {
+                    if mut_s != 0u64 {
+                        mut_end = captcha_wc_append_sep(mut nfa, mut_end, sep)
+                    }
+                    mut_end = captcha_wc_append_starred_group(mut nfa, mut_end, sep)
+                },
+            }
+            mut_s += 1u64
+            continue
+        }
+        let mut_c: u64 = 0u64
+        while mut_c < segment.len() {
+            let b: u8 = segment.byte(mut_c)
+            if b == 92u8 {
+                if mut_c + 1u64 < segment.len() {
+                    mut_c += 1u64
+                    let escaped: u8 = segment.byte(mut_c)
+                    mut_end = captcha_wc_append_quant(
+                        mut nfa,
+                        mut_end,
+                        .Literal { byte: escaped },
+                        .One,
+                    )
+                }
+            } else if b == 63u8 {
+                mut_end = captcha_wc_append_quant(mut nfa, mut_end, .NonSep, .One)
+            } else if b == 42u8 {
+                mut_end = captcha_wc_append_quant(mut nfa, mut_end, .NonSep, .ZeroOrMore)
+            } else {
+                mut_end = captcha_wc_append_quant(
+                    mut nfa,
+                    mut_end,
+                    .Literal { byte: b },
+                    .One,
+                )
+            }
+            mut_c += 1u64
+        }
+        mut_end = captcha_wc_append_sep(mut nfa, mut_end, sep)
+        mut_s += 1u64
+    }
+    let accept: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, accept)
+    nfa
+}
+
+priv fn captcha_wc_edge_matches(kind: CaptchaWcEdgeKind, b: u8) -> bool {
+    match kind {
+        .Epsilon => false,
+        .Sep => b == 47u8 || b == 92u8,
+        .NonSep => b != 47u8 && b != 92u8,
+        .Literal { byte } => b == byte,
+    }
+}
+
+priv fn captcha_wc_closure(
+    nfa: CaptchaWcNfa,
+    seeds: Vec<bool>,
+) -> Vec<bool> {
+    let total: u64 = nfa.edges.len()
+    let result: Vec<bool> = Vec.new<bool>()
+    let i: u64 = 0u64
+    while i < total {
+        result.push(false)
+        i += 1u64
+    }
+    let stack: Vec<u64> = Vec.new<u64>()
+    let s: u64 = 0u64
+    while s < total {
+        if seeds[s] {
+            result[s] = true
+            stack.push(s)
+        }
+        s += 1u64
+    }
+    let pos: u64 = 0u64
+    while pos < stack.len() {
+        let state: u64 = stack[pos]
+        pos += 1u64
+        for edge in nfa.edges[state].clone() {
+            if edge.kind is CaptchaWcEdgeKind.Epsilon && !result[edge.to] {
+                result[edge.to] = true
+                stack.push(edge.to)
+            }
+        }
+    }
+    result
+}
+
+pub fn captcha_wildcard_match(pattern: str, sample: str) -> bool {
+    let nfa: CaptchaWcNfa = captcha_wc_build(pattern.clone())
+    let total: u64 = nfa.edges.len()
+    let start_seeds: Vec<bool> = Vec.new<bool>()
+    let i: u64 = 0u64
+    while i < total {
+        start_seeds.push(false)
+        i += 1u64
+    }
+    start_seeds[0u64] = true
+    let mut_active: Vec<bool> = captcha_wc_closure(nfa.clone(), start_seeds)
+    let mut_pos: u64 = 0u64
+    while mut_pos < sample.len() {
+        let b: u8 = sample.byte(mut_pos)
+        let next_seeds: Vec<bool> = Vec.new<bool>()
+        let j: u64 = 0u64
+        while j < total {
+            next_seeds.push(false)
+            j += 1u64
+        }
+        let mut_any: bool = false
+        let k: u64 = 0u64
+        while k < total {
+            if mut_active[k] {
+                for edge in nfa.edges[k].clone() {
+                    if captcha_wc_edge_matches(edge.kind, b) {
+                        next_seeds[edge.to] = true
+                        mut_any = true
+                    }
+                }
+            }
+            k += 1u64
+        }
+        if !mut_any {
+            return false
+        }
+        mut_active = captcha_wc_closure(nfa.clone(), next_seeds)
+        mut_pos += 1u64
+    }
+    // Accept state is the final state created by the builder.
+    mut_active[total - 1u64]
+}
+
+priv fn captcha_request_matches(settings: CaptchaSettings, pathname: str) -> bool {
+    let endpoints: Vec<str> = if settings.endpoints.len() == 0u64 {
+        captcha_default_endpoints()
+    } else {
+        settings.endpoints.clone()
+    };
+    for endpoint in endpoints {
+        if endpoint.contains("*") {
+            if captcha_wildcard_match(endpoint.clone(), pathname.clone()) {
+                return true
+            }
+        } else if endpoint == pathname {
+            return true
+        }
+    }
+    false
+}
+
+priv fn captcha_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn captcha_json_truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => match value.as_f64() {
+            .Some(number) => number != 0.0,
+            .None => false,
+        },
+        .Str { value } => !value.is_empty(),
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn captcha_json_string_field(obj: std.json.Value, key: str) -> Option<str> {
+    match captcha_json_get(obj, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn captcha_json_number_field(obj: std.json.Value, key: str) -> Option<f64> {
+    match captcha_json_get(obj, key) {
+        .Some(.Number { .. }) => match captcha_json_get(obj, key) {
+            .Some(value) => value.as_f64(),
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn captcha_timeout(settings: CaptchaSettings) -> http.ClientTimeout {
+    let ms: u64 = settings.timeout_ms
+    http.ClientTimeout {
+        connect_ms: ms,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+}
+
+priv fn captcha_execute(
+    settings: CaptchaSettings,
+    request: http.ClientRequest,
+) -> Result<http.ClientResponse, AuthError> needs { http.Client } {
+    let prepared: http.ClientRequest = request.clone()
+        .with_timeout(captcha_timeout(settings.clone()))
+        .with_max_response_bytes(CAPTCHA_MAX_RESPONSE_BYTES)
+    let attempt: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(prepared)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match attempt {
+        .Ok(response) => {
+            if response.status < 200u16 || response.status >= 300u16 {
+                return Result.Err(captcha_service_unavailable())
+            }
+            Result.Ok(response)
+        },
+        .Err(_) => Result.Err(captcha_service_unavailable()),
+    }
+}
+
+priv fn captcha_parse_response(
+    response: http.ClientResponse,
+    allow_text: bool,
+) -> Result<std.json.Value, AuthError> {
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => return Result.Err(captcha_service_unavailable()),
+    };
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match parsed {
+        .Ok(value) => {
+            if !captcha_json_truthy(value.clone()) {
+                return Result.Err(captcha_service_unavailable())
+            }
+            Result.Ok(value)
+        },
+        .Err(_) => {
+            // Pinned betterFetch jsonParse returns the raw text on invalid
+            // JSON; non-empty text is truthy and reaches provider success
+            // checks (403), while an empty body is falsy (500). The typed
+            // BotID HTTP service requires a JSON verdict object/value and
+            // treats malformed provider bodies as service failures (500).
+            if allow_text && !text.is_empty() {
+                Result.Ok(std.json.Value.Str { value: text })
+            } else {
+                Result.Err(captcha_service_unavailable())
+            }
+        },
+    }
+}
+
+priv fn captcha_post_json(
+    settings: CaptchaSettings,
+    url: str,
+    payload: str,
+) -> Result<std.json.Value, AuthError> needs { http.Client } {
+    let base: http.ClientRequest = http.ClientRequest.post(url)
+    let header_attempt: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(base.with_header("Content-Type".clone(), "application/json".clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let with_type: http.ClientRequest = match header_attempt {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(captcha_service_unavailable()),
+    };
+    let with_body: http.ClientRequest = with_type.with_json_body(payload)
+    let response: http.ClientResponse = captcha_execute(settings, with_body)?
+    captcha_parse_response(response, true)
+}
+
+priv fn captcha_post_form(
+    settings: CaptchaSettings,
+    url: str,
+    body: str,
+) -> Result<std.json.Value, AuthError> needs { http.Client } {
+    let base: http.ClientRequest = http.ClientRequest.post(url)
+    let header_attempt: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(base.with_header(
+            "Content-Type".clone(),
+            "application/x-www-form-urlencoded".clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let with_type: http.ClientRequest = match header_attempt {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(captcha_service_unavailable()),
+    };
+    let response: http.ClientResponse =
+        captcha_execute(settings, with_type.with_text_body(body))?
+    captcha_parse_response(response, true)
+}
+
+priv fn captcha_verify_failed() -> Reply {
+    captcha_error_reply(
+        403u16,
+        CAPTCHA_VERIFICATION_FAILED_CODE.clone(),
+        CAPTCHA_VERIFICATION_FAILED_MESSAGE.clone(),
+    )
+}
+
+priv fn captcha_site_verify(settings: CaptchaSettings) -> Result<str, AuthError> {
+    match settings.site_verify_url_override {
+        .Some(url) => Result.Ok(url.clone()),
+        .None => {
+            let url: str = captcha_site_verify_url(settings.provider)
+            if url.is_empty() {
+                Result.Err(captcha_service_unavailable())
+            } else {
+                Result.Ok(url)
+            }
+        },
+    }
+}
+
+priv fn captcha_verify_cloudflare(
+    settings: CaptchaSettings,
+    captcha_response: str,
+    remote_ip: Option<str>,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    let url: str = captcha_site_verify(settings.clone())?
+    let mut_payload: str = "{\"secret\":${json_quote(settings.secret_key.clone())},\"response\":${json_quote(captcha_response)}"
+    match remote_ip {
+        .Some(ip) => {
+            mut_payload.push(",\"remoteip\":")
+            mut_payload.push(json_quote(ip))
+        },
+        .None => (),
+    }
+    mut_payload.push("}")
+    let data: std.json.Value =
+        captcha_post_json(settings.clone(), url, mut_payload)?
+    let success: bool = match captcha_json_get(data.clone(), "success".clone()) {
+        .Some(value) => captcha_json_truthy(value),
+        .None => false,
+    };
+    if !success {
+        return Result.Ok(Option.Some(captcha_verify_failed()))
+    }
+    match settings.expected_action {
+        .Some(expected) => if !expected.is_empty() {
+            let actual: Option<str> =
+                captcha_json_string_field(data.clone(), "action".clone())
+            match actual {
+                .Some(value) => if value != expected {
+                    return Result.Ok(Option.Some(captcha_verify_failed()))
+                },
+                .None => return Result.Ok(Option.Some(captcha_verify_failed())),
+            }
+        },
+        .None => (),
+    }
+    if settings.allowed_hostnames.len() > 0u64 {
+        let hostname: Option<str> =
+            captcha_json_string_field(data.clone(), "hostname".clone())
+        match hostname {
+            .Some(value) => if value.is_empty()
+                || !settings.allowed_hostnames.contains(value)
+            {
+                return Result.Ok(Option.Some(captcha_verify_failed()))
+            },
+            .None => return Result.Ok(Option.Some(captcha_verify_failed())),
+        }
+    }
+    Result.Ok(Option.None)
+}
+
+priv fn captcha_verify_google(
+    settings: CaptchaSettings,
+    captcha_response: str,
+    remote_ip: Option<str>,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    let url: str = captcha_site_verify(settings.clone())?
+    let mut_body: str =
+        "secret=${url_search_params_encode(settings.secret_key.clone())}&response=${url_search_params_encode(captcha_response)}"
+    match remote_ip {
+        .Some(ip) => {
+            mut_body.push("&remoteip=")
+            mut_body.push(url_search_params_encode(ip))
+        },
+        .None => (),
+    }
+    let data: std.json.Value = captcha_post_form(settings.clone(), url, mut_body)?
+    let success: bool = match captcha_json_get(data.clone(), "success".clone()) {
+        .Some(value) => captcha_json_truthy(value),
+        .None => false,
+    };
+    if !success {
+        return Result.Ok(Option.Some(captcha_verify_failed()))
+    }
+    let score: Option<f64> = captcha_json_number_field(data.clone(), "score".clone())
+    match score {
+        .Some(value) => if value < settings.min_score {
+            return Result.Ok(Option.Some(captcha_verify_failed()))
+        },
+        .None => (),
+    }
+    match settings.expected_action {
+        .Some(expected) => if !expected.is_empty() {
+            let actual: Option<str> =
+                captcha_json_string_field(data.clone(), "action".clone())
+            match actual {
+                .Some(value) => if value != expected {
+                    return Result.Ok(Option.Some(captcha_verify_failed()))
+                },
+                .None => return Result.Ok(Option.Some(captcha_verify_failed())),
+            }
+        },
+        .None => (),
+    }
+    if settings.allowed_hostnames.len() > 0u64 {
+        let hostname: Option<str> =
+            captcha_json_string_field(data.clone(), "hostname".clone())
+        match hostname {
+            .Some(value) => if !settings.allowed_hostnames.contains(value) {
+                return Result.Ok(Option.Some(captcha_verify_failed()))
+            },
+            .None => return Result.Ok(Option.Some(captcha_verify_failed())),
+        }
+    }
+    Result.Ok(Option.None)
+}
+
+priv fn captcha_verify_hcaptcha(
+    settings: CaptchaSettings,
+    captcha_response: str,
+    remote_ip: Option<str>,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    let url: str = captcha_site_verify(settings.clone())?
+    let mut_body: str =
+        "secret=${url_search_params_encode(settings.secret_key.clone())}&response=${url_search_params_encode(captcha_response)}"
+    match settings.site_key {
+        .Some(site_key) => if !site_key.is_empty() {
+            mut_body.push("&sitekey=")
+            mut_body.push(url_search_params_encode(site_key))
+        },
+        .None => (),
+    }
+    match remote_ip {
+        .Some(ip) => if !ip.is_empty() {
+            mut_body.push("&remoteip=")
+            mut_body.push(url_search_params_encode(ip))
+        },
+        .None => (),
+    }
+    let data: std.json.Value = captcha_post_form(settings.clone(), url, mut_body)?
+    let success: bool = match captcha_json_get(data, "success".clone()) {
+        .Some(value) => captcha_json_truthy(value),
+        .None => false,
+    };
+    if !success {
+        return Result.Ok(Option.Some(captcha_verify_failed()))
+    }
+    Result.Ok(Option.None)
+}
+
+priv fn captcha_verify_captchafox(
+    settings: CaptchaSettings,
+    captcha_response: str,
+    remote_ip: Option<str>,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    let url: str = captcha_site_verify(settings.clone())?
+    let mut_body: str =
+        "secret=${url_search_params_encode(settings.secret_key.clone())}&response=${url_search_params_encode(captcha_response)}"
+    match settings.site_key {
+        .Some(site_key) => if !site_key.is_empty() {
+            mut_body.push("&sitekey=")
+            mut_body.push(url_search_params_encode(site_key))
+        },
+        .None => (),
+    }
+    match remote_ip {
+        .Some(ip) => if !ip.is_empty() {
+            mut_body.push("&remoteIp=")
+            mut_body.push(url_search_params_encode(ip))
+        },
+        .None => (),
+    }
+    let data: std.json.Value = captcha_post_form(settings.clone(), url, mut_body)?
+    let success: bool = match captcha_json_get(data, "success".clone()) {
+        .Some(value) => captcha_json_truthy(value),
+        .None => false,
+    };
+    if !success {
+        return Result.Ok(Option.Some(captcha_verify_failed()))
+    }
+    Result.Ok(Option.None)
+}
+
+priv fn captcha_method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET".clone(),
+        .Post => "POST".clone(),
+        .Put => "PUT".clone(),
+        .Delete => "DELETE".clone(),
+        .Patch => "PATCH".clone(),
+        .Head => "HEAD".clone(),
+        .Options => "OPTIONS".clone(),
+        _ => "OTHER".clone(),
+    }
+}
+
+priv fn captcha_botid_policy_allows(
+    settings: CaptchaSettings,
+    verdict: std.json.Value,
+) -> bool {
+    match settings.botid_validation {
+        .Allow => true,
+        .Deny => false,
+        .Default => match captcha_json_get(verdict, "isBot".clone()) {
+            .Some(.Bool { value }) => !value,
+            _ => false,
+        },
+        .VerifiedBot => {
+            match captcha_json_get(verdict, "isVerifiedBot".clone()) {
+                .Some(.Bool { value }) => if !value {
+                    return false
+                },
+                _ => return false,
+            }
+            match settings.botid_verified_bot_name {
+                .Some(expected) => match captcha_json_string_field(
+                    verdict.clone(),
+                    "verifiedBotName".clone(),
+                ) {
+                    .Some(actual) => if actual != expected {
+                        return false
+                    },
+                    .None => return false,
+                },
+                .None => (),
+            }
+            match settings.botid_verified_bot_category {
+                .Some(expected) => match captcha_json_string_field(
+                    verdict.clone(),
+                    "verifiedBotCategory".clone(),
+                ) {
+                    .Some(actual) => if actual != expected {
+                        return false
+                    },
+                    .None => return false,
+                },
+                .None => (),
+            }
+            true
+        },
+    }
+}
+
+priv fn captcha_verify_botid(
+    settings: CaptchaSettings,
+    call: Call,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    if settings.botid_token.is_empty() {
+        return Result.Err(captcha_service_unavailable())
+    }
+    let host: str = if call.host.is_empty() {
+        "unknown host".clone()
+    } else {
+        call.host.clone()
+    };
+    let url: str = "https://${host}${call.path}"
+    let payload: str = "{\"url\":${json_quote(url)},\"method\":${json_quote(captcha_method_name(call.method.clone()))},\"vercelOidcToken\":${json_quote(settings.botid_token.clone())}}"
+    let base: http.ClientRequest =
+        http.ClientRequest.post(settings.botid_endpoint.clone())
+    let header_attempt: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(base
+            .with_header("Content-Type".clone(), "application/json".clone())?
+            .with_header("x-vercel-oidc-token".clone(), settings.botid_token.clone())?
+            .with_header("user-agent".clone(), "Vercel/BotId (${host})".clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let with_headers: http.ClientRequest = match header_attempt {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(captcha_service_unavailable()),
+    };
+    let response: http.ClientResponse =
+        captcha_execute(settings.clone(), with_headers.with_json_body(payload))?
+    let verdict: std.json.Value = captcha_parse_response(response, false)?
+    // Pinned vercelBotId evaluates `verification.isBot === false` (or the
+    // custom validator) against whatever truthy callback result was returned;
+    // truthy non-object JSON therefore rejects under the default policy (403)
+    // rather than becoming a service failure.
+    if captcha_botid_policy_allows(settings.clone(), verdict) {
+        Result.Ok(Option.None)
+    } else {
+        Result.Ok(Option.Some(captcha_verify_failed()))
+    }
+}
+
+priv fn captcha_check(
+    config: Config,
+    call: Call,
+) -> Result<Option<Reply>, AuthError> needs { http.Client } {
+    let settings: CaptchaSettings = config.captcha
+    let pathname: str =
+        captcha_normalize_pathname(call.path.clone(), config.base_path.clone())
+    if !captcha_request_matches(settings.clone(), pathname) {
+        return Result.Ok(Option.None)
+    }
+    if settings.provider is CaptchaProvider.VercelBotId {
+        return captcha_verify_botid(settings, call)
+    }
+    if settings.secret_key.is_empty() {
+        return Result.Err(captcha_service_unavailable())
+    }
+    let captcha_response: Option<str> =
+        captcha_header_value(call.clone(), "x-captcha-response".clone())
+    let response_text: str = match captcha_response {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    if response_text.is_empty() {
+        return Result.Ok(Option.Some(captcha_error_reply(
+            400u16,
+            CAPTCHA_MISSING_RESPONSE_CODE.clone(),
+            CAPTCHA_MISSING_RESPONSE_MESSAGE.clone(),
+        )))
+    }
+    let remote_ip: Option<str> = captcha_remote_ip(call)
+    match settings.provider {
+        .CloudflareTurnstile => captcha_verify_cloudflare(
+            settings,
+            response_text,
+            remote_ip,
+        ),
+        .GoogleRecaptcha => captcha_verify_google(settings, response_text, remote_ip),
+        .HCaptcha => captcha_verify_hcaptcha(settings, response_text, remote_ip),
+        .CaptchaFox => captcha_verify_captchafox(settings, response_text, remote_ip),
+        .VercelBotId => Result.Ok(Option.None),
+    }
+}
+
+/// Public HTTP request middleware entry used by dispatch. Returns `None` when
+/// the request is not protected or verification succeeds; returns a JSON error
+/// `Reply` when blocked (including any internal provider failure mapped to the
+/// pinned generic `UNKNOWN_ERROR` 500 response).
+pub fn captcha_on_request(config: Config, call: Call) -> Option<Reply> needs { http.Client } {
+    if !config.features.captcha || !config.captcha.enabled {
+        return Option.None
+    }
+    let outcome: Result<Option<Reply>, AuthError> = try {
+        Result.Ok(captcha_check(config.clone(), call.clone())?)
+    } catch {
+        _ => Result.Err(captcha_service_unavailable()),
+    };
+    match outcome {
+        .Ok(reply) => reply,
+        .Err(_) => Option.Some(captcha_unknown_error()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and dispatch interface
+// ---------------------------------------------------------------------------
+
+pub fn captcha_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.captcha || !config.captcha.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "captcha feature is not enabled".clone(),
+        )
+    }
+    Feature {
+        name: "captcha".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        ..Feature.new("captcha")
+    }
+}
+
+/// CAPTCHA adds request middleware only; no synthetic HTTP routes are mounted.
+pub fn captcha_handle(_call: Call) -> Reply fails { AuthError } {
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}

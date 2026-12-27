@@ -1,0 +1,142 @@
+namespace bloody_auth
+
+pub fn google(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "google".clone(), .Google, true)
+}
+
+pub fn google_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://accounts.google.com/o/oauth2/v2/auth".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["email".clone(), "profile".clone(), "openid".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    match options.prompt.clone() {
+        .Some(value) => extras.push(KeyValue { key: "prompt".clone(), value: value }),
+        .None => (),
+    }
+    match options.access_type.clone() {
+        .Some(value) => extras.push(KeyValue { key: "access_type".clone(), value: value }),
+        .None => (),
+    }
+    match options.display.clone() {
+        .Some(value) => extras.push(KeyValue { key: "display".clone(), value: value }),
+        .None => (),
+    }
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "login_hint".clone(), value: value }) },
+        .None => (),
+    }
+    match options.hd.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "hd".clone(), value: value }) },
+        .None => (),
+    }
+    if options.include_granted_scopes {
+        extras.push(KeyValue { key: "include_granted_scopes".clone(), value: "true".clone() })
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn google_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://oauth2.googleapis.com/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn google_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://oauth2.googleapis.com/token".clone()
+    social_refresh_form(provider, token, endpoint, "post".clone(), Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+pub fn google_verify_id_token(
+    provider: Provider,
+    token: str,
+    audience_override: Option<str>,
+) -> str needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.jwks_endpoint.clone() ?? "https://www.googleapis.com/oauth2/v3/certs".clone()
+    let audiences: Vec<str> = Vec.new<str>()
+    match audience_override {
+        .Some(value) => if !value.is_empty() { audiences.push(value.clone()) },
+        .None => {
+            if !options.client_id.is_empty() {
+                audiences.push(options.client_id.clone())
+            }
+            for audience in options.additional_audiences.clone() {
+                audiences.push(audience.clone())
+            }
+        },
+    }
+    if audiences.len() == 0u64 {
+        fail social_id_token_invalid()
+    }
+    social_verify_rs256(
+        provider,
+        token,
+        endpoint,
+        ["https://accounts.google.com".clone(), "accounts.google.com".clone()],
+        audiences,
+        JOSE_GOOGLE_MAX_TOKEN_AGE_SECONDS,
+    )?
+}
+
+pub fn google_profile_from_claims(
+    provider: Provider,
+    claims: std.json.Value,
+) -> Profile fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let token_hd: Option<str> = social_json_str(claims.clone(), "hd".clone())
+    if !social_google_hd_allowed(options.hd.clone(), token_hd) {
+        fail social_user_info_failed()
+    }
+    let name: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let image: Option<str> = social_json_str(claims.clone(), "picture".clone())
+    let verified: bool = social_parse_bool_field(claims.clone(), "email_verified".clone()) ?? false
+    let subject: str = social_js_string(social_json_get(claims.clone(), "sub".clone()))
+    social_profile(options, name, email, image, verified, subject, claims)?
+}
+
+pub fn google_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let token: str = match tokens.id_token.clone() {
+        .Some(value) => if value.is_empty() { fail social_user_info_failed() } else { value },
+        .None => fail social_user_info_failed(),
+    };
+    let claims: std.json.Value = match social_jwt_decode_payload(token) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    google_profile_from_claims(provider, claims)?
+}
+
+pub fn google_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let claims_json: str = google_verify_id_token(provider.clone(), input.token.clone(), Option.None)?
+    if !social_verify_id_nonce(claims_json.clone(), input.nonce.clone(), false) {
+        fail social_id_token_invalid()
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    let options: ProviderOptions = provider.options.clone()
+    let token_hd: Option<str> = social_json_str(claims.clone(), "hd".clone())
+    if !social_google_hd_allowed(options.hd.clone(), token_hd) {
+        fail social_id_token_invalid()
+    }
+    google_profile_from_claims(provider, claims)?
+}
+
+pub fn google_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    google_profile(provider, tokens)?
+}

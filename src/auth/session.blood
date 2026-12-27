@@ -511,6 +511,35 @@ pub fn get_session(call: Call) -> Reply needs {
         },
     }
 
+    if config.features.admin && config.admin.enabled {
+        let allowed_result: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                config.clone(),
+                user.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed_result {
+            .Ok(true) => (),
+            .Ok(false) => {
+                match try_delete_session(config.clone(), token.clone()) {
+                    .Ok(_) => (),
+                    .Err(_) => return session_internal_error_reply(),
+                }
+                let reply: Reply = session_json_reply(200u16, "null".clone())
+                let expired_headers: Vec<Header> = delete_session_cookie_into_headers(
+                    headers,
+                    call.clone(),
+                    config.clone(),
+                    false,
+                )
+                return append_headers(reply, expired_headers)
+            },
+            .Err(_) => return session_internal_error_reply(),
+        }
+    }
+
     let disable_refresh_query: bool =
         query_param_truthy(call.query.clone(), "disableRefresh".clone())
     if dont_remember || disable_refresh_query {
@@ -670,7 +699,7 @@ priv fn session_from_principal(
     config: Config,
     principal: Principal,
     now_ms: i64,
-) -> Session needs { sql.Db } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let session_opt: Option<Session> =
         find_session_by_id_with_config(config, principal.session_id.clone())?
     let session: Session = match session_opt {
@@ -687,6 +716,26 @@ priv fn session_from_principal(
     if expires_ms < now_ms {
         fail session_unauthorized_error()
     }
+    if config.features.admin && config.admin.enabled {
+        let allowed: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed {
+            .Ok(true) => (),
+            .Ok(false) => fail session_unauthorized_error(),
+            .Err(AuthError { cause, status, code, message }) => fail AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            },
+        }
+    }
     session
 }
 
@@ -694,7 +743,7 @@ priv fn session_from_cookie(
     call: Call,
     settings: CookieSettings,
     now_ms: i64,
-) -> Session needs { sql.Db } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let token: str = match session_token_from_cookie(call.clone(), settings) {
         .Some(value) => value,
         .None => fail session_unauthorized_error(),
@@ -711,6 +760,26 @@ priv fn session_from_cookie(
     }
     if expires_ms < now_ms {
         fail session_unauthorized_error()
+    }
+    if call.config.features.admin && call.config.admin.enabled {
+        let allowed: Result<bool, AuthError> = try {
+            Result.Ok(admin_session_user_allowed(
+                call.config.clone(),
+                session.user_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match allowed {
+            .Ok(true) => (),
+            .Ok(false) => fail session_unauthorized_error(),
+            .Err(AuthError { cause, status, code, message }) => fail AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            },
+        }
     }
     session
 }
@@ -923,9 +992,10 @@ pub fn session_unauthorized_reply_with_headers(headers: Vec<Header>) -> Reply {
 /// cookies, non-due sessions emit cache headers, missing/expired sessions emit
 /// cleanup cookies, and thrown get-session failures become a bare null result
 /// with no headers (upstream `.catch(() => null)`).
-pub fn resolve_session_context(
+priv fn resolve_session_context_inner(
     call: Call,
     policy: Policy,
+    disable_refresh: bool,
 ) -> (Option<SessionContext>, Vec<Header>) needs {
     sql.Db,
     std.sys.Clock,
@@ -959,6 +1029,20 @@ pub fn resolve_session_context(
             .Ok(.Some(value)) => value,
             _ => return (Option.None, Vec.new<Header>()),
         };
+        if config.features.admin && config.admin.enabled {
+            let allowed: Result<bool, AuthError> = try {
+                Result.Ok(admin_session_user_allowed(
+                    config.clone(),
+                    user.id.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match allowed {
+                .Ok(true) => (),
+                _ => return (Option.None, Vec.new<Header>()),
+            }
+        }
         let session_json_result: Result<str, AuthError> = try {
             Result.Ok(session_json_text(config.clone(), session.clone())?)
         } catch {
@@ -999,6 +1083,9 @@ pub fn resolve_session_context(
     } else {
         get_call.query = "${get_call.query}&disableCookieCache=true"
     }
+    if disable_refresh {
+        get_call.query = "${get_call.query}&disableRefresh=true"
+    }
     let reply: Reply = get_session(get_call)
     let headers: Vec<Header> = session_context_set_cookie_headers(reply.clone())
     if reply.status != 200u16 {
@@ -1013,6 +1100,32 @@ pub fn resolve_session_context(
         .Some(context) => (Option.Some(context), headers),
         .None => (Option.None, headers),
     }
+}
+
+/// Shared getSessionFromCtx equivalent for built-in routes.
+pub fn resolve_session_context(
+    call: Call,
+    policy: Policy,
+) -> (Option<SessionContext>, Vec<Header>) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    resolve_session_context_inner(call, policy, false)
+}
+
+/// Optional session lookup with `disableRefresh=true`, matching
+/// `getSessionFromCtx(ctx, { disableRefresh: true })`.
+pub fn optional_session_context_no_refresh(
+    call: Call,
+) -> (Option<SessionContext>, Vec<Header>) needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    resolve_session_context_inner(call, .Session, true)
 }
 
 /// Require a live session for a built-in route and enforce Fresh policy.
@@ -1056,7 +1169,10 @@ pub fn require_session_context(
 }
 
 /// Optional variant of the shared resolver for routes that inspect the caller
-/// without requiring a session (verify-email, send-verification-email).
+/// without requiring a session (verify-email, send-verification-email,
+/// two-factor verify/send). Invalid, expired or missing credentials yield
+/// None while still returning cleanup headers, matching upstream
+/// `getSessionFromCtx(...).catch(() => null)`.
 pub fn optional_session_context(call: Call) -> (Option<SessionContext>, Vec<Header>) needs {
     sql.Db,
     std.sys.Clock,
@@ -1064,40 +1180,6 @@ pub fn optional_session_context(call: Call) -> (Option<SessionContext>, Vec<Head
     CacheSigner,
 } {
     resolve_session_context(call, .Session)
-}
-
-/// Resolve an optional authoritative session for public routes that inspect
-/// the current session without requiring one (verify-email,
-/// send-verification-email). Invalid, expired or missing credentials yield
-/// None, matching upstream `getSessionFromCtx(...).catch(() => null)`.
-///
-/// Deliberate divergence: this reads the authoritative PostgreSQL session and
-/// user rows rather than trusting/refreshing `session_data` cookie cache like
-/// upstream `getSessionFromCtx`. A stale cache therefore cannot drive email
-/// change/verification decisions; change-email separately uses the Stored
-/// policy (also authoritative).
-pub fn optional_session(call: Call) -> Option<Session> needs {
-    sql.Db,
-    std.sys.Clock,
-} {
-    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
-    let now_ms: i64 = now_ts.ns / 1_000_000i64
-    if call.context.trusted && call.principal is .Some { .. } {
-        return try {
-            Option.Some(require_session(call, .Session)?)
-        } catch {
-            _ => Option.None,
-        }
-    }
-    try {
-        Option.Some(session_from_cookie(
-            call.clone(),
-            call.config.cookies.clone(),
-            now_ms,
-        )?)
-    } catch {
-        _ => Option.None,
-    }
 }
 
 /// Resolve and validate the session required by an operation policy. Always

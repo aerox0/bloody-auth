@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rewriteFixtureEnv } from "./fixture-origins.js";
 import { currentResourceOwner } from "./ownership.js";
 import {
   assertLoopbackPostgresUrl,
@@ -16,7 +17,29 @@ import {
 import { livePeers, type Peer, type PeerEffectListener } from "./peer.js";
 import {
   parseDeliveryConfig,
+  parseOAuthConfig,
+  parseGenericOAuthConfig,
+  parseOneTapConfig,
+  parseOAuthPopupConfig,
+  parseOAuthProxyConfig,
+  parseTwoFactorConfig,
+  parseOrganizationConfig,
+  parseAdminConfig,
+  parseAnonymousConfig,
+  parseUsernameConfig,
+  parseEmailOtpConfig,
+  parseMagicLinkConfig,
+  parsePhoneNumberConfig,
+  parseMultiSessionConfig,
+  parseLastLoginMethodConfig,
+  parseCustomSessionConfig,
+  parseCaptchaConfig,
+  parseHaveIBeenPwnedConfig,
+  resolvedUsernameNormalization,
+  validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
+  type ProfileOAuthProvider,
+  type ProfileOneTapConfig,
   type ProfileHookFixture,
   parseSyntheticKeys,
   parseVerificationStoreIdentifier,
@@ -722,6 +745,35 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   rateLimit: ["key", "count", "lastRequest"],
+  twoFactor: [
+    "secret",
+    "backupCodes",
+    "userId",
+    "verified",
+    "failedVerificationCount",
+    "lockedUntil",
+  ],
+  organization: ["name", "slug", "logo", "createdAt", "metadata"],
+  member: ["organizationId", "userId", "role", "createdAt"],
+  invitation: [
+    "organizationId",
+    "email",
+    "role",
+    "status",
+    "expiresAt",
+    "createdAt",
+    "inviterId",
+    "teamId",
+  ],
+  team: ["name", "memberCount", "organizationId", "createdAt", "updatedAt"],
+  teamMember: ["teamId", "userId", "membershipKey", "createdAt"],
+  organizationRole: [
+    "organizationId",
+    "role",
+    "permission",
+    "createdAt",
+    "updatedAt",
+  ],
 };
 
 type HostFieldMapping = { canonical: string; column: string };
@@ -830,7 +882,7 @@ function parseHostAdditionalFields(
       name,
       column: (fieldName as string | undefined) ?? name,
       type,
-      required: boolValue("required", false),
+      required: boolValue("required", true),
       input: boolValue("input", true),
       returned: boolValue("returned", true),
       unique: boolValue("unique", false),
@@ -975,6 +1027,347 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     const mapping = parseHostModelMapping("rateLimit", options.rateLimit, false);
     if (mapping) mappings.push(mapping);
   }
+  const twoFactorSchema = profile.twoFactor?.schema;
+  const userFlagColumn = twoFactorSchema?.user?.fields?.twoFactorEnabled;
+  if (userFlagColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "twoFactorEnabled",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "twoFactorEnabled",
+        column: userFlagColumn,
+        type: "boolean",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        defaultJson: "false",
+      });
+    }
+  }
+  if (twoFactorSchema?.twoFactor?.fields !== undefined) {
+    const fields = parseHostFieldMappings(
+      twoFactorSchema.twoFactor.fields,
+      "twoFactor",
+      "twoFactor.schema.twoFactor.fields",
+    );
+    if (fields.length > 0) {
+      mappings.push({
+        model: "twoFactor",
+        table: profile.twoFactor?.twoFactorTable ?? "twoFactor",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const adminSchema = profile.admin?.schema;
+  const adminUserColumns = adminSchema?.user?.fields ?? {};
+  const adminUserFields = Object.entries(adminUserColumns);
+  if (adminUserFields.length > 0) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    for (const [name, column] of adminUserFields) {
+      if (userMapping.additionalFields.some((field) => field.name === name)) {
+        continue;
+      }
+      const type = name === "banned" ? "boolean" : name === "banExpires" ? "date" : "string";
+      userMapping.additionalFields.push({
+        name,
+        column,
+        type,
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        ...(name === "banned" ? { defaultJson: "false" } : {}),
+      });
+    }
+  }
+  const anonymousSchema = profile.anonymous?.schema;
+  const anonymousColumn = anonymousSchema?.user?.fields?.isAnonymous;
+  if (anonymousColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "isAnonymous",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "isAnonymous",
+        column: anonymousColumn,
+        type: "boolean",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+        defaultJson: "false",
+      });
+    }
+  }
+  const usernameSchema = profile.username?.schema;
+  const usernameColumns = usernameSchema?.user?.fields ?? {};
+  const usernameColumn = usernameColumns.username;
+  if (usernameColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some((field) => field.name === "username")
+    ) {
+      userMapping.additionalFields.push({
+        name: "username",
+        column: usernameColumn,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: true,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const displayUsernameColumn = usernameColumns.displayUsername;
+  if (displayUsernameColumn !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      !userMapping.additionalFields.some(
+        (field) => field.name === "displayUsername",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "displayUsername",
+        column: displayUsernameColumn,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const phoneSchema = profile.phoneNumber?.schema;
+  const phoneColumns = phoneSchema?.user?.fields ?? {};
+  if (phoneColumns.phoneNumber !== undefined || phoneColumns.phoneNumberVerified !== undefined) {
+    let userMapping = mappings.find((mapping) => mapping.model === "user");
+    if (!userMapping) {
+      userMapping = {
+        model: "user",
+        table: "user",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(userMapping);
+    }
+    if (
+      phoneColumns.phoneNumber !== undefined &&
+      !userMapping.additionalFields.some((field) => field.name === "phoneNumber")
+    ) {
+      userMapping.additionalFields.push({
+        name: "phoneNumber",
+        column: phoneColumns.phoneNumber,
+        type: "string",
+        required: false,
+        input: true,
+        returned: true,
+        unique: true,
+        index: false,
+        bigint: false,
+      });
+    }
+    if (
+      phoneColumns.phoneNumberVerified !== undefined &&
+      !userMapping.additionalFields.some(
+        (field) => field.name === "phoneNumberVerified",
+      )
+    ) {
+      userMapping.additionalFields.push({
+        name: "phoneNumberVerified",
+        column: phoneColumns.phoneNumberVerified,
+        type: "boolean",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const impersonatedColumn = adminSchema?.session?.fields?.impersonatedBy;
+  if (impersonatedColumn !== undefined) {
+    let sessionMapping = mappings.find((mapping) => mapping.model === "session");
+    if (!sessionMapping) {
+      sessionMapping = {
+        model: "session",
+        table: "session",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(sessionMapping);
+    }
+    if (
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "impersonatedBy",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "impersonatedBy",
+        column: impersonatedColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  const organizationSchema = profile.organization?.schema;
+  const activeOrgColumn =
+    organizationSchema?.session?.fields?.activeOrganizationId;
+  const activeTeamColumn =
+    organizationSchema?.session?.fields?.activeTeamId;
+  if (activeOrgColumn !== undefined || activeTeamColumn !== undefined) {
+    let sessionMapping = mappings.find((mapping) => mapping.model === "session");
+    if (!sessionMapping) {
+      sessionMapping = {
+        model: "session",
+        table: "session",
+        fields: [],
+        additionalFields: [],
+      };
+      mappings.push(sessionMapping);
+    }
+    if (
+      activeOrgColumn !== undefined &&
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "activeOrganizationId",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "activeOrganizationId",
+        column: activeOrgColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+    if (
+      activeTeamColumn !== undefined &&
+      !sessionMapping.additionalFields.some(
+        (field) => field.name === "activeTeamId",
+      )
+    ) {
+      sessionMapping.additionalFields.push({
+        name: "activeTeamId",
+        column: activeTeamColumn,
+        type: "string",
+        required: false,
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        bigint: false,
+      });
+    }
+  }
+  for (const model of [
+    "organization",
+    "member",
+    "invitation",
+    "team",
+    "teamMember",
+    "organizationRole",
+  ] as const) {
+    const modelSchema = organizationSchema?.[model];
+    if (!modelSchema) continue;
+    const fields =
+      modelSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            modelSchema.fields,
+            model,
+            `organization.schema.${model}.fields`,
+          );
+    const additionalFields =
+      modelSchema.additionalFields === undefined
+        ? []
+        : parseHostAdditionalFields(
+            modelSchema.additionalFields,
+            `organization.schema.${model}.additionalFields`,
+          );
+    if (
+      modelSchema.modelName !== undefined ||
+      fields.length > 0 ||
+      additionalFields.length > 0
+    ) {
+      mappings.push({
+        model,
+        table: modelSchema.modelName ?? model,
+        fields,
+        additionalFields,
+      });
+    }
+  }
   return mappings;
 }
 
@@ -1055,12 +1448,14 @@ type HostCookieSettings = {
   dontRememberName: string;
   stateName: string;
   oauthStateName: string;
+  popupName: string;
   sessionToken: HostCookieAttributes;
   sessionData: HostCookieAttributes;
   accountData: HostCookieAttributes;
   dontRemember: HostCookieAttributes;
   state: HostCookieAttributes;
   oauthState: HostCookieAttributes;
+  popup: HostCookieAttributes;
 };
 
 function defaultHostCookieAttributes(): HostCookieAttributes {
@@ -1217,6 +1612,7 @@ function hostCookieSettings(
       "dont_remember",
       "state",
       "oauth_state",
+      "oauth_popup",
     ],
     "options.advanced.cookies",
   );
@@ -1229,6 +1625,7 @@ function hostCookieSettings(
     "dont_remember",
     "state",
     "oauth_state",
+    "oauth_popup",
   ]) {
     const raw = cookiesRecord[key];
     if (raw === undefined) {
@@ -1289,6 +1686,7 @@ function hostCookieSettings(
   const dontRemember = apply(null, "dont_remember");
   const state = apply(null, "state");
   const oauthState = apply(null, "oauth_state");
+  const popup = apply(null, "oauth_popup");
   const rawName = (key: string, fallbackLeaf: string): string =>
     entries[key]!.name ?? `${prefix}.${fallbackLeaf}`;
   return {
@@ -1299,12 +1697,14 @@ function hostCookieSettings(
     dontRememberName: rawName("dont_remember", "dont_remember"),
     stateName: rawName("state", "state"),
     oauthStateName: rawName("oauth_state", "oauth_state"),
+    popupName: rawName("oauth_popup", "oauth_popup"),
     sessionToken,
     sessionData,
     accountData,
     dontRemember,
     state,
     oauthState,
+    popup,
   };
 }
 
@@ -1822,6 +2222,7 @@ type HostAccountOptions = {
   };
   validateUserInfo: {
     action: string;
+    method: string;
     providerId: string;
     errorCode: string;
     errorDescription: string;
@@ -1932,7 +2333,7 @@ function hostValidateUserInfo(profile: Profile): HostAccountOptions["validateUse
   const fixture = requireRecord(raw, "options.user.validateUserInfo");
   rejectUnknownKeys(
     fixture,
-    ["action", "providerId", "errorCode", "errorDescription", "throwMessage"],
+    ["action", "method", "providerId", "errorCode", "errorDescription", "throwMessage"],
     "options.user.validateUserInfo",
   );
   const str = (key: string): string => {
@@ -1945,6 +2346,7 @@ function hostValidateUserInfo(profile: Profile): HostAccountOptions["validateUse
   };
   return {
     action: str("action"),
+    method: str("method"),
     providerId: str("providerId"),
     errorCode: str("errorCode"),
     errorDescription: str("errorDescription"),
@@ -1958,6 +2360,8 @@ type HostOAuthOptions = {
   timeoutMs?: number;
   maxResponseBytes?: number;
   serverContextJson?: string;
+  providers?: Record<string, ProfileOAuthProvider>;
+  oneTap?: ProfileOneTapConfig;
   github?: {
     clientIdEnv: string;
     clientSecretEnv: string;
@@ -2021,6 +2425,7 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
     oauth,
     [
       "github",
+      "providers",
       "serverContext",
       "allowPrivateIps",
       "trustRootsEnv",
@@ -2198,7 +2603,24 @@ function hostOAuthOptions(profile: Profile): HostOAuthOptions | null {
     }
     result.github = provider;
   }
+  if (oauth.providers !== undefined) {
+    const parsed = parseOAuthConfig({ providers: oauth.providers });
+    if (parsed.providers !== undefined) result.providers = parsed.providers;
+  }
   return result;
+}
+
+function profileHasAdditionalFields(profile: Profile): boolean {
+  const options = profile.options as Record<string, unknown>;
+  for (const model of ["user", "session", "account", "verification"]) {
+    const raw = options[model];
+    if (!isRecord(raw)) continue;
+    const additional = raw.additionalFields;
+    if (isRecord(additional) && Object.keys(additional).length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hostConfigToml(
@@ -2211,6 +2633,75 @@ function hostConfigToml(
   const accountOptions = hostAccountOptions(profile);
   const storeAccountCookie = accountOptions.storeAccountCookie;
   const oauthOptions = hostOAuthOptions(profile);
+  const oneTapConfig =
+    profile.oneTap !== undefined ? parseOneTapConfig(profile.oneTap) : undefined;
+  const twoFactorConfig =
+    profile.twoFactor !== undefined
+      ? parseTwoFactorConfig(profile.twoFactor)
+      : undefined;
+  const organizationConfig =
+    profile.organization !== undefined
+      ? parseOrganizationConfig(profile.organization)
+      : undefined;
+  const adminConfig =
+    profile.admin !== undefined ? parseAdminConfig(profile.admin) : undefined;
+  const anonymousConfig =
+    profile.anonymous !== undefined
+      ? parseAnonymousConfig(profile.anonymous)
+      : undefined;
+  const usernameConfig =
+    profile.username !== undefined
+      ? parseUsernameConfig(profile.username)
+      : undefined;
+  const emailOtpConfig =
+    profile.emailOtp !== undefined
+      ? parseEmailOtpConfig(profile.emailOtp)
+      : undefined;
+  const phoneNumberConfig =
+    profile.phoneNumber !== undefined
+      ? parsePhoneNumberConfig(profile.phoneNumber)
+      : undefined;
+  const magicLinkConfig =
+    profile.magicLink !== undefined
+      ? parseMagicLinkConfig(profile.magicLink)
+      : undefined;
+  const multiSessionConfig =
+    profile.multiSession !== undefined
+      ? parseMultiSessionConfig(profile.multiSession)
+      : undefined;
+  const lastLoginMethodConfig =
+    profile.lastLoginMethod !== undefined
+      ? parseLastLoginMethodConfig(profile.lastLoginMethod)
+      : undefined;
+  const customSessionConfig =
+    profile.customSession !== undefined
+      ? parseCustomSessionConfig(profile.customSession)
+      : undefined;
+  const captchaConfig =
+    profile.captcha !== undefined
+      ? parseCaptchaConfig(profile.captcha)
+      : undefined;
+  const hibpConfig =
+    profile.haveIBeenPwned !== undefined
+      ? parseHaveIBeenPwnedConfig(profile.haveIBeenPwned)
+      : undefined;
+  const additionalFieldsEnabled = profileHasAdditionalFields(profile);
+  const genericOAuthConfig =
+    profile.genericOAuth !== undefined
+      ? parseGenericOAuthConfig(profile.genericOAuth)
+      : undefined;
+  const oauthPopupConfig =
+    profile.oauthPopup !== undefined
+      ? parseOAuthPopupConfig(profile.oauthPopup)
+      : undefined;
+  const oauthProxyConfig =
+    profile.oauthProxy !== undefined
+      ? parseOAuthProxyConfig(profile.oauthProxy)
+      : undefined;
+  const oauthPopupEnabled =
+    oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
+  const oauthProxyEnabled =
+    oauthProxyConfig !== undefined && oauthProxyConfig.enabled !== false;
   const plugins = (profile.options as { plugins?: unknown }).plugins;
   if (Array.isArray(plugins) && plugins.length > 0) {
     throw new Error("Blood host does not support profile plugins");
@@ -2222,6 +2713,8 @@ function hostConfigToml(
     "verification.create.after",
     "verification.delete.before",
     "verification.delete.after",
+    "verification.update.before",
+    "verification.update.after",
     "emailVerification.before",
     "emailVerification.after",
     "onPasswordReset",
@@ -2241,6 +2734,65 @@ function hostConfigToml(
     delivery,
     effects: profile.effects,
   });
+  validateOrganizationDeliveryConsistency({
+    organization: organizationConfig,
+    delivery,
+  });
+  if (twoFactorConfig?.otp?.sendOTP) {
+    const send = twoFactorConfig.otp.sendOTP;
+    if (delivery === undefined) {
+      throw new Error(
+        "Blood host requires a delivery configuration for two-factor OTP delivery",
+      );
+    }
+    const template = delivery.templates.find(
+      (entry) => entry.name === send.template,
+    );
+    if (!template) {
+      throw new Error(
+        `Blood host two-factor OTP template ${send.template} is not configured`,
+      );
+    }
+    if (template.channel !== send.channel) {
+      throw new Error(
+        `Blood host two-factor OTP channel does not match template ${send.template}`,
+      );
+    }
+  }
+  for (const [label, send, channel] of [
+    [
+      "emailOtp.sendVerificationOTP",
+      emailOtpConfig?.sendVerificationOTP,
+      "email",
+    ],
+    ["phoneNumber.sendOTP", phoneNumberConfig?.sendOTP, "sms"],
+    [
+      "phoneNumber.sendPasswordResetOTP",
+      phoneNumberConfig?.sendPasswordResetOTP,
+      "sms",
+    ],
+    ["magicLink.sendMagicLink", magicLinkConfig?.sendMagicLink, "email"],
+  ] as const) {
+    if (!send) continue;
+    if (delivery === undefined) {
+      throw new Error(
+        `Blood host requires a delivery configuration for ${label}`,
+      );
+    }
+    const template = delivery.templates.find(
+      (entry) => entry.name === send.template,
+    );
+    if (!template) {
+      throw new Error(
+        `Blood host ${label} template ${send.template} is not configured`,
+      );
+    }
+    if (template.channel !== channel) {
+      throw new Error(
+        `Blood host ${label} channel does not match template ${send.template}`,
+      );
+    }
+  }
   const deliveryFixtures: HostDeliveryFixture[] = [];
   const verificationFixtures: ProfileDeliveryFixture[] = [];
   const confirmationFixtures: ProfileDeliveryFixture[] = [];
@@ -2300,6 +2852,14 @@ function hostConfigToml(
     verificationFixtures,
     hookFixtures,
   );
+  if (
+    emailOtpConfig?.overrideDefaultEmailVerification &&
+    emailOtpConfig.sendVerificationOTP !== undefined
+  ) {
+    emailVerification.enabled = true;
+    emailVerification.sendVerificationEmail = true;
+    emailVerification.template = emailOtpConfig.sendVerificationOTP.template;
+  }
   if (
     emailVerification.sendVerificationEmail &&
     delivery !== undefined &&
@@ -2384,6 +2944,8 @@ function hostConfigToml(
     if (hook === "verification.create.after") return "create_after";
     if (hook === "verification.delete.before") return "delete_before";
     if (hook === "verification.delete.after") return "delete_after";
+    if (hook === "verification.update.before") return "update_before";
+    if (hook === "verification.update.after") return "update_after";
     return null;
   };
   for (const hook of includeProbeFixtures ? hookFixtures : []) {
@@ -2407,6 +2969,20 @@ function hostConfigToml(
         throw new Error("Blood host verification hook vetoValue is invalid");
       }
       verificationHookLines.push(`veto_value = ${tomlString(hook.vetoValue)}`);
+    }
+    if ("data" in hook && hook.data !== undefined) {
+      if (
+        typeof hook.data !== "object" ||
+        hook.data === null ||
+        Array.isArray(hook.data)
+      ) {
+        throw new Error("Blood host verification hook data must be an object");
+      }
+      const dataJson = JSON.stringify(hook.data);
+      if (dataJson.length > 65_536) {
+        throw new Error("Blood host verification hook data is too large");
+      }
+      verificationHookLines.push(`data_json = ${tomlString(dataJson)}`);
     }
   }
   const identityAfterCreateHooks: string[] = [];
@@ -2521,6 +3097,23 @@ function hostConfigToml(
     `email_and_password = ${emailAndPassword ? "true" : "false"}`,
     `email_verification = ${emailVerification.enabled ? "true" : "false"}`,
     `session_cache = ${sessionCache ? "true" : "false"}`,
+    `two_factor = ${twoFactorConfig !== undefined ? "true" : "false"}`,
+    `organization = ${organizationConfig !== undefined ? "true" : "false"}`,
+    `admin = ${adminConfig !== undefined ? "true" : "false"}`,
+    `anonymous = ${anonymousConfig !== undefined ? "true" : "false"}`,
+    `username = ${usernameConfig !== undefined ? "true" : "false"}`,
+    `email_otp = ${emailOtpConfig !== undefined ? "true" : "false"}`,
+    `phone_number = ${phoneNumberConfig !== undefined ? "true" : "false"}`,
+    `magic_link = ${magicLinkConfig !== undefined ? "true" : "false"}`,
+    `additional_fields = ${additionalFieldsEnabled ? "true" : "false"}`,
+    `multi_session = ${multiSessionConfig !== undefined ? "true" : "false"}`,
+    `last_login_method = ${lastLoginMethodConfig !== undefined ? "true" : "false"}`,
+    `custom_session = ${customSessionConfig !== undefined && customSessionConfig.enabled ? "true" : "false"}`,
+    `captcha = ${captchaConfig !== undefined ? "true" : "false"}`,
+    `haveibeenpwned = ${hibpConfig !== undefined && hibpConfig.enabled !== false ? "true" : "false"}`,
+    `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
+    `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
+    `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -2614,13 +3207,1032 @@ function hostConfigToml(
                 ]),
               ]
             : []),
+          ...(oauthOptions.providers !== undefined
+            ? Object.entries(oauthOptions.providers).flatMap(([id, provider]) => {
+                const lines: string[] = [
+                  "",
+                  `[auth.oauth.${id}]`,
+                  ...(id === "tiktok"
+                    ? []
+                    : [`client_id_env = ${tomlString(provider.clientIdEnv!)}`]),
+                  ...(provider.clientSecretEnv !== undefined
+                    ? [`client_secret_env = ${tomlString(provider.clientSecretEnv)}`]
+                    : []),
+                  ...(provider.clientKeyEnv !== undefined
+                    ? [`client_key_env = ${tomlString(provider.clientKeyEnv)}`]
+                    : []),
+                  ...(
+                    [
+                      ["authorizationEndpointEnv", "authorization_endpoint_env"],
+                      ["tokenEndpointEnv", "token_endpoint_env"],
+                      ["userEndpointEnv", "user_endpoint_env"],
+                      ["emailsEndpointEnv", "emails_endpoint_env"],
+                      ["jwksEndpointEnv", "jwks_endpoint_env"],
+                      ["verifyEndpointEnv", "verify_endpoint_env"],
+                      ["photoEndpointEnv", "photo_endpoint_env"],
+                      ["debugTokenEndpointEnv", "debug_token_endpoint_env"],
+                      ["refreshEndpointEnv", "refresh_endpoint_env"],
+                    ] as const
+                  ).flatMap(([key, tomlKey]) => {
+                    const value = provider[key];
+                    return value !== undefined
+                      ? [`${tomlKey} = ${tomlString(value)}`]
+                      : [];
+                  }),
+                  `disable_default_scope = ${provider.disableDefaultScope ? "true" : "false"}`,
+                  `scope = ${JSON.stringify(provider.scope ?? [])}`,
+                  ...(provider.prompt !== undefined
+                    ? [`prompt = ${tomlString(provider.prompt)}`]
+                    : []),
+                  `disable_implicit_sign_up = ${provider.disableImplicitSignUp ? "true" : "false"}`,
+                  `disable_sign_up = ${provider.disableSignUp ? "true" : "false"}`,
+                  `require_email_verification = ${provider.requireEmailVerification ? "true" : "false"}`,
+                  `override_user_info_on_sign_in = ${provider.overrideUserInfoOnSignIn ? "true" : "false"}`,
+                  ...(provider.issuer !== undefined
+                    ? [`issuer = ${tomlString(provider.issuer)}`]
+                    : []),
+                  ...(provider.endpointIssuer !== undefined
+                    ? [`endpoint_issuer = ${tomlString(provider.endpointIssuer)}`]
+                    : []),
+                  `requires_id_token_nonce = ${provider.requiresIdTokenNonce ? "true" : "false"}`,
+                  `disable_id_token_sign_in = ${provider.disableIdTokenSignIn ? "true" : "false"}`,
+                  `timeout_ms = ${provider.timeoutMs ?? oauthOptions.timeoutMs ?? 5000}`,
+                  `max_response_bytes = ${provider.maxResponseBytes ?? oauthOptions.maxResponseBytes ?? 65536}`,
+                  ...(provider.appBundleIdentifier !== undefined
+                    ? [`app_bundle_identifier = ${tomlString(provider.appBundleIdentifier)}`]
+                    : []),
+                  ...(provider.audience !== undefined
+                    ? [`audience = ${JSON.stringify(provider.audience)}`]
+                    : []),
+                  ...(provider.hd !== undefined
+                    ? [`hd = ${tomlString(provider.hd)}`]
+                    : []),
+                  ...(provider.accessType !== undefined
+                    ? [`access_type = ${tomlString(provider.accessType)}`]
+                    : []),
+                  ...(provider.display !== undefined
+                    ? [`display = ${tomlString(provider.display)}`]
+                    : []),
+                  ...(provider.includeGrantedScopes !== undefined
+                    ? [`include_granted_scopes = ${provider.includeGrantedScopes ? "true" : "false"}`]
+                    : []),
+                  ...(provider.tenantId !== undefined
+                    ? [`tenant_id = ${tomlString(provider.tenantId)}`]
+                    : []),
+                  ...(provider.authority !== undefined
+                    ? [`authority = ${tomlString(provider.authority)}`]
+                    : []),
+                  ...(provider.domain !== undefined
+                    ? [`domain = ${tomlString(provider.domain)}`]
+                    : []),
+                  ...(provider.region !== undefined
+                    ? [`region = ${tomlString(provider.region)}`]
+                    : []),
+                  ...(provider.userPoolId !== undefined
+                    ? [`user_pool_id = ${tomlString(provider.userPoolId)}`]
+                    : []),
+                  ...(provider.requireClientSecret !== undefined
+                    ? [`require_client_secret = ${provider.requireClientSecret ? "true" : "false"}`]
+                    : []),
+                  ...(provider.identityProvider !== undefined
+                    ? [`identity_provider = ${tomlString(provider.identityProvider)}`]
+                    : []),
+                  ...(provider.fields !== undefined
+                    ? [`fields = ${JSON.stringify(provider.fields)}`]
+                    : []),
+                  ...(provider.configId !== undefined
+                    ? [`config_id = ${tomlString(provider.configId)}`]
+                    : []),
+                  ...(provider.duration !== undefined
+                    ? [`duration = ${tomlString(provider.duration)}`]
+                    : []),
+                  ...(provider.claims !== undefined
+                    ? [`claims = ${JSON.stringify(provider.claims)}`]
+                    : []),
+                  ...(provider.permissions !== undefined
+                    ? [`permissions = ${tomlString(String(provider.permissions))}`]
+                    : []),
+                  ...(provider.scheme !== undefined
+                    ? [`scheme = ${tomlString(provider.scheme)}`]
+                    : []),
+                  ...(provider.lang !== undefined
+                    ? [`lang = ${tomlString(provider.lang)}`]
+                    : []),
+                  ...(provider.platformType !== undefined
+                    ? [`platform_type = ${tomlString(provider.platformType)}`]
+                    : []),
+                  ...(provider.environment !== undefined
+                    ? [`environment = ${tomlString(provider.environment)}`]
+                    : []),
+                  ...(provider.loginUrl !== undefined
+                    ? [`login_url = ${tomlString(provider.loginUrl)}`]
+                    : []),
+                  ...(provider.pkce !== undefined
+                    ? [`pkce = ${provider.pkce ? "true" : "false"}`]
+                    : []),
+                  ...(provider.disableProfilePhoto !== undefined
+                    ? [`disable_profile_photo = ${provider.disableProfilePhoto ? "true" : "false"}`]
+                    : []),
+                  ...(provider.profilePhotoSize !== undefined
+                    ? [`profile_photo_size = ${provider.profilePhotoSize}`]
+                    : []),
+                  ...(provider.tokenEndpointAuth !== undefined
+                    ? [`token_endpoint_auth = ${tomlString(provider.tokenEndpointAuth)}`]
+                    : []),
+                  ...(provider.userFieldMappings ?? []).flatMap((mapping) => [
+                    "",
+                    `[[auth.oauth.${id}.user_field_mappings]]`,
+                    `source = ${tomlString(mapping.source)}`,
+                    `target = ${tomlString(mapping.target)}`,
+                  ]),
+                  ...(provider.accountFieldMappings ?? []).flatMap((mapping) => [
+                    "",
+                    `[[auth.oauth.${id}.account_field_mappings]]`,
+                    `source = ${tomlString(mapping.source)}`,
+                    `target = ${tomlString(mapping.target)}`,
+                  ]),
+                ];
+                return lines;
+              })
+            : []),
         ]
+      : []),
+    ...(genericOAuthConfig !== undefined
+      ? [
+          "",
+          "[auth.generic_oauth]",
+          "enabled = true",
+          ...genericOAuthConfig.providers.flatMap((provider) => {
+            const lines: string[] = [
+              "",
+              "[[auth.generic_oauth.providers]]",
+              `provider_id = ${tomlString(provider.providerId)}`,
+            ];
+            if (provider.preset !== undefined) {
+              lines.push(`preset = ${tomlString(provider.preset)}`);
+            }
+            if (provider.name !== undefined) {
+              lines.push(`name = ${tomlString(provider.name)}`);
+            }
+            if (provider.domain !== undefined) {
+              lines.push(`domain = ${tomlString(provider.domain)}`);
+            }
+            if (provider.issuer !== undefined) {
+              lines.push(`issuer = ${tomlString(provider.issuer)}`);
+            }
+            if (provider.tenantId !== undefined) {
+              lines.push(`tenant_id = ${tomlString(provider.tenantId)}`);
+            }
+            lines.push(`client_id_env = ${tomlString(provider.clientIdEnv)}`);
+            if (provider.clientSecretEnv !== undefined) {
+              lines.push(`client_secret_env = ${tomlString(provider.clientSecretEnv)}`);
+            }
+            for (const [key, tomlKey] of [
+              ["discoveryUrlEnv", "discovery_url_env"],
+              ["authorizationUrlEnv", "authorization_url_env"],
+              ["tokenUrlEnv", "token_url_env"],
+              ["userInfoUrlEnv", "user_info_url_env"],
+              ["endSessionEndpointEnv", "end_session_endpoint_env"],
+            ] as const) {
+              const value = provider[key];
+              if (value !== undefined) {
+                lines.push(`${tomlKey} = ${tomlString(value)}`);
+              }
+            }
+            if (provider.postLogoutRedirectURI !== undefined) {
+              lines.push(`post_logout_redirect_uri = ${tomlString(provider.postLogoutRedirectURI)}`);
+            }
+            for (const [key, tomlKey] of [
+              ["disableProviderLogout", "disable_provider_logout"],
+              ["requireIdTokenVerification", "require_id_token_verification"],
+              ["disableImplicitSignUp", "disable_implicit_sign_up"],
+              ["disableSignUp", "disable_sign_up"],
+              ["overrideUserInfo", "override_user_info"],
+              ["requireEmailVerification", "require_email_verification"],
+              ["allowIdpInitiated", "allow_idp_initiated"],
+              ["disableIdTokenNonceBinding", "disable_id_token_nonce_binding"],
+              ["pkce", "pkce"],
+            ] as const) {
+              const value = provider[key];
+              if (value !== undefined) {
+                lines.push(`${tomlKey} = ${value ? "true" : "false"}`);
+              }
+            }
+            if (provider.scopes !== undefined) {
+              lines.push(`scope = ${JSON.stringify(provider.scopes)}`);
+            }
+            if (provider.redirectURI !== undefined) {
+              lines.push(`redirect_uri = ${tomlString(provider.redirectURI)}`);
+            }
+            if (provider.responseType !== undefined) {
+              lines.push(`response_type = ${tomlString(provider.responseType)}`);
+            }
+            if (provider.responseMode !== undefined) {
+              lines.push(`response_mode = ${tomlString(provider.responseMode)}`);
+            }
+            if (provider.prompt !== undefined) {
+              lines.push(`prompt = ${tomlString(provider.prompt)}`);
+            }
+            if (provider.accessType !== undefined) {
+              lines.push(`access_type = ${tomlString(provider.accessType)}`);
+            }
+            if (provider.accessTokenExpiresIn !== undefined) {
+              lines.push(`access_token_expires_in = ${provider.accessTokenExpiresIn}`);
+            }
+            if (provider.authentication !== undefined) {
+              lines.push(`authentication = ${tomlString(provider.authentication)}`);
+            }
+            if (provider.tokenEndpointAuth !== undefined) {
+              lines.push(`token_endpoint_auth = ${tomlString(provider.tokenEndpointAuth)}`);
+            }
+            if (provider.clientAssertion !== undefined) {
+              if (provider.clientAssertion.kind === "static") {
+                lines.push(`client_assertion_static = ${tomlString(provider.clientAssertion.assertion)}`);
+              } else {
+                lines.push(
+                  `client_assertion_private_key_jwk_env = ${tomlString(provider.clientAssertion.privateKeyJwkEnv)}`,
+                );
+                if (provider.clientAssertion.kid !== undefined) {
+                  lines.push(`client_assertion_kid = ${tomlString(provider.clientAssertion.kid)}`);
+                }
+              }
+            }
+            if (provider.accountSubject !== undefined) {
+              lines.push(`account_subject_source = ${tomlString(provider.accountSubject.source)}`);
+              if (provider.accountSubject.field !== undefined) {
+                lines.push(`account_subject_field = ${tomlString(provider.accountSubject.field)}`);
+              }
+              if (
+                includeProbeFixtures &&
+                provider.accountSubject.effect !== undefined
+              ) {
+                lines.push(
+                  `account_subject_effect = ${tomlString(provider.accountSubject.effect)}`,
+                );
+              }
+            }
+            lines.push(`timeout_ms = ${oauthOptions?.timeoutMs ?? 5000}`);
+            lines.push(`max_response_bytes = ${oauthOptions?.maxResponseBytes ?? 65536}`);
+            for (const [key, tomlKey] of [
+              ["discoveryHeaders", "discovery_headers"],
+              ["authorizationHeaders", "authorization_headers"],
+              ["authorizationUrlParams", "authorization_url_params"],
+              ["tokenUrlParams", "token_url_params"],
+            ] as const) {
+              const map = provider[key];
+              if (map !== undefined && Object.keys(map).length > 0) {
+                lines.push("", `[auth.generic_oauth.providers.${tomlKey}]`);
+                for (const [entryKey, entryValue] of Object.entries(map)) {
+                  lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                }
+              }
+            }
+            if (provider.refreshTokenParams !== undefined) {
+              if ("kind" in provider.refreshTokenParams) {
+                if (includeProbeFixtures) {
+                  const fixture = provider.refreshTokenParams;
+                  lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture]");
+                  lines.push(`kind = ${tomlString(fixture.kind)}`);
+                  if (fixture.header !== undefined) {
+                    lines.push(`header = ${tomlString(fixture.header)}`);
+                  }
+                  if (fixture.prefix !== undefined) {
+                    lines.push(`prefix = ${tomlString(fixture.prefix)}`);
+                  }
+                  if (fixture.param !== undefined) {
+                    lines.push(`param = ${tomlString(fixture.param)}`);
+                  }
+                  if (fixture.effect !== undefined) {
+                    lines.push(`effect = ${tomlString(fixture.effect)}`);
+                  }
+                  if (fixture.params !== undefined && Object.keys(fixture.params).length > 0) {
+                    lines.push("", "[auth.generic_oauth.providers.refresh_token_params_fixture.params]");
+                    for (const [entryKey, entryValue] of Object.entries(fixture.params)) {
+                      lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                    }
+                  }
+                }
+              } else if (Object.keys(provider.refreshTokenParams).length > 0) {
+                lines.push("", "[auth.generic_oauth.providers.refresh_token_params]");
+                for (const [entryKey, entryValue] of Object.entries(provider.refreshTokenParams)) {
+                  lines.push(`${tomlString(entryKey)} = ${tomlString(entryValue)}`);
+                }
+              }
+            }
+            if (includeProbeFixtures && provider.getToken !== undefined) {
+              const fixture = provider.getToken;
+              lines.push("", "[auth.generic_oauth.providers.get_token]");
+              if (fixture.accessToken !== undefined) {
+                lines.push(`access_token = ${tomlString(fixture.accessToken)}`);
+              }
+              if (fixture.refreshToken !== undefined) {
+                lines.push(`refresh_token = ${tomlString(fixture.refreshToken)}`);
+              }
+              if (fixture.idToken !== undefined) {
+                lines.push(`id_token = ${tomlString(fixture.idToken)}`);
+              }
+              if (fixture.tokenType !== undefined) {
+                lines.push(`token_type = ${tomlString(fixture.tokenType)}`);
+              }
+              if (fixture.expiresIn !== undefined) {
+                lines.push(`expires_in = ${fixture.expiresIn}`);
+              }
+              if (fixture.scopes !== undefined) {
+                lines.push(`scope = ${JSON.stringify(fixture.scopes)}`);
+              }
+              if (fixture.fail !== undefined) {
+                lines.push(`fail = ${fixture.fail ? "true" : "false"}`);
+              }
+              if (fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            if (includeProbeFixtures && provider.getUserInfo !== undefined) {
+              const fixture = provider.getUserInfo;
+              lines.push("", "[auth.generic_oauth.providers.get_user_info]");
+              lines.push(`profile_json = ${tomlString(JSON.stringify(fixture.profile))}`);
+              if (fixture.nullResult !== undefined) {
+                lines.push(`null_result = ${fixture.nullResult ? "true" : "false"}`);
+              }
+              if (fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            if (includeProbeFixtures && provider.mapProfileToUser !== undefined) {
+              const fixture = provider.mapProfileToUser;
+              lines.push("", "[auth.generic_oauth.providers.map_profile_to_user]");
+              if (fixture.name !== undefined) {
+                lines.push(`name = ${tomlString(fixture.name)}`);
+              }
+              if (fixture.email !== undefined) {
+                lines.push(`email = ${tomlString(fixture.email)}`);
+              }
+              if (fixture.image !== undefined) {
+                lines.push(`image = ${tomlString(fixture.image)}`);
+              }
+              if (fixture.emailVerified !== undefined) {
+                lines.push(`email_verified = ${fixture.emailVerified ? "true" : "false"}`);
+              }
+              if (fixture.fields !== undefined) {
+                lines.push(`fields_json = ${tomlString(JSON.stringify(fixture.fields))}`);
+              }
+              if (fixture.effect !== undefined) {
+                lines.push(`effect = ${tomlString(fixture.effect)}`);
+              }
+            }
+            return lines;
+          }),
+        ]
+      : []),
+    ...(oneTapConfig !== undefined
+      ? [
+          "",
+          "[auth.one_tap]",
+          "enabled = true",
+          ...(oneTapConfig.clientId !== undefined
+            ? [`client_id = ${tomlString(oneTapConfig.clientId)}`]
+            : []),
+          `disable_sign_up = ${oneTapConfig.disableSignUp ? "true" : "false"}`,
+        ]
+      : []),
+    ...(oauthPopupEnabled
+      ? ["", "[auth.oauth_popup]", "enabled = true"]
+      : []),
+    ...(oauthProxyEnabled && oauthProxyConfig !== undefined
+      ? [
+          "",
+          "[auth.oauth_proxy]",
+          "enabled = true",
+          ...(oauthProxyConfig.currentURL !== undefined
+            ? [`current_url = ${tomlString(oauthProxyConfig.currentURL)}`]
+            : []),
+          ...(oauthProxyConfig.productionURL !== undefined
+            ? [`production_url = ${tomlString(oauthProxyConfig.productionURL)}`]
+            : []),
+          ...(oauthProxyConfig.maxAge !== undefined
+            ? [`max_age = ${oauthProxyConfig.maxAge}`]
+            : []),
+          ...(oauthProxyConfig.secretsEnv !== undefined
+            ? [`secrets_env = ${tomlString(oauthProxyConfig.secretsEnv)}`]
+            : oauthProxyConfig.secretEnv !== undefined
+              ? [`secret_env = ${tomlString(oauthProxyConfig.secretEnv)}`]
+              : oauthProxyConfig.secret !== undefined
+                ? [`secret_env = "BLOOD_PROFILE_OAUTH_PROXY_SECRET"`]
+                : []),
+        ]
+      : []),
+    ...(twoFactorConfig !== undefined
+      ? [
+          "",
+          "[auth.two_factor]",
+          "enabled = true",
+          ...(twoFactorConfig.issuer !== undefined
+            ? [`issuer = ${tomlString(twoFactorConfig.issuer)}`]
+            : []),
+          ...(twoFactorConfig.twoFactorTable !== undefined
+            ? [`table = ${tomlString(twoFactorConfig.twoFactorTable)}`]
+            : []),
+          `skip_verification_on_enable = ${twoFactorConfig.skipVerificationOnEnable ? "true" : "false"}`,
+          `allow_passwordless = ${twoFactorConfig.allowPasswordless ? "true" : "false"}`,
+          ...(twoFactorConfig.twoFactorCookieMaxAge !== undefined
+            ? [`two_factor_cookie_max_age = ${twoFactorConfig.twoFactorCookieMaxAge}`]
+            : []),
+          ...(twoFactorConfig.trustDeviceMaxAge !== undefined
+            ? [`trust_device_max_age = ${twoFactorConfig.trustDeviceMaxAge}`]
+            : []),
+          ...(twoFactorConfig.totp !== undefined
+            ? [
+                ...(twoFactorConfig.totp.digits !== undefined
+                  ? [`totp_digits = ${twoFactorConfig.totp.digits}`]
+                  : []),
+                ...(twoFactorConfig.totp.period !== undefined
+                  ? [`totp_period = ${twoFactorConfig.totp.period}`]
+                  : []),
+                ...(twoFactorConfig.totp.disable !== undefined
+                  ? [`totp_disable = ${twoFactorConfig.totp.disable ? "true" : "false"}`]
+                  : []),
+                ...(twoFactorConfig.totp.allowPasswordless !== undefined
+                  ? [
+                      `totp_allow_passwordless = ${twoFactorConfig.totp.allowPasswordless ? "true" : "false"}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.otp !== undefined
+            ? [
+                `otp_configured = ${twoFactorConfig.otp.sendOTP !== undefined ? "true" : "false"}`,
+                ...(twoFactorConfig.otp.period !== undefined
+                  ? [`otp_period = ${twoFactorConfig.otp.period}`]
+                  : []),
+                ...(twoFactorConfig.otp.digits !== undefined
+                  ? [`otp_digits = ${twoFactorConfig.otp.digits}`]
+                  : []),
+                ...(twoFactorConfig.otp.allowedAttempts !== undefined
+                  ? [`otp_allowed_attempts = ${twoFactorConfig.otp.allowedAttempts}`]
+                  : []),
+                ...(twoFactorConfig.otp.storeOTP !== undefined
+                  ? [`otp_store = ${tomlString(twoFactorConfig.otp.storeOTP)}`]
+                  : []),
+                ...(twoFactorConfig.otp.sendOTP !== undefined
+                  ? [
+                      `otp_delivery_channel = ${tomlString(twoFactorConfig.otp.sendOTP.channel)}`,
+                      `otp_delivery_template = ${tomlString(twoFactorConfig.otp.sendOTP.template)}`,
+                      `otp_delivery_effects = ${JSON.stringify(
+                        includeProbeFixtures &&
+                          twoFactorConfig.otp.sendOTP.effect !== undefined
+                          ? [twoFactorConfig.otp.sendOTP.effect]
+                          : [],
+                      )}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.backupCodes !== undefined
+            ? [
+                ...(twoFactorConfig.backupCodes.storeBackupCodes !== undefined
+                  ? [
+                      `backup_store = ${tomlString(twoFactorConfig.backupCodes.storeBackupCodes)}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.backupCodes.amount !== undefined
+                  ? [`backup_amount = ${twoFactorConfig.backupCodes.amount}`]
+                  : []),
+                ...(twoFactorConfig.backupCodes.length !== undefined
+                  ? [`backup_length = ${twoFactorConfig.backupCodes.length}`]
+                  : []),
+                ...(twoFactorConfig.backupCodes.allowPasswordless !== undefined
+                  ? [
+                      `backup_allow_passwordless = ${twoFactorConfig.backupCodes.allowPasswordless ? "true" : "false"}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(twoFactorConfig.accountLockout !== undefined
+            ? [
+                ...(twoFactorConfig.accountLockout.enabled !== undefined
+                  ? [
+                      `account_lockout_enabled = ${twoFactorConfig.accountLockout.enabled ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.accountLockout.maxFailedAttempts !== undefined
+                  ? [
+                      `account_lockout_max_failed_attempts = ${twoFactorConfig.accountLockout.maxFailedAttempts}`,
+                    ]
+                  : []),
+                ...(twoFactorConfig.accountLockout.durationSeconds !== undefined
+                  ? [
+                      `account_lockout_duration_seconds = ${twoFactorConfig.accountLockout.durationSeconds}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ]
+      : []),
+    ...(organizationConfig !== undefined
+      ? [
+          "",
+          "[auth.organization]",
+          "enabled = true",
+          `allow_user_to_create_organization = ${(organizationConfig.allowUserToCreateOrganization ?? true) ? "true" : "false"}`,
+          ...(organizationConfig.organizationLimit !== undefined
+            ? [`organization_limit = ${organizationConfig.organizationLimit}`]
+            : []),
+          `creator_role = ${tomlString(organizationConfig.creatorRole ?? "owner")}`,
+          ...(organizationConfig.membershipLimit !== undefined
+            ? [`membership_limit = ${organizationConfig.membershipLimit}`]
+            : []),
+          ...(organizationConfig.invitationExpiresIn !== undefined
+            ? [`invitation_expires_in = ${organizationConfig.invitationExpiresIn}`]
+            : []),
+          ...(organizationConfig.invitationLimit !== undefined
+            ? [`invitation_limit = ${organizationConfig.invitationLimit}`]
+            : []),
+          `cancel_pending_invitations_on_reinvite = ${organizationConfig.cancelPendingInvitationsOnReInvite ? "true" : "false"}`,
+          ...(organizationConfig.requireEmailVerificationOnInvitation !== undefined
+            ? [`require_email_verification_on_invitation = ${organizationConfig.requireEmailVerificationOnInvitation ? "true" : "false"}`]
+            : []),
+          `disable_organization_deletion = ${organizationConfig.disableOrganizationDeletion ? "true" : "false"}`,
+          `send_invitation_email = ${organizationConfig.invitationEmail !== undefined ? "true" : "false"}`,
+          ...(organizationConfig.invitationEmail !== undefined
+            ? [
+                `invitation_template = ${tomlString(organizationConfig.invitationEmail.template)}`,
+                `invitation_effects = ${JSON.stringify(
+                  includeProbeFixtures &&
+                    organizationConfig.invitationEmail.effect !== undefined
+                    ? [organizationConfig.invitationEmail.effect]
+                    : [],
+                )}`,
+              ]
+            : [`invitation_template = ""`, `invitation_effects = []`]),
+          ...(organizationConfig.teams !== undefined
+            ? [
+                `teams_enabled = ${organizationConfig.teams.enabled ? "true" : "false"}`,
+                `teams_default_team_enabled = ${(organizationConfig.teams.defaultTeam?.enabled ?? true) ? "true" : "false"}`,
+                ...(organizationConfig.teams.maximumTeams !== undefined
+                  ? [`teams_maximum_teams = ${organizationConfig.teams.maximumTeams}`]
+                  : []),
+                ...(organizationConfig.teams.maximumMembersPerTeam !== undefined
+                  ? [
+                      `teams_maximum_members_per_team = ${organizationConfig.teams.maximumMembersPerTeam}`,
+                    ]
+                  : []),
+                `teams_allow_removing_all_teams = ${organizationConfig.teams.allowRemovingAllTeams ? "true" : "false"}`,
+              ]
+            : []),
+          ...(organizationConfig.dynamicAccessControl !== undefined
+            ? [
+                `dynamic_access_control_enabled = ${organizationConfig.dynamicAccessControl.enabled ? "true" : "false"}`,
+                ...(organizationConfig.dynamicAccessControl
+                  .maximumRolesPerOrganization !== undefined
+                  ? [
+                      `dynamic_maximum_roles_per_organization = ${organizationConfig.dynamicAccessControl.maximumRolesPerOrganization}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(organizationConfig.statements !== undefined
+            ? Object.entries(organizationConfig.statements).flatMap(
+                ([resource, actions]) => [
+                  "",
+                  "[[auth.organization.statements]]",
+                  `resource = ${tomlString(resource)}`,
+                  `actions = ${JSON.stringify(actions)}`,
+                ],
+              )
+            : []),
+          ...(organizationConfig.roles !== undefined
+            ? Object.entries(organizationConfig.roles).flatMap(
+                ([roleName, roleStatements]) =>
+                  Object.entries(roleStatements).flatMap(
+                    ([resource, actions]) => [
+                      "",
+                      "[[auth.organization.role_statements]]",
+                      `role = ${tomlString(roleName)}`,
+                      `resource = ${tomlString(resource)}`,
+                      `actions = ${JSON.stringify(actions)}`,
+                    ],
+                  ),
+              )
+            : []),
+          ...(includeProbeFixtures && organizationConfig.hooks !== undefined
+            ? organizationConfig.hooks.flatMap((hook) => [
+                "",
+                "[[auth.organization.hooks]]",
+                `kind = ${tomlString(hook.hook.slice("organization.".length))}`,
+                `name = ${tomlString(hook.name)}`,
+                ...(hook.vetoValue !== undefined
+                  ? [`veto_value = ${tomlString(hook.vetoValue)}`]
+                  : []),
+                ...(hook.data !== undefined
+                  ? [`data_json = ${tomlString(JSON.stringify(hook.data))}`]
+                  : []),
+              ])
+            : []),
+        ]
+      : []),
+    ...(adminConfig !== undefined
+      ? [
+          "",
+          "[auth.admin]",
+          "enabled = true",
+          ...(adminConfig.defaultRole !== undefined
+            ? [`default_role = ${tomlString(adminConfig.defaultRole)}`]
+            : []),
+          ...(adminConfig.adminRoles !== undefined
+            ? [`admin_roles = ${JSON.stringify(adminConfig.adminRoles)}`]
+            : []),
+          ...(adminConfig.defaultBanReason !== undefined
+            ? [`default_ban_reason = ${tomlString(adminConfig.defaultBanReason)}`]
+            : []),
+          ...(adminConfig.defaultBanExpiresIn !== undefined
+            ? [`default_ban_expires_in = ${adminConfig.defaultBanExpiresIn}`]
+            : []),
+          ...(adminConfig.impersonationSessionDuration !== undefined
+            ? [`impersonation_session_duration = ${adminConfig.impersonationSessionDuration}`]
+            : []),
+          ...(adminConfig.bannedUserMessage !== undefined
+            ? [`banned_user_message = ${tomlString(adminConfig.bannedUserMessage)}`]
+            : []),
+          `allow_impersonating_admins = ${adminConfig.allowImpersonatingAdmins ? "true" : "false"}`,
+          `admin_user_ids = ${JSON.stringify(adminConfig.adminUserIds ?? [])}`,
+          ...(adminConfig.statements !== undefined
+            ? Object.entries(adminConfig.statements).flatMap(
+                ([resource, actions]) => [
+                  "",
+                  "[[auth.admin.statements]]",
+                  `resource = ${tomlString(resource)}`,
+                  `actions = ${JSON.stringify(actions)}`,
+                ],
+              )
+            : []),
+          ...(adminConfig.roles !== undefined
+            ? Object.entries(adminConfig.roles).flatMap(
+                ([roleName, roleStatements]) =>
+                  Object.entries(roleStatements).flatMap(
+                    ([resource, actions]) => [
+                      "",
+                      "[[auth.admin.role_statements]]",
+                      `role = ${tomlString(roleName)}`,
+                      `resource = ${tomlString(resource)}`,
+                      `actions = ${JSON.stringify(actions)}`,
+                    ],
+                  ),
+              )
+            : []),
+        ]
+      : []),
+    ...(anonymousConfig !== undefined
+      ? [
+          "",
+          "[auth.anonymous]",
+          "enabled = true",
+          ...(anonymousConfig.emailDomainName !== undefined
+            ? [`email_domain_name = ${tomlString(anonymousConfig.emailDomainName)}`]
+            : []),
+          `disable_delete_anonymous_user = ${anonymousConfig.disableDeleteAnonymousUser ? "true" : "false"}`,
+          `generate_name_kind = ${tomlString(anonymousConfig.generateName?.kind ?? "default")}`,
+          ...(anonymousConfig.generateName?.value !== undefined
+            ? [`generate_name_value = ${tomlString(anonymousConfig.generateName.value)}`]
+            : []),
+          `generate_random_email_kind = ${tomlString(anonymousConfig.generateRandomEmail?.kind ?? "default")}`,
+          ...(anonymousConfig.generateRandomEmail?.value !== undefined
+            ? [`generate_random_email_value = ${tomlString(anonymousConfig.generateRandomEmail.value)}`]
+            : []),
+          ...(anonymousConfig.generateRandomEmail?.domain !== undefined
+            ? [`generate_random_email_domain = ${tomlString(anonymousConfig.generateRandomEmail.domain)}`]
+            : []),
+          `on_link_account_effects = ${JSON.stringify(
+            includeProbeFixtures && anonymousConfig.onLinkAccount !== undefined
+              ? [anonymousConfig.onLinkAccount]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(emailOtpConfig !== undefined
+      ? [
+          "",
+          "[auth.email_otp]",
+          "enabled = true",
+          ...(emailOtpConfig.otpLength !== undefined
+            ? [`otp_length = ${emailOtpConfig.otpLength}`]
+            : []),
+          ...(emailOtpConfig.expiresIn !== undefined
+            ? [`expires_in = ${emailOtpConfig.expiresIn}`]
+            : []),
+          `generate_kind = ${tomlString(emailOtpConfig.generateOTP?.kind ?? "default")}`,
+          ...(emailOtpConfig.generateOTP?.value !== undefined
+            ? [`generate_value = ${tomlString(emailOtpConfig.generateOTP.value)}`]
+            : []),
+          `send_verification_on_sign_up = ${emailOtpConfig.sendVerificationOnSignUp ? "true" : "false"}`,
+          `disable_sign_up = ${emailOtpConfig.disableSignUp ? "true" : "false"}`,
+          ...(emailOtpConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${emailOtpConfig.allowedAttempts}`]
+            : []),
+          `store_otp = ${tomlString(emailOtpConfig.storeOTP ?? "plain")}`,
+          `resend_strategy = ${tomlString(emailOtpConfig.resendStrategy ?? "rotate")}`,
+          `change_email_enabled = ${emailOtpConfig.changeEmail?.enabled ? "true" : "false"}`,
+          `change_email_verify_current_email = ${emailOtpConfig.changeEmail?.verifyCurrentEmail ? "true" : "false"}`,
+          `override_default_email_verification = ${emailOtpConfig.overrideDefaultEmailVerification ? "true" : "false"}`,
+          ...(emailOtpConfig.rateLimit?.window !== undefined
+            ? [`rate_limit_window = ${emailOtpConfig.rateLimit.window}`]
+            : []),
+          ...(emailOtpConfig.rateLimit?.max !== undefined
+            ? [`rate_limit_max = ${emailOtpConfig.rateLimit.max}`]
+            : []),
+          `send_otp_configured = ${emailOtpConfig.sendVerificationOTP !== undefined ? "true" : "false"}`,
+          `send_otp_template = ${tomlString(emailOtpConfig.sendVerificationOTP?.template ?? "")}`,
+          `send_otp_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              emailOtpConfig.sendVerificationOTP?.effect !== undefined
+              ? [emailOtpConfig.sendVerificationOTP.effect]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(phoneNumberConfig !== undefined
+      ? [
+          "",
+          "[auth.phone_number]",
+          "enabled = true",
+          ...(phoneNumberConfig.otpLength !== undefined
+            ? [`otp_length = ${phoneNumberConfig.otpLength}`]
+            : []),
+          ...(phoneNumberConfig.expiresIn !== undefined
+            ? [`expires_in = ${phoneNumberConfig.expiresIn}`]
+            : []),
+          ...(phoneNumberConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${phoneNumberConfig.allowedAttempts}`]
+            : []),
+          `send_otp_configured = ${phoneNumberConfig.sendOTP !== undefined ? "true" : "false"}`,
+          `send_otp_template = ${tomlString(phoneNumberConfig.sendOTP?.template ?? "")}`,
+          `send_otp_effects = ${JSON.stringify(
+            includeProbeFixtures && phoneNumberConfig.sendOTP?.effect !== undefined
+              ? [phoneNumberConfig.sendOTP.effect]
+              : [],
+          )}`,
+          `send_password_reset_configured = ${phoneNumberConfig.sendPasswordResetOTP !== undefined ? "true" : "false"}`,
+          `send_password_reset_template = ${tomlString(phoneNumberConfig.sendPasswordResetOTP?.template ?? "")}`,
+          `send_password_reset_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              phoneNumberConfig.sendPasswordResetOTP?.effect !== undefined
+              ? [phoneNumberConfig.sendPasswordResetOTP.effect]
+              : [],
+          )}`,
+          `validator_kind = ${tomlString(phoneNumberConfig.phoneNumberValidator?.kind ?? "any")}`,
+          ...(phoneNumberConfig.phoneNumberValidator?.value !== undefined
+            ? [`validator_value = ${tomlString(phoneNumberConfig.phoneNumberValidator.value)}`]
+            : []),
+          `require_verification = ${phoneNumberConfig.requireVerification ? "true" : "false"}`,
+          `sign_up_on_verification = ${phoneNumberConfig.signUpOnVerification !== undefined ? "true" : "false"}`,
+          ...(phoneNumberConfig.signUpOnVerification !== undefined
+            ? [
+                `temp_email_kind = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempEmail.kind)}`,
+                ...(phoneNumberConfig.signUpOnVerification.getTempEmail.value !== undefined
+                  ? [`temp_email_value = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempEmail.value)}`]
+                  : []),
+                `temp_name_kind = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempName?.kind ?? "default")}`,
+                ...(phoneNumberConfig.signUpOnVerification.getTempName?.value !== undefined
+                  ? [`temp_name_value = ${tomlString(phoneNumberConfig.signUpOnVerification.getTempName.value)}`]
+                  : []),
+              ]
+            : []),
+          `verify_otp_mode = ${tomlString(phoneNumberConfig.verifyOTP?.kind ?? "default")}`,
+          ...(phoneNumberConfig.verifyOTP?.value !== undefined
+            ? [`verify_otp_value = ${tomlString(phoneNumberConfig.verifyOTP.value)}`]
+            : []),
+          `callback_on_verification_effects = ${JSON.stringify(
+            includeProbeFixtures && phoneNumberConfig.callbackOnVerification !== undefined
+              ? [phoneNumberConfig.callbackOnVerification]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(magicLinkConfig !== undefined
+      ? [
+          "",
+          "[auth.magic_link]",
+          "enabled = true",
+          ...(magicLinkConfig.expiresIn !== undefined
+            ? [`expires_in = ${magicLinkConfig.expiresIn}`]
+            : []),
+          ...(magicLinkConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${magicLinkConfig.allowedAttempts}`]
+            : []),
+          `disable_sign_up = ${magicLinkConfig.disableSignUp ? "true" : "false"}`,
+          ...(magicLinkConfig.rateLimit?.window !== undefined
+            ? [`rate_limit_window = ${magicLinkConfig.rateLimit.window}`]
+            : []),
+          ...(magicLinkConfig.rateLimit?.max !== undefined
+            ? [`rate_limit_max = ${magicLinkConfig.rateLimit.max}`]
+            : []),
+          `generate_kind = ${tomlString(magicLinkConfig.generateToken?.kind ?? "default")}`,
+          ...(magicLinkConfig.generateToken?.value !== undefined
+            ? [`generate_value = ${tomlString(magicLinkConfig.generateToken.value)}`]
+            : []),
+          `store_token = ${tomlString(magicLinkConfig.storeToken ?? "plain")}`,
+          `send_magic_link_configured = ${magicLinkConfig.sendMagicLink !== undefined ? "true" : "false"}`,
+          `send_magic_link_template = ${tomlString(magicLinkConfig.sendMagicLink?.template ?? "")}`,
+          `send_magic_link_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              magicLinkConfig.sendMagicLink?.effect !== undefined
+              ? [magicLinkConfig.sendMagicLink.effect]
+              : [],
+          )}`,
+        ]
+      : []),
+    ...(multiSessionConfig !== undefined
+      ? [
+          "",
+          "[auth.multi_session]",
+          "enabled = true",
+          `maximum_sessions = ${multiSessionConfig.maximumSessions}`,
+        ]
+      : []),
+    ...(captchaConfig !== undefined
+      ? [
+          "",
+          "[auth.captcha]",
+          "enabled = true",
+          `provider = ${tomlString(captchaConfig.provider)}`,
+          ...(captchaConfig.secretKey !== undefined &&
+          captchaConfig.secretKey.length > 0
+            ? ['secret_key_env = "BLOOD_PROFILE_CAPTCHA_SECRET"']
+            : []),
+          ...(captchaConfig.endpoints !== undefined
+            ? [`endpoints = ${JSON.stringify(captchaConfig.endpoints)}`]
+            : []),
+          ...(captchaConfig.siteVerifyURLEnv !== undefined
+            ? [
+                `site_verify_url_env = ${tomlString(captchaConfig.siteVerifyURLEnv)}`,
+              ]
+            : []),
+          ...(captchaConfig.expectedAction !== undefined
+            ? [`expected_action = ${tomlString(captchaConfig.expectedAction)}`]
+            : []),
+          ...(captchaConfig.allowedHostnames !== undefined
+            ? [
+                `allowed_hostnames = ${JSON.stringify(captchaConfig.allowedHostnames)}`,
+              ]
+            : []),
+          ...(captchaConfig.minScore !== undefined
+            ? [`min_score = ${captchaConfig.minScore}`]
+            : []),
+          ...(captchaConfig.siteKey !== undefined
+            ? [`site_key = ${tomlString(captchaConfig.siteKey)}`]
+            : []),
+          ...(captchaConfig.timeoutMs !== undefined
+            ? [`timeout_ms = ${captchaConfig.timeoutMs}`]
+            : []),
+          ...(captchaConfig.botId !== undefined
+            ? [
+                ...(captchaConfig.botId.endpointEnv !== undefined
+                  ? [
+                      `botid_endpoint_env = ${tomlString(captchaConfig.botId.endpointEnv)}`,
+                    ]
+                  : []),
+                ...(captchaConfig.botId.tokenEnv !== undefined
+                  ? [
+                      `botid_token_env = ${tomlString(captchaConfig.botId.tokenEnv)}`,
+                    ]
+                  : []),
+                `botid_validation = ${tomlString(captchaConfig.botId.validation ?? "default")}`,
+                ...(captchaConfig.botId.verifiedBotName !== undefined
+                  ? [
+                      `botid_verified_bot_name = ${tomlString(captchaConfig.botId.verifiedBotName)}`,
+                    ]
+                  : []),
+                ...(captchaConfig.botId.verifiedBotCategory !== undefined
+                  ? [
+                      `botid_verified_bot_category = ${tomlString(captchaConfig.botId.verifiedBotCategory)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ]
+      : []),
+    ...(hibpConfig !== undefined
+      ? [
+          "",
+          "[auth.haveibeenpwned]",
+          `enabled = ${hibpConfig.enabled !== false ? "true" : "false"}`,
+          ...(hibpConfig.customPasswordCompromisedMessage !== undefined
+            ? [
+                `custom_password_compromised_message = ${tomlString(
+                  hibpConfig.customPasswordCompromisedMessage,
+                )}`,
+              ]
+            : []),
+          ...(hibpConfig.paths !== undefined
+            ? [`paths = ${JSON.stringify(hibpConfig.paths)}`]
+            : []),
+          ...(hibpConfig.endpointEnv !== undefined
+            ? [`endpoint_env = ${tomlString(hibpConfig.endpointEnv)}`]
+            : []),
+          ...(hibpConfig.timeoutMs !== undefined
+            ? [`timeout_ms = ${hibpConfig.timeoutMs}`]
+            : []),
+        ]
+      : []),
+    ...(lastLoginMethodConfig !== undefined
+      ? (() => {
+          const policy = lastLoginMethodConfig.beforeStoreCookie;
+          return [
+            "",
+            "[auth.last_login_method]",
+            "enabled = true",
+            `cookie_name = ${tomlString(lastLoginMethodConfig.cookieName)}`,
+            `max_age = ${lastLoginMethodConfig.maxAge}`,
+            `store_in_database = ${lastLoginMethodConfig.storeInDatabase ? "true" : "false"}`,
+            `field_column = ${tomlString(lastLoginMethodConfig.schema?.user?.lastLoginMethod ?? "lastLoginMethod")}`,
+            `before_store_cookie_mode = ${tomlString(policy.mode)}`,
+            `before_store_cookie_methods = ${JSON.stringify(policy.mode === "allow_methods" || policy.mode === "deny_methods" ? policy.methods : [])}`,
+            ...lastLoginMethodConfig.customResolveMethod.flatMap((rule) => [
+              "",
+              "[[auth.last_login_method.resolver_rules]]",
+              `match = ${tomlString(rule.match)}`,
+              `value = ${tomlString(rule.value)}`,
+              `method = ${tomlString(rule.method)}`,
+            ]),
+          ];
+        })()
+      : []),
+    ...(customSessionConfig !== undefined && customSessionConfig.enabled
+      ? [
+          "",
+          "[auth.custom_session]",
+          "enabled = true",
+          `mutate_list_device_sessions = ${customSessionConfig.shouldMutateListDeviceSessionsEndpoint ? "true" : "false"}`,
+          `include_user = ${customSessionConfig.includeUser ? "true" : "false"}`,
+          `include_session = ${customSessionConfig.includeSession ? "true" : "false"}`,
+          ...customSessionConfig.fields.flatMap((field) => [
+            "",
+            "[[auth.custom_session.fields]]",
+            `name = ${tomlString(field.name)}`,
+            `source = ${tomlString(field.source)}`,
+          ]),
+        ]
+      : []),
+    ...(usernameConfig !== undefined
+      ? (() => {
+          const usernameNorm = resolvedUsernameNormalization(
+            usernameConfig.usernameNormalization,
+            "lowercase",
+          );
+          const displayNorm = resolvedUsernameNormalization(
+            usernameConfig.displayUsernameNormalization,
+            "none",
+          );
+          const renderNormScalars = (
+            prefix: string,
+            norm: typeof usernameNorm,
+          ): string[] => [
+            `${prefix}_normalization_kind = ${tomlString(norm.kind)}`,
+            `${prefix}_normalization_lowercase = ${norm.lowercase ? "true" : "false"}`,
+            `${prefix}_normalization_remove_chars = ${tomlString(norm.removeChars)}`,
+          ];
+          const renderNormReplacements = (
+            prefix: string,
+            norm: typeof usernameNorm,
+          ): string[] =>
+            norm.replacements.flatMap((entry) => [
+              "",
+              `[[auth.username.${prefix}_normalization_replacements]]`,
+              `from = ${tomlString(entry.from)}`,
+              `to = ${tomlString(entry.to)}`,
+            ]);
+          const usernameValidator = usernameConfig.usernameValidator;
+          const displayValidator = usernameConfig.displayUsernameValidator;
+          return [
+            "",
+            "[auth.username]",
+            "enabled = true",
+            `min_username_length = ${usernameConfig.minUsernameLength ?? 3}`,
+            `max_username_length = ${usernameConfig.maxUsernameLength ?? 30}`,
+            `username_validator_kind = ${tomlString(usernameValidator?.kind ?? "default")}`,
+            ...(usernameValidator?.value !== undefined
+              ? [`username_validator_value = ${tomlString(usernameValidator.value)}`]
+              : []),
+            `display_username_validator_kind = ${tomlString(displayValidator?.kind ?? "none")}`,
+            ...(displayValidator?.value !== undefined
+              ? [`display_username_validator_value = ${tomlString(displayValidator.value)}`]
+              : []),
+            ...renderNormScalars("username", usernameNorm),
+            ...renderNormScalars("display_username", displayNorm),
+            `username_validation_order = ${tomlString(usernameConfig.validationOrder?.username ?? "pre-normalization")}`,
+            `display_username_validation_order = ${tomlString(usernameConfig.validationOrder?.displayUsername ?? "pre-normalization")}`,
+            `immutable_username = ${usernameConfig.immutableUsername ? "true" : "false"}`,
+            `display_username = ${usernameConfig.displayUsername === false ? "false" : "true"}`,
+            ...renderNormReplacements("username", usernameNorm),
+            ...renderNormReplacements("display_username", displayNorm),
+          ];
+        })()
       : []),
     ...(accountOptions.validateUserInfo !== null
       ? [
           "",
           "[auth.user.validate_user_info]",
           `action = ${tomlString(accountOptions.validateUserInfo.action)}`,
+          `method = ${tomlString(accountOptions.validateUserInfo.method)}`,
           `provider_id = ${tomlString(accountOptions.validateUserInfo.providerId)}`,
           `error_code = ${tomlString(accountOptions.validateUserInfo.errorCode)}`,
           `error_description = ${tomlString(accountOptions.validateUserInfo.errorDescription)}`,
@@ -2635,6 +4247,7 @@ function hostConfigToml(
     `dont_remember_name = ${JSON.stringify(cookieSettings.dontRememberName)}`,
     `state_name = ${JSON.stringify(cookieSettings.stateName)}`,
     `oauth_state_name = ${JSON.stringify(cookieSettings.oauthStateName)}`,
+    `oauth_popup_name = ${JSON.stringify(cookieSettings.popupName)}`,
     `secure_prefix = ${JSON.stringify(cookieSettings.securePrefix)}`,
     ...cookieAttributeLines(cookieSettings.sessionToken, "session_token"),
     ...cookieAttributeLines(cookieSettings.sessionData, "session_data"),
@@ -2642,6 +4255,7 @@ function hostConfigToml(
     ...cookieAttributeLines(cookieSettings.dontRemember, "dont_remember"),
     ...cookieAttributeLines(cookieSettings.state, "state"),
     ...cookieAttributeLines(cookieSettings.oauthState, "oauth_state"),
+    ...cookieAttributeLines(cookieSettings.popup, "oauth_popup"),
     "",
     "[auth.email_password]",
     `auto_sign_in = ${emailPassword.autoSignIn ? "true" : "false"}`,
@@ -3092,6 +4706,23 @@ export async function startBlood(
     BETTER_AUTH_URL: profile.origin,
     DATABASE_URL: url,
   };
+  if (
+    profile.oauthProxy !== undefined &&
+    profile.oauthProxy.enabled !== false &&
+    profile.oauthProxy.secret !== undefined &&
+    profile.oauthProxy.secretEnv === undefined
+  ) {
+    env.BLOOD_PROFILE_OAUTH_PROXY_SECRET = profile.oauthProxy.secret;
+  }
+  if (
+    profile.captcha !== undefined &&
+    typeof profile.captcha.secretKey === "string" &&
+    profile.captcha.secretKey.length > 0
+  ) {
+    env.BLOOD_PROFILE_CAPTCHA_SECRET = profile.captcha.secretKey;
+  } else {
+    delete env.BLOOD_PROFILE_CAPTCHA_SECRET;
+  }
   // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
   // otherwise force the development/test IP fallback in production profiles.
   delete env.TEST;
@@ -3112,6 +4743,7 @@ export async function startBlood(
     env.BETTER_AUTH_SECRET = keys.secret;
     delete env.BETTER_AUTH_SECRETS;
   }
+  rewriteFixtureEnv(env);
 
   const processes: SpawnedProcess[] = [];
   const effectListeners = new Set<PeerEffectListener>();

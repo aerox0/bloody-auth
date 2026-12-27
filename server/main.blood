@@ -42,6 +42,7 @@ pub service ProbeDirect {
         veto_value: Option<str>,
     ) -> Result<(), bloody_auth.AuthError>;
     fn oauth_state(state_json: str) -> ();
+    fn warning(kind: str) -> ();
 }
 
 pub layer ProbeDirect.None: ProbeDirect {
@@ -75,6 +76,7 @@ pub layer ProbeDirect.None: ProbeDirect {
         Result.Ok(())
     }
     fn oauth_state(_state_json: str) -> () {}
+    fn warning(_kind: str) -> () {}
 }
 
 priv layer IdentityHooksBridge(
@@ -138,7 +140,7 @@ priv layer VerificationHooksBridge(
                 .Some(value) => if row.value == value {
                     return .Veto
                 },
-                .None => (),
+                .None => return .Veto,
             }
         }
         .Continue
@@ -167,7 +169,7 @@ priv layer VerificationHooksBridge(
                 .Some(value) => if row.value == value {
                     return .Veto
                 },
-                .None => (),
+                .None => return .Veto,
             }
         }
         .Continue
@@ -186,19 +188,194 @@ priv layer VerificationHooksBridge(
             )
         }
     }
+
+    fn update_before(update_json: str) -> bloody_auth.VerificationUpdateDecision {
+        if !active {
+            return .Continue
+        }
+        let current: str = update_json.clone()
+        let changed: bool = false
+        for hook in hooks.update_before.clone() {
+            match hook.veto_value {
+                .Some(value) => if bloody_auth.verification_update_json_matches_veto(
+                    current.clone(),
+                    value,
+                ) {
+                    return .Veto
+                },
+                .None => return .Veto,
+            }
+            ProbeDirect.email_event(
+                bloody_auth.verification_update_before_effect_line(
+                    hook.name.clone(),
+                    current.clone(),
+                ),
+            )
+            match hook.data_json {
+                .Some(patch) => {
+                    let merged: Result<str, bloody_auth.AuthError> = try {
+                        Result.Ok(bloody_auth.merge_json_objects(current.clone(), patch.clone())?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match merged {
+                        .Ok(value) => {
+                            current = value
+                            changed = true
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if changed {
+            .Update { update_json: current }
+        } else {
+            .Continue
+        }
+    }
+
+    fn update_after(effect: bloody_auth.VerificationEffect) -> () {
+        if !active {
+            return
+        }
+        for hook in hooks.update_after.clone() {
+            ProbeDirect.email_event(
+                bloody_auth.verification_hook_effect_line(
+                    hook.name.clone(),
+                    effect.row.clone(),
+                ),
+            )
+        }
+    }
 }
 
 /// Bridges protected OAuth server context and probe state observation to the
 /// host `ProbeDirect` service. Production `ProbeDirect.None` records nothing.
 pub layer OAuthContextBridge(
+    ipc: bool,
     server_context: Option<str>,
-): bloody_auth.OAuthContext needs { ProbeDirect } {
+): bloody_auth.OAuthContext needs { ProbeDirect, std.sys.Stdio } {
+    let warned: std.sync.Shared<std.sync.Mutex<bool>> =
+        std.sync.Shared.new_mutex<bool>(false)
+
     fn server_context() -> Option<str> {
         server_context.clone()
     }
 
     fn record_state(state_json: str) -> () {
         ProbeDirect.oauth_state(state_json)
+    }
+
+    fn warn(kind: str) -> () {
+        let first: bool = std.sync.Shared.with_mutex<bool, bool>(
+            warned,
+            |mut already: bool| -> bool {
+                if already {
+                    false
+                } else {
+                    already = true
+                    true
+                }
+            },
+        )
+        if !first {
+            return
+        }
+        if ipc {
+            ProbeDirect.warning(kind)
+        } else {
+            std.sys.Stdio.eprintln(
+                "bloody_auth_server: warning: oauth popup completion token requires the bearer plugin for embedded cross-site apps (missing bearer plugin)",
+            )
+        }
+    }
+}
+
+/// Typed organization hooks and invitation email bridge. Production hosts
+/// (`ipc == false`) emit no probe-only hook fixtures and deliver invitations
+/// through the configured Delivery service; probe hosts emit IPC effects and
+/// apply configured veto fixtures.
+priv layer OrganizationServicesBridge(
+    ipc: bool,
+): bloody_auth.OrganizationServices needs {
+    bloody_auth.Delivery,
+    bloody_auth.EmailEvents,
+} {
+    fn before_hook(
+        kind: str,
+        payload_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+        data_json: Option<str>,
+    ) -> bloody_auth.OrganizationHookResult {
+        if !ipc {
+            return bloody_auth.OrganizationHookResult {
+                decision: .Continue,
+                data_json: Option.None,
+            }
+        }
+        match veto_value {
+            .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                payload_json.clone(),
+                value,
+            ) {
+                return bloody_auth.OrganizationHookResult {
+                    decision: .Veto,
+                    data_json: Option.None,
+                }
+            },
+            .None => (),
+        }
+        bloody_auth.EmailEvents.emit(
+            bloody_auth.organization_hook_effect_line(
+                kind.clone(),
+                effect_name.clone(),
+                payload_json.clone(),
+            ),
+        )
+        bloody_auth.OrganizationHookResult {
+            decision: .Continue,
+            data_json: data_json.clone(),
+        }
+    }
+
+    fn after_hook(
+        kind: str,
+        payload_json: str,
+        effect_name: str,
+        veto_value: Option<str>,
+    ) -> () fails { bloody_auth.AuthError } {
+        if !ipc {
+            return
+        }
+        match veto_value {
+            .Some(value) => if bloody_auth.organization_payload_matches_veto(
+                payload_json.clone(),
+                value,
+            ) {
+                fail bloody_auth.org_auth_error(
+                    400u16,
+                    "ORGANIZATION_HOOK_FAILED".clone(),
+                    "Organization hook failed".clone(),
+                )
+            },
+            .None => (),
+        }
+        bloody_auth.EmailEvents.emit(
+            bloody_auth.organization_hook_effect_line(
+                kind.clone(),
+                effect_name.clone(),
+                payload_json.clone(),
+            ),
+        )
+    }
+
+    fn send_invitation(
+        request: bloody_auth.OrganizationInvitationEmail,
+    ) -> () fails { bloody_auth.AuthError } {
+        bloody_auth.organization_send_invitation_configured(request)?
     }
 }
 
@@ -241,6 +418,8 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -510,18 +689,63 @@ priv fn encode_tables(names: Vec<str>) -> std.json.Value {
     }
 }
 
-priv fn fixture_tables(schema_name: str) -> Vec<str> needs { sql.Db } fails { DirectFailure } {
+priv fn fixture_tables(
+    schema_name: str,
+    config: bloody_auth.Config,
+) -> Vec<str> needs { sql.Db } fails { DirectFailure } {
     let rows: Vec<TableNameRow> = try {
-        sql.query_as<TableNameRow>(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN ('account', 'session', 'user', 'verification') ORDER BY table_name",
-            [sql.text(schema_name.clone())],
-        )?
+        let names: Vec<str> = Vec.new<str>()
+        names.push("account".clone())
+        names.push("session".clone())
+        names.push("user".clone())
+        names.push("verification".clone())
+        if config.features.two_factor {
+            names.push(config.two_factor.table.clone())
+        }
+        if config.features.organization {
+            for model in ["organization".clone(), "member".clone(), "invitation".clone()] {
+                match bloody_auth.resolved_model(config.clone(), model.clone()) {
+                    .Some(value) => names.push(value.table.clone()),
+                    .None => names.push(model.clone()),
+                }
+            }
+            if config.organization.teams_enabled {
+                for model in ["team".clone(), "teamMember".clone()] {
+                    match bloody_auth.resolved_model(config.clone(), model.clone()) {
+                        .Some(value) => names.push(value.table.clone()),
+                        .None => names.push(model.clone()),
+                    }
+                }
+            }
+            if config.organization.dynamic_access_control_enabled {
+                match bloody_auth.resolved_model(config.clone(), "organizationRole".clone()) {
+                    .Some(value) => names.push(value.table.clone()),
+                    .None => names.push("organizationRole".clone()),
+                }
+            }
+        }
+        let placeholders: str = ""
+        let params: Vec<sql.Val> = Vec.new<sql.Val>()
+        params.push(sql.text(schema_name.clone()))
+        let i: u64 = 0u64
+        while i < names.len() {
+            if i > 0u64 {
+                placeholders.push(", ")
+            }
+            placeholders.push("?")
+            params.push(sql.text(names[i].clone()))
+            i += 1u64
+        }
+        let statement: str = "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name IN (${placeholders}) ORDER BY table_name"
+        sql.query_as<TableNameRow>(statement, params.view_of())?
     } catch {
         _ => fail DirectFailure { msg: "fixture.tables query failed" },
     }
     let names: Vec<str> = Vec.with_capacity<str>(rows.len())
     for row in rows {
-        names.push(row.table_name.clone())
+        if !names.contains(row.table_name.clone()) {
+            names.push(row.table_name.clone())
+        }
     }
     names
 }
@@ -570,6 +794,8 @@ priv fn execute_direct(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
 } {
     if operation.starts_with("identity.")
         || operation.starts_with("mapping.")
@@ -577,12 +803,15 @@ priv fn execute_direct(
         || operation == "saveVerification"
         || operation == "findVerification"
         || operation == "consumeVerification"
+        || operation == "updateVerification"
         || operation == "seal"
         || operation == "openSealed"
         || operation == "sealPurpose"
         || operation == "openPurpose"
         || operation == "jwtSign"
         || operation == "jwtVerify"
+        || operation == "jose.rs256Verify"
+        || operation == "oneTap.facade.callback"
         || operation == "jweEncode"
         || operation == "jweDecode"
         || operation == "sessionCache.decode"
@@ -635,12 +864,39 @@ priv fn execute_direct(
         || operation == "linked.facade.accountInfo"
         || operation == "linked.facade.getAccessToken"
         || operation == "linked.facade.refreshToken"
+        || operation.starts_with("twoFactor.facade.")
+        || operation.starts_with("twoFactor.direct.")
+        || operation.starts_with("organization.facade.")
+        || operation.starts_with("organization.direct.")
+        || operation.starts_with("admin.facade.")
+        || operation.starts_with("admin.direct.")
+        || operation.starts_with("anonymous.facade.")
+        || operation.starts_with("anonymous.direct.")
+        || operation.starts_with("username.facade.")
+        || operation.starts_with("username.direct.")
+        || operation.starts_with("emailOtp.facade.")
+        || operation.starts_with("emailOtp.direct.")
+        || operation.starts_with("phoneNumber.facade.")
+        || operation.starts_with("phoneNumber.direct.")
+        || operation.starts_with("magicLink.facade.")
+        || operation.starts_with("magicLink.direct.")
+        || operation.starts_with("multiSession.facade.")
+        || operation.starts_with("multiSession.direct.")
+        || operation.starts_with("customSession.facade.")
+        || operation.starts_with("customSession.direct.")
+        || operation == "lastLoginMethod.describe"
+        || operation.starts_with("additionalFields.")
+        || operation.starts_with("haveIBeenPwned.")
+        || operation == "access.authorize"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
     }
     if operation == "fixture.tables" {
         let names: Vec<str> = try {
-            fixture_tables(settings.config.schema_name.clone())?
+            fixture_tables(
+                settings.config.schema_name.clone(),
+                settings.config.clone(),
+            )?
         } catch {
             e => return Result.Err(IpcError {
                 name: "Error".clone(),
@@ -733,6 +989,8 @@ priv fn ipc_handle_line(
     bloody_auth.EmailServices,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
 } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
@@ -810,7 +1068,9 @@ priv fn ipc_loop(
     bloody_auth.CacheSigner,
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
     bloody_auth.EmailServices,
+    http.Client,
 } {
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
@@ -950,19 +1210,30 @@ priv fn run_ipc_context(
         },
     }
     let outcome: Result<bool, bloody_auth_settings.HostError> = try {
-        provide {
-            sql.pg.Open(pool_cfg),
-            bloody_auth.IdentityHooks.None,
-            bloody_auth.VerificationHooks.None,
-            bloody_auth.VerificationCleanup.Default,
-            bloody_auth.PasswordKdfBudget.Limited(
-                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-            ),
-            bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
-        } {
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
-            Result.Ok(ok)
+        let ipc_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
+        let ipc_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
+        let ipc_roots: Option<std.sys.RootSource> =
+            host_root_source(ipc_delivery.clone(), ipc_oauth.clone())
+        provide { bloody_auth.DeliveryTlsRoots(ipc_roots) } {
+            provide {
+                sql.pg.Open(pool_cfg),
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.VerificationHooks.None,
+                bloody_auth.VerificationCleanup.Default,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+                bloody_auth.CacheSigner.Default,
+                bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig {
+                    allow_http: false,
+                    allow_private_ips: ipc_delivery.allow_private_ips || ipc_oauth.allow_private_ips,
+                }),
+            } {
+                let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+                Result.Ok(ok)
+            }
         }
     } catch {
         _ => Result.Err(bloody_auth_settings.HostError.new("database_error", "database operation failed")),
@@ -1035,21 +1306,32 @@ pub fn run_sidecar(path: str) -> u8 needs {
     }
     let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let outcome: Result<bool, bloody_auth_settings.HostError> = try {
-        provide {
-            sql.pg.Open(pool_cfg),
-            bloody_auth.IdentityHooks.None,
-            bloody_auth.VerificationHooks.None,
-            bloody_auth.VerificationCleanup.Default,
-            bloody_auth.PasswordKdfBudget.Limited(
-                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-            ),
-            bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None,
-        } {
-            check_schema_host(ctx.settings.config.clone())?
+        let sidecar_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
+        let sidecar_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
+        let sidecar_roots: Option<std.sys.RootSource> =
+            host_root_source(sidecar_delivery.clone(), sidecar_oauth.clone())
+        provide { bloody_auth.DeliveryTlsRoots(sidecar_roots) } {
+            provide {
+                sql.pg.Open(pool_cfg),
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.VerificationHooks.None,
+                bloody_auth.VerificationCleanup.Default,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+                bloody_auth.CacheSigner.Default,
+                bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig {
+                    allow_http: false,
+                    allow_private_ips: sidecar_delivery.allow_private_ips || sidecar_oauth.allow_private_ips,
+                }),
+            } {
+                check_schema_host(ctx.settings.config.clone())?
             print_ready(0u16, 0u16, false)?
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
-            Result.Ok(ok)
+                let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+                Result.Ok(ok)
+            }
         }
     } catch {
         bloody_auth_settings.HostError { code, message } => Result.Err(bloody_auth_settings.HostError {
@@ -1265,8 +1547,12 @@ priv fn serve_bound(
                     bloody_auth.Delivery.Configured(delivery_runtime.clone()),
                     EmailEventsBridge,
                     bloody_auth.EmailServices.Configured,
+                    OrganizationServicesBridge(ipc),
                     bloody_auth.OAuthProviderService.Default,
-                    OAuthContextBridge(oauth_runtime.server_context_json.clone()),
+                    OAuthContextBridge(
+                        ipc,
+                        oauth_runtime.server_context_json.clone(),
+                    ),
                     http.DnsLookup,
                     http.ClientFetch(http.ClientFetchConfig {
                         allow_http: false,

@@ -4,6 +4,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   closeDatabaseFixture,
   queryAdmin,
+  templateDatabaseName,
   withDatabase,
 } from "../harness/database.js";
 import {
@@ -28,7 +29,7 @@ describe("isolated reference pair", () => {
       expect(peer.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       expect(livePeers.size).toBe(1);
       throw new Error("fixture abort");
-    }).then(
+    }, { retainDatabase: false }).then(
       () => {
         throw new Error("expected setup to fail");
       },
@@ -71,7 +72,7 @@ describe("isolated reference pair", () => {
         body: { email: fixture.user.email, password: fixture.user.password },
       });
       signedInEmail = (signedIn as { user?: { email?: string } }).user?.email;
-    });
+    }, { retainDatabase: false });
     const remaining = await queryAdmin(
       "SELECT datname FROM pg_database WHERE datname = $1",
       [databaseName],
@@ -107,7 +108,7 @@ describe("isolated reference pair", () => {
       expect(failure.message).not.toContain(url);
       expect(failure.message).not.toContain(password);
       expect(failure.message).not.toContain(secret);
-    });
+    }, { retainDatabase: false });
     expect(livePeers.size).toBe(0);
   });
 
@@ -148,7 +149,7 @@ describe("isolated reference pair", () => {
         await setupPool.end();
       }
       await migrateReference(migrationProfile, url);
-    }).then(
+    }, { retainDatabase: false }).then(
       () => {
         throw new Error("expected migration to fail");
       },
@@ -165,6 +166,115 @@ describe("isolated reference pair", () => {
     expect(remaining.rows).toHaveLength(0);
     expect(livePeers.size).toBe(0);
   });
+
+  async function publicTables(url: string): Promise<string[]> {
+    const pool = new Pool({ connectionString: url, max: 1 });
+    pool.on("error", () => {});
+    try {
+      const result = await pool.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+          ORDER BY table_name`,
+      );
+      return result.rows.map((row) => row.table_name);
+    } finally {
+      await pool.end();
+    }
+  }
+
+  it("migrates directly when no template cache key is provided", async () => {
+    let databaseName = "";
+    await withDatabase(
+      async (url) => {
+        databaseName = new URL(url).pathname.slice(1);
+        expect(await publicTables(url)).toEqual([
+          "account",
+          "session",
+          "user",
+          "verification",
+        ]);
+      },
+      {
+        migrate: (url) => migrateReference(defaultProfile, url),
+        retainDatabase: false,
+      },
+    );
+    const remaining = await queryAdmin(
+      "SELECT datname FROM pg_database WHERE datname = $1",
+      [databaseName],
+    );
+    expect(remaining.rows).toHaveLength(0);
+  });
+
+  it(
+    "clears a failed template cache entry so a retry succeeds",
+    { timeout: 60_000 },
+    async () => {
+      const key = `isolation-template-failure-${randomBytes(6).toString("hex")}`;
+      const failure = await withDatabase(async () => {}, {
+        templateKey: key,
+        migrate: async () => {
+          throw new Error("synthetic template migration failure");
+        },
+        retainDatabase: false,
+      }).then(
+        () => {
+          throw new Error("expected template migration failure");
+        },
+        (error: unknown) => error as Error,
+      );
+      expect(failure.message).toContain("synthetic template migration failure");
+      let tables: string[] = [];
+      await withDatabase(
+        async (url) => {
+          tables = await publicTables(url);
+        },
+        {
+          templateKey: key,
+          migrate: (url) => migrateReference(defaultProfile, url),
+          retainDatabase: false,
+        },
+      );
+      expect(tables).toEqual([
+        "account",
+        "session",
+        "user",
+        "verification",
+      ]);
+    },
+  );
+
+  it(
+    "recreates an incomplete deterministic template before reuse",
+    { timeout: 60_000 },
+    async () => {
+      const key = `isolation-partial-template-${randomBytes(6).toString("hex")}`;
+      const templateName = templateDatabaseName(key, true);
+      await queryAdmin(`CREATE DATABASE "${templateName}"`);
+      let tables: string[] = [];
+      await withDatabase(
+        async (url) => {
+          tables = await publicTables(url);
+        },
+        {
+          templateKey: key,
+          migrate: (url) => migrateReference(defaultProfile, url),
+          retainDatabase: false,
+        },
+      );
+      expect(tables).toEqual([
+        "account",
+        "session",
+        "user",
+        "verification",
+      ]);
+      const comment = await queryAdmin<{ comment: string | null }>(
+        "SELECT shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname = $1",
+        [templateName],
+      );
+      expect(comment.rows[0]?.comment).toMatch(/^bloody_auth_template_ready:/);
+    },
+  );
 
   it("passes Headers instances and plain headers over private IPC", async () => {
     const fixture = defaultProfile.fixture();
@@ -195,7 +305,7 @@ describe("isolated reference pair", () => {
       })) as { user?: { email?: string } } | null;
       expect(fromHeaders?.user?.email).toBe(fixture.user.email);
       expect(fromPlain?.user?.email).toBe(fixture.user.email);
-    });
+    }, { retainDatabase: false });
     expect(livePeers.size).toBe(0);
   });
 });

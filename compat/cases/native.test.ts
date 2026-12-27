@@ -33,7 +33,7 @@ const ownedContainers = new Set<string>();
 
 process.once("exit", () => {
   for (const containerId of ownedContainers) {
-    spawnSync("docker", ["rm", "-f", containerId], { stdio: "ignore" });
+    spawnSync("docker", ["rm", "-f", "-v", containerId], { stdio: "ignore" });
   }
 });
 
@@ -288,7 +288,7 @@ async function startTlsPostgres(
     throw new Error(`Timed out waiting for TLS PostgreSQL fixture: ${String(lastError)}`);
   } catch (error) {
     if (containerId) {
-      await docker(["rm", "-f", containerId]).catch(() => {});
+      await docker(["rm", "-f", "-v", containerId]).catch(() => {});
       ownedContainers.delete(containerId);
     }
     throw error;
@@ -541,7 +541,7 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
       await nodePeer.close().catch(() => {});
     }
     if (containerId) {
-      await docker(["rm", "-f", containerId]).catch(() => {});
+      await docker(["rm", "-f", "-v", containerId]).catch(() => {});
       ownedContainers.delete(containerId);
     }
     await rm(directory, { recursive: true, force: true });

@@ -42,10 +42,25 @@ pub fn insert_session_in_tx(
     call: Call,
     remember: bool,
 ) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    insert_session_with_created_at_in_tx(user_id, call, remember, Option.None)?
+}
+
+/// Insert a replacement session row preserving an existing session creation
+/// timestamp plus IP/user-agent overrides (upstream `replaceSession` passes the
+/// old session as override).
+pub fn insert_session_with_created_at_in_tx(
+    user_id: str,
+    call: Call,
+    remember: bool,
+    preserved_session: Option<Session>,
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_session()
     }
     let config: Config = call.config.clone()
+    if config.features.admin && config.admin.enabled {
+        admin_check_session_creation_allowed(config.clone(), user_id.clone())?
+    }
     let explicit_session_id: Option<str> = explicit_insert_id(config.clone(), "session".clone())?
     let session_id: str = match explicit_session_id.clone() {
         .Some(value) => value,
@@ -69,8 +84,107 @@ pub fn insert_session_in_tx(
     } catch {
         _ => fail invalid_session(),
     }
-    let created_at: str = std.time.format_rfc3339(now_ts)
+    let now_text: str = std.time.format_rfc3339(now_ts)
+    let created_at: str = match preserved_session.clone() {
+        .Some(old) => if old.created_at.trim().is_empty() {
+            now_text.clone()
+        } else {
+            old.created_at.clone()
+        },
+        .None => now_text.clone(),
+    }
     let expires_at: str = std.time.format_rfc3339(expires_ts)
+    let ip_address: Option<str> = match preserved_session.clone() {
+        .Some(old) => old.ip_address.clone(),
+        .None => if call.remote_addr.trim().is_empty() {
+            .None
+        } else {
+            .Some(call.remote_addr.clone())
+        },
+    }
+    let user_agent: Option<str> = match preserved_session.clone() {
+        .Some(old) => old.user_agent.clone(),
+        .None => match call.user_agent {
+            .None => .None,
+            .Some(value) => if value.trim().is_empty() {
+                .None
+            } else {
+                .Some(value.clone())
+            },
+        },
+    }
+    let session: Session = Session {
+        id: session_id.clone(),
+        expires_at: expires_at,
+        token: token,
+        created_at: created_at.clone(),
+        updated_at: now_text,
+        ip_address: ip_address,
+        user_agent: user_agent,
+        user_id: user_id.clone(),
+    }
+    let core_json: str = session_core_json(
+        session.clone(),
+        explicit_session_id is Option.Some { .. },
+    )
+    let create_json: str = project_create_row(
+        core_json,
+        "session".clone(),
+        config.clone(),
+    )?
+    let inserted_id: str = execute_insert_id(
+        config.clone(),
+        "session".clone(),
+        create_json,
+        explicit_session_id,
+        .Session,
+        true,
+    )?
+    Session {
+        id: inserted_id,
+        ..session.clone()
+    }
+}
+
+/// Insert one admin impersonation session inside the current transaction.
+/// Matches upstream `internalAdapter.createSession(targetId, true,
+/// { impersonatedBy, expiresAt }, true)`: the explicit expiration override and
+/// `impersonatedBy` field are persisted, and banned targets are rejected by
+/// the same session-create ban gate as regular sessions.
+pub fn insert_impersonation_session_in_tx(
+    user_id: str,
+    call: Call,
+    impersonated_by: str,
+    duration_seconds: f64,
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if user_id.trim().is_empty() || impersonated_by.trim().is_empty() {
+        fail invalid_session()
+    }
+    let config: Config = call.config.clone()
+    admin_check_session_creation_allowed(config.clone(), user_id.clone())?
+    let explicit_session_id: Option<str> =
+        explicit_insert_id(config.clone(), "session".clone())?
+    let session_id: str = match explicit_session_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let token: str = new_session_token()?
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let delta_ms_f: f64 = duration_seconds * 1000.0
+    if !delta_ms_f.is_finite()
+        || delta_ms_f > 9_000_000_000_000.0
+        || delta_ms_f < -9_000_000_000_000.0
+    {
+        fail invalid_session()
+    }
+    let delta_ms: i64 = delta_ms_f.to_i64()
+    let expires_ts: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.millis(delta_ms))?
+    } catch {
+        _ => fail invalid_session(),
+    }
+    let now_text: str = format_iso_millis(now_ts)
+    let expires_at: str = format_iso_millis(expires_ts)
     let ip_address: Option<str> = if call.remote_addr.trim().is_empty() {
         .None
     } else {
@@ -88,8 +202,8 @@ pub fn insert_session_in_tx(
         id: session_id.clone(),
         expires_at: expires_at,
         token: token,
-        created_at: created_at.clone(),
-        updated_at: created_at,
+        created_at: now_text.clone(),
+        updated_at: now_text,
         ip_address: ip_address,
         user_agent: user_agent,
         user_id: user_id.clone(),
@@ -98,11 +212,11 @@ pub fn insert_session_in_tx(
         session.clone(),
         explicit_session_id is Option.Some { .. },
     )
-    let create_json: str = project_create_row(
-        core_json,
-        "session".clone(),
-        config.clone(),
-    )?
+    let extra_json: str =
+        "{\"impersonatedBy\":${json_quote(impersonated_by.clone())}}"
+    let merged: str = merge_json_objects(core_json, extra_json)?
+    let create_json: str =
+        project_create_row(merged, "session".clone(), config.clone())?
     let inserted_id: str = execute_insert_id(
         config.clone(),
         "session".clone(),
@@ -308,17 +422,50 @@ pub fn refresh_session_by_token_with_config(
         .Some(value) => value,
         .None => "token".clone(),
     }
-    let statement: str = "UPDATE ${table} SET ${quote_ident(expires_col)} = ?, ${quote_ident(updated_col)} = ? WHERE ${quote_ident(token_col)} = ? AND ${quote_ident(expires_col)} > CAST(? AS timestamptz) RETURNING ${columns}"
+    let mut_statement: str = "UPDATE ${table} SET ${quote_ident(expires_col)} = ?, ${quote_ident(updated_col)} = ? WHERE ${quote_ident(token_col)} = ? AND ${quote_ident(expires_col)} > CAST(? AS timestamptz)"
+    let mut_params: Vec<sql.Val> = Vec.new<sql.Val>()
+    mut_params.push(sql.text(new_expires_at.clone()))
+    mut_params.push(sql.text(updated_at.clone()))
+    mut_params.push(sql.text(token.clone()))
+    mut_params.push(sql.text(now.clone()))
+    if config.features.admin && config.admin.enabled {
+        // Ban wins over refresh: atomically refuse to extend a session whose
+        // authoritative user row is actively banned (including a ban committed
+        // after this request read the session but before its write).
+        let existing: Option<Session> =
+            find_session_by_token_with_config(config.clone(), token.clone())?
+        match existing {
+            .Some(current) => {
+                let user_table: str = qualified_table(config.clone(), "user".clone())
+                let user_id_col: str = match model_column(config.clone(), "user".clone(), "id".clone()) {
+                    .Some(value) => value,
+                    .None => "id".clone(),
+                }
+                let banned_col: str = match model_column(config.clone(), "user".clone(), "banned".clone()) {
+                    .Some(value) => value,
+                    .None => "banned".clone(),
+                }
+                let ban_expires_col: str = match model_column(config.clone(), "user".clone(), "banExpires".clone()) {
+                    .Some(value) => value,
+                    .None => "banExpires".clone(),
+                }
+                let user_id_bind: sql.Val = bind_field_text(
+                    config.clone(),
+                    "user".clone(),
+                    "id".clone(),
+                    current.user_id.clone(),
+                )?
+                mut_statement = "${mut_statement} AND NOT EXISTS (SELECT 1 FROM ${user_table} AS admin_ban_user WHERE admin_ban_user.${quote_ident(user_id_col.clone())} = ? AND admin_ban_user.${quote_ident(banned_col.clone())} = ? AND (admin_ban_user.${quote_ident(ban_expires_col.clone())} IS NULL OR admin_ban_user.${quote_ident(ban_expires_col.clone())} > CAST(? AS timestamptz)))"
+                mut_params.push(user_id_bind)
+                mut_params.push(sql.bool(true))
+                mut_params.push(sql.text(now.clone()))
+            },
+            .None => return Option.None,
+        }
+    }
+    let statement: str = "${mut_statement} RETURNING ${columns}"
     let result: Result<Option<Session>, sql.Error> = try {
-        Result.Ok(sql.returning_opt<Session>(
-            statement,
-            [
-                sql.text(new_expires_at.clone()),
-                sql.text(updated_at.clone()),
-                sql.text(token.clone()),
-                sql.text(now.clone()),
-            ],
-        )?)
+        Result.Ok(sql.returning_opt<Session>(statement, mut_params.view_of())?)
     } catch {
         err => Result.Err(err),
     }

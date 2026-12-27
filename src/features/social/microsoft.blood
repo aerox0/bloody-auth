@@ -1,0 +1,207 @@
+namespace bloody_auth
+
+const MICROSOFT_CONSUMER_TENANT_ID: str = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+pub fn microsoft(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "microsoft".clone(), .Microsoft, true)
+}
+
+priv fn microsoft_authority(options: ProviderOptions) -> str {
+    let raw: str = options.authority.clone() ?? "https://login.microsoftonline.com".clone()
+    let out: str = raw.clone()
+    while out.len > 0u64 && out.byte(out.len - 1u64) == 47u8 {
+        out = out[0u64..out.len - 1u64].clone()
+    }
+    out
+}
+
+priv fn microsoft_tenant(options: ProviderOptions) -> str {
+    let raw: str = options.tenant_id.clone() ?? "common".clone()
+    if raw.is_empty() { "common".clone() } else { raw }
+}
+
+pub fn microsoft_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["openid".clone(), "profile".clone(), "email".clone(), "User.Read".clone(), "offline_access".clone()], input.scopes.clone())
+    let extras: Vec<KeyValue> = Vec.new<KeyValue>()
+    match options.prompt.clone() {
+        .Some(value) => extras.push(KeyValue { key: "prompt".clone(), value: value }),
+        .None => (),
+    }
+    match input.login_hint.clone() {
+        .Some(value) => if !value.is_empty() { extras.push(KeyValue { key: "login_hint".clone(), value: value }) },
+        .None => (),
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        extras,
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+pub fn microsoft_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://login.microsoftonline.com/common/oauth2/v2.0/token".clone()
+    social_exchange_form(provider, input, endpoint, "post".clone(), Vec.new<KeyValue>())?
+}
+
+pub fn microsoft_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.token_endpoint.clone() ?? "https://login.microsoftonline.com/common/oauth2/v2.0/token".clone()
+    let scopes: Vec<str> = Vec.new<str>()
+    if !options.disable_default_scope {
+        scopes.push("openid".clone())
+        scopes.push("profile".clone())
+        scopes.push("email".clone())
+        scopes.push("User.Read".clone())
+        scopes.push("offline_access".clone())
+    }
+    for scope in options.scopes.clone() {
+        scopes.push(scope.clone())
+    }
+    let extra: Vec<KeyValue> = Vec.new<KeyValue>()
+    extra.push(KeyValue { key: "scope".clone(), value: std.text.join(scopes, " ".clone()) })
+    social_refresh_form(provider, token, endpoint, "post".clone(), extra, Vec.new<KeyValue>())?
+}
+
+priv fn microsoft_profile_from_claims(
+    provider: Provider,
+    claims: std.json.Value,
+    access_token: Option<str>,
+) -> Profile needs { http.Client } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let oid: str = match social_json_str(claims.clone(), "oid".clone()) {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    if oid.trim().is_empty() {
+        fail social_user_info_failed()
+    }
+    let mut_data: std.json.Value = claims.clone()
+    if !options.disable_profile_photo {
+        match access_token.clone() {
+            .Some(token) => if !token.is_empty() {
+                let endpoint: str = options.photo_endpoint.clone() ?? "https://graph.microsoft.com/v1.0/me/photos/48x48/$$value".clone()
+                let headers: Vec<KeyValue> = social_bearer_headers(token)
+                let photo: Result<http.ClientResponse, AuthError> = try {
+                    Result.Ok(social_http_get(provider.clone(), endpoint, headers)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                match photo {
+                    .Ok(response) => if response.status >= 200u16 && response.status < 300u16 && response.body.len() > 0u64 {
+                        let encoded: str = std.enc.base64_str(response.body.view_of(), std.enc.Base64.Standard)
+                        mut_data = social_json_set_string(mut_data, "picture".clone(), "data:image/jpeg;base64, ${encoded}".clone())
+                    },
+                    .Err(_) => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let email: Option<str> = social_json_str(claims.clone(), "email".clone())
+    let verified: bool = match social_parse_bool_field(claims.clone(), "email_verified".clone()) {
+        .Some(value) => value,
+        .None => match email.clone() {
+            .Some(address) => {
+                let primary: bool = match social_json_array(claims.clone(), "verified_primary_email".clone()) {
+                    .Some(items) => social_json_str_array(items).contains(address.clone()),
+                    .None => false,
+                };
+                if primary {
+                    true
+                } else {
+                    match social_json_array(claims.clone(), "verified_secondary_email".clone()) {
+                        .Some(items) => social_json_str_array(items).contains(address),
+                        .None => false,
+                    }
+                }
+            },
+            .None => false,
+        },
+    };
+    let name: str = social_json_str(claims.clone(), "name".clone()) ?? "".clone()
+    let image: Option<str> = social_json_str(mut_data.clone(), "picture".clone())
+    social_profile(options, name, email, image, verified, oid, mut_data)?
+}
+
+pub fn microsoft_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let token: str = match tokens.id_token.clone() {
+        .Some(value) => if value.is_empty() { fail social_user_info_failed() } else { value },
+        .None => fail social_user_info_failed(),
+    };
+    let claims: std.json.Value = match social_jwt_decode_payload(token) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    microsoft_profile_from_claims(provider, claims, tokens.access_token.clone())?
+}
+
+pub fn microsoft_verify_id(provider: Provider, input: IdToken) -> Profile needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.jwks_endpoint.clone() ?? "https://login.microsoftonline.com/common/discovery/v2.0/keys".clone()
+    let authority: str = microsoft_authority(options.clone())
+    let tenant: str = microsoft_tenant(options.clone())
+    let raw_claims: std.json.Value = match social_jwt_decode_payload(input.token.clone()) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    let tid: str = match social_json_str(raw_claims.clone(), "tid".clone()) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    if tid.is_empty() {
+        fail social_id_token_invalid()
+    }
+    let expected_issuer: str = if tenant != "common" && tenant != "organizations" && tenant != "consumers" {
+        "${authority}/${tenant}/v2.0".clone()
+    } else {
+        "${authority}/${tid}/v2.0".clone()
+    };
+    let audiences: Vec<str> = Vec.new<str>()
+    audiences.push(options.client_id.clone())
+    for audience in options.additional_audiences.clone() {
+        audiences.push(audience.clone())
+    }
+    let claims_json: str = social_verify_rs256(
+        provider.clone(),
+        input.token.clone(),
+        endpoint,
+        [expected_issuer],
+        audiences,
+        3600i64,
+    )?
+    if !social_verify_id_nonce(claims_json.clone(), input.nonce.clone(), false) {
+        fail social_id_token_invalid()
+    }
+    let claims: std.json.Value = match social_parse_json(claims_json) {
+        .Some(value) => value,
+        .None => fail social_id_token_invalid(),
+    };
+    let iss: str = social_json_str(claims.clone(), "iss".clone()) ?? "".clone()
+    let claim_tid: str = social_json_str(claims.clone(), "tid".clone()) ?? "".clone()
+    if iss != "${authority}/${claim_tid}/v2.0" {
+        fail social_id_token_invalid()
+    }
+    if tenant == "organizations" && claim_tid == MICROSOFT_CONSUMER_TENANT_ID {
+        fail social_id_token_invalid()
+    }
+    if tenant == "consumers" && claim_tid != MICROSOFT_CONSUMER_TENANT_ID {
+        fail social_id_token_invalid()
+    }
+    microsoft_profile_from_claims(provider, claims, input.access_token.clone())?
+}
+
+pub fn microsoft_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    microsoft_profile(provider, tokens)?
+}

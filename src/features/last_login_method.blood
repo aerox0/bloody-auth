@@ -1,0 +1,320 @@
+namespace bloody_auth
+
+/// Resolve the last-used login method for one request using the pinned
+/// `last-login-method` resolver rules. Declarative custom rules take
+/// precedence; unmatched paths fall back to the pinned default resolver.
+pub fn last_login_method_resolve(config: Config, call: Call) -> Option<str> {
+    if !config.features.last_login_method || !config.last_login_method.enabled {
+        return Option.None
+    }
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    for rule in config.last_login_method.resolver_rules.clone() {
+        let matched: bool = match rule.match_kind {
+            .Exact => relative == rule.value,
+            .Prefix => relative.starts_with(rule.value.clone()),
+            .Contains => relative.contains(rule.value.clone()),
+        }
+        if matched {
+            return Option.Some(rule.method.clone())
+        }
+    }
+    if relative.starts_with("/callback/".clone()) {
+        for param in call.route_params.clone() {
+            if param.name == "id" && !param.value.is_empty() {
+                return Option.Some(param.value.clone())
+            }
+        }
+        let parts: Vec<str> = relative.split("/")
+        if parts.len() > 0u64 {
+            let last: str = parts[parts.len() - 1u64].clone()
+            if !last.is_empty() {
+                return Option.Some(last)
+            }
+        }
+        return Option.None
+    }
+    if relative == "/one-tap/callback" {
+        return Option.Some("google".clone())
+    }
+    if relative == "/sign-in/email" || relative == "/sign-up/email" {
+        return Option.Some("email".clone())
+    }
+    if relative.contains("siwe".clone()) {
+        return Option.Some("siwe".clone())
+    }
+    if relative.contains("/passkey/verify-authentication".clone()) {
+        return Option.Some("passkey".clone())
+    }
+    if relative.starts_with("/magic-link/verify".clone()) {
+        return Option.Some("magic-link".clone())
+    }
+    if relative == "/sign-in/email-otp" {
+        return Option.Some("email-otp".clone())
+    }
+    Option.None
+}
+
+pub fn last_login_method_policy_allows(config: Config, method: str) -> bool {
+    let policy: LastLoginMethodCookiePolicy = config.last_login_method.before_store_cookie
+    match policy.mode {
+        .Allow => true,
+        .Deny | .Fail => false,
+        .AllowMethods => policy.methods.contains(method),
+        .DenyMethods => !policy.methods.contains(method),
+    }
+}
+
+/// User.create.before hook equivalent: when storing in the database, the
+/// created user row receives `lastLoginMethod` resolved from the creating
+/// request path.
+pub fn last_login_method_create_fields(
+    config: Config,
+    call: Call,
+) -> Result<str, AuthError> {
+    if !config.features.last_login_method
+        || !config.last_login_method.enabled
+        || !config.last_login_method.store_in_database
+    {
+        return Result.Ok("{}".clone())
+    }
+    match last_login_method_resolve(config, call) {
+        .Some(method) => Result.Ok(
+            "{\"lastLoginMethod\":${json_quote(method)}}",
+        ),
+        .None => Result.Ok("{}".clone()),
+    }
+}
+
+pub fn last_login_method_merge_create_fields(
+    config: Config,
+    call: Call,
+    fields_json: str,
+) -> Result<str, AuthError> {
+    let extra: str = match last_login_method_create_fields(config, call) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    if extra == "{}" {
+        return Result.Ok(fields_json.clone())
+    }
+    let merged: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(fields_json, extra)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    merged
+}
+
+pub fn last_login_method_merge_create_fields_or(
+    config: Config,
+    call: Call,
+    fields_json: str,
+) -> str {
+    match last_login_method_merge_create_fields(
+        config,
+        call,
+        fields_json.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => fields_json,
+    }
+}
+
+fn last_login_method_session_token_from_reply(
+    config: Config,
+    reply: Reply,
+) -> Option<str> {
+    let settings: CookieSettings = config.cookies.clone()
+    let session_name: str = "${settings.secure_prefix}${settings.name}"
+    for header in reply.headers {
+        if !header.name.eq_ignore_ascii_case("set-cookie") {
+            continue
+        }
+        let parts: Vec<str> = header.value.split(";")
+        if parts.len() == 0u64 {
+            continue
+        }
+        let first: str = parts[0u64].clone()
+        let eq: u64 = try {
+            first.find("=")?
+        } catch {
+            _ => 0u64
+        }
+        if eq == 0u64 {
+            continue
+        }
+        if first[0u64..eq].trim() == session_name {
+            let raw: str = first[eq + 1u64..first.len].trim().clone()
+            if raw.is_empty() {
+                continue
+            }
+            match read_signed(raw, settings.secret.clone()) {
+                .Some(token) => if !token.is_empty() {
+                    return Option.Some(token)
+                },
+                .None => (),
+            }
+        }
+    }
+    Option.None
+}
+
+fn last_login_method_store_database(
+    config: Config,
+    method: str,
+    token: str,
+) -> () needs { sql.Db, std.sys.Clock } {
+    let session_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(find_session_by_token_with_config(config.clone(), token)?)
+    } catch {
+        _ => Result.Ok(Option.None),
+    };
+    let session: Session = match session_result {
+        .Ok(.Some(value)) => value,
+        _ => return,
+    };
+    let update_json: str = "{\"lastLoginMethod\":${json_quote(method.clone())}}";
+    let outcome: Result<Option<User>, AuthError> = try {
+        Result.Ok(update_user_with_config(
+            config.clone(),
+            session.user_id.clone(),
+            update_json,
+        )?)
+    } catch {
+        _ => Result.Err(AuthError.new(
+            .Unavailable,
+            503u16,
+            "storage_unavailable".clone(),
+            "database operation failed".clone(),
+        )),
+    };
+    match outcome {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Plugin after hook: on any endpoint that sets a session cookie and resolves
+/// a login method, store the optional database field and emit the readable
+/// last-used-login-method cookie (subject to the typed cookie policy).
+pub fn last_login_method_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { sql.Db, std.sys.Clock } {
+    let config: Config = call.config.clone()
+    if !config.features.last_login_method || !config.last_login_method.enabled {
+        return reply
+    }
+    let method: str = match last_login_method_resolve(config.clone(), call.clone()) {
+        .Some(value) => value,
+        .None => return reply,
+    }
+    let settings: CookieSettings = config.cookies.clone()
+    let session_name: str = "${settings.secure_prefix}${settings.name}"
+    let mut_has_session_cookie: bool = false
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case("set-cookie")
+            && header.value.contains(session_name.clone())
+        {
+            mut_has_session_cookie = true
+        }
+    }
+    if !mut_has_session_cookie {
+        return reply
+    }
+    if config.last_login_method.store_in_database {
+        match last_login_method_session_token_from_reply(config.clone(), reply.clone()) {
+            .Some(token) => last_login_method_store_database(
+                config.clone(),
+                method.clone(),
+                token,
+            ),
+            .None => (),
+        }
+    }
+    if !last_login_method_policy_allows(config.clone(), method.clone()) {
+        return reply
+    }
+    let attrs: CookieAttributes = CookieAttributes {
+        max_age: Option.Some(config.last_login_method.max_age_seconds),
+        http_only: false,
+        ..settings.session_attributes.clone()
+    };
+    let header_result: Result<Header, AuthError> = try {
+        Result.Ok(serialize_resolved_cookie_header(
+            settings.clone(),
+            config.last_login_method.cookie_name.clone(),
+            encode_cookie_value(method.clone()),
+            attrs,
+            Option.Some(config.last_login_method.max_age_seconds),
+        )?)
+    } catch {
+        _ => Result.Err(AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_cookie_settings".clone(),
+            "invalid cookie settings".clone(),
+        )),
+    };
+    match header_result {
+        .Ok(header) => reply.headers.push(header),
+        .Err(_) => (),
+    }
+    reply
+}
+
+/// `last-login-method` plugin feature: schema/declaration metadata only; the
+/// plugin contributes hooks and no HTTP routes.
+pub fn last_login_method_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.last_login_method || !config.last_login_method.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "last-login-method feature is not enabled".clone(),
+        )
+    }
+    let mut_exts: Vec<SchemaExtension> = Vec.new<SchemaExtension>()
+    if config.last_login_method.store_in_database {
+        let user_table: str = match resolved_model(config.clone(), "user".clone()) {
+            .Some(value) => value.table.clone(),
+            .None => "user".clone(),
+        }
+        mut_exts.push(SchemaExtension {
+            table: user_table,
+            fields: [
+                SchemaField {
+                    name: config.last_login_method.field_column.clone(),
+                    data_type: "text".clone(),
+                    nullable: true,
+                },
+            ],
+        })
+    }
+    let declaration: PublicType = PublicType {
+        name: "LastLoginMethodDeclaration".clone(),
+        fields: [
+            PublicField { name: "cookieName".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "maxAge".clone(), type_name: "number".clone(), optional: false },
+            PublicField { name: "storeInDatabase".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "fieldColumn".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    Feature {
+        name: "last_login_method".clone(),
+        capabilities: [.Database, .Clock],
+        schema_extensions: mut_exts,
+        public_types: [declaration],
+        operations: Vec.new<Operation>(),
+        ..Feature.new("last_login_method")
+    }
+}
+
+pub fn last_login_method_handle(call: Call) -> Reply {
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}

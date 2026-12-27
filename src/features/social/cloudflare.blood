@@ -1,0 +1,99 @@
+namespace bloody_auth
+
+pub fn cloudflare(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "cloudflare".clone(), .Cloudflare, false)
+}
+
+priv fn cloudflare_auth_mode(options: ProviderOptions) -> str {
+    match options.token_endpoint_auth.clone() {
+        .Some(mode) => if mode == "client_secret_basic" {
+            "basic".clone()
+        } else if mode == "client_secret_post" {
+            "post".clone()
+        } else {
+            "none".clone()
+        },
+        .None => if options.client_secret.is_empty() { "none".clone() } else { "basic".clone() },
+    }
+}
+
+pub fn cloudflare_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://dash.cloudflare.com/oauth2/auth".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let raw: Vec<str> = social_scopes(options.clone(), ["user-details.read".clone()], input.scopes.clone())
+    let scopes: Vec<str> = Vec.new<str>()
+    for scope in raw {
+        if !scopes.contains(scope.clone()) {
+            scopes.push(scope.clone())
+        }
+    }
+    social_authorize_url(
+        endpoint,
+        "client_id".clone(),
+        options.client_id.clone(),
+        input.state.clone(),
+        redirect,
+        input.code_verifier.clone(),
+        true,
+        scopes,
+        " ".clone(),
+        Vec.new<KeyValue>(),
+        input.additional_params.clone(),
+        Vec.new<str>(),
+    )?
+}
+
+priv fn cloudflare_checked_auth_mode(options: ProviderOptions) -> str fails { AuthError } {
+    let mode: str = cloudflare_auth_mode(options.clone())
+    if mode == "none" {
+        if !options.client_secret.is_empty() {
+            fail social_invalid_config()
+        }
+    } else if options.client_secret.is_empty() {
+        fail social_invalid_config()
+    }
+    mode
+}
+
+pub fn cloudflare_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://dash.cloudflare.com/oauth2/token".clone()
+    let mode: str = cloudflare_checked_auth_mode(provider.options.clone())?
+    social_exchange_form(provider, input, endpoint, mode, Vec.new<KeyValue>())?
+}
+
+pub fn cloudflare_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: str = provider.options.token_endpoint.clone() ?? "https://dash.cloudflare.com/oauth2/token".clone()
+    let mode: str = cloudflare_checked_auth_mode(provider.options.clone())?
+    social_refresh_form(provider, token, endpoint, mode, Vec.new<KeyValue>(), Vec.new<KeyValue>())?
+}
+
+pub fn cloudflare_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let access: str = social_access_token(tokens)?
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://api.cloudflare.com/client/v4/user".clone()
+    let data: std.json.Value = social_profile_get_json(provider.clone(), endpoint, access, Vec.new<KeyValue>())?
+    let success: bool = social_json_bool(data.clone(), "success".clone()) ?? false
+    let profile: std.json.Value = match social_json_get(data.clone(), "result".clone()) {
+        .Some(value) if success && value is .Object { .. } => value,
+        _ => fail social_user_info_failed(),
+    };
+    let first: str = social_json_str(profile.clone(), "first_name".clone()) ?? "".clone()
+    let last: str = social_json_str(profile.clone(), "last_name".clone()) ?? "".clone()
+    let email: Option<str> = social_json_str(profile.clone(), "email".clone())
+    let combined: str = "${first} ${last}".trim().clone()
+    let name: str = if combined.is_empty() {
+        email.clone() ?? "".clone()
+    } else {
+        combined
+    };
+    let subject: str = social_js_string(social_json_get(profile.clone(), "id".clone()))
+    social_profile(provider.options.clone(), name, email, Option.None, false, subject, profile)?
+}
+
+pub fn cloudflare_verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+    fail social_id_token_unsupported()
+}
+
+pub fn cloudflare_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    cloudflare_profile(provider, tokens)?
+}

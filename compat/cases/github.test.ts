@@ -2489,6 +2489,13 @@ describe("github profile and TOML validation", () => {
     expect(serverContextToml).toContain(
       `server_context_json = ${JSON.stringify(JSON.stringify({ tenant: "acme", role: "member" }))}`,
     );
+    const standaloneServerContextToml = renderBloodHostConfig(
+      githubServerContextProfile,
+      { includeProbeFixtures: false },
+    );
+    expect(standaloneServerContextToml).toContain(
+      `server_context_json = ${JSON.stringify(JSON.stringify({ tenant: "acme", role: "member" }))}`,
+    );
   });
 
   it("rejects unsupported OAuth/account callbacks, providers and fields", () => {
@@ -2641,6 +2648,22 @@ describe("github profile and TOML validation", () => {
           code: "unknown_config_key",
         },
         {
+          label: "invalid-server-context-json",
+          toml: base.replace(
+            "[auth.oauth]\n",
+            '[auth.oauth]\nserver_context_json = "{bad"\n',
+          ),
+          code: "invalid_config",
+        },
+        {
+          label: "non-object-server-context-json",
+          toml: base.replace(
+            "[auth.oauth]\n",
+            '[auth.oauth]\nserver_context_json = "[1,2]"\n',
+          ),
+          code: "invalid_config",
+        },
+        {
           label: "unknown-github-key",
           toml: base.replace(
             "[auth.oauth.github]\n",
@@ -2652,9 +2675,17 @@ describe("github profile and TOML validation", () => {
           label: "unsupported-provider",
           toml: base.replace(
             "[auth.oauth.github]\n",
-            "[auth.oauth.google]\nclient_id_env = \"A\"\n\n[auth.oauth.github]\n",
+            "[auth.oauth.bogus]\nclient_id_env = \"A\"\n\n[auth.oauth.github]\n",
           ),
           code: "unknown_config_key",
+        },
+        {
+          label: "google-provider-missing-secret-env",
+          toml: base.replace(
+            "[auth.oauth.github]\n",
+            "[auth.oauth.google]\nclient_id_env = \"BLOOD_TEST_SOCIAL_GOOGLE_CLIENT_ID\"\n\n[auth.oauth.github]\n",
+          ),
+          code: "invalid_config",
         },
         {
           label: "unsupported-allow-idp-initiated",

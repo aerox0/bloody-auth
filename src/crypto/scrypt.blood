@@ -1,6 +1,9 @@
 namespace bloody_auth
 
 /// RFC 7914 scrypt parameters used by Better Auth's default password verifier.
+/// Adopted from Blood 0.0.25's public `std.crypto.scrypt` (`ScryptParams` log_n=14,
+/// r=16, p=1, 64-byte output); `std.crypto` remains unaudited pre-alpha.
+pub const SCRYPT_LOG_N: u8 = 14u8
 pub const SCRYPT_N: u64 = 16384u64
 pub const SCRYPT_R: u64 = 16u64
 pub const SCRYPT_P: u64 = 1u64
@@ -16,158 +19,60 @@ priv fn scrypt_invalid() -> AuthError {
     )
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn salsa20_quarter_round(
-    mut state: [u32; 16],
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-) {
-    let x0: u32 = state[a]
-    let x1: u32 = state[b]
-    let x2: u32 = state[c]
-    let x3: u32 = state[d]
-    let y1: u32 = x1 ^ (x0 + x3).rotate_left(7u32)
-    let y2: u32 = x2 ^ (y1 + x0).rotate_left(9u32)
-    let y3: u32 = x3 ^ (y2 + y1).rotate_left(13u32)
-    let y0: u32 = x0 ^ (y3 + y2).rotate_left(18u32)
-    state[a] = y0
-    state[b] = y1
-    state[c] = y2
-    state[d] = y3
+/// Maps every `std.crypto.ScryptError` variant onto the existing fail-closed
+/// `invalid_scrypt_parameters` `AuthError` without leaking parameter details.
+priv fn scrypt_error(_err: std.crypto.ScryptError) -> AuthError {
+    scrypt_invalid()
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn salsa20_8(mut state: [u32; 16]) {
-    let original: [u32; 16] = state
-    let round: u64 = 0u64
-    while round < 4u64 {
-        // Column round.
-        salsa20_quarter_round(mut state, 0u64, 4u64, 8u64, 12u64)
-        salsa20_quarter_round(mut state, 5u64, 9u64, 13u64, 1u64)
-        salsa20_quarter_round(mut state, 10u64, 14u64, 2u64, 6u64)
-        salsa20_quarter_round(mut state, 15u64, 3u64, 7u64, 11u64)
-        // Row round.
-        salsa20_quarter_round(mut state, 0u64, 1u64, 2u64, 3u64)
-        salsa20_quarter_round(mut state, 5u64, 6u64, 7u64, 4u64)
-        salsa20_quarter_round(mut state, 10u64, 11u64, 8u64, 9u64)
-        salsa20_quarter_round(mut state, 15u64, 12u64, 13u64, 14u64)
-        round += 1u64
-    }
-    for i in 0u64..16u64 {
-        state[i] = state[i] + original[i]
-    }
-    std.mem.volatile_zero_slice(mut original)
-}
-
-/// RFC 7914 §4 scryptBlockMix over `2 * r` 64-byte blocks.
-priv fn scrypt_block_mix(src: [u8], mut dst: [u8], r: u64) requires src.len == 128u64 * r && dst.len == 128u64 * r {
-    let blocks: u64 = 2u64 * r
-    let state: [u32; 16] = [0u32; 16]
-    let last: u64 = (blocks - 1u64) * 64u64
-    for w in 0u64..16u64 {
-        state[w] = std.bytes.load_u32_le(src, last + w * 4u64)
-    }
-    let i: u64 = 0u64
-    while i < blocks {
-        let offset: u64 = i * 64u64
-        for w in 0u64..16u64 {
-            state[w] = state[w] ^ std.bytes.load_u32_le(src, offset + w * 4u64)
-        }
-        salsa20_8(mut state)
-        let dst_block: u64 = if (i & 1u64) == 0u64 {
-            (i / 2u64) * 64u64
-        } else {
-            (r + i / 2u64) * 64u64
-        }
-        for w in 0u64..16u64 {
-            std.bytes.store_u32_le_slice(mut dst, dst_block + w * 4u64, state[w])
-        }
-        i += 1u64
-    }
-    std.mem.volatile_zero_slice(mut state)
-}
-
-/// RFC 7914 §5 scryptROMix. `x` is updated in place; `v` and `y` are caller-owned scratch
-/// buffers of `n * 128 * r` and `128 * r` bytes, wiped by the caller after all blocks finish.
-priv fn scrypt_romix(
-    mut x: Vec<u8>,
-    mut v: Vec<u8>,
-    mut y: Vec<u8>,
-    n: u64,
-    r: u64,
-    block_len: u64,
-) {
-    let i: u64 = 0u64
-    while i < n {
-        let offset: u64 = i * block_len
-        let v_part: [u8] = v.slice_mut(offset, offset + block_len)
-        let _ = std.slice.copy_bytes(mut v_part, x.view_of())
-        scrypt_block_mix(x.view_of(), mut y.slice_mut(0u64, block_len), r)
-        let _ = std.slice.copy_bytes(mut x.slice_mut(0u64, block_len), y.view_of())
-        i += 1u64
-    }
-
-    let mask: u64 = n - 1u64
-    let last_block: u64 = (2u64 * r - 1u64) * 64u64
-    let words: u64 = block_len / 8u64
-    i = 0u64
-    while i < n {
-        let j: u64 = std.bytes.load_u64_le(x.view_of(), last_block) & mask
-        let offset: u64 = j * block_len
-        let x_part: [u8] = x.slice_mut(0u64, block_len)
-        let v_view: [u8] = v.view_of()
-        for k in 0u64..words {
-            let word_offset: u64 = k * 8u64
-            let xv: u64 = std.bytes.load_u64_le(x_part, word_offset)
-            let vv: u64 = std.bytes.load_u64_le(v_view, offset + word_offset)
-            std.bytes.store_u64_le_slice(mut x_part, word_offset, xv ^ vv)
-        }
-        scrypt_block_mix(x.view_of(), mut y.slice_mut(0u64, block_len), r)
-        let _ = std.slice.copy_bytes(mut x.slice_mut(0u64, block_len), y.view_of())
-        i += 1u64
-    }
-}
-
-/// RFC 2898 PBKDF2-HMAC-SHA-256 with iteration count 1, the two PBKDF2 stages of RFC 7914.
-priv fn pbkdf2_sha256_c1(password: [u8], salt: [u8], out_len: u64) -> Vec<u8> fails { AuthError } {
-    if out_len == 0u64 || out_len > std.u64.MAX - 31u64 {
-        fail scrypt_invalid()
-    }
-    let blocks: u64 = (out_len + 31u64) / 32u64
-    if blocks > 0xFFFF_FFFFu64 {
-        fail scrypt_invalid()
-    }
-    let out: Vec<u8> = Vec.with_capacity_u8(out_len)
-    let i: u64 = 1u64
-    while i <= blocks {
-        let mac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(password)
-        mac.update(salt)
-        let counter: [u8; 4] = [
-            ((i >> 24u64) & 0xFFu64).to_u8(),
-            ((i >> 16u64) & 0xFFu64).to_u8(),
-            ((i >> 8u64) & 0xFFu64).to_u8(),
-            (i & 0xFFu64).to_u8(),
-        ]
-        mac.update(counter)
-        let digest: [u8; 32] = mac.finish()
-        let remaining: u64 = out_len - out.len()
-        let take: u64 = if remaining < 32u64 { remaining } else { 32u64 }
-        out.push_bytes(digest[0u64..take])
-        std.mem.volatile_zero_slice(mut digest)
-        i += 1u64
-    }
+/// Derives a key with Blood 0.0.25's public `std.crypto.scrypt` under validated
+/// RFC 7914 parameters. The std implementation validates `(log_n, r, p, out_len)`,
+/// bounds working memory (`max_mem` defaults to 128 MiB), and wipes its own
+/// working buffers on success and failure.
+priv fn scrypt_with_params(
+    password: [u8],
+    salt: [u8],
+    log_n: u8,
+    r: u32,
+    p: u32,
+    dk_len: u64,
+) -> Vec<u8> fails { AuthError } {
+    let params: std.crypto.ScryptParams = try {
+        std.crypto.ScryptParams.new(log_n, r, p)?
+    } catch {
+        err => fail scrypt_error(err),
+    };
+    let out: Vec<u8> = try {
+        std.crypto.scrypt(password, salt, params, dk_len)?
+    } catch {
+        err => fail scrypt_error(err),
+    };
     out
 }
 
-/// RFC 7914 scrypt: `password` and `salt` are byte strings, `n` a power of two greater than one,
-/// `r` and `p` positive integers, and `dk_len` the derived-key length. Invalid parameters fail
-/// closed with `AuthError` instead of being clamped or ignored. Package-private: password storage
-/// must call this through `password.blood`, which fixes the Better Auth parameters and enforces
-/// the `PasswordKdfBudget` memory/concurrency budget.
+/// Fixed Better Auth password KDF: scrypt with `N = 16384` (`log_n = 14`),
+/// `r = 16`, `p = 1`, and a 64-byte derived key.
+priv fn scrypt_better_auth(
+    password: [u8],
+    salt: [u8],
+) -> Vec<u8> fails { AuthError } {
+    scrypt_with_params(
+        password,
+        salt,
+        SCRYPT_LOG_N,
+        SCRYPT_R.to_u32(),
+        SCRYPT_P.to_u32(),
+        SCRYPT_DKLEN,
+    )?
+}
+
+/// RFC 7914 scrypt wrapper over `std.crypto.scrypt`: `password` and `salt` are
+/// byte strings, `n` a power of two greater than one, `r` and `p` positive
+/// integers, and `dk_len` the derived-key length. Invalid parameters fail
+/// closed with `AuthError` instead of being clamped or ignored. Package-private:
+/// password storage must call this through `password.blood`, which fixes the
+/// Better Auth parameters and enforces the `PasswordKdfBudget` memory/concurrency
+/// budget. Kept parameterized for the RFC 7914 known-answer tests.
 priv fn scrypt(
     password: [u8],
     salt: [u8],
@@ -189,31 +94,21 @@ priv fn scrypt(
     if n > std.u64.MAX / block_len || p > std.u64.MAX / block_len {
         fail scrypt_invalid()
     }
-    let b_len: u64 = p * block_len
-    let v_len: u64 = n * block_len
-    if dk_len > std.u64.MAX - 31u64 {
+    let log_n: u64 = 0u64
+    let remaining: u64 = n
+    while remaining > 1u64 {
+        remaining = remaining >> 1u64
+        log_n += 1u64
+    }
+    if log_n > std.crypto.SCRYPT_MAX_LOG_N.to_u64() || r > std.u32.MAX.to_u64() || p > std.u32.MAX.to_u64() {
         fail scrypt_invalid()
     }
-
-    let b: Vec<u8> = pbkdf2_sha256_c1(password, salt, b_len)?
-    defer std.crypto.Wipe.wipe_in_place(mut b)
-    let v: Vec<u8> = Vec.zeroed_u8(v_len)
-    defer std.crypto.Wipe.wipe_in_place(mut v)
-    let x: Vec<u8> = Vec.zeroed_u8(block_len)
-    defer std.crypto.Wipe.wipe_in_place(mut x)
-    let y: Vec<u8> = Vec.zeroed_u8(block_len)
-    defer std.crypto.Wipe.wipe_in_place(mut y)
-
-    let block_index: u64 = 0u64
-    while block_index < p {
-        let offset: u64 = block_index * block_len
-        let b_view: [u8] = b.view_of()
-        let _ = std.slice.copy_bytes(mut x.slice_mut(0u64, block_len), b_view[offset..offset + block_len])
-        scrypt_romix(mut x, mut v, mut y, n, r, block_len)
-        let b_part: [u8] = b.slice_mut(offset, offset + block_len)
-        let _ = std.slice.copy_bytes(mut b_part, x.view_of())
-        block_index += 1u64
-    }
-
-    pbkdf2_sha256_c1(password, b.view_of(), dk_len)?
+    scrypt_with_params(
+        password,
+        salt,
+        log_n.to_u8(),
+        r.to_u32(),
+        p.to_u32(),
+        dk_len,
+    )?
 }

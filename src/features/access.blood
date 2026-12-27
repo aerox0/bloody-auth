@@ -1,0 +1,654 @@
+namespace bloody_auth
+
+/// Result of one role authorization check, matching the pinned access plugin
+/// response shape: `{success:true}` or `{success:false,error}`.
+@derive(Eq)
+pub struct AccessAuthorizeResult {
+    pub success: bool,
+    pub error: Option<str>,
+}
+
+@derive(Eq)
+pub struct AccessRole {
+    pub statements: Vec<AccessStatement>,
+}
+
+@derive(Eq)
+pub struct AccessControl {
+    pub statements: Vec<AccessStatement>,
+}
+
+/// Pinned Better Auth v1.7.31 `defaultStatements` from
+/// `plugins/organization/access/statement.ts`.
+pub fn access_default_statements() -> Vec<AccessStatement> {
+    let out: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    out.push(AccessStatement {
+        resource: "organization".clone(),
+        actions: ["update".clone(), "delete".clone()],
+    })
+    out.push(AccessStatement {
+        resource: "member".clone(),
+        actions: ["create".clone(), "update".clone(), "delete".clone()],
+    })
+    out.push(AccessStatement {
+        resource: "invitation".clone(),
+        actions: ["create".clone(), "cancel".clone()],
+    })
+    out.push(AccessStatement {
+        resource: "team".clone(),
+        actions: ["create".clone(), "update".clone(), "delete".clone()],
+    })
+    out.push(AccessStatement {
+        resource: "ac".clone(),
+        actions: [
+            "create".clone(),
+            "read".clone(),
+            "update".clone(),
+            "delete".clone(),
+        ],
+    })
+    out
+}
+
+priv fn access_statement(
+    resource: str,
+    actions: [str],
+) -> AccessStatement {
+    let list: Vec<str> = Vec.new<str>()
+    for action in actions {
+        list.push(action.clone())
+    }
+    AccessStatement {
+        resource: resource.clone(),
+        actions: list,
+    }
+}
+
+/// Pinned `defaultRoles` (`adminAc`, `ownerAc`, `memberAc`) from
+/// `plugins/organization/access/statement.ts`.
+pub fn access_default_role_definitions() -> Vec<AccessRoleDefinition> {
+    let out: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    let admin: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    admin.push(access_statement("organization".clone(), ["update".clone()]))
+    admin.push(access_statement("invitation".clone(), ["create".clone(), "cancel".clone()]))
+    admin.push(access_statement("member".clone(), ["create".clone(), "update".clone(), "delete".clone()]))
+    admin.push(access_statement("team".clone(), ["create".clone(), "update".clone(), "delete".clone()]))
+    admin.push(access_statement("ac".clone(), ["create".clone(), "read".clone(), "update".clone(), "delete".clone()]))
+    out.push(AccessRoleDefinition {
+        name: "admin".clone(),
+        statements: admin,
+    })
+    let owner: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    owner.push(access_statement("organization".clone(), ["update".clone(), "delete".clone()]))
+    owner.push(access_statement("member".clone(), ["create".clone(), "update".clone(), "delete".clone()]))
+    owner.push(access_statement("invitation".clone(), ["create".clone(), "cancel".clone()]))
+    owner.push(access_statement("team".clone(), ["create".clone(), "update".clone(), "delete".clone()]))
+    owner.push(access_statement("ac".clone(), ["create".clone(), "read".clone(), "update".clone(), "delete".clone()]))
+    out.push(AccessRoleDefinition {
+        name: "owner".clone(),
+        statements: owner,
+    })
+    let member: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    member.push(access_statement("organization".clone(), []))
+    member.push(access_statement("member".clone(), []))
+    member.push(access_statement("invitation".clone(), []))
+    member.push(access_statement("team".clone(), []))
+    member.push(access_statement("ac".clone(), ["read".clone()]))
+    out.push(AccessRoleDefinition {
+        name: "member".clone(),
+        statements: member,
+    })
+    out
+}
+
+pub fn access_effective_statements(config: Config) -> Vec<AccessStatement> {
+    if config.organization.statements.len() > 0u64 {
+        config.organization.statements.clone()
+    } else {
+        access_default_statements()
+    }
+}
+
+pub fn access_effective_roles(config: Config) -> Vec<AccessRoleDefinition> {
+    if config.organization.roles.len() > 0u64 {
+        config.organization.roles.clone()
+    } else {
+        access_default_role_definitions()
+    }
+}
+
+/// `createAccessControl(statements)` equivalent.
+pub fn access_create_control(statements: Vec<AccessStatement>) -> AccessControl {
+    AccessControl {
+        statements: statements.clone(),
+    }
+}
+
+/// `role(statements)` equivalent.
+pub fn access_role(statements: Vec<AccessStatement>) -> AccessRole {
+    AccessRole {
+        statements: statements.clone(),
+    }
+}
+
+/// `ac.newRole(statements)` equivalent.
+pub fn access_control_new_role(
+    control: AccessControl,
+    statements: Vec<AccessStatement>,
+) -> AccessRole {
+    let _ = control
+    AccessRole {
+        statements: statements.clone(),
+    }
+}
+
+pub fn access_role_for_name(
+    config: Config,
+    name: str,
+) -> Option<AccessRole> {
+    for definition in access_effective_roles(config) {
+        if definition.name == name {
+            return Option.Some(AccessRole {
+                statements: definition.statements.clone(),
+            })
+        }
+    }
+    Option.None
+}
+
+pub fn access_role_statements_json(role: AccessRole) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < role.statements.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let statement: AccessStatement = role.statements[i].clone()
+        out.push("{\"resource\":")
+        out.push(json_quote(statement.resource.clone()))
+        out.push(",\"actions\":[")
+        let j: u64 = 0u64
+        while j < statement.actions.len() {
+            if j > 0u64 {
+                out.push(",")
+            }
+            out.push(json_quote(statement.actions[j].clone()))
+            j += 1u64
+        }
+        out.push("]}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn access_allowed_actions(role: AccessRole, resource: str) -> Option<Vec<str>> {
+    for statement in role.statements {
+        if statement.resource == resource {
+            return Option.Some(statement.actions.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn access_normalize_connector(connector: Option<str>) -> str {
+    match connector {
+        .Some(value) => if value == "OR" {
+            "OR".clone()
+        } else {
+            "AND".clone()
+        },
+        .None => "AND".clone(),
+    }
+}
+
+@derive(Eq)
+priv struct AccessRequestAction {
+    pub value: str,
+    pub valid: bool,
+}
+
+@derive(Eq)
+priv struct AccessRequestActions {
+    pub actions: Vec<AccessRequestAction>,
+    pub connector: str,
+}
+
+priv fn access_request_action(value: std.json.Value) -> AccessRequestAction {
+    match value {
+        .Str { value } => AccessRequestAction { value: value.clone(), valid: true },
+        _ => AccessRequestAction { value: "".clone(), valid: false },
+    }
+}
+
+priv fn access_parse_action_request(
+    value: std.json.Value,
+    fallback_connector: str,
+) -> Option<AccessRequestActions> {
+    match value {
+        .List { items } => {
+            let actions: Vec<AccessRequestAction> = Vec.new<AccessRequestAction>()
+            let idx: u64 = 0u64
+            while idx < items.len() {
+                actions.push(access_request_action(items[idx].clone()))
+                idx += 1u64
+            }
+            Option.Some(AccessRequestActions {
+                actions: actions,
+                connector: "AND".clone(),
+            })
+        },
+        .Object { keys, values } => {
+            let actions: Vec<AccessRequestAction> = Vec.new<AccessRequestAction>()
+            let mut_connector: str = fallback_connector.clone()
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                if keys[mut_i] == "actions" {
+                    match values[mut_i].clone() {
+                        .List { items } => {
+                            let idx: u64 = 0u64
+                            while idx < items.len() {
+                                actions.push(access_request_action(items[idx].clone()))
+                                idx += 1u64
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if keys[mut_i] == "connector" {
+                    match values[mut_i].clone() {
+                        .Str { value } => mut_connector = access_normalize_connector(Option.Some(value)),
+                        _ => mut_connector = "AND".clone(),
+                    }
+                }
+                mut_i += 1u64
+            }
+            Option.Some(AccessRequestActions {
+                actions: actions,
+                connector: mut_connector.clone(),
+            })
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn access_has_allowed_action(allowed: Vec<str>, requested: AccessRequestAction) -> bool {
+    requested.valid && allowed.contains(requested.value.clone())
+}
+
+priv fn access_resource_authorized(
+    allowed: Vec<str>,
+    request: AccessRequestActions,
+) -> bool {
+    if request.actions.len() == 0u64 {
+        return false
+    }
+    if request.connector == "OR" {
+        for action in request.actions {
+            if access_has_allowed_action(allowed.clone(), action.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    for action in request.actions {
+        if !access_has_allowed_action(allowed.clone(), action.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Authorize one role request object using pinned `role.authorize` semantics.
+/// `request_json` is a JSON object mapping resource names to action lists or
+/// `{actions, connector}` objects. `connector` is the top-level connector
+/// (`OR` or default `AND`).
+pub fn access_authorize_role(
+    role: AccessRole,
+    request_json: str,
+    connector: Option<str>,
+) -> AccessAuthorizeResult {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(request_json.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(.Object { .. }) => match parsed {
+            .Some(value) => value,
+            .None => return AccessAuthorizeResult { success: false, error: Option.Some("Invalid access control request".clone()) },
+        },
+        _ => return AccessAuthorizeResult {
+            success: false,
+            error: Option.Some("Invalid access control request".clone()),
+        },
+    };
+    let top_connector: str = access_normalize_connector(connector);
+    match root {
+        .Object { keys, values } => {
+            let mut_has_authorized: bool = false
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let resource: str = keys[mut_i].clone()
+                let requested: Option<AccessRequestActions> =
+                    access_parse_action_request(values[mut_i].clone(), top_connector.clone())
+                let actions: AccessRequestActions = match requested {
+                    .Some(value) => value,
+                    .None => return AccessAuthorizeResult {
+                        success: false,
+                        error: Option.Some("Invalid access control request".clone()),
+                    },
+                }
+                let allowed_opt: Option<Vec<str>> =
+                    access_allowed_actions(role.clone(), resource.clone())
+                match allowed_opt {
+                    .None => {
+                        if top_connector == "AND" {
+                            return AccessAuthorizeResult {
+                                success: false,
+                                error: Option.Some("You are not allowed to access resource: ${resource}"),
+                            }
+                        }
+                    },
+                    .Some(allowed) => {
+                        let is_authorized: bool = access_resource_authorized(allowed, actions.clone())
+                        if is_authorized {
+                            mut_has_authorized = true
+                        }
+                        if is_authorized && top_connector == "OR" {
+                            return AccessAuthorizeResult {
+                                success: true,
+                                error: Option.None,
+                            }
+                        }
+                        if !is_authorized && top_connector == "AND" {
+                            return AccessAuthorizeResult {
+                                success: false,
+                                error: Option.Some("unauthorized to access resource \"${resource}\""),
+                            }
+                        }
+                    },
+                }
+                mut_i += 1u64
+            }
+            if mut_has_authorized {
+                AccessAuthorizeResult {
+                    success: true,
+                    error: Option.None,
+                }
+            } else {
+                AccessAuthorizeResult {
+                    success: false,
+                    error: Option.Some("Not authorized".clone()),
+                }
+            }
+        },
+        _ => AccessAuthorizeResult {
+            success: false,
+            error: Option.Some("Invalid access control request".clone()),
+        },
+    }
+}
+
+/// Parse a JSON array of `{resource,actions}` statements into typed values.
+pub fn access_statements_from_json(text: str) -> Option<Vec<AccessStatement>> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.List { items }) => {
+            let out: Vec<AccessStatement> = Vec.new<AccessStatement>()
+            let idx: u64 = 0u64
+            while idx < items.len() {
+                let item: std.json.Value = items[idx].clone()
+                idx += 1u64
+                match item {
+                    .Object { keys, values } => {
+                        let mut_resource: str = "".clone()
+                        let mut_actions: Vec<str> = Vec.new<str>()
+                        let i: u64 = 0u64
+                        while i < keys.len() && i < values.len() {
+                            if keys[i] == "resource" {
+                                match values[i].clone() {
+                                    .Str { value } => mut_resource = value,
+                                    _ => return Option.None,
+                                }
+                            } else if keys[i] == "actions" {
+                                match values[i].clone() {
+                                    .List { items: inner } => {
+                                        let inner_idx: u64 = 0u64
+                                        while inner_idx < inner.len() {
+                                            match inner[inner_idx].clone() {
+                                                .Str { value } => mut_actions.push(value),
+                                                _ => return Option.None,
+                                            }
+                                            inner_idx += 1u64
+                                        }
+                                    },
+                                    _ => return Option.None,
+                                }
+                            }
+                            i += 1u64
+                        }
+                        if mut_resource.is_empty() {
+                            return Option.None
+                        }
+                        out.push(AccessStatement {
+                            resource: mut_resource,
+                            actions: mut_actions,
+                        })
+                    },
+                    _ => return Option.None,
+                }
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn access_role_from_json(text: str) -> Option<AccessRole> {
+    match access_statements_from_json(text) {
+        .Some(statements) => Option.Some(AccessRole { statements: statements }),
+        .None => Option.None,
+    }
+}
+
+pub fn access_authorize_result_json(result: AccessAuthorizeResult) -> str {
+    match result.error {
+        .Some(message) => "{\"success\":false,\"error\":${json_quote(message)}}".clone(),
+        .None => "{\"success\":${if result.success { "true" } else { "false" }}}".clone(),
+    }
+}
+
+/// Internal access operation handler. Accepts a JSON input object:
+/// `{ "role": [{resource,actions}] | {statements:[...]}, "request": {...},
+///    "connector": "AND"|"OR" }`, or `{ "roleName": "owner", "request": {...} }`
+/// evaluated against the configured statements/roles. Returns
+/// `{success:true}` or `{success:false,error}`.
+pub fn access_handle(call: Call) -> Reply {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => return Reply.json(400u16, AccessErrorBody { code: "VALIDATION_ERROR".clone(), message: "Invalid access control request".clone() }),
+    };
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match root.clone() {
+        .Object { keys: raw_keys, values: raw_values } => {
+            let k: u64 = 0u64
+            while k < raw_keys.len() && k < raw_values.len() {
+                keys.push(raw_keys[k].clone())
+                values.push(raw_values[k].clone())
+                k += 1u64
+            }
+        },
+        _ => (),
+    }
+    let mut_i: u64 = 0u64
+    let mut_role_statements: Option<Vec<AccessStatement>> = Option.None
+    let mut_role_name: str = "".clone()
+    let mut_request_json: str = "{}".clone()
+    let mut_connector: Option<str> = Option.None
+    let mut_statements: Option<Vec<AccessStatement>> = Option.None
+    while mut_i < keys.len() && mut_i < values.len() {
+        let key: str = keys[mut_i].clone()
+        if key == "role" || key == "roleStatements" {
+            match values[mut_i].clone() {
+                .List { .. } => {
+                    let text: str = values[mut_i].clone().encode()
+                    match access_statements_from_json(text) {
+                        .Some(list) => mut_role_statements = Option.Some(list),
+                        .None => (),
+                    }
+                },
+                .Object { keys: inner_keys, values: inner_values } => {
+                    let mut_j: u64 = 0u64
+                    while mut_j < inner_keys.len() && mut_j < inner_values.len() {
+                        if inner_keys[mut_j] == "statements" {
+                            let text: str = inner_values[mut_j].clone().encode()
+                            match access_statements_from_json(text) {
+                                .Some(list) => mut_role_statements = Option.Some(list),
+                                .None => (),
+                            }
+                        }
+                        mut_j += 1u64
+                    }
+                },
+                _ => (),
+            }
+        } else if key == "statements" {
+            let text: str = values[mut_i].clone().encode()
+            match access_statements_from_json(text) {
+                .Some(list) => mut_statements = Option.Some(list),
+                .None => (),
+            }
+        } else if key == "roleName" {
+            match values[mut_i].clone() {
+                .Str { value } => mut_role_name = value,
+                _ => (),
+            }
+        } else if key == "request" || key == "permissions" || key == "permission" {
+            mut_request_json = values[mut_i].clone().encode()
+        } else if key == "connector" {
+            match values[mut_i].clone() {
+                .Str { value } => mut_connector = Option.Some(value),
+                _ => (),
+            }
+        }
+        mut_i += 1u64
+    }
+    let role: AccessRole = if mut_role_name != "" {
+        match access_role_for_name(call.config.clone(), mut_role_name.clone()) {
+            .Some(value) => value,
+            .None => AccessRole { statements: Vec.new<AccessStatement>() },
+        }
+    } else if mut_role_statements is Option.Some { .. } {
+        AccessRole {
+            statements: match mut_role_statements {
+                .Some(value) => value,
+                .None => Vec.new<AccessStatement>(),
+            },
+        }
+    } else if mut_statements is Option.Some { .. } {
+        AccessRole {
+            statements: match mut_statements {
+                .Some(value) => value,
+                .None => Vec.new<AccessStatement>(),
+            },
+        }
+    } else {
+        AccessRole { statements: Vec.new<AccessStatement>() }
+    };
+    let result: AccessAuthorizeResult = access_authorize_role(role, mut_request_json, mut_connector)
+    let body: str = access_authorize_result_json(result)
+    Reply.bytes(200u16, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+@derive(std.Json, Eq)
+priv struct AccessErrorBody {
+    pub code: str,
+    pub message: str,
+}
+
+/// Access feature metadata. The access library contributes statement/role
+/// checks and no HTTP routes or schema of its own.
+pub fn access_feature(config: Config) -> Feature fails { AuthError } {
+    let _ = config
+    Feature {
+        name: "access".clone(),
+        capabilities: [.Database],
+        ..Feature.new("access")
+    }
+}
+
+/// Pinned Better Auth v1.7.31 admin `defaultStatements` from
+/// `plugins/admin/access/statement.ts`.
+pub fn access_admin_default_statements() -> Vec<AccessStatement> {
+    let out: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    out.push(access_statement("user".clone(), [
+        "create".clone(),
+        "list".clone(),
+        "set-role".clone(),
+        "ban".clone(),
+        "impersonate".clone(),
+        "impersonate-admins".clone(),
+        "delete".clone(),
+        "set-password".clone(),
+        "set-email".clone(),
+        "set-phone".clone(),
+        "get".clone(),
+        "update".clone(),
+    ]))
+    out.push(access_statement("session".clone(), [
+        "list".clone(),
+        "revoke".clone(),
+        "delete".clone(),
+    ]))
+    out
+}
+
+/// Pinned `defaultRoles` (`adminAc`, `userAc`) from
+/// `plugins/admin/access/statement.ts`.
+pub fn access_admin_default_role_definitions() -> Vec<AccessRoleDefinition> {
+    let out: Vec<AccessRoleDefinition> = Vec.new<AccessRoleDefinition>()
+    let admin: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    admin.push(access_statement("user".clone(), [
+        "create".clone(),
+        "list".clone(),
+        "set-role".clone(),
+        "ban".clone(),
+        "impersonate".clone(),
+        "delete".clone(),
+        "set-password".clone(),
+        "set-email".clone(),
+        "set-phone".clone(),
+        "get".clone(),
+        "update".clone(),
+    ]))
+    admin.push(access_statement("session".clone(), [
+        "list".clone(),
+        "revoke".clone(),
+        "delete".clone(),
+    ]))
+    out.push(AccessRoleDefinition {
+        name: "admin".clone(),
+        statements: admin,
+    })
+    let user: Vec<AccessStatement> = Vec.new<AccessStatement>()
+    user.push(access_statement("user".clone(), []))
+    user.push(access_statement("session".clone(), []))
+    out.push(AccessRoleDefinition {
+        name: "user".clone(),
+        statements: user,
+    })
+    out
+}

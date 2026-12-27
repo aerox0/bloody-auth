@@ -1,0 +1,882 @@
+namespace bloody_auth
+
+priv fn social_test_route(
+    method: http.Method,
+    path: str,
+    status: u16,
+    body: str,
+) -> http.StubRoute {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Type".clone(), "application/json".clone()) ?? ()
+    http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        status,
+        headers,
+        std.bytes.of_str(body),
+    )
+}
+
+priv fn social_test_bytes_route(
+    method: http.Method,
+    path: str,
+    status: u16,
+    content_type: str,
+    body: Vec<u8>,
+) -> http.StubRoute {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Type".clone(), content_type) ?? ()
+    http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        status,
+        headers,
+        body.clone(),
+    )
+}
+
+priv fn social_test_jwt(claims_json: str) -> str {
+    let header: str = "eyJhbGciOiJSUzI1NiJ9".clone()
+    let payload: str = std.enc.base64_str(
+        std.bytes.of_str(claims_json),
+        std.enc.Base64.UrlNoPad,
+    )
+    "${header}.${payload}.c2ln".clone()
+}
+
+priv fn social_test_provider_config(
+    id: str,
+    endpoint_base: str,
+) -> OAuthProviderConfig {
+    let cfg: OAuthProviderConfig = oauth_default_provider(id)
+    cfg.client_id = "client-id".clone()
+    cfg.client_secret = "client-secret".clone()
+    cfg.authorization_endpoint = "${endpoint_base}/authorize".clone()
+    cfg.token_endpoint = "${endpoint_base}/token".clone()
+    cfg.user_endpoint = Option.Some("${endpoint_base}/user".clone())
+    cfg.emails_endpoint = Option.Some("${endpoint_base}/emails".clone())
+    cfg.jwks_endpoint = Option.Some("${endpoint_base}/jwks".clone())
+    cfg.verify_endpoint = Option.Some("${endpoint_base}/verify".clone())
+    cfg.photo_endpoint = Option.Some("${endpoint_base}/photo".clone())
+    cfg.debug_token_endpoint = Option.Some("${endpoint_base}/debug-token".clone())
+    cfg.refresh_endpoint = Option.Some("${endpoint_base}/refresh".clone())
+    if id == "tiktok" {
+        cfg.client_id = "".clone()
+        cfg.client_key = Option.Some("client-key".clone())
+    }
+    if id == "cognito" {
+        cfg.domain = Option.Some("example.auth.us-east-1.amazoncognito.com".clone())
+        cfg.aws_region = Option.Some("us-east-1".clone())
+        cfg.user_pool_id = Option.Some("us-east-1_example".clone())
+    }
+    if id == "microsoft" {
+        cfg.authority = Option.Some("https://login.microsoftonline.com".clone())
+        cfg.tenant_id = Option.Some("common".clone())
+    }
+    oauth_apply_provider_defaults(cfg)
+}
+
+priv fn social_test_config(providers: Vec<OAuthProviderConfig>) -> Config {
+    let secret: str = "synthetic-social-test-secret-0123456789".clone()
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        oauth: OAuthSettings {
+            github: Option.None,
+            providers: providers.clone(),
+        },
+        ..Config.default()
+    }
+}
+
+priv fn social_test_provider(
+    config: Config,
+    id: str,
+) -> Provider {
+    match configured_provider(config, id.clone()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Provider {
+                id: id,
+                name: "Missing".clone(),
+                kind: .Custom,
+                options: ProviderOptions.default(),
+            }
+        },
+    }
+}
+
+priv fn social_test_auth_input(id: str) -> Authorization {
+    Authorization {
+        state: "test-state".clone(),
+        code_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone(),
+        scopes: Vec.new<str>(),
+        redirect_uri: "https://app.example.test/callback/${id}".clone(),
+        login_hint: Option.None,
+        additional_params: Vec.new<KeyValue>(),
+        id_token_nonce: Option.None,
+        display: Option.None,
+    }
+}
+
+priv fn social_test_exchange(code: str) -> Exchange {
+    Exchange {
+        code: code.clone(),
+        code_verifier: Option.Some("synthetic-verifier".clone()),
+        redirect_uri: "https://app.example.test/callback/test".clone(),
+        device_id: Option.None,
+    }
+}
+
+test "social_all_provider_adapters_authorize_urls" {
+    let ids: Vec<str> = [
+        "apple".clone(), "atlassian".clone(), "cloudflare".clone(), "cognito".clone(),
+        "discord".clone(), "dropbox".clone(), "facebook".clone(), "figma".clone(),
+        "gitlab".clone(), "google".clone(), "huggingface".clone(), "kakao".clone(),
+        "kick".clone(), "line".clone(), "linear".clone(), "linkedin".clone(),
+        "microsoft".clone(), "naver".clone(), "notion".clone(), "paybin".clone(),
+        "paypal".clone(), "polar".clone(), "railway".clone(), "reddit".clone(),
+        "roblox".clone(), "salesforce".clone(), "slack".clone(), "spotify".clone(),
+        "tiktok".clone(), "twitch".clone(), "twitter".clone(), "vercel".clone(),
+        "vk".clone(), "wechat".clone(), "zoom".clone(),
+    ]
+    let no_pkce: Vec<str> = [
+        "discord".clone(), "facebook".clone(), "linear".clone(), "linkedin".clone(),
+        "naver".clone(), "notion".clone(), "reddit".clone(), "roblox".clone(),
+        "slack".clone(), "twitch".clone(), "tiktok".clone(), "wechat".clone(),
+    ]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: str = ids[i].clone()
+        let cfg: OAuthProviderConfig = social_test_provider_config(
+            id.clone(),
+            "https://stub.example.test/${id}".clone(),
+        )
+        let config: Config = social_test_config([cfg.clone()])
+        let provider: Provider = social_test_provider(config, id.clone())
+        provide { OAuthProviderService.Default, OAuthCustomProvider.None, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, EmailEvents.None } {
+            let url: str = provider.authorize(social_test_auth_input(id.clone()))?
+            assert url.starts_with("https://stub.example.test/${id}/authorize")
+            assert url.contains("state=test-state")
+            assert url.contains("redirect_uri=https%3A%2F%2Fapp.example.test%2Fcallback%2F${id}")
+            if id == "tiktok" {
+                assert url.contains("client_key=client-key")
+                assert !url.contains("client_id=")
+            } else if id == "wechat" {
+                assert url.contains("appid=client-id")
+                assert url.ends_with("#wechat_redirect")
+            } else {
+                assert url.contains("client_id=client-id")
+            }
+            if id == "apple" {
+                assert url.contains("response_type=code+id_token")
+                assert url.contains("response_mode=form_post")
+            } else {
+                assert url.contains("response_type=code")
+            }
+            if no_pkce.contains(id.clone()) {
+                assert !url.contains("code_challenge")
+            } else {
+                assert url.contains("code_challenge_method=S256")
+                assert url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+            }
+        }
+        i += 1u64
+    }
+}
+
+test "social_google_authorize_exchange_profile_refresh" {
+    let mut_cfg: OAuthProviderConfig = social_test_provider_config(
+        "google".clone(),
+        "https://stub.example.test/google".clone(),
+    )
+    mut_cfg.client_id = "google-client".clone()
+    mut_cfg.client_secret = "google-secret".clone()
+    mut_cfg.hd = Option.Some("company.test".clone())
+    mut_cfg.access_type = Option.Some("offline".clone())
+    mut_cfg.display = Option.Some("popup".clone())
+    mut_cfg.include_granted_scopes = true
+    let provider: Provider = google(social_test_config([mut_cfg]))?
+    let auth_input: Authorization = Authorization {
+        state: "google-state".clone(),
+        code_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone(),
+        scopes: ["extra-scope".clone()],
+        redirect_uri: "https://app.example.test/callback/google".clone(),
+        login_hint: Option.Some("hint@example.test".clone()),
+        additional_params: [
+            KeyValue { key: "state".clone(), value: "forged".clone() },
+            KeyValue { key: "client_id".clone(), value: "forged".clone() },
+            KeyValue { key: "include_granted_scopes".clone(), value: "false".clone() },
+            KeyValue { key: "prompt".clone(), value: "consent".clone() },
+        ],
+        id_token_nonce: Option.None,
+        display: Option.None,
+    }
+    let url: str = google_authorize(provider.clone(), auth_input)?
+    assert url.contains("scope=email+profile+openid+extra-scope")
+    assert url.contains("hd=company.test")
+    assert url.contains("access_type=offline")
+    assert url.contains("display=popup")
+    assert url.contains("include_granted_scopes=false")
+    assert url.contains("login_hint=hint%40example.test")
+    assert url.contains("prompt=consent")
+    assert !url.contains("forged")
+
+    let id_token: str = social_test_jwt(
+        "{\"iss\":\"https://accounts.google.com\",\"aud\":\"google-client\",\"sub\":\"google-sub-1\",\"email\":\"google@example.test\",\"email_verified\":true,\"name\":\"Google User\",\"picture\":\"https://avatars.example.test/google\",\"hd\":\"company.test\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let token_body: str = "{\"access_token\":\"google-access\",\"refresh_token\":\"google-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"email profile openid\",\"id_token\":\"${id_token}\"}".clone()
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(.Post, "/google/token".clone(), 200u16, token_body))
+    provide { http.Client.Stub(stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = google_exchange(
+                provider.clone(),
+                Exchange {
+                    code: "google-code".clone(),
+                    code_verifier: Option.Some("verifier".clone()),
+                    redirect_uri: "https://app.example.test/callback/google".clone(),
+                    device_id: Option.None,
+                },
+            )?
+            assert tokens.access_token == Option.Some("google-access".clone())
+            assert tokens.refresh_token == Option.Some("google-refresh".clone())
+            assert tokens.access_token_expires_at == Option.Some("1970-01-01T01:00:00.000Z".clone())
+            assert tokens.scopes.len() == 3u64
+            let profile: Profile = google_profile(provider.clone(), tokens.clone())?
+            assert profile.name == "Google User"
+            assert profile.email == Option.Some("google@example.test".clone())
+            assert profile.email_verified
+            assert profile.image == Option.Some("https://avatars.example.test/google".clone())
+            assert profile.account_subject == "google-sub-1"
+            assert profile.data_json.contains("\"hd\":\"company.test\"")
+            let refreshed: Tokens = google_refresh(provider.clone(), "google-refresh".clone())?
+            assert refreshed.access_token == Option.Some("google-access".clone())
+        }
+    }
+    // HD mismatch rejects the redirect profile too.
+    let mismatch_token: str = social_test_jwt(
+        "{\"iss\":\"https://accounts.google.com\",\"aud\":\"google-client\",\"sub\":\"google-sub-1\",\"email\":\"google@example.test\",\"email_verified\":true,\"name\":\"Google User\",\"picture\":\"https://avatars.example.test/google\",\"hd\":\"other.test\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let claims: std.json.Value = social_jwt_decode_payload(mismatch_token).unwrap_or(.Null)
+    let rejected: bool = try {
+        let _ = google_profile_from_claims(provider.clone(), claims)?
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected
+}
+
+test "social_special_auth_modes_and_profiles" {
+    // Discord: no PKCE challenge, post auth without code_verifier, avatar URL.
+    let discord_provider: Provider = discord(social_test_config([
+        social_test_provider_config("discord".clone(), "https://stub.example.test/discord".clone()),
+    ]))?
+    let discord_url: str = discord_authorize(discord_provider.clone(), social_test_auth_input("discord".clone()))?
+    assert !discord_url.contains("code_challenge")
+    assert discord_url.contains("prompt=none")
+    assert discord_url.contains("scope=identify+email")
+    let discord_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/discord/token".clone(),
+            200u16,
+            "{\"access_token\":\"discord-access\",\"refresh_token\":\"discord-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"identify email\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/discord/user".clone(),
+            200u16,
+            "{\"id\":\"80351110224678912\",\"username\":\"discord_user\",\"global_name\":\"Discord User\",\"discriminator\":\"0\",\"avatar\":\"avatarhash\",\"email\":\"discord@example.test\",\"verified\":true}".clone(),
+        ))
+    provide { http.Client.Stub(discord_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = discord_exchange(discord_provider.clone(), social_test_exchange("discord-code".clone()))?
+            let profile: Profile = discord_profile(discord_provider.clone(), tokens.clone())?
+            assert profile.name == "Discord User"
+            assert profile.email == Option.Some("discord@example.test".clone())
+            assert profile.email_verified
+            assert profile.image == Option.Some("https://cdn.discordapp.com/avatars/80351110224678912/avatarhash.png".clone())
+            assert profile.account_subject == "80351110224678912"
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            match requests[0u64].body {
+                .Text { data } => {
+                    assert data.contains("client_id=client-id")
+                    assert data.contains("client_secret=client-secret")
+                    assert !data.contains("code_verifier")
+                },
+                _ => assert false,
+            }
+        }
+    }
+
+    // Notion: HTTP Basic token auth and nested bot owner profile.
+    let notion_provider: Provider = notion(social_test_config([
+        social_test_provider_config("notion".clone(), "https://stub.example.test/notion".clone()),
+    ]))?
+    let notion_url: str = notion_authorize(notion_provider.clone(), social_test_auth_input("notion".clone()))?
+    assert notion_url.contains("owner=user")
+    let notion_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/notion/token".clone(),
+            200u16,
+            "{\"access_token\":\"notion-access\",\"refresh_token\":\"notion-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/notion/user".clone(),
+            200u16,
+            "{\"bot\":{\"owner\":{\"user\":{\"object\":\"user\",\"id\":\"notion-123\",\"type\":\"person\",\"name\":\"Notion User\",\"avatar_url\":\"https://avatars.example.test/notion\",\"person\":{\"email\":\"notion@example.test\"}}}}}".clone(),
+        ))
+    provide { http.Client.Stub(notion_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = notion_exchange(notion_provider.clone(), social_test_exchange("notion-code".clone()))?
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            let auth_header: Option<str> = requests[0u64].headers.get("authorization".clone())
+            assert auth_header is Option.Some { .. }
+            let profile: Profile = notion_profile(notion_provider.clone(), tokens.clone())?
+            assert profile.name == "Notion User"
+            assert profile.email == Option.Some("notion@example.test".clone())
+            assert profile.account_subject == "notion-123"
+        }
+    }
+
+    // TikTok: client_key authorization/token auth and placeholder email.
+    let tiktok_provider: Provider = tiktok(social_test_config([
+        social_test_provider_config("tiktok".clone(), "https://stub.example.test/tiktok".clone()),
+    ]))?
+    let tiktok_url: str = tiktok_authorize(tiktok_provider.clone(), social_test_auth_input("tiktok".clone()))?
+    assert tiktok_url.contains("client_key=client-key")
+    assert tiktok_url.contains("scope=user.info.profile")
+    assert !tiktok_url.contains("code_challenge")
+    let tiktok_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/tiktok/token".clone(),
+            200u16,
+            "{\"access_token\":\"tiktok-access\",\"refresh_token\":\"tiktok-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"user.info.profile\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/tiktok/user".clone(),
+            200u16,
+            "{\"data\":{\"user\":{\"open_id\":\"tiktok-123\",\"display_name\":\"TikTok User\",\"username\":\"tiktok_user\",\"avatar_large_url\":\"https://avatars.example.test/tiktok\"}}}".clone(),
+        ))
+    provide { http.Client.Stub(tiktok_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = tiktok_exchange(tiktok_provider.clone(), social_test_exchange("tiktok-code".clone()))?
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            match requests[0u64].body {
+                .Text { data } => {
+                    assert data.contains("client_key=client-key")
+                    assert data.contains("client_secret=client-secret")
+                    assert !data.contains("client_id=")
+                },
+                _ => assert false,
+            }
+            let profile: Profile = tiktok_profile(tiktok_provider.clone(), tokens.clone())?
+            assert profile.name == "TikTok User"
+            assert profile.email == Option.Some("tiktok-123@tiktok.placeholder.invalid".clone())
+            assert profile.account_subject == "tiktok-123"
+        }
+    }
+
+    // WeChat: appid authorize, GET token exchange and refresh, placeholder email.
+    let wechat_provider: Provider = wechat(social_test_config([
+        social_test_provider_config("wechat".clone(), "https://stub.example.test/wechat".clone()),
+    ]))?
+    let wechat_url: str = wechat_authorize(wechat_provider.clone(), social_test_auth_input("wechat".clone()))?
+    assert wechat_url.contains("appid=client-id")
+    assert wechat_url.contains("lang=cn")
+    assert wechat_url.ends_with("#wechat_redirect")
+    let wechat_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Get,
+            "/wechat/token".clone(),
+            200u16,
+            "{\"access_token\":\"wechat-access\",\"refresh_token\":\"wechat-refresh\",\"expires_in\":3600,\"scope\":\"snsapi_login\",\"openid\":\"wechat-openid-123\",\"unionid\":\"wechat-unionid-123\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/wechat/refresh".clone(),
+            200u16,
+            "{\"access_token\":\"wechat-refreshed\",\"refresh_token\":\"wechat-refresh-2\",\"expires_in\":3600,\"scope\":\"snsapi_login\",\"openid\":\"wechat-openid-123\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/wechat/user".clone(),
+            200u16,
+            "{\"openid\":\"wechat-openid-123\",\"unionid\":\"wechat-unionid-123\",\"nickname\":\"WeChat User\",\"headimgurl\":\"https://avatars.example.test/wechat\"}".clone(),
+        ))
+    provide { http.Client.Stub(wechat_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = wechat_exchange(wechat_provider.clone(), social_test_exchange("wechat-code".clone()))?
+            assert tokens.access_token == Option.Some("wechat-access".clone())
+            assert tokens.scopes.len() == 1u64
+            let profile: Profile = wechat_profile(wechat_provider.clone(), tokens.clone())?
+            assert profile.name == "WeChat User"
+            assert profile.email == Option.Some("wechat-unionid-123@wechat.placeholder.invalid".clone())
+            assert profile.account_subject == "wechat-unionid-123"
+            let refreshed: Tokens = wechat_refresh(wechat_provider.clone(), "wechat-refresh".clone())?
+            assert refreshed.access_token == Option.Some("wechat-refreshed".clone())
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert requests[0u64].method is http.Method.Get
+            assert requests[0u64].url.contains("appid=client-id")
+            assert requests[0u64].url.contains("secret=client-secret")
+        }
+    }
+
+    // Cognito: scope uses %20 rather than +, and id_token profile maps fields.
+    let cognito_provider: Provider = cognito(social_test_config([
+        social_test_provider_config("cognito".clone(), "https://stub.example.test/cognito".clone()),
+    ]))?
+    let cognito_url: str = cognito_authorize(cognito_provider.clone(), social_test_auth_input("cognito".clone()))?
+    assert cognito_url.contains("scope=openid%20profile%20email")
+    assert !cognito_url.contains("scope=openid+profile+email")
+    let cognito_token: str = social_test_jwt(
+        "{\"iss\":\"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example\",\"aud\":\"client-id\",\"sub\":\"cognito-sub-123\",\"email\":\"cognito@example.test\",\"email_verified\":true,\"given_name\":\"Cognito Given\",\"picture\":\"https://avatars.example.test/cognito\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let cognito_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/cognito/token".clone(),
+            200u16,
+            "{\"access_token\":\"cognito-access\",\"refresh_token\":\"cognito-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid profile email\",\"id_token\":\"${cognito_token}\"}".clone(),
+        ))
+    provide { http.Client.Stub(cognito_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = cognito_exchange(cognito_provider.clone(), social_test_exchange("cognito-code".clone()))?
+            let profile: Profile = cognito_profile(cognito_provider.clone(), tokens.clone())?
+            assert profile.name == "Cognito Given"
+            assert profile.email == Option.Some("cognito@example.test".clone())
+            assert profile.email_verified
+            assert profile.account_subject == "cognito-sub-123"
+        }
+    }
+
+    // Microsoft: photo fetch yields data URI and refresh carries scope.
+    let microsoft_cfg: OAuthProviderConfig = social_test_provider_config(
+        "microsoft".clone(),
+        "https://stub.example.test/microsoft".clone(),
+    )
+    let microsoft_provider: Provider = microsoft(social_test_config([microsoft_cfg]))?
+    let microsoft_url: str = microsoft_authorize(microsoft_provider.clone(), social_test_auth_input("microsoft".clone()))?
+    assert microsoft_url.contains("scope=openid+profile+email+User.Read+offline_access")
+    let microsoft_token: str = social_test_jwt(
+        "{\"iss\":\"https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/v2.0\",\"aud\":\"client-id\",\"sub\":\"microsoft-sub-123\",\"oid\":\"microsoft-oid-123\",\"tid\":\"11111111-1111-1111-1111-111111111111\",\"email\":\"microsoft@example.test\",\"verified_primary_email\":[\"microsoft@example.test\"],\"name\":\"Microsoft User\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let microsoft_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/microsoft/token".clone(),
+            200u16,
+            "{\"access_token\":\"microsoft-access\",\"refresh_token\":\"microsoft-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid profile email User.Read offline_access\",\"id_token\":\"${microsoft_token}\"}".clone(),
+        ))
+        .with_route(social_test_bytes_route(
+            .Get,
+            "/microsoft/photo".clone(),
+            200u16,
+            "image/jpeg".clone(),
+            [0xffu8, 0xd8u8, 0xffu8, 0xd9u8],
+        ))
+    provide { http.Client.Stub(microsoft_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = microsoft_exchange(microsoft_provider.clone(), social_test_exchange("microsoft-code".clone()))?
+            let profile: Profile = microsoft_profile(microsoft_provider.clone(), tokens.clone())?
+            assert profile.name == "Microsoft User"
+            assert profile.email == Option.Some("microsoft@example.test".clone())
+            assert profile.email_verified
+            assert profile.image == Option.Some("data:image/jpeg;base64, /9j/2Q==".clone())
+            assert profile.account_subject == "microsoft-oid-123"
+            let refreshed: Tokens = microsoft_refresh(microsoft_provider.clone(), "microsoft-refresh".clone())?
+            assert refreshed.access_token == Option.Some("microsoft-access".clone())
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            match requests[2u64].body {
+                .Text { data } => assert data.contains("scope=openid+profile+email+User.Read+offline_access"),
+                _ => assert false,
+            }
+        }
+    }
+
+    // Apple: form_post authorization and id_token profile.
+    let apple_provider: Provider = apple(social_test_config([
+        social_test_provider_config("apple".clone(), "https://stub.example.test/apple".clone()),
+    ]))?
+    let apple_url: str = apple_authorize(apple_provider.clone(), social_test_auth_input("apple".clone()))?
+    assert apple_url.contains("response_type=code+id_token")
+    assert apple_url.contains("response_mode=form_post")
+    let apple_token: str = social_test_jwt(
+        "{\"iss\":\"https://appleid.apple.com\",\"aud\":\"client-id\",\"sub\":\"apple-sub-123\",\"email\":\"apple@example.test\",\"email_verified\":\"true\",\"name\":\"Apple User\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let apple_tokens: Tokens = Tokens {
+        token_type: Option.Some("Bearer".clone()),
+        access_token: Option.Some("apple-access".clone()),
+        refresh_token: Option.Some("apple-refresh".clone()),
+        access_token_expires_at: Option.None,
+        refresh_token_expires_at: Option.None,
+        scopes: Vec.new<str>(),
+        id_token: Option.Some(apple_token),
+        raw_json: "{}".clone(),
+    }
+    let apple_profile_value: Profile = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        apple_profile(apple_provider.clone(), apple_tokens)?
+    }
+    assert apple_profile_value.name == "Apple User"
+    assert apple_profile_value.email_verified
+    assert apple_profile_value.account_subject == "apple-sub-123"
+
+    // Facebook: Graph debug token + /me profile flow.
+    let facebook_provider: Provider = facebook(social_test_config([
+        social_test_provider_config("facebook".clone(), "https://stub.example.test/facebook".clone()),
+    ]))?
+    let facebook_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/facebook/token".clone(),
+            200u16,
+            "{\"access_token\":\"facebook-access\",\"refresh_token\":\"facebook-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"email public_profile\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/facebook/debug-token".clone(),
+            200u16,
+            "{\"data\":{\"is_valid\":true,\"app_id\":\"client-id\",\"user_id\":\"fb-123\"}}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/facebook/user".clone(),
+            200u16,
+            "{\"id\":\"fb-123\",\"name\":\"Facebook User\",\"email\":\"facebook@example.test\",\"email_verified\":true,\"picture\":{\"data\":{\"url\":\"https://avatars.example.test/facebook\"}}}".clone(),
+        ))
+    provide { http.Client.Stub(facebook_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let tokens: Tokens = facebook_exchange(facebook_provider.clone(), social_test_exchange("facebook-code".clone()))?
+            let profile: Profile = facebook_profile(facebook_provider.clone(), tokens.clone())?
+            assert profile.name == "Facebook User"
+            assert profile.email == Option.Some("facebook@example.test".clone())
+            assert profile.email_verified
+            assert profile.image == Option.Some("https://avatars.example.test/facebook".clone())
+            assert profile.account_subject == "fb-123"
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            match requests[0u64].body {
+                .Text { data } => assert !data.contains("code_verifier"),
+                _ => assert false,
+            }
+        }
+    }
+
+    // LINE: remote verify endpoint validates aud/nonce and maps token claims.
+    let line_provider: Provider = line(social_test_config([
+        social_test_provider_config("line".clone(), "https://stub.example.test/line".clone()),
+    ]))?
+    let line_token: str = social_test_jwt(
+        "{\"iss\":\"https://access.line.me\",\"aud\":\"client-id\",\"sub\":\"line-123\",\"email\":\"line@example.test\",\"name\":\"LINE User\",\"picture\":\"https://avatars.example.test/line\",\"nonce\":\"nonce-1\",\"iat\":0,\"exp\":3600}".clone(),
+    )
+    let line_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/line/verify".clone(),
+            200u16,
+            "{\"aud\":\"client-id\",\"nonce\":\"nonce-1\",\"sub\":\"line-123\"}".clone(),
+        ))
+    provide { http.Client.Stub(line_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let profile: Profile = line_verify_id(
+                line_provider.clone(),
+                IdToken {
+                    token: line_token,
+                    nonce: Option.Some("nonce-1".clone()),
+                    access_token: Option.None,
+                    refresh_token: Option.None,
+                    expires_at: Option.None,
+                    user_json: Option.None,
+                },
+            )?
+            assert profile.name == "LINE User"
+            assert profile.email == Option.Some("line@example.test".clone())
+            assert profile.account_subject == "line-123"
+        }
+    }
+}
+
+test "social_exchange_errors_and_redirect_refusal" {
+    let cfg: OAuthProviderConfig = social_test_provider_config(
+        "google".clone(),
+        "https://stub.example.test/google".clone(),
+    )
+    let provider: Provider = google(social_test_config([cfg]))?
+    // Redirects are refused.
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Location".clone(), "https://evil.example.test/".clone()) ?? ()
+    let redirect_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            .Post,
+            http.StubMatch.Exact { path: "/google/token".clone() },
+            302u16,
+            headers,
+            Vec.new<u8>(),
+        ))
+    provide { http.Client.Stub(redirect_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let rejected: bool = try {
+                let _ = google_exchange(provider.clone(), social_test_exchange("c".clone()))?
+                false
+            } catch {
+                e => e.code == "oauth_redirect_refused"
+            }
+            assert rejected
+        }
+    }
+    let error_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/google/token".clone(),
+            200u16,
+            "{\"error\":\"invalid_grant\",\"error_description\":\"bad code\"}".clone(),
+        ))
+    provide { http.Client.Stub(error_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let rejected: bool = try {
+                let _ = google_exchange(provider.clone(), social_test_exchange("c".clone()))?
+                false
+            } catch {
+                e => e.code == "oauth_provider_error"
+            }
+            assert rejected
+        }
+    }
+    let malformed_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/google/token".clone(),
+            200u16,
+            "not-json".clone(),
+        ))
+    provide { http.Client.Stub(malformed_stub) } {
+        provide { std.sys.Clock.Fixed } {
+            let rejected: bool = try {
+                let _ = google_exchange(provider.clone(), social_test_exchange("c".clone()))?
+                false
+            } catch {
+                e => e.code == "oauth_exchange_failed"
+            }
+            assert rejected
+        }
+    }
+    let no_client: OAuthProviderConfig = social_test_provider_config(
+        "google".clone(),
+        "https://stub.example.test/google".clone(),
+    )
+    let bad_cfg: OAuthProviderConfig = OAuthProviderConfig { client_id: "".clone(), ..no_client }
+    let bad_provider: Provider = google(social_test_config([bad_cfg]))?
+    let rejected: bool = try {
+        let _ = google_authorize(bad_provider, social_test_auth_input("google".clone()))?
+        false
+    } catch {
+        e => e.code == "oauth_invalid_config"
+    }
+    assert rejected
+}
+
+test "social_config_and_one_tap_validation" {
+    let google_cfg: OAuthProviderConfig = social_test_provider_config(
+        "google".clone(),
+        "https://stub.example.test/google".clone(),
+    )
+    let base: Config = social_test_config([google_cfg.clone()])
+    validate_config(base.clone())?
+    let missing_secret: Config = social_test_config([
+        OAuthProviderConfig { client_secret: "".clone(), ..google_cfg.clone() },
+    ])
+    let rejected: bool = try { validate_config(missing_secret)?; false } catch { _ => true }
+    assert rejected
+    let unknown_provider: Config = social_test_config([
+        OAuthProviderConfig { id: "bogus".clone(), ..google_cfg.clone() },
+    ])
+    let rejected: bool = try { validate_config(unknown_provider)?; false } catch { _ => true }
+    assert rejected
+    let bad_endpoint: Config = social_test_config([
+        OAuthProviderConfig { token_endpoint: "http://insecure.example.test/token".clone(), ..google_cfg.clone() },
+    ])
+    let rejected: bool = try { validate_config(bad_endpoint)?; false } catch { _ => true }
+    assert rejected
+    let hd_bad: Config = social_test_config([
+        OAuthProviderConfig { hd: Option.Some("bad domain".clone()), ..google_cfg.clone() },
+    ])
+    let rejected: bool = try { validate_config(hd_bad)?; false } catch { _ => true }
+    assert rejected
+
+    // One Tap requires an audience (clientId or configured Google provider).
+    let one_tap_enabled: Config = Config {
+        one_tap: OneTapSettings {
+            enabled: true,
+            client_id: Option.None,
+            disable_sign_up: false,
+        },
+        ..base.clone()
+    }
+    validate_config(one_tap_enabled.clone())?
+    let no_google: Config = Config {
+        oauth: OAuthSettings.default(),
+        ..one_tap_enabled.clone()
+    }
+    let rejected: bool = try { validate_config(no_google)?; false } catch { _ => true }
+    assert rejected
+    let explicit_audience: Config = Config {
+        oauth: OAuthSettings.default(),
+        one_tap: OneTapSettings {
+            enabled: true,
+            client_id: Option.Some("explicit-one-tap-client".clone()),
+            disable_sign_up: false,
+        },
+        ..base.clone()
+    }
+    validate_config(explicit_audience)?;
+    let disabled_with_client: Config = Config {
+        one_tap: OneTapSettings {
+            enabled: false,
+            client_id: Option.Some("explicit-one-tap-client".clone()),
+            disable_sign_up: false,
+        },
+        ..base.clone()
+    }
+    let rejected: bool = try { validate_config(disabled_with_client)?; false } catch { _ => true }
+    assert rejected
+
+    // Feature registration is conditional on enablement.
+    let enabled_auth: Auth = configure(one_tap_enabled.clone())?
+    let has_operation: bool = false
+    for op in enabled_auth.registry.operations {
+        if op.id == "oneTapCallback" && op.path == "/one-tap/callback" {
+            has_operation = true
+        }
+    }
+    assert has_operation
+    let has_social: bool = false
+    for feature in enabled_auth.registry.features {
+        if feature.name == "social" {
+            has_social = true
+        }
+    }
+    assert has_social
+    let disabled_auth: Auth = configure(base.clone())?
+    for op in disabled_auth.registry.operations {
+        assert op.id != "oneTapCallback"
+    }
+    let feature_error: bool = try { one_tap_feature(base.clone())?; false } catch { _ => true }
+    assert feature_error
+}
+
+test "social_secretless_modes_and_discord_scope_order" {
+    // Cloudflare/Vercel/Cognito/Microsoft support pinned secretless clients.
+    let cloudflare_cfg: OAuthProviderConfig = social_test_provider_config(
+        "cloudflare".clone(),
+        "https://stub.example.test/cloudflare".clone(),
+    )
+    cloudflare_cfg.client_secret = "".clone()
+    cloudflare_cfg.token_endpoint_auth = Option.Some("none".clone())
+    let vercel_cfg: OAuthProviderConfig = social_test_provider_config(
+        "vercel".clone(),
+        "https://stub.example.test/vercel".clone(),
+    )
+    vercel_cfg.client_secret = "".clone()
+    vercel_cfg.token_endpoint_auth = Option.Some("none".clone())
+    let cognito_cfg: OAuthProviderConfig = social_test_provider_config(
+        "cognito".clone(),
+        "https://stub.example.test/cognito".clone(),
+    )
+    cognito_cfg.client_secret = "".clone()
+    let microsoft_cfg: OAuthProviderConfig = social_test_provider_config(
+        "microsoft".clone(),
+        "https://stub.example.test/microsoft".clone(),
+    )
+    microsoft_cfg.client_secret = "".clone()
+    validate_config(social_test_config([
+        cloudflare_cfg.clone(),
+        vercel_cfg.clone(),
+        cognito_cfg.clone(),
+        microsoft_cfg.clone(),
+    ]))?
+
+    // Invalid auth-mode combinations and Cognito's required secret are rejected.
+    let cloudflare_none_secret: OAuthProviderConfig = social_test_provider_config(
+        "cloudflare".clone(),
+        "https://stub.example.test/cloudflare".clone(),
+    )
+    cloudflare_none_secret.token_endpoint_auth = Option.Some("none".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([cloudflare_none_secret]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let vercel_basic_no_secret: OAuthProviderConfig = social_test_provider_config(
+        "vercel".clone(),
+        "https://stub.example.test/vercel".clone(),
+    )
+    vercel_basic_no_secret.client_secret = "".clone()
+    vercel_basic_no_secret.token_endpoint_auth = Option.Some("client_secret_basic".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([vercel_basic_no_secret]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let cognito_required: OAuthProviderConfig = social_test_provider_config(
+        "cognito".clone(),
+        "https://stub.example.test/cognito".clone(),
+    )
+    cognito_required.client_secret = "".clone()
+    cognito_required.require_client_secret = true
+    let rejected: bool = try {
+        validate_config(social_test_config([cognito_required]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    let microsoft_private_key: OAuthProviderConfig = social_test_provider_config(
+        "microsoft".clone(),
+        "https://stub.example.test/microsoft".clone(),
+    )
+    microsoft_private_key.token_endpoint_auth = Option.Some("private_key_jwt".clone())
+    let rejected: bool = try {
+        validate_config(social_test_config([microsoft_private_key]))?
+        false
+    } catch { _ => true }
+    assert rejected
+
+    // Vercel has no pinned refreshAccessToken hook.
+    let vercel_provider: Provider = vercel(social_test_config([vercel_cfg]))?
+    assert !vercel_provider.options.supports_refresh
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Clock.Fixed } {
+            let unsupported: bool = try {
+                let _ = vercel_refresh(vercel_provider.clone(), "refresh".clone())?
+                false
+            } catch {
+                e => e.code == "TOKEN_REFRESH_NOT_SUPPORTED"
+            }
+            assert unsupported
+        }
+    }
+
+    // Discord pinned scope order is default + request + provider scopes.
+    let mut_discord: OAuthProviderConfig = social_test_provider_config(
+        "discord".clone(),
+        "https://stub.example.test/discord".clone(),
+    )
+    mut_discord.scopes = ["bot".clone()]
+    mut_discord.permissions = Option.Some("8".clone())
+    let discord_provider: Provider = discord(social_test_config([mut_discord]))?
+    let mut_auth: Authorization = social_test_auth_input("discord".clone())
+    mut_auth.scopes = ["applications.commands".clone()]
+    let url: str = discord_authorize(discord_provider, mut_auth)?
+    assert url.contains("scope=identify+email+applications.commands+bot")
+    assert url.contains("permissions=8")
+}

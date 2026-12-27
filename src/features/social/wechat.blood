@@ -1,0 +1,200 @@
+namespace bloody_auth
+
+pub fn wechat(config: Config) -> Provider fails { AuthError } {
+    social_provider(config, "wechat".clone(), .Wechat, false)
+}
+
+pub fn wechat_authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.authorization_endpoint.clone() ?? "https://open.weixin.qq.com/connect/qrconnect".clone()
+    let redirect: str = options.redirect_uri.clone() ?? input.redirect_uri.clone()
+    let scopes: Vec<str> = social_scopes(options.clone(), ["snsapi_login".clone()], input.scopes.clone())
+    let params: Vec<KeyValue> = Vec.new<KeyValue>()
+    params.push(KeyValue { key: "scope".clone(), value: std.text.join(scopes, ",".clone()) })
+    params.push(KeyValue { key: "response_type".clone(), value: "code".clone() })
+    params.push(KeyValue { key: "appid".clone(), value: options.client_id.clone() })
+    params.push(KeyValue { key: "redirect_uri".clone(), value: redirect })
+    params.push(KeyValue { key: "state".clone(), value: input.state.clone() })
+    let lang: str = options.lang.clone() ?? "cn".clone()
+    params.push(KeyValue { key: "lang".clone(), value: lang })
+    let final: Vec<KeyValue> = params.clone()
+    for extra in input.additional_params.clone() {
+        if social_reserved_authorization_param(extra.key.clone()) || extra.key == "appid" {
+            continue
+        }
+        final = social_params_set(final, extra.key.clone(), extra.value.clone())
+    }
+    let endpoint_with_hash: str = "${endpoint}#wechat_redirect".clone()
+    social_merge_query(endpoint_with_hash, final)
+}
+
+pub fn wechat_exchange(provider: Provider, input: Exchange) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.token_endpoint.clone() ?? "https://api.weixin.qq.com/sns/oauth2/access_token".clone()
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "appid".clone(), value: options.client_id.clone() })
+    pairs.push(KeyValue { key: "secret".clone(), value: options.client_secret.clone() })
+    pairs.push(KeyValue { key: "code".clone(), value: input.code.clone() })
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "authorization_code".clone() })
+    let url: str = social_url_with_query(endpoint, pairs)
+    let response: http.ClientResponse = social_http_get(provider.clone(), url, Vec.new<KeyValue>())?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    if social_json_get(obj.clone(), "errcode".clone()) is .Some(_) {
+        fail social_provider_error()
+    }
+    let expires: Option<i64> = social_json_i64(obj.clone(), "expires_in".clone())
+    let scope_text: str = social_json_str(obj.clone(), "scope".clone()) ?? "".clone()
+    let scopes: Vec<str> = Vec.new<str>()
+    if !scope_text.is_empty() {
+        for part in scope_text.split(",") {
+            if !part.is_empty() {
+                scopes.push(part.clone())
+            }
+        }
+    }
+    Tokens {
+        token_type: Option.Some("Bearer".clone()),
+        access_token: social_json_str(obj.clone(), "access_token".clone()),
+        refresh_token: social_json_str(obj.clone(), "refresh_token".clone()),
+        access_token_expires_at: match expires {
+            .Some(value) => social_expiry_from_seconds(value),
+            .None => Option.None,
+        },
+        refresh_token_expires_at: Option.None,
+        scopes: scopes,
+        id_token: Option.None,
+        raw_json: text,
+    }
+}
+
+pub fn wechat_refresh(provider: Provider, token: str) -> Tokens needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let options: ProviderOptions = provider.options.clone()
+    let endpoint: str = options.refresh_endpoint.clone() ?? "https://api.weixin.qq.com/sns/oauth2/refresh_token".clone()
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "appid".clone(), value: options.client_id.clone() })
+    pairs.push(KeyValue { key: "grant_type".clone(), value: "refresh_token".clone() })
+    pairs.push(KeyValue { key: "refresh_token".clone(), value: token.clone() })
+    let url: str = social_url_with_query(endpoint, pairs)
+    let response: http.ClientResponse = social_http_get(provider.clone(), url, Vec.new<KeyValue>())?
+    if response.status >= 300u16 && response.status < 400u16 {
+        fail social_redirect_refused()
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_exchange_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_exchange_failed(),
+    };
+    let obj: std.json.Value = match social_parse_json(text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_exchange_failed(),
+    };
+    if social_json_get(obj.clone(), "errcode".clone()) is .Some(_) {
+        fail social_provider_error()
+    }
+    let expires: Option<i64> = social_json_i64(obj.clone(), "expires_in".clone())
+    let scope_text: str = social_json_str(obj.clone(), "scope".clone()) ?? "".clone()
+    let scopes: Vec<str> = Vec.new<str>()
+    if !scope_text.is_empty() {
+        for part in scope_text.split(",") {
+            if !part.is_empty() {
+                scopes.push(part.clone())
+            }
+        }
+    }
+    let tokens: Tokens = Tokens {
+        token_type: Option.Some("Bearer".clone()),
+        access_token: social_json_str(obj.clone(), "access_token".clone()),
+        refresh_token: social_json_str(obj.clone(), "refresh_token".clone()),
+        access_token_expires_at: match expires {
+            .Some(value) => social_expiry_from_seconds(value),
+            .None => Option.None,
+        },
+        refresh_token_expires_at: Option.None,
+        scopes: scopes,
+        id_token: Option.None,
+        raw_json: text,
+    };
+    match tokens.access_token.clone() {
+        .Some(value) => if value.is_empty() {
+            fail social_exchange_failed()
+        },
+        .None => fail social_exchange_failed(),
+    }
+    tokens
+}
+
+pub fn wechat_profile(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    let raw: std.json.Value = match social_parse_json(tokens.raw_json.clone()) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    let openid: str = match social_json_str(raw, "openid".clone()) {
+        .Some(value) => if value.is_empty() { fail social_user_info_failed() } else { value },
+        .None => fail social_user_info_failed(),
+    };
+    let endpoint: str = provider.options.user_endpoint.clone() ?? "https://api.weixin.qq.com/sns/userinfo".clone()
+    let pairs: Vec<KeyValue> = Vec.new<KeyValue>()
+    pairs.push(KeyValue { key: "access_token".clone(), value: tokens.access_token.clone() ?? "".clone() })
+    pairs.push(KeyValue { key: "openid".clone(), value: openid.clone() })
+    pairs.push(KeyValue { key: "lang".clone(), value: "zh_CN".clone() })
+    let url: str = social_url_with_query(endpoint, pairs)
+    let response: http.ClientResponse = social_http_get(provider.clone(), url, Vec.new<KeyValue>())?
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail social_user_info_failed()
+    }
+    let text: str = match social_response_text(response) {
+        .Some(value) => value,
+        .None => fail social_user_info_failed(),
+    };
+    let profile: std.json.Value = match social_parse_json(text) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail social_user_info_failed(),
+    };
+    if social_json_get(profile.clone(), "errcode".clone()) is .Some(_) {
+        fail social_user_info_failed()
+    }
+    let nickname: str = social_json_str(profile.clone(), "nickname".clone()) ?? "".clone()
+    let unionid: Option<str> = social_json_str(profile.clone(), "unionid".clone())
+    let profile_openid: Option<str> = social_json_str(profile.clone(), "openid".clone())
+    let user_id: str = match unionid.clone() {
+        .Some(value) => if value.is_empty() { openid.clone() } else { value },
+        .None => match profile_openid.clone() {
+            .Some(value) => if value.is_empty() { openid.clone() } else { value },
+            .None => openid.clone(),
+        },
+    };
+    let raw_email: Option<str> = social_json_str(profile.clone(), "email".clone())
+    let email: str = match raw_email {
+        .Some(value) => if value.is_empty() {
+            social_placeholder_email(user_id.clone(), "wechat".clone())?
+        } else {
+            value
+        },
+        .None => social_placeholder_email(user_id.clone(), "wechat".clone())?,
+    };
+    let image: Option<str> = social_json_str(profile.clone(), "headimgurl".clone())
+    social_profile(provider.options.clone(), nickname, Option.Some(email), image, false, user_id, profile)?
+}
+
+pub fn wechat_verify_id(_provider: Provider, _input: IdToken) -> Profile fails { AuthError } {
+    fail social_id_token_unsupported()
+}
+
+pub fn wechat_user_info(provider: Provider, tokens: Tokens) -> Profile needs { http.Client } fails { AuthError } {
+    wechat_profile(provider, tokens)?
+}

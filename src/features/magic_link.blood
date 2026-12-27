@@ -1,0 +1,1223 @@
+namespace bloody_auth
+
+// Magic link feature implementing the pinned Better Auth v1.7.31 `magic-link`
+// plugin: purpose-namespaced verification records (`magic-link:<token>`),
+// strict tagged record parsing before and after atomic consumption, plain,
+// hashed and deterministic custom-hash token storage, declarative token
+// generators, trusted callback redirects, signup policy, unproven-account
+// promotion and session issuance.
+
+@derive(std.Json, Eq)
+pub struct MagicLinkStatusOutput {
+    pub status: bool,
+}
+
+@derive(Eq)
+priv struct MagicLinkSendFields {
+    pub email: str,
+    pub name: Option<str>,
+    pub callback_url: Option<str>,
+    pub new_user_callback_url: Option<str>,
+    pub error_callback_url: Option<str>,
+}
+
+@derive(Eq)
+priv struct MagicLinkRecord {
+    pub email: str,
+    pub name: Option<str>,
+}
+
+pub fn magic_link_identifier(stored_token: str) -> str {
+    "magic-link:${stored_token}"
+}
+
+pub fn magic_link_default_hash(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+pub fn magic_link_custom_hash(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn magic_link_store_token(config: Config, token: str) -> str {
+    match config.magic_link.store_token {
+        .Plain => token,
+        .Hashed => magic_link_default_hash(token),
+        .CustomHashSha256Hex => magic_link_custom_hash(token),
+    }
+}
+
+priv fn magic_link_random_letters(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
+    if length == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let alphabet: str =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".clone()
+    let set_len: u64 = alphabet.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < length {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => return Result.Err(magic_link_auth_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        };
+        if chunk.len() == 0u64 {
+            return Result.Err(magic_link_auth_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        }
+        for b in chunk {
+            if out.len >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(mut out, alphabet.byte(value % set_len))
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn magic_link_generate_token(
+    config: Config,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match config.magic_link.generate_kind {
+        .Default => magic_link_random_letters(32u64),
+        .Fixed => Result.Ok(config.magic_link.generate_value.clone()),
+        .Prefix => {
+            let suffix: Result<str, AuthError> = magic_link_random_letters(32u64)
+            match suffix {
+                .Ok(value) => Result.Ok("${config.magic_link.generate_value}${value}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Suffix => {
+            let prefix: Result<str, AuthError> = magic_link_random_letters(32u64)
+            match prefix {
+                .Ok(value) => Result.Ok("${value}${config.magic_link.generate_value}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+pub fn magic_link_record_json(email: str, name: Option<str>) -> str {
+    let out: str = "{\"type\":\"magic-link\",\"email\":${json_quote(email)}"
+    match name {
+        .Some(value) => {
+            out.push(",\"name\":")
+            out.push(json_quote(value))
+        },
+        .None => (),
+    }
+    out.push("}")
+    out
+}
+
+/// Strict parse of the tagged magic-link verification record. Mirrors the
+/// pinned `magicLinkRecordSchema.strict()`: `type` must be `"magic-link"`,
+/// `email` must be a valid address, `name` is an optional string, and any
+/// extra key (including OAuth state fields) rejects the record.
+pub fn magic_link_parse_record(value: str) -> Option<MagicLinkRecord> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(value)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let has_type: bool = false
+            let type_ok: bool = false
+            let has_email: bool = false
+            let email_ok: bool = false
+            let email_value: str = ""
+            let has_name: bool = false
+            let name_ok: bool = false
+            let name_value: str = ""
+            let mut_ok: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                let entry: std.json.Value = values[i].clone()
+                if key == "type" {
+                    has_type = true
+                    type_ok = false
+                    match entry {
+                        .Str { value } => if value == "magic-link" {
+                            type_ok = true
+                        },
+                        _ => (),
+                    }
+                } else if key == "email" {
+                    has_email = true
+                    email_ok = false
+                    match entry {
+                        .Str { value } => if valid_email(value.clone()) {
+                            email_ok = true
+                            email_value = value
+                        },
+                        _ => (),
+                    }
+                } else if key == "name" {
+                    has_name = true
+                    name_ok = false
+                    match entry {
+                        .Str { value } => {
+                            name_ok = true
+                            name_value = value
+                        },
+                        _ => (),
+                    }
+                } else {
+                    mut_ok = false
+                }
+                i += 1u64
+            }
+            if !mut_ok || !has_type || !type_ok || !has_email || !email_ok {
+                return Option.None
+            }
+            if has_name && !name_ok {
+                return Option.None
+            }
+            Option.Some(MagicLinkRecord {
+                email: email_value,
+                name: if has_name { Option.Some(name_value) } else { Option.None },
+            })
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn magic_link_auth_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn magic_link_validation_error(message: str) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), message)
+}
+
+priv fn magic_link_json_text_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body)).with_added_header(
+        "Content-Type".clone(),
+        "application/json".clone(),
+    )
+}
+
+priv fn magic_link_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    let out: Reply = reply
+    for header in headers {
+        out.headers.push(header.clone())
+    }
+    out
+}
+
+priv fn magic_link_resolve_url(base_url: str, reference: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.resolve(base_url, reference)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(url) => Option.Some(url.href()),
+        .None => Option.None,
+    }
+}
+
+priv fn magic_link_error_redirect(
+    error_url: str,
+    error: str,
+    description: Option<str>,
+) -> Reply {
+    let target: str =
+        reset_set_query_param(error_url, "error".clone(), error)
+    let with_description: str = match description {
+        .Some(text) => if !text.is_empty() {
+            reset_set_query_param(
+                target,
+                "error_description".clone(),
+                text,
+            )
+        } else {
+            target
+        },
+        .None => target,
+    }
+    ctx_redirect(with_description, 302u16)
+}
+
+priv fn magic_link_validate_send_body(
+    call: Call,
+) -> Result<MagicLinkSendFields, Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(magic_link_validation_error(
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let email_field: BodyField = body.field("email".clone())
+    match email_field.clone() {
+        .Text { value } => if !valid_email(value) {
+            errors.push("[body.email] Invalid email address".clone())
+        },
+        other => errors.push(
+            "[body.email] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    for name in [
+        "name".clone(),
+        "callbackURL".clone(),
+        "newUserCallbackURL".clone(),
+        "errorCallbackURL".clone(),
+    ] {
+        match body.field(name.clone()) {
+            .Missing | .Text { .. } => (),
+            other => errors.push(
+                "[body.${name}] Invalid input: expected string, received ${field_kind(other)}".clone(),
+            ),
+        }
+    }
+    match body.field("metadata".clone()) {
+        .Missing | .Object => (),
+        other => errors.push(
+            "[body.metadata] Invalid input: expected record, received ${field_kind(other)}".clone(),
+        ),
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(magic_link_validation_error(join_errors(errors)))
+    }
+    Result.Ok(MagicLinkSendFields {
+        email: field_text(email_field),
+        name: optional_field_text(body.field("name".clone())),
+        callback_url: optional_field_text(body.field("callbackURL".clone())),
+        new_user_callback_url: optional_field_text(
+            body.field("newUserCallbackURL".clone()),
+        ),
+        error_callback_url: optional_field_text(
+            body.field("errorCallbackURL".clone()),
+        ),
+    })
+}
+
+priv fn magic_link_metadata_json(call: Call) -> str {
+    if call.input.is_empty() {
+        return "".clone()
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "metadata" {
+                    match values[i].clone() {
+                        .Object { .. } => return values[i].clone().encode(),
+                        _ => return "".clone(),
+                    }
+                }
+                i += 1u64
+            }
+            "".clone()
+        },
+        _ => "".clone(),
+    }
+}
+
+pub fn magic_link_effective_expires_in_seconds(config: Config) -> u64 {
+    if config.magic_link.expires_in_seconds == 0u64 {
+        DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS
+    } else {
+        config.magic_link.expires_in_seconds
+    }
+}
+
+pub fn magic_link_effective_rate_limit(config: Config) -> (u64, u64) {
+    let window: u64 = if config.magic_link.rate_limit_window_seconds == 0u64 {
+        DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS
+    } else {
+        config.magic_link.rate_limit_window_seconds
+    };
+    let max: u64 = if config.magic_link.rate_limit_max_requests == 0u64 {
+        DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS
+    } else {
+        config.magic_link.rate_limit_max_requests
+    };
+    (window, max)
+}
+
+priv fn magic_link_expiry_iso(config: Config) -> str needs { std.sys.Clock } {
+    let seconds: u64 = magic_link_effective_expires_in_seconds(config.clone());
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    if seconds > std.i64.MAX.to_u64() {
+        return format_iso_millis(now_ts)
+    }
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+/// POST `/sign-in/magic-link`.
+pub fn magic_link_send(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+} {
+    let config: Config = call.config.clone()
+    let fields: MagicLinkSendFields =
+        match magic_link_validate_send_body(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let token_result: Result<str, AuthError> =
+        magic_link_generate_token(config.clone())
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let stored_token: str =
+        magic_link_store_token(config.clone(), token.clone())
+    let identifier: str = magic_link_identifier(stored_token)
+    let record_json: str =
+        magic_link_record_json(fields.email.clone(), fields.name.clone())
+    let verification: Verification = Verification {
+        id: "".clone(),
+        identifier: identifier.clone(),
+        value: record_json,
+        expires_at: magic_link_expiry_iso(config.clone()),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    let saved_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(
+            config.clone(),
+            verification.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let saved: Option<Verification> = match saved_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    match saved {
+        .Some(_) => (),
+        .None => {
+            return credential_error(
+                500u16,
+                "FAILED_TO_CREATE_VERIFICATION".clone(),
+                "Unable to create verification".clone(),
+            )
+        },
+    }
+    let callback_ref: str = match fields.callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            value
+        } else {
+            "/".clone()
+        },
+        .None => "/".clone(),
+    };
+    let url: str =
+        "${auth_base_url(config.clone())}/magic-link/verify?token=${url_search_params_encode(token.clone())}&callbackURL=${url_search_params_encode(callback_ref)}"
+    match fields.new_user_callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            url.push("&newUserCallbackURL=")
+            url.push(url_search_params_encode(value))
+        },
+        .None => (),
+    }
+    match fields.error_callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            url.push("&errorCallbackURL=")
+            url.push(url_search_params_encode(value))
+        },
+        .None => (),
+    }
+    let metadata_json: str = magic_link_metadata_json(call.clone())
+    let request: EmailSendRequest = EmailSendRequest {
+        kind: "magic_link".clone(),
+        user: User {
+            id: "".clone(),
+            name: fields.email.clone(),
+            email: fields.email.clone(),
+            email_verified: false,
+            image: Option.None,
+            created_at: "".clone(),
+            updated_at: "".clone(),
+        },
+        recipient: fields.email.clone(),
+        url: url,
+        token: token,
+        template: config.magic_link.send_magic_link_template.clone(),
+        effect_names: config.magic_link.send_magic_link_effects.clone(),
+        new_email: Option.None,
+        user_json: "".clone(),
+        channel: "email".clone(),
+        otp_type: "".clone(),
+        metadata_json: metadata_json,
+    }
+    // Upstream awaits `options.sendMagicLink` directly; a thrown callback error
+    // becomes an empty 500 and the already-stored verification row remains.
+    let delivery: Result<(), AuthError> = try {
+        Result.Ok(EmailServices.send(request)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match delivery {
+        .Ok(()) => Reply.json(200u16, MagicLinkStatusOutput { status: true }),
+        .Err(_) => Reply.empty(500u16),
+    }
+}
+
+priv fn magic_link_validate_verify_query(
+    call: Call,
+) -> Result<(str, Option<str>, Option<str>, Option<str>), Reply> {
+    let token_field: BodyField = email_query_field(call.clone(), "token".clone())
+    let callback_field: BodyField =
+        email_query_field(call.clone(), "callbackURL".clone())
+    let new_user_field: BodyField =
+        email_query_field(call.clone(), "newUserCallbackURL".clone())
+    let error_field: BodyField =
+        email_query_field(call.clone(), "errorCallbackURL".clone())
+    let errors: Vec<str> = Vec.new<str>()
+    match token_field.clone() {
+        .Text { .. } => (),
+        other => errors.push(
+            "[query.token] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    for entry in [
+        ("callbackURL".clone(), callback_field.clone()),
+        ("newUserCallbackURL".clone(), new_user_field.clone()),
+        ("errorCallbackURL".clone(), error_field.clone()),
+    ] {
+        match entry.1 {
+            .Missing | .Text { .. } => (),
+            other => errors.push(
+                "[query.${entry.0}] Invalid input: expected string, received ${field_kind(other)}".clone(),
+            ),
+        }
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(magic_link_validation_error(join_errors(errors)))
+    }
+    Result.Ok((
+        field_text(token_field),
+        optional_field_text(callback_field),
+        optional_field_text(new_user_field),
+        optional_field_text(error_field),
+    ))
+}
+
+priv fn magic_link_session_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    let effective_remember: bool = !had_marker
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        effective_remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_headers: Vec<Header> = set_session_cache_headers(
+        call,
+        config,
+        session,
+        user,
+        now_ms,
+        !effective_remember,
+        headers.clone(),
+    )?
+    let out: Vec<Header> = headers
+    for header in cache_headers {
+        out.push(header.clone())
+    }
+    Result.Ok(out)
+}
+
+priv fn magic_link_promote_unverified_user(
+    config: Config,
+    user_id: str,
+) -> Option<User> needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    let attempt: Result<Option<User>, AuthError> = try {
+        let outcome: Option<User> =
+            sql.tx(|mut tx: sql.Tx| -> Option<User> {
+                provide { sql.InTx(tx.id()) } {
+                    let current: Option<User> = find_user_by_id_with_config(
+                        config.clone(),
+                        user_id.clone(),
+                    )?
+                    let row: User = match current {
+                        .Some(found) => found,
+                        .None => return Option.None,
+                    };
+                    if row.email_verified {
+                        return Option.Some(row)
+                    }
+                    let accounts: Vec<Account> = find_accounts_by_user_with_config(
+                        config.clone(),
+                        row.id.clone(),
+                    )?
+                    for account in accounts {
+                        let _ = delete_user_account_with_config(
+                            config.clone(),
+                            row.id.clone(),
+                            account.id.clone(),
+                        )?
+                    }
+                    delete_sessions_by_user_with_config(
+                        config.clone(),
+                        row.id.clone(),
+                    )?
+                    update_user_with_config_context(
+                        config.clone(),
+                        row.id.clone(),
+                        "{\"emailVerified\":true}".clone(),
+                        "/magic-link/verify".clone(),
+                        Option.None,
+                    )?
+                }
+            })?
+        Result.Ok(outcome)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(magic_link_auth_error(
+            500u16,
+            "storage_error".clone(),
+            "database operation failed".clone(),
+        )),
+    };
+    match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// GET `/magic-link/verify`.
+pub fn magic_link_verify(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let parsed_query: (str, Option<str>, Option<str>, Option<str>) =
+        match magic_link_validate_verify_query(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let token: str = parsed_query.0
+    let query_callback_url: Option<str> = parsed_query.1
+    let query_new_user_callback_url: Option<str> = parsed_query.2
+    let query_error_callback_url: Option<str> = parsed_query.3
+    if !call.context.trusted {
+        // Upstream mounts originCheck middleware on callbackURL,
+        // newUserCallbackURL and errorCallbackURL; each uses the callbackURL
+        // label, so untrusted values all return INVALID_CALLBACK_URL.
+        for candidate in [
+            query_callback_url.clone(),
+            query_new_user_callback_url.clone(),
+            query_error_callback_url.clone(),
+        ] {
+            let validated: Result<(), AuthError> = try {
+                Result.Ok(validate_query_callback_url(
+                    call.clone(),
+                    candidate,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match validated {
+                .Ok(()) => (),
+                .Err(err) => return error_reply(err),
+            }
+        }
+    }
+    let base_url: str = auth_base_url(config.clone())
+    let callback_ref: str = match query_callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            value
+        } else {
+            "/".clone()
+        },
+        .None => "/".clone(),
+    };
+    let callback_url: str = match magic_link_resolve_url(
+        base_url.clone(),
+        callback_ref,
+    ) {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    };
+    let error_ref: str = match query_error_callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            value
+        } else {
+            callback_url.clone()
+        },
+        .None => callback_url.clone(),
+    };
+    let error_url: str = match magic_link_resolve_url(
+        base_url.clone(),
+        error_ref,
+    ) {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    };
+    let new_user_ref: str = match query_new_user_callback_url.clone() {
+        .Some(value) => if !value.is_empty() {
+            value
+        } else {
+            callback_url.clone()
+        },
+        .None => callback_url.clone(),
+    };
+    let new_user_url: str = match magic_link_resolve_url(
+        base_url.clone(),
+        new_user_ref,
+    ) {
+        .Some(value) => value,
+        .None => return Reply.empty(500u16),
+    };
+    let stored_token: str =
+        magic_link_store_token(config.clone(), token.clone())
+    let identifier: str = magic_link_identifier(stored_token)
+    let pending_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let pending: Option<Verification> = match pending_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    match pending {
+        .Some(row) => match magic_link_parse_record(row.value.clone()) {
+            .Some(_) => (),
+            .None => {
+                return magic_link_error_redirect(
+                    error_url,
+                    "INVALID_TOKEN".clone(),
+                    Option.None,
+                )
+            },
+        },
+        .None => {
+            return magic_link_error_redirect(
+                error_url,
+                "INVALID_TOKEN".clone(),
+                Option.None,
+            )
+        },
+    }
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let consumed: Option<Verification> = match consumed_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let row: Verification = match consumed {
+        .Some(value) => value,
+        .None => {
+            return magic_link_error_redirect(
+                error_url,
+                "INVALID_TOKEN".clone(),
+                Option.None,
+            )
+        },
+    };
+    let record: MagicLinkRecord = match magic_link_parse_record(row.value.clone()) {
+        .Some(value) => value,
+        .None => {
+            return magic_link_error_redirect(
+                error_url,
+                "INVALID_TOKEN".clone(),
+                Option.None,
+            )
+        },
+    };
+    let normalized_email: str =
+        credential_ascii_lower(record.email.clone())
+    let existing_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_email_with_config(
+            config.clone(),
+            normalized_email.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    };
+    let existing: Option<User> = match existing_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let mut_is_new_user: bool = false
+    let user: User = match existing {
+        .Some(value) => value,
+        .None => {
+            if config.magic_link.disable_sign_up {
+                return magic_link_error_redirect(
+                    error_url,
+                    "new_user_signup_disabled".clone(),
+                    Option.None,
+                )
+            }
+            match validate_user_info_assert_with_method(
+                config.clone(),
+                "create-user".clone(),
+                "".clone(),
+                "magic-link".clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    return magic_link_error_redirect(
+                        error_url,
+                        err.code.clone(),
+                        Option.Some(err.message.clone()),
+                    )
+                },
+            }
+            let now_text: str = format_iso_millis(std.sys.Clock.wall())
+            let candidate: User = User {
+                id: "".clone(),
+                name: record.name.clone() ?? "".clone(),
+                email: normalized_email.clone(),
+                email_verified: true,
+                image: Option.None,
+                created_at: now_text.clone(),
+                updated_at: now_text,
+            }
+            let create_fields: str = last_login_method_merge_create_fields_or(
+                config.clone(),
+                call.clone(),
+                "{}".clone(),
+            )
+            let created_result: Result<User, AuthError> = try {
+                Result.Ok(create_admin_identity_with_config(
+                    config.clone(),
+                    candidate,
+                    create_fields,
+                    Option.None,
+                    false,
+                )?)
+            } catch {
+                err => Result.Err(err)
+            };
+            match created_result {
+                .Ok(created) => {
+                    mut_is_new_user = true
+                    created
+                },
+                .Err(err) => {
+                    if err.code == "FAILED_TO_CREATE_USER" {
+                        return magic_link_error_redirect(
+                            error_url,
+                            "failed_to_create_user".clone(),
+                            Option.None,
+                        )
+                    }
+                    if err.status >= 400u16
+                        && err.status < 500u16
+                        && err.code != "identity_conflict"
+                        && err.code != "invalid_identity"
+                        && err.code != "invalid_reference"
+                    {
+                        return magic_link_error_redirect(
+                            error_url,
+                            err.code.clone(),
+                            Option.Some(err.message.clone()),
+                        )
+                    }
+                    return Reply.empty(500u16)
+                },
+            }
+        },
+    };
+    let mut_final_user: User = user
+    if !mut_final_user.email_verified {
+        let promoted_result: Result<Option<User>, AuthError> = try {
+            Result.Ok(magic_link_promote_unverified_user(
+                config.clone(),
+                mut_final_user.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match promoted_result {
+            .Ok(.Some(updated)) => mut_final_user = updated,
+            .Ok(.None) => {
+                return magic_link_error_redirect(
+                    error_url,
+                    "user_not_found".clone(),
+                    Option.None,
+                )
+            },
+            .Err(_) => return Reply.empty(500u16),
+        }
+    }
+    let session_result: Result<Session, AuthError> =
+        try_issue_session(mut_final_user.id.clone(), call.clone())
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            if err.code == "BANNED_USER" {
+                return error_reply(err)
+            }
+            return Reply.empty(500u16)
+        },
+    };
+    if session.id.is_empty() {
+        return magic_link_error_redirect(
+            error_url,
+            "failed_to_create_session".clone(),
+            Option.None,
+        )
+    }
+    let header_result: Result<Vec<Header>, AuthError> =
+        magic_link_session_headers(
+            call.clone(),
+            config.clone(),
+            session.clone(),
+            mut_final_user.clone(),
+        )
+    let headers: Vec<Header> = match header_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let has_callback: bool = match query_callback_url.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if !has_callback {
+        let user_json_result: Result<str, AuthError> = try {
+            Result.Ok(public_user_json_text(
+                config.clone(),
+                mut_final_user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let user_json: str = match user_json_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let session_json_result: Result<str, AuthError> = try {
+            Result.Ok(session_json_text(config.clone(), session.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        let session_json: str = match session_json_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        };
+        let body: str =
+            "{\"token\":${json_quote(session.token.clone())},\"user\":${user_json},\"session\":${session_json}}"
+        let reply: Reply = magic_link_json_text_reply(200u16, body)
+        return magic_link_append_headers(reply, headers)
+    }
+    let target: str = if mut_is_new_user {
+        new_user_url
+    } else {
+        callback_url
+    };
+    let reply: Reply = ctx_redirect(target, 302u16)
+    magic_link_append_headers(reply, headers)
+}
+
+pub fn magic_link_delivery_effect_line(
+    effect_name: str,
+    recipient: str,
+    url: str,
+    token: str,
+    template: str,
+    metadata_json: str,
+) -> str {
+    let out: str =
+        "{\"kind\":\"effect\",\"effect\":{\"kind\":\"delivery\",\"name\":${json_quote(effect_name)},\"channel\":\"email\",\"target\":${json_quote(recipient)},\"url\":${json_quote(url)},\"data\":{\"template\":${json_quote(template)},\"token\":${json_quote(token)},\"email\":${json_quote(recipient)}"
+    if !metadata_json.is_empty() {
+        out.push(",\"metadata\":")
+        out.push(metadata_json)
+    }
+    out.push("}}}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and dispatch
+// ---------------------------------------------------------------------------
+
+pub fn magic_link_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.magic_link || !config.magic_link.enabled {
+        fail magic_link_auth_error(
+            400u16,
+            "invalid_feature".clone(),
+            "magic-link feature is not enabled".clone(),
+        )
+    }
+    let limits: (u64, u64) = magic_link_effective_rate_limit(config.clone())
+    let limit_window: u64 = limits.0
+    let limit_max: u64 = limits.1
+    let sign_in_op: Operation = Operation {
+        id: "signInMagicLink".clone(),
+        method: .Post,
+        path: "/sign-in/magic-link".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "MagicLinkSendInput".clone(),
+        output_type: "MagicLinkSendOutput".clone(),
+        validator: Option.Some("magic_link_sign_in_json".clone()),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED".clone(),
+                status: 403u16,
+                message: "Cross-site navigation login blocked. This request appears to be a CSRF attack.".clone(),
+            },
+            ErrorSpec {
+                code: "FAILED_TO_CREATE_VERIFICATION".clone(),
+                status: 500u16,
+                message: "Unable to create verification".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_ORIGIN".clone(),
+                status: 403u16,
+                message: "Invalid origin".clone(),
+            },
+            ErrorSpec {
+                code: "MISSING_OR_NULL_ORIGIN".clone(),
+                status: 403u16,
+                message: "Missing or null Origin".clone(),
+            },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Post,
+            path: "/sign-in/magic-link".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("signInMagicLink", .Post, "/sign-in/magic-link")
+    }
+    let verify_op: Operation = Operation {
+        id: "magicLinkVerify".clone(),
+        method: .Get,
+        path: "/magic-link/verify".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "MagicLinkVerifyInput".clone(),
+        output_type: "MagicLinkVerifyOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_CALLBACK_URL".clone(),
+                status: 403u16,
+                message: "Invalid callbackURL".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_ERROR_CALLBACK_URL".clone(),
+                status: 403u16,
+                message: "Invalid errorCallbackURL".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_NEW_USER_CALLBACK_URL".clone(),
+                status: 403u16,
+                message: "Invalid newUserCallbackURL".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_ORIGIN".clone(),
+                status: 403u16,
+                message: "Invalid origin".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_REDIRECT_URL".clone(),
+                status: 403u16,
+                message: "Invalid redirectURL".clone(),
+            },
+        ],
+        limit: Option.Some(LimitMetadata {
+            method: .Get,
+            path: "/magic-link/verify".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(limit_max),
+            rate_limit_window_seconds: Option.Some(limit_window),
+        }),
+        ..Operation.default("magicLinkVerify", .Get, "/magic-link/verify")
+    }
+    let types: Vec<PublicType> = magic_link_public_types()
+    let validators: Vec<ValidatorSpec> = [
+        ValidatorSpec {
+            name: "magic_link_sign_in_json".clone(),
+            target: "signInMagicLink".clone(),
+            kind: "json".clone(),
+        },
+    ]
+    Feature {
+        name: "magic_link".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: types,
+        validators: validators,
+        operations: [sign_in_op, verify_op],
+        ..Feature.new("magic_link")
+    }
+}
+
+priv fn magic_link_public_types() -> Vec<PublicType> {
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "MagicLinkSendInput".clone(),
+        fields: [
+            PublicField { name: "email".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "newUserCallbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "errorCallbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "MagicLinkSendOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "MagicLinkVerifyInput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "newUserCallbackURL".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "errorCallbackURL".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "MagicLinkVerifyOutput".clone(),
+        fields: [
+            PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "url".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "user".clone(), type_name: "UserJson".clone(), optional: true },
+            PublicField { name: "session".clone(), type_name: "SessionJson".clone(), optional: true },
+        ],
+    })
+    types
+}
+
+pub fn magic_link_operation(op_id: str) -> bool {
+    op_id == "signInMagicLink" || op_id == "magicLinkVerify"
+}
+
+pub fn magic_link_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    if op_id == "signInMagicLink" {
+        magic_link_send(call)
+    } else if op_id == "magicLinkVerify" {
+        magic_link_verify(call)
+    } else {
+        error_reply(magic_link_auth_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+}
+
+pub fn magic_link_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/sign-in/magic-link" {
+        "signInMagicLink".clone()
+    } else if relative == "/magic-link/verify" {
+        "magicLinkVerify".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(magic_link_auth_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+    magic_link_handle_op(op_id, call)
+}
