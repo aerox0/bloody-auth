@@ -66,6 +66,11 @@ const phoneNumberCoveredOperations = new Set([
   "verifyPhoneNumber",
 ]);
 
+const magicLinkCoveredOperations = new Set([
+  "magicLinkVerify",
+  "signInMagicLink",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -199,7 +204,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(133);
+    expect(coveredNonCore).toHaveLength(135);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -248,6 +253,9 @@ describe("versioned contract inventory", () => {
             emailOtpCoveredOperations.has(row.operation)) ||
           (row.feature === "phone-number" &&
             phoneNumberCoveredOperations.has(row.operation)) ||
+          (row.feature === "magic-link" &&
+            row.mode === "http" &&
+            magicLinkCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -294,6 +302,11 @@ describe("versioned contract inventory", () => {
               row.feature === "phone-number" &&
               phoneNumberCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "magic-link" &&
+              row.mode === "http" &&
+              magicLinkCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -321,6 +334,7 @@ describe("versioned contract inventory", () => {
         admin?: string;
         accounts?: string;
         codes?: string;
+        magicLink?: string;
       };
       summary: {
         totalRows: number;
@@ -396,6 +410,11 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.codes).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.codes).toMatch(/withheld|rejected/i);
     expect(matrix.claimBoundary.codes).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/2 magic-link/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/tagged|purpose/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/uncovered/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.magicLink).toMatch(/no production|not.*production/i);
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",
@@ -409,8 +428,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(166);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 166);
+    expect(matrix.summary.coveredRows).toBe(168);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 168);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -675,6 +694,31 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
         expect(row.status, row.operation).toBe("uncovered");
+      }
+    }
+    const magicLinkRows = matrix.rows.filter(
+      (row) => row.feature === "magic-link",
+    );
+    expect(magicLinkRows).toHaveLength(4);
+    for (const row of magicLinkRows) {
+      if (row.mode === "http" && magicLinkCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("04");
+        expect(row.configs, row.operation).toContain("magic_link");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/magic_link.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.10/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
     const usernameRows = matrix.rows.filter(

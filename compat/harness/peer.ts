@@ -14,6 +14,7 @@ import {
   type ProfileDeliveryFixture,
   type ProfileTwoFactorConfig,
   type ProfileEmailOtpConfig,
+  type ProfileMagicLinkConfig,
   type ProfilePhoneNumberConfig,
   type ProfileOrganizationConfig,
   type ProfileAdminConfig,
@@ -239,6 +240,132 @@ async function loadReferenceEmailOtpFactory(
     throw new Error("Reference email-otp plugin is unavailable");
   }
   return factory;
+}
+
+type ReferenceMagicLinkFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceMagicLinkFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceMagicLinkFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/magic-link");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    magicLink?: ReferenceMagicLinkFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.magicLink ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.magicLink === "function"
+      ? (loaded.default.magicLink as ReferenceMagicLinkFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference magic-link plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceRandomLetters(length: number): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const maxValid = Math.floor(256 / alphabet.length) * alphabet.length;
+  let out = "";
+  while (out.length < length) {
+    for (const byte of randomBytes(64)) {
+      if (byte >= maxValid) continue;
+      out += alphabet[byte % alphabet.length];
+      if (out.length >= length) break;
+    }
+  }
+  return out;
+}
+
+function referenceMagicLinkPluginOptions(
+  config: ProfileMagicLinkConfig,
+  profile?: ReferenceProfile,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.expiresIn !== undefined) options.expiresIn = config.expiresIn;
+  if (config.allowedAttempts !== undefined) {
+    options.allowedAttempts = config.allowedAttempts;
+  }
+  if (config.disableSignUp !== undefined) {
+    options.disableSignUp = config.disableSignUp;
+  }
+  if (config.rateLimit !== undefined) {
+    options.rateLimit = { ...config.rateLimit };
+  }
+  if (config.generateToken !== undefined && config.generateToken.kind !== "default") {
+    const generator = config.generateToken;
+    const value = generator.value ?? "";
+    if (generator.kind === "fixed") {
+      options.generateToken = () => value;
+    } else if (generator.kind === "suffix") {
+      options.generateToken = () => `${referenceRandomLetters(32)}${value}`;
+    } else {
+      options.generateToken = () => `${value}${referenceRandomLetters(32)}`;
+    }
+  }
+  if (config.storeToken !== undefined) {
+    if (config.storeToken === "custom_hash") {
+      options.storeToken = {
+        type: "custom-hasher",
+        hash: async (token: string) =>
+          createHash("sha256").update(token).digest("hex"),
+      };
+    } else {
+      options.storeToken = config.storeToken;
+    }
+  }
+  const send = config.sendMagicLink;
+  if (send !== undefined) {
+    options.sendMagicLink = async (data: unknown): Promise<void> => {
+      const payload = isRecord(data) ? data : {};
+      const email = typeof payload.email === "string" ? payload.email : "";
+      const url = typeof payload.url === "string" ? payload.url : "";
+      const token = typeof payload.token === "string" ? payload.token : "";
+      const metadata = payload.metadata;
+      const variables: Record<string, string> = {
+        name: email,
+        email,
+        url,
+        link: url,
+        token,
+        metadata:
+          metadata === undefined ? "" : JSON.stringify(metadata),
+      };
+      if (profile?.delivery !== undefined) {
+        await deliverProfileMessage(
+          profile,
+          {
+            channel: "email",
+            recipient: email,
+            template: send.template,
+            variables,
+          },
+          process.env,
+        );
+      }
+      if (send.effect !== undefined && emitEffect !== undefined) {
+        const data: Record<string, unknown> = {
+          template: send.template,
+          token,
+          email,
+        };
+        if (metadata !== undefined) data.metadata = metadata;
+        emitEffect({
+          kind: "delivery",
+          name: send.effect,
+          channel: "email",
+          target: email,
+          url,
+          data,
+        });
+      }
+    };
+  }
+  return options;
 }
 
 type ReferencePhoneNumberFactory = (
@@ -1159,6 +1286,16 @@ export async function migrateReference(
         options.plugins = [
           ...existingPlugins,
           factory(referencePhoneNumberPluginOptions(config.phoneNumber)),
+        ];
+      }
+      if (config.magicLink !== undefined) {
+        const factory = await loadReferenceMagicLinkFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceMagicLinkPluginOptions(config.magicLink)),
         ];
       }
       if (config.twoFactor !== undefined) {
@@ -3892,6 +4029,8 @@ function applyReferenceOptionFixtures(
       const fixture = user.validateUserInfo;
       const action =
         typeof fixture.action === "string" ? fixture.action : "";
+      const method =
+        typeof fixture.method === "string" ? fixture.method : "";
       const providerId =
         typeof fixture.providerId === "string" ? fixture.providerId : "";
       const errorCode =
@@ -3908,10 +4047,13 @@ function applyReferenceOptionFixtures(
           : {};
         const sourceAction =
           typeof source.action === "string" ? source.action : "";
+        const sourceMethod =
+          typeof source.method === "string" ? source.method : "";
         const oauth = isRecord(source.oauth) ? source.oauth : {};
         const sourceProvider =
           typeof oauth.providerId === "string" ? oauth.providerId : "";
         if (action.length > 0 && sourceAction !== action) return undefined;
+        if (method.length > 0 && sourceMethod !== method) return undefined;
         if (providerId.length > 0 && sourceProvider !== providerId) {
           return undefined;
         }
@@ -4713,6 +4855,163 @@ async function runReferenceAccountDirect(
       code,
       message,
       headers: [],
+    };
+  }
+}
+
+async function runReferenceMagicLinkDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("magicLink.facade.");
+  const suffix = operation.startsWith("magicLink.facade.")
+    ? operation.slice("magicLink.facade.".length)
+    : operation.startsWith("magicLink.direct.")
+      ? operation.slice("magicLink.direct.".length)
+      : "";
+  const methodBySuffix: Record<string, string> = {
+    signInMagicLink: "signInMagicLink",
+    send: "signInMagicLink",
+    signIn: "signInMagicLink",
+    magicLinkVerify: "magicLinkVerify",
+    verify: "magicLinkVerify",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown magic-link direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  const body = isRecord(input.body) ? input.body : {};
+  const args: Record<string, unknown> =
+    methodName === "magicLinkVerify"
+      ? { query: body, headers, asResponse: true }
+      : { body, headers, asResponse: true };
+  const headerPairs = (response: Response): Array<[string, string]> => {
+    const pairs: Array<[string, string]> = [];
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() !== "set-cookie") {
+        pairs.push([key.toLowerCase(), value]);
+      }
+    });
+    const cookies =
+      typeof response.headers.getSetCookie === "function"
+        ? response.headers.getSetCookie()
+        : [];
+    for (const cookie of cookies) pairs.push(["set-cookie", cookie]);
+    return pairs;
+  };
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const location = response.headers.get("location") ?? "";
+    if (status >= 300 && status < 400) {
+      if (isFacade) {
+        return { ok: true, status: 200, value: { redirect: true, url: location } };
+      }
+      return {
+        ok: true,
+        redirect: true,
+        status,
+        location,
+        headers: headerPairs(response),
+      };
+    }
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) {
+        return { ok: false, status, code, message };
+      }
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: headerPairs(response),
+      };
+    }
+    if (isFacade) {
+      if (methodName === "magicLinkVerify") {
+        const value = isRecord(parsed) ? parsed : {};
+        return {
+          ok: true,
+          status: 200,
+          value: {
+            redirect: false,
+            ...(typeof value.token === "string" ? { token: value.token } : {}),
+            ...(value.user !== undefined ? { user: value.user } : {}),
+            ...(value.session !== undefined ? { session: value.session } : {}),
+          },
+        };
+      }
+      return { ok: true, status: 200, value: parsed };
+    }
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: headerPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : 500;
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error) ?? "";
+      if (isFacade) {
+        return { ok: true, status: 200, value: { redirect: true, url: location } };
+      }
+      return {
+        ok: true,
+        redirect: true,
+        status: statusCode,
+        location,
+        headers: errorHeaders,
+      };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    if (isFacade) {
+      return { ok: false, status: statusCode, code, message };
+    }
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
     };
   }
 }
@@ -5881,6 +6180,24 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const magicLinkConfig = workerConfig.profile.magicLink;
+          if (magicLinkConfig) {
+            const magicLinkFactory =
+              await loadReferenceMagicLinkFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              magicLinkFactory(
+                referenceMagicLinkPluginOptions(
+                  magicLinkConfig,
+                  workerConfig.profile,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
           const twoFactorConfig = workerConfig.profile.twoFactor;
           if (twoFactorConfig) {
             const twoFactorFactory =
@@ -6425,6 +6742,19 @@ async function runReferenceWorker(): Promise<void> {
               referenceFixtureConfig,
             );
             value = { ok: true };
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("magicLink.facade.") ||
+              message.operation.startsWith("magicLink.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceMagicLinkDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
           } else if (
             typeof message.operation === "string" &&
             (message.operation.startsWith("emailOtp.facade.") ||

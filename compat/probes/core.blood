@@ -458,6 +458,8 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation.starts_with("emailOtp.direct.")
         || operation.starts_with("phoneNumber.facade.")
         || operation.starts_with("phoneNumber.direct.")
+        || operation.starts_with("magicLink.facade.")
+        || operation.starts_with("magicLink.direct.")
         || operation == "access.authorize"
 }
 
@@ -3241,6 +3243,11 @@ pub fn core_probe_execute(
     {
         return phone_number_direct_probe(auth, operation, input)
     }
+    if operation.starts_with("magicLink.facade.")
+        || operation.starts_with("magicLink.direct.")
+    {
+        return magic_link_direct_probe(auth, operation, input)
+    }
     if operation == "access.authorize" {
         return access_probe_authorize(auth, input)
     }
@@ -5107,6 +5114,124 @@ priv fn email_otp_direct_probe(
         "changeEmailEmailOTP".clone()
     } else {
         return Result.Err(identity_input_error("unknown email-otp direct operation"))
+    };
+    let payload: str = body.encode()
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(reply) => linked_probe_reply_envelope(reply),
+        .Err(err) => linked_probe_error_envelope(
+            err.status,
+            err.code.clone(),
+            err.message.clone(),
+            Vec.new<bloody_auth.Header>(),
+        ),
+    }
+}
+
+priv fn magic_link_probe_optional_str(
+    body: std.json.Value,
+    key: str,
+) -> Option<str> {
+    match identity_field_value(body, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn magic_link_probe_metadata(
+    body: std.json.Value,
+) -> Option<std.json.Value> {
+    match identity_field_value(body, "metadata".clone()) {
+        .Some(value) => match value {
+            .Object { .. } => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn magic_link_direct_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let cookie: Option<str> = identity_optional_str(input.clone(), "cookie".clone())?
+    let ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let body: std.json.Value = two_factor_probe_body(input.clone())
+    if operation.starts_with("magicLink.facade.".clone()) {
+        let suffix: str = operation["magicLink.facade.".len..operation.len].clone()
+        let outcome: Result<Result<std.json.Value, bloody_auth_server.IpcError>, bloody_auth.AuthError> = try {
+            if suffix == "signInMagicLink" || suffix == "send" || suffix == "signIn" {
+                let value: bloody_auth.MagicLinkSendOutput =
+                    bloody_auth.api_magic_link_send(
+                        auth,
+                        ctx,
+                        bloody_auth.MagicLinkSendInput {
+                            email: email_otp_probe_str(body.clone(), "email".clone()),
+                            name: magic_link_probe_optional_str(body.clone(), "name".clone()),
+                            callback_url: magic_link_probe_optional_str(body.clone(), "callbackURL".clone()),
+                            new_user_callback_url: magic_link_probe_optional_str(body.clone(), "newUserCallbackURL".clone()),
+                            error_callback_url: magic_link_probe_optional_str(body.clone(), "errorCallbackURL".clone()),
+                            metadata: magic_link_probe_metadata(body.clone()),
+                        },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else if suffix == "magicLinkVerify" || suffix == "verify" {
+                let value: bloody_auth.MagicLinkVerifyOutput =
+                    bloody_auth.api_magic_link_verify(
+                        auth,
+                        ctx,
+                        bloody_auth.MagicLinkVerifyInput {
+                            token: email_otp_probe_str(body.clone(), "token".clone()),
+                            callback_url: magic_link_probe_optional_str(body.clone(), "callbackURL".clone()),
+                            new_user_callback_url: magic_link_probe_optional_str(body.clone(), "newUserCallbackURL".clone()),
+                            error_callback_url: magic_link_probe_optional_str(body.clone(), "errorCallbackURL".clone()),
+                        },
+                    )?;
+                Result.Ok(linked_probe_facade_value(std.json.encode(value)))
+            } else {
+                Result.Ok(Result.Err(identity_input_error("unknown magic-link facade operation")))
+            }
+        } catch {
+            err => Result.Err(err)
+        };
+        return match outcome {
+            .Ok(inner) => inner,
+            .Err(err) => linked_probe_facade_error(err),
+        };
+    }
+    let suffix: str = operation["magicLink.direct.".len..operation.len].clone()
+    let op_id: str = if suffix == "signInMagicLink" || suffix == "send" || suffix == "signIn" {
+        "signInMagicLink".clone()
+    } else if suffix == "magicLinkVerify" || suffix == "verify" {
+        "magicLinkVerify".clone()
+    } else {
+        return Result.Err(identity_input_error("unknown magic-link direct operation"))
     };
     let payload: str = body.encode()
     let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {

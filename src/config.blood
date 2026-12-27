@@ -57,6 +57,10 @@ pub const DEFAULT_PHONE_NUMBER_ALLOWED_ATTEMPTS: u64 = 3u64
 pub const DEFAULT_EMAIL_OTP_TEMPLATE: str = "email.email_otp"
 pub const DEFAULT_PHONE_NUMBER_OTP_TEMPLATE: str = "sms.phone_number_otp"
 pub const DEFAULT_PHONE_NUMBER_RESET_TEMPLATE: str = "sms.phone_number_reset"
+pub const DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS: u64 = 300u64
+pub const DEFAULT_MAGIC_LINK_ALLOWED_ATTEMPTS: u64 = 1u64
+pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS: u64 = 60u64
+pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: u64 = 5u64
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -775,6 +779,7 @@ pub struct ValidateUserInfoRule {
     pub error_code: str,
     pub error_description: str,
     pub throw_message: str,
+    pub method: str,
 }
 
 /// Enabled first-party features. Unsupported modes are rejected at startup.
@@ -793,6 +798,7 @@ pub struct Features {
     pub username: bool = false,
     pub email_otp: bool = false,
     pub phone_number: bool = false,
+    pub magic_link: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -892,6 +898,53 @@ pub fn EmailOtpSettings.default() -> EmailOtpSettings {
         send_otp_configured: false,
         send_otp_template: "".clone(),
         send_otp_effects: Vec.new<str>(),
+    }
+}
+
+/// How the magic-link verification token is stored in the verification row.
+/// Pinned Better Auth supports plain, hashed and a custom hasher callback; the
+/// callback is mapped to a deterministic SHA-256 lowercase-hex fixture.
+@derive(Copy, Eq)
+pub enum MagicLinkStoreMode {
+    Plain,
+    Hashed,
+    CustomHashSha256Hex,
+}
+
+/// Matched `magic-link` plugin options. Upstream `sendMagicLink` and
+/// `generateToken` callbacks map to typed delivery templates/effects and
+/// declarative token generators; `allowedAttempts` is accepted and ignored
+/// because tokens are always consumed atomically on first redemption.
+@derive(Eq)
+pub struct MagicLinkSettings {
+    pub enabled: bool,
+    pub expires_in_seconds: u64,
+    pub allowed_attempts: u64,
+    pub disable_sign_up: bool,
+    pub rate_limit_window_seconds: u64,
+    pub rate_limit_max_requests: u64,
+    pub generate_kind: ValueGeneratorKind,
+    pub generate_value: str,
+    pub store_token: MagicLinkStoreMode,
+    pub send_magic_link_configured: bool,
+    pub send_magic_link_template: str,
+    pub send_magic_link_effects: Vec<str>,
+}
+
+pub fn MagicLinkSettings.default() -> MagicLinkSettings {
+    MagicLinkSettings {
+        enabled: false,
+        expires_in_seconds: DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS,
+        allowed_attempts: DEFAULT_MAGIC_LINK_ALLOWED_ATTEMPTS,
+        disable_sign_up: false,
+        rate_limit_window_seconds: DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS,
+        rate_limit_max_requests: DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS,
+        generate_kind: .Default,
+        generate_value: "".clone(),
+        store_token: .Plain,
+        send_magic_link_configured: false,
+        send_magic_link_template: "".clone(),
+        send_magic_link_effects: Vec.new<str>(),
     }
 }
 
@@ -2522,6 +2575,7 @@ pub struct Config {
     pub username: UsernameSettings = UsernameSettings.default(),
     pub email_otp: EmailOtpSettings = EmailOtpSettings.default(),
     pub phone_number: PhoneNumberSettings = PhoneNumberSettings.default(),
+    pub magic_link: MagicLinkSettings = MagicLinkSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -2608,6 +2662,7 @@ pub fn Config.default() -> Config {
         username: UsernameSettings.default(),
         email_otp: EmailOtpSettings.default(),
         phone_number: PhoneNumberSettings.default(),
+        magic_link: MagicLinkSettings.default(),
     }
 }
 
@@ -3218,6 +3273,8 @@ priv fn validate_user_info_settings(config: Config) -> () fails { AuthError } {
                 || has_space_or_control(rule.error_code.clone())
                 || rule.error_description.len > 1024u64
                 || rule.throw_message.len > 256u64
+                || rule.method.len > 128u64
+                || has_space_or_control(rule.method.clone())
             {
                 fail invalid_config()
             }
@@ -5261,6 +5318,53 @@ priv fn validate_phone_number(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn validate_magic_link(config: Config) -> () fails { AuthError } {
+    let settings: MagicLinkSettings = config.magic_link
+    if config.features.magic_link != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: MagicLinkSettings = MagicLinkSettings.default()
+        if settings.expires_in_seconds != defaults.expires_in_seconds
+            || settings.allowed_attempts != defaults.allowed_attempts
+            || settings.disable_sign_up != defaults.disable_sign_up
+            || settings.rate_limit_window_seconds != defaults.rate_limit_window_seconds
+            || settings.rate_limit_max_requests != defaults.rate_limit_max_requests
+            || settings.generate_kind != defaults.generate_kind
+            || !settings.generate_value.is_empty()
+            || settings.store_token != defaults.store_token
+            || settings.send_magic_link_configured != defaults.send_magic_link_configured
+            || !settings.send_magic_link_template.is_empty()
+            || settings.send_magic_link_effects.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    match settings.generate_kind {
+        .Default => if !settings.generate_value.is_empty() {
+            fail invalid_config()
+        },
+        .Fixed | .Prefix | .Suffix => if settings.generate_value.is_empty()
+            || !valid_bounded_option_text(settings.generate_value.clone(), 1024u64)
+        {
+            fail invalid_config()
+        },
+    }
+    if !settings.send_magic_link_configured
+        || !valid_delivery_name(settings.send_magic_link_template.clone())
+        || !valid_effect_names(settings.send_magic_link_effects.clone())
+        || config.delivery.email is Option.None
+        || !delivery_has_channel_template(
+            config.delivery.clone(),
+            DELIVERY_CHANNEL_EMAIL.clone(),
+            settings.send_magic_link_template.clone(),
+        )
+    {
+        fail invalid_config()
+    }
+}
+
 priv fn valid_generic_provider_id(text: str) -> bool {
     if text.is_empty() || text.len > 128u64 {
         return false
@@ -5843,6 +5947,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_username(config.clone())?
     validate_email_otp(config.clone())?
     validate_phone_number(config.clone())?
+    validate_magic_link(config.clone())?
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?

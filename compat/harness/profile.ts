@@ -573,6 +573,21 @@ export type ProfilePhoneNumberConfig = {
   schema?: { user?: { fields?: { phoneNumber?: string; phoneNumberVerified?: string } } };
 };
 
+export type ProfileMagicLinkTokenConfig = {
+  kind: "default" | "fixed" | "prefix" | "suffix";
+  value?: string;
+};
+
+export type ProfileMagicLinkConfig = {
+  expiresIn?: number;
+  allowedAttempts?: number;
+  disableSignUp?: boolean;
+  rateLimit?: { window?: number; max?: number };
+  generateToken?: ProfileMagicLinkTokenConfig;
+  storeToken?: "plain" | "hashed" | "custom_hash";
+  sendMagicLink?: ProfileOtpDeliveryConfig;
+};
+
 export type Profile = {
   id: string;
   origin: string;
@@ -593,6 +608,7 @@ export type Profile = {
   username?: ProfileUsernameConfig;
   emailOtp?: ProfileEmailOtpConfig;
   phoneNumber?: ProfilePhoneNumberConfig;
+  magicLink?: ProfileMagicLinkConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -636,6 +652,7 @@ const PROFILE_KEYS = new Set([
   "username",
   "emailOtp",
   "phoneNumber",
+  "magicLink",
   "effects",
   "nodeEnv",
   "fixture",
@@ -661,6 +678,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "username",
   "emailOtp",
   "phoneNumber",
+  "magicLink",
   "effects",
   "nodeEnv",
 ]);
@@ -1137,6 +1155,7 @@ function validateChangeEmailOptions(options: Record<string, unknown>): void {
     }
     const allowedValidate = new Set([
       "action",
+      "method",
       "providerId",
       "errorCode",
       "errorDescription",
@@ -3248,6 +3267,130 @@ export function parseEmailOtpConfig(value: unknown): ProfileEmailOtpConfig {
   return config;
 }
 
+export function parseMagicLinkConfig(value: unknown): ProfileMagicLinkConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile magicLink must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "expiresIn",
+      "allowedAttempts",
+      "disableSignUp",
+      "rateLimit",
+      "generateToken",
+      "storeToken",
+      "sendMagicLink",
+    ]),
+    "magicLink",
+  );
+  rejectCallbackValue(value, "magicLink");
+  const config: ProfileMagicLinkConfig = {};
+  if (value.expiresIn !== undefined) {
+    config.expiresIn = profileNonNegativeInteger(
+      value.expiresIn,
+      "magicLink.expiresIn",
+    );
+  }
+  if (value.allowedAttempts !== undefined) {
+    config.allowedAttempts = profileNonNegativeInteger(
+      value.allowedAttempts,
+      "magicLink.allowedAttempts",
+    );
+  }
+  if (value.disableSignUp !== undefined) {
+    if (typeof value.disableSignUp !== "boolean") {
+      throw new TypeError("magicLink.disableSignUp must be a boolean");
+    }
+    config.disableSignUp = value.disableSignUp;
+  }
+  if (value.rateLimit !== undefined) {
+    if (!isPlainRecord(value.rateLimit)) {
+      throw new TypeError("magicLink.rateLimit must be a plain object");
+    }
+    assertKnownKeys(value.rateLimit, new Set(["window", "max"]), "magicLink.rateLimit");
+    const rate: { window?: number; max?: number } = {};
+    for (const key of ["window", "max"] as const) {
+      if (value.rateLimit[key] !== undefined) {
+        rate[key] = profileNonNegativeInteger(
+          value.rateLimit[key],
+          `magicLink.rateLimit.${key}`,
+        );
+      }
+    }
+    config.rateLimit = rate;
+  }
+  if (value.generateToken !== undefined) {
+    if (!isPlainRecord(value.generateToken)) {
+      throw new TypeError("magicLink.generateToken must be a plain object");
+    }
+    assertKnownKeys(
+      value.generateToken,
+      new Set(["kind", "value"]),
+      "magicLink.generateToken",
+    );
+    const kind = value.generateToken.kind;
+    if (
+      kind !== "default" &&
+      kind !== "fixed" &&
+      kind !== "prefix" &&
+      kind !== "suffix"
+    ) {
+      throw new TypeError("magicLink.generateToken.kind is not supported");
+    }
+    let generatorValue: string | undefined;
+    if (value.generateToken.value !== undefined) {
+      generatorValue = profileOptionText(
+        value.generateToken.value,
+        "magicLink.generateToken.value",
+        1024,
+      );
+    }
+    if (kind === "default") {
+      if (generatorValue !== undefined && generatorValue.length > 0) {
+        throw new TypeError(
+          "magicLink.generateToken.value must be empty for default kind",
+        );
+      }
+    } else if (generatorValue === undefined || generatorValue.length === 0) {
+      throw new TypeError(
+        "magicLink.generateToken.value is required for this kind",
+      );
+    }
+    config.generateToken = {
+      kind,
+      ...(generatorValue !== undefined ? { value: generatorValue } : {}),
+    };
+  }
+  if (value.storeToken !== undefined) {
+    if (typeof value.storeToken !== "string") {
+      throw new TypeError(
+        "magicLink.storeToken custom hasher callbacks are not supported",
+      );
+    }
+    if (
+      value.storeToken !== "plain" &&
+      value.storeToken !== "hashed" &&
+      value.storeToken !== "custom_hash"
+    ) {
+      throw new TypeError(
+        "magicLink.storeToken must be plain, hashed or custom_hash",
+      );
+    }
+    config.storeToken = value.storeToken;
+  }
+  if (value.sendMagicLink !== undefined) {
+    config.sendMagicLink = parseProfileOtpDelivery(
+      value.sendMagicLink,
+      "magicLink.sendMagicLink",
+    );
+  }
+  if (config.sendMagicLink === undefined) {
+    throw new TypeError("magicLink.sendMagicLink is required");
+  }
+  return config;
+}
+
 export function parsePhoneNumberConfig(value: unknown): ProfilePhoneNumberConfig {
   if (!isPlainRecord(value)) {
     throw new TypeError("Profile phoneNumber must be a plain object");
@@ -3536,6 +3679,37 @@ function validateEmailOtpDeliveryConsistency(profile: {
   if (template.channel !== "email") {
     throw new TypeError(
       `Profile emailOtp.sendVerificationOTP template ${send.template} must be an email template`,
+    );
+  }
+}
+
+function validateMagicLinkDeliveryConsistency(profile: {
+  magicLink?: ProfileMagicLinkConfig | undefined;
+  delivery?: ProfileDeliveryConfig | undefined;
+}): void {
+  const send = profile.magicLink?.sendMagicLink;
+  if (!send) {
+    if (profile.magicLink !== undefined) {
+      throw new TypeError("Profile magicLink.sendMagicLink is required");
+    }
+    return;
+  }
+  if (profile.delivery === undefined) {
+    throw new TypeError(
+      "Profile magicLink.sendMagicLink requires a delivery configuration",
+    );
+  }
+  const template = profile.delivery.templates.find(
+    (entry) => entry.name === send.template,
+  );
+  if (!template) {
+    throw new TypeError(
+      `Profile magicLink.sendMagicLink template ${send.template} is not configured`,
+    );
+  }
+  if (template.channel !== "email") {
+    throw new TypeError(
+      `Profile magicLink.sendMagicLink template ${send.template} must be an email template`,
     );
   }
 }
@@ -5856,6 +6030,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.phoneNumber !== undefined) {
     reference.phoneNumber = parsePhoneNumberConfig(profile.phoneNumber);
   }
+  if (profile.magicLink !== undefined) {
+    reference.magicLink = parseMagicLinkConfig(profile.magicLink);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -5864,6 +6041,7 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   validateOrganizationDeliveryConsistency(reference);
   validateEmailOtpDeliveryConsistency(reference);
   validatePhoneNumberDeliveryConsistency(reference);
+  validateMagicLinkDeliveryConsistency(reference);
   return reference;
 }
 
@@ -5902,6 +6080,10 @@ export function validateReferenceProfile(
     value.phoneNumber !== undefined
       ? parsePhoneNumberConfig(value.phoneNumber)
       : undefined;
+  const magicLink =
+    value.magicLink !== undefined
+      ? parseMagicLinkConfig(value.magicLink)
+      : undefined;
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (
@@ -5916,6 +6098,7 @@ export function validateReferenceProfile(
   validateOrganizationDeliveryConsistency({ organization, delivery });
   validateEmailOtpDeliveryConsistency({ emailOtp, delivery });
   validatePhoneNumberDeliveryConsistency({ phoneNumber, delivery });
+  validateMagicLinkDeliveryConsistency({ magicLink, delivery });
 }
 
 function resolveOriginTemplate(

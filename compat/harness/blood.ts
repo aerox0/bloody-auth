@@ -28,6 +28,7 @@ import {
   parseAnonymousConfig,
   parseUsernameConfig,
   parseEmailOtpConfig,
+  parseMagicLinkConfig,
   parsePhoneNumberConfig,
   resolvedUsernameNormalization,
   validateOrganizationDeliveryConsistency,
@@ -2216,6 +2217,7 @@ type HostAccountOptions = {
   };
   validateUserInfo: {
     action: string;
+    method: string;
     providerId: string;
     errorCode: string;
     errorDescription: string;
@@ -2326,7 +2328,7 @@ function hostValidateUserInfo(profile: Profile): HostAccountOptions["validateUse
   const fixture = requireRecord(raw, "options.user.validateUserInfo");
   rejectUnknownKeys(
     fixture,
-    ["action", "providerId", "errorCode", "errorDescription", "throwMessage"],
+    ["action", "method", "providerId", "errorCode", "errorDescription", "throwMessage"],
     "options.user.validateUserInfo",
   );
   const str = (key: string): string => {
@@ -2339,6 +2341,7 @@ function hostValidateUserInfo(profile: Profile): HostAccountOptions["validateUse
   };
   return {
     action: str("action"),
+    method: str("method"),
     providerId: str("providerId"),
     errorCode: str("errorCode"),
     errorDescription: str("errorDescription"),
@@ -2640,6 +2643,10 @@ function hostConfigToml(
     profile.phoneNumber !== undefined
       ? parsePhoneNumberConfig(profile.phoneNumber)
       : undefined;
+  const magicLinkConfig =
+    profile.magicLink !== undefined
+      ? parseMagicLinkConfig(profile.magicLink)
+      : undefined;
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
       ? parseGenericOAuthConfig(profile.genericOAuth)
@@ -2723,6 +2730,7 @@ function hostConfigToml(
       phoneNumberConfig?.sendPasswordResetOTP,
       "sms",
     ],
+    ["magicLink.sendMagicLink", magicLinkConfig?.sendMagicLink, "email"],
   ] as const) {
     if (!send) continue;
     if (delivery === undefined) {
@@ -3039,6 +3047,7 @@ function hostConfigToml(
     `username = ${usernameConfig !== undefined ? "true" : "false"}`,
     `email_otp = ${emailOtpConfig !== undefined ? "true" : "false"}`,
     `phone_number = ${phoneNumberConfig !== undefined ? "true" : "false"}`,
+    `magic_link = ${magicLinkConfig !== undefined ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -3932,6 +3941,39 @@ function hostConfigToml(
           )}`,
         ]
       : []),
+    ...(magicLinkConfig !== undefined
+      ? [
+          "",
+          "[auth.magic_link]",
+          "enabled = true",
+          ...(magicLinkConfig.expiresIn !== undefined
+            ? [`expires_in = ${magicLinkConfig.expiresIn}`]
+            : []),
+          ...(magicLinkConfig.allowedAttempts !== undefined
+            ? [`allowed_attempts = ${magicLinkConfig.allowedAttempts}`]
+            : []),
+          `disable_sign_up = ${magicLinkConfig.disableSignUp ? "true" : "false"}`,
+          ...(magicLinkConfig.rateLimit?.window !== undefined
+            ? [`rate_limit_window = ${magicLinkConfig.rateLimit.window}`]
+            : []),
+          ...(magicLinkConfig.rateLimit?.max !== undefined
+            ? [`rate_limit_max = ${magicLinkConfig.rateLimit.max}`]
+            : []),
+          `generate_kind = ${tomlString(magicLinkConfig.generateToken?.kind ?? "default")}`,
+          ...(magicLinkConfig.generateToken?.value !== undefined
+            ? [`generate_value = ${tomlString(magicLinkConfig.generateToken.value)}`]
+            : []),
+          `store_token = ${tomlString(magicLinkConfig.storeToken ?? "plain")}`,
+          `send_magic_link_configured = ${magicLinkConfig.sendMagicLink !== undefined ? "true" : "false"}`,
+          `send_magic_link_template = ${tomlString(magicLinkConfig.sendMagicLink?.template ?? "")}`,
+          `send_magic_link_effects = ${JSON.stringify(
+            includeProbeFixtures &&
+              magicLinkConfig.sendMagicLink?.effect !== undefined
+              ? [magicLinkConfig.sendMagicLink.effect]
+              : [],
+          )}`,
+        ]
+      : []),
     ...(usernameConfig !== undefined
       ? (() => {
           const usernameNorm = resolvedUsernameNormalization(
@@ -3992,6 +4034,7 @@ function hostConfigToml(
           "",
           "[auth.user.validate_user_info]",
           `action = ${tomlString(accountOptions.validateUserInfo.action)}`,
+          `method = ${tomlString(accountOptions.validateUserInfo.method)}`,
           `provider_id = ${tomlString(accountOptions.validateUserInfo.providerId)}`,
           `error_code = ${tomlString(accountOptions.validateUserInfo.errorCode)}`,
           `error_description = ${tomlString(accountOptions.validateUserInfo.errorDescription)}`,

@@ -1,0 +1,297 @@
+namespace bloody_auth
+
+priv fn magic_link_test_base() -> Config {
+    let secret: str = "synthetic-magic-link-test-secret-0123456789"
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn magic_link_test_delivery() -> DeliverySettings {
+    let provider: DeliveryProviderSettings = DeliveryProviderSettings {
+        url_env: "BLOOD_TEST_MAGIC_LINK_EMAIL_URL".clone(),
+        token_env: "BLOOD_TEST_MAGIC_LINK_EMAIL_TOKEN".clone(),
+        ..DeliveryProviderSettings.default()
+    }
+    let templates: Vec<DeliveryTemplate> = Vec.new<DeliveryTemplate>()
+    templates.push(DeliveryTemplate {
+        name: "email.magic_link".clone(),
+        channel: "email".clone(),
+        body: "Sign in at {{url:url}}".clone(),
+        link: "{{url:url}}".clone(),
+    })
+    DeliverySettings {
+        email: Option.Some(provider),
+        templates: templates,
+        ..DeliverySettings.default()
+    }
+}
+
+priv fn magic_link_test_config(settings: MagicLinkSettings) -> Config {
+    Config {
+        features: Features {
+            magic_link: settings.enabled,
+            ..Features.default()
+        },
+        delivery: magic_link_test_delivery(),
+        magic_link: settings.clone(),
+        ..magic_link_test_base()
+    }
+}
+
+test "magic_link_store_vectors_and_identifiers" {
+    let token: str = "token-123".clone()
+    assert magic_link_identifier(token.clone()) == "magic-link:token-123"
+    assert magic_link_default_hash(token.clone())
+        == "A0GShF3Eid7KKR-fWuC7jlRyyZECC_ZLPrxt7Fodfkc"
+    assert magic_link_custom_hash(token.clone())
+        == "034192845dc489deca291f9f5ae0bb8e5472c991020bf64b3ebc6dec5a1d7e47"
+    assert magic_link_default_hash("fixed-magic-link-token".clone())
+        == "uKEWZYgtfYkn4z2kV2zWTIjh3Z5gOldXQ8uo74CxyF8"
+    assert magic_link_custom_hash("fixed-magic-link-token".clone())
+        == "b8a11665882d7d8927e33da4576cd64c88e1dd9e603a575743cba8ef80b1c85f"
+
+    let plain: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        store_token: .Plain,
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        ..MagicLinkSettings.default()
+    })
+    assert magic_link_store_token(plain, token.clone()) == token
+    let hashed: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        store_token: .Hashed,
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        ..MagicLinkSettings.default()
+    })
+    assert magic_link_store_token(hashed, token.clone())
+        == "A0GShF3Eid7KKR-fWuC7jlRyyZECC_ZLPrxt7Fodfkc"
+    let custom: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        store_token: .CustomHashSha256Hex,
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        ..MagicLinkSettings.default()
+    })
+    assert magic_link_store_token(custom, token)
+        == "034192845dc489deca291f9f5ae0bb8e5472c991020bf64b3ebc6dec5a1d7e47"
+}
+
+test "magic_link_record_schema_strict_parse" {
+    let valid_with_name: str =
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"name\":\"Ada\"}"
+    let parsed_name: Option<MagicLinkRecord> =
+        magic_link_parse_record(valid_with_name)
+    match parsed_name {
+        .Some(record) => {
+            assert record.email == "user@example.test"
+            assert record.name == Option.Some("Ada".clone())
+        },
+        .None => assert false,
+    }
+    let valid_no_name: str =
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\"}"
+    match magic_link_parse_record(valid_no_name) {
+        .Some(record) => assert record.name is Option.None,
+        .None => assert false,
+    }
+    let valid_empty_name: str =
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"name\":\"\"}"
+    match magic_link_parse_record(valid_empty_name) {
+        .Some(record) => assert record.name == Option.Some("".clone()),
+        .None => assert false,
+    }
+    for invalid in [
+        "invalid JSON".clone(),
+        "{\"email\":\"user@example.test\"}".clone(),
+        "{\"type\":\"email-otp\",\"email\":\"user@example.test\"}".clone(),
+        "{\"type\":\"magic-link\",\"email\":\"not-an-email\"}".clone(),
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"extra\":true}".clone(),
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"name\":5}".clone(),
+        "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"callbackURL\":\"/x\"}".clone(),
+        "[]".clone(),
+    ] {
+        assert magic_link_parse_record(invalid) is Option.None
+    }
+    assert magic_link_record_json("user@example.test".clone(), Option.Some("Ada".clone()))
+        == "{\"type\":\"magic-link\",\"email\":\"user@example.test\",\"name\":\"Ada\"}"
+    assert magic_link_record_json("user@example.test".clone(), Option.None)
+        == "{\"type\":\"magic-link\",\"email\":\"user@example.test\"}"
+}
+
+test "magic_link_token_generators_and_effect_line" {
+    provide { std.sys.Random.Fixed } {
+        let default_config: Config = magic_link_test_config(MagicLinkSettings {
+            enabled: true,
+            send_magic_link_configured: true,
+            send_magic_link_template: "email.magic_link".clone(),
+            ..MagicLinkSettings.default()
+        })
+        let default_token: str = magic_link_generate_token(default_config)?
+        assert default_token.len == 32u64
+        let i: u64 = 0u64
+        while i < default_token.len {
+            let b: u8 = default_token.byte(i)
+            let alpha: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+            assert alpha
+            i += 1u64
+        }
+        let fixed_config: Config = magic_link_test_config(MagicLinkSettings {
+            enabled: true,
+            generate_kind: .Fixed,
+            generate_value: "custom_token".clone(),
+            send_magic_link_configured: true,
+            send_magic_link_template: "email.magic_link".clone(),
+            ..MagicLinkSettings.default()
+        })
+        assert magic_link_generate_token(fixed_config)? == "custom_token"
+        let prefix_config: Config = magic_link_test_config(MagicLinkSettings {
+            enabled: true,
+            generate_kind: .Prefix,
+            generate_value: "ml_".clone(),
+            send_magic_link_configured: true,
+            send_magic_link_template: "email.magic_link".clone(),
+            ..MagicLinkSettings.default()
+        })
+        let prefix_token: str = magic_link_generate_token(prefix_config)?
+        assert prefix_token.starts_with("ml_".clone())
+        assert prefix_token.len == 35u64
+        let suffix_config: Config = magic_link_test_config(MagicLinkSettings {
+            enabled: true,
+            generate_kind: .Suffix,
+            generate_value: "_lm".clone(),
+            send_magic_link_configured: true,
+            send_magic_link_template: "email.magic_link".clone(),
+            ..MagicLinkSettings.default()
+        })
+        let suffix_token: str = magic_link_generate_token(suffix_config)?
+        assert suffix_token.ends_with("_lm".clone())
+        assert suffix_token.len == 35u64
+    }
+    let line: str = magic_link_delivery_effect_line(
+        "magic_link.sent".clone(),
+        "user@example.test".clone(),
+        "http://127.0.0.1/api/auth/magic-link/verify?token=abc&callbackURL=%2F".clone(),
+        "abc".clone(),
+        "email.magic_link".clone(),
+        "{\"inviteId\":\"123\"}".clone(),
+    )
+    assert line.contains("\"kind\":\"delivery\"".clone())
+    assert line.contains("\"name\":\"magic_link.sent\"".clone())
+    assert line.contains("\"token\":\"abc\"".clone())
+    assert line.contains("\"metadata\":{\"inviteId\":\"123\"}".clone())
+    let no_meta: str = magic_link_delivery_effect_line(
+        "magic_link.sent".clone(),
+        "user@example.test".clone(),
+        "http://127.0.0.1/verify".clone(),
+        "abc".clone(),
+        "email.magic_link".clone(),
+        "".clone(),
+    )
+    assert !no_meta.contains("metadata".clone())
+}
+
+test "magic_link_config_validation" {
+    let valid: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        send_magic_link_effects: ["magic_link.sent".clone()],
+        ..MagicLinkSettings.default()
+    })
+    validate_config(valid)?
+    let disabled: Config = Config {
+        features: Features {
+            magic_link: false,
+            ..Features.default()
+        },
+        delivery: DeliverySettings.default(),
+        magic_link: MagicLinkSettings.default(),
+        ..magic_link_test_base()
+    }
+    validate_config(disabled)?
+    let mismatch: Config = Config {
+        features: Features {
+            magic_link: false,
+            ..Features.default()
+        },
+        magic_link: MagicLinkSettings {
+            enabled: true,
+            send_magic_link_configured: true,
+            send_magic_link_template: "email.magic_link".clone(),
+            ..MagicLinkSettings.default()
+        },
+        ..valid.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+    let missing_delivery: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        send_magic_link_configured: false,
+        ..MagicLinkSettings.default()
+    })
+    let missing_rejected: bool = try {
+        validate_config(missing_delivery)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_rejected
+    let default_with_value: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        generate_kind: .Default,
+        generate_value: "x".clone(),
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        ..MagicLinkSettings.default()
+    })
+    let default_rejected: bool = try {
+        validate_config(default_with_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert default_rejected
+    let fixed_empty: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        generate_kind: .Fixed,
+        generate_value: "".clone(),
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        ..MagicLinkSettings.default()
+    })
+    let fixed_rejected: bool = try {
+        validate_config(fixed_empty)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert fixed_rejected
+    let bad_effect: Config = magic_link_test_config(MagicLinkSettings {
+        enabled: true,
+        send_magic_link_configured: true,
+        send_magic_link_template: "email.magic_link".clone(),
+        send_magic_link_effects: ["bad effect".clone()],
+        ..MagicLinkSettings.default()
+    })
+    let effect_rejected: bool = try {
+        validate_config(bad_effect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert effect_rejected
+}
