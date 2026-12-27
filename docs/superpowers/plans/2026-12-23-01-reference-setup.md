@@ -70,8 +70,9 @@ Supporting checks:
 pnpm --dir compat typecheck
 blood check
 blood test
-blood test --engine vm
 ```
+
+Native `blood test` is authoritative under Blood 0.0.25. The VM engine (`blood test --engine vm`) is not a supported verification command here: it refuses host-effect tests and traps (trap 7) on `std.crypto.scrypt` RFC vectors, so do not use it to qualify changes.
 
 To build both probes explicitly (optional; tests do this on demand):
 
