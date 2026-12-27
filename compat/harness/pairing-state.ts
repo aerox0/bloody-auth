@@ -1,15 +1,23 @@
-import { currentPairingId } from "./ownership.js";
+import { currentPairingId, registerPairingCleanup } from "./ownership.js";
 
 /// Returns a proxy over per-pairing mutable state. Outside a pairing context
 /// (for example a standalone fixture test) all callers share the default slot.
 export function pairingState<T extends object>(factory: () => T): T {
   const states = new Map<string, T>();
+  const registered = new Set<string>();
   const state = (): T => {
     const id = currentPairingId() ?? "";
     let current = states.get(id);
     if (!current) {
       current = factory();
       states.set(id, current);
+      if (id && !registered.has(id)) {
+        registered.add(id);
+        registerPairingCleanup(() => {
+          states.delete(id);
+          registered.delete(id);
+        });
+      }
     }
     return current;
   };

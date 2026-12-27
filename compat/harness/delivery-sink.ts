@@ -17,7 +17,10 @@ import {
   splitPairingPath,
   unregisterFixtureOrigin,
 } from "./fixture-origins.js";
-import { currentPairingId } from "./ownership.js";
+import {
+  currentPairingId,
+  registerPairingCleanupForId,
+} from "./ownership.js";
 import { isRecord } from "./peer-common.js";
 
 const execFileAsync = promisify(execFile);
@@ -225,6 +228,7 @@ export async function startDeliverySink(
     receipt: DeliveryReceipt;
     pairingId: string | undefined;
   }> = [];
+  const registeredPairings = new Set<string>();
   let totalRedirectedRequests = 0;
   let totalAttempts = 0;
   const redirectedByPairing = new Map<string, number>();
@@ -269,6 +273,19 @@ export async function startDeliverySink(
     const split = splitPairingPath(requestUrl.pathname);
     const path = split.pathname;
     const pairingId = split.pairingId || undefined;
+    if (pairingId && !registeredPairings.has(pairingId)) {
+      registeredPairings.add(pairingId);
+      registerPairingCleanupForId(pairingId, () => {
+        for (let index = receiptEntries.length - 1; index >= 0; index -= 1) {
+          if (receiptEntries[index]!.pairingId === pairingId) {
+            receiptEntries.splice(index, 1);
+          }
+        }
+        redirectedByPairing.delete(pairingId);
+        attemptsByPairing.delete(pairingId);
+        registeredPairings.delete(pairingId);
+      });
+    }
     if (pairingId) {
       attemptsByPairing.set(
         pairingId,

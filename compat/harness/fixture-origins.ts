@@ -61,8 +61,10 @@ export function rewriteFixtureEnv(env: NodeJS.ProcessEnv): void {
       if (value !== origin && !value.startsWith(`${origin}/`)) continue;
       try {
         const url = new URL(value);
-        // Browser authorization URLs are parsed by the test harness rather
-        // than fetched back to the peer; keep their path stable.
+        // Browser authorization and logout URLs are parsed/asserted by tests
+        // rather than fetched back to the peer; keep their paths stable. A
+        // future back-channel fetch to one of these URLs would need its own
+        // scoping mechanism instead of the default pairing slot.
         if (
           !url.pathname.endsWith("/authorize") &&
           !url.pathname.endsWith("/logout")

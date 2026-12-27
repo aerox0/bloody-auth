@@ -1,8 +1,8 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
-  globalSetup: ["./harness/global-setup.ts"],
   test: {
+    globalSetup: ["./harness/global-setup.ts"],
     // Bounded worker count for this 8-CPU host; explicit --maxWorkers=N still
     // overrides this default. Pairings are additionally bounded inside the
     // harness via BLOODY_PAIR_CONCURRENCY (default 4).

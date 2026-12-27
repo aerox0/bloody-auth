@@ -1,16 +1,21 @@
 import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  readFileSync as readFileSyncNative,
+  rmSync as rmSyncNative,
+} from "node:fs";
 import { promisify } from "node:util";
 import { Pool } from "pg";
 import {
   POSTGRES_IMAGE,
   POSTGRES_SERVER_ARGS,
-  SHARED_PG_INFO_PATH,
+  SHARED_PG_INFO_ENV,
 } from "./postgres-image.js";
 
 const execFileAsync = promisify(execFile);
 const READY_TIMEOUT_MS = 30_000;
+const SHARED_INFO_DIR = "/tmp/opencode";
 
 async function docker(
   args: string[],
@@ -28,12 +33,22 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Starts one owned PostgreSQL container per Vitest invocation. This runs for
+// every invocation (including pure files that do not query PostgreSQL) so
+// workers can share templates and container lifecycle safely; the cost is one
+// container startup per invocation, not per test file.
 export async function setup(): Promise<() => Promise<void>> {
-  await mkdir("/tmp/opencode", { recursive: true });
+  await mkdir(SHARED_INFO_DIR, { recursive: true });
+  const runId = randomBytes(12).toString("hex");
+  const infoPath =
+    process.env[SHARED_PG_INFO_ENV] && process.env[SHARED_PG_INFO_ENV]!.length > 0
+      ? process.env[SHARED_PG_INFO_ENV]!
+      : `${SHARED_INFO_DIR}/bloody-auth-shared-pg-${process.pid}-${runId}.json`;
   const password = randomBytes(24).toString("hex");
   const env = { ...process.env, POSTGRES_PASSWORD: password };
   let containerId: string | null = null;
   let adminPool: Pool | null = null;
+  let infoCreated = false;
   try {
     containerId = (
       await docker(
@@ -42,6 +57,10 @@ export async function setup(): Promise<() => Promise<void>> {
           "--detach",
           "--publish",
           "127.0.0.1::5432",
+          "--label",
+          "bloody-auth.compat.shared=1",
+          "--label",
+          `bloody-auth.compat.run=${runId}`,
           "--env",
           "POSTGRES_PASSWORD",
           "--env",
@@ -99,30 +118,72 @@ export async function setup(): Promise<() => Promise<void>> {
         await delay(50);
       }
     }
-    process.once("exit", () => {
-      spawnSync("docker", ["rm", "-f", "-v", containerId!], {
-        stdio: "ignore",
-      });
-    });
-    await writeFile(
-      SHARED_PG_INFO_PATH,
-      JSON.stringify({ containerId, port, password }),
-      { encoding: "utf8", mode: 0o600 },
-    );
-    process.env.BLOODY_COMPAT_SHARED_PG_INFO = SHARED_PG_INFO_PATH;
     const sharedContainer = containerId;
     const sharedPool = adminPool;
+    const sharedInfoPath = infoPath;
+    const sharedRunId = runId;
+    const removeOwnInfoFile = async (): Promise<void> => {
+      try {
+        const raw = await readFile(sharedInfoPath, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (
+          parsed.containerId === sharedContainer &&
+          parsed.runId === sharedRunId
+        ) {
+          await rm(sharedInfoPath, { force: true });
+        }
+      } catch {
+        // Missing or foreign file: never remove another run's metadata.
+      }
+    };
+    process.once("exit", () => {
+      spawnSync("docker", ["rm", "-f", "-v", sharedContainer], {
+        stdio: "ignore",
+      });
+      try {
+        const raw = readFileSyncNative(sharedInfoPath, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (
+          parsed.containerId === sharedContainer &&
+          parsed.runId === sharedRunId
+        ) {
+          rmSyncNative(sharedInfoPath, { force: true });
+        }
+      } catch {
+        // Missing or foreign file.
+      }
+    });
+    const info = JSON.stringify({
+      version: 1,
+      runId,
+      containerId,
+      port,
+      password,
+    });
+    const temporary = `${infoPath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+    await writeFile(temporary, info, { encoding: "utf8", mode: 0o600 });
+    try {
+      // `link` creates the final path atomically and fails if another run
+      // already owns the same path (for example with an explicit override).
+      await link(temporary, infoPath);
+      infoCreated = true;
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
+    process.env[SHARED_PG_INFO_ENV] = infoPath;
     return async () => {
       await sharedPool.end().catch(() => {});
+      await removeOwnInfoFile();
       await docker(["rm", "-f", "-v", sharedContainer]).catch(() => {});
-      await rm(SHARED_PG_INFO_PATH, { force: true }).catch(() => {});
     };
   } catch (error) {
     if (adminPool) await adminPool.end().catch(() => {});
     if (containerId && /^[0-9a-f]{12,64}$/i.test(containerId)) {
       await docker(["rm", "-f", "-v", containerId]).catch(() => {});
     }
-    await rm(SHARED_PG_INFO_PATH, { force: true }).catch(() => {});
+    if (infoCreated) {
+      await rm(infoPath, { force: true }).catch(() => {});
+    }
     throw error;
   }
 }

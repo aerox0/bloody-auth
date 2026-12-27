@@ -2310,8 +2310,12 @@ async function releaseReferenceWorker(
     await handle.kill().catch(() => {});
     return;
   }
+  let totalIdle = 0;
+  for (const idle of referenceIdleWorkers.values()) {
+    totalIdle += idle.length;
+  }
   const list = referenceIdleWorkers.get(handle.envKey) ?? [];
-  if (list.length >= REFERENCE_POOL_MAX_IDLE) {
+  if (totalIdle >= REFERENCE_POOL_MAX_IDLE) {
     await handle.kill().catch(() => {});
     return;
   }

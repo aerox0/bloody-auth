@@ -5,6 +5,18 @@ import type { Browser } from "playwright";
 let sharedBrowser: Browser | null = null;
 let browserStartup: Promise<Browser> | null = null;
 
+process.once("exit", () => {
+  const current = sharedBrowser;
+  sharedBrowser = null;
+  if (current) {
+    try {
+      void current.close().catch(() => {});
+    } catch {
+      // Process teardown must not throw.
+    }
+  }
+});
+
 export async function getSharedBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) {
     return sharedBrowser;

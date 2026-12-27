@@ -8,7 +8,7 @@ import { Pool } from "pg";
 import { it } from "vitest";
 import { startBlood, type BloodHostMode } from "./blood.js";
 import { getSharedBrowser } from "./browser-runtime.js";
-import { withPairingId } from "./ownership.js";
+import { withPairingScope } from "./ownership.js";
 import { withDatabase } from "./database.js";
 import {
   migrateReference,
@@ -238,6 +238,9 @@ const passiveRecorder: PairRecorder = {
 
 const caseTraitsCache = new Map<string, CaseTraits>();
 
+// Source detection is intentionally conservative; if a future case uses the
+// page or trace recorder through an unrecognized helper, Pair.page throws and
+// record(pair) fails loudly instead of silently weakening coverage.
 function caseTraits(casePath: string): CaseTraits {
   const cached = caseTraitsCache.get(casePath);
   if (cached) return cached;
@@ -354,7 +357,7 @@ async function runPairing(
   try {
     await withDatabase(
       async (url) =>
-        await withPairingId(pairingId, async () => {
+        await withPairingScope(pairingId, async () => {
         let db: Pool | null = null;
         let context: BrowserContext | null = null;
         const effectUnsubscribes: Array<() => void> = [];
@@ -556,12 +559,10 @@ async function runPairing(
         }
         if (bodyFailed) throw bodyError;
         }),
-      templateKey
-        ? {
-            templateKey,
-            migrate: (url: string) => migrateReference(runProfile, url),
-          }
-        : undefined,
+      {
+        migrate: (url: string) => migrateReference(runProfile, url),
+        ...(templateKey ? { templateKey } : {}),
+      },
     );
   } catch (error) {
     failed = true;

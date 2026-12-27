@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import {
   Pool,
+  type PoolClient,
   type QueryResult,
   type QueryResultRow,
 } from "pg";
@@ -13,7 +14,7 @@ import { closeReferencePool, livePeers } from "./peer.js";
 import {
   POSTGRES_IMAGE,
   POSTGRES_SERVER_ARGS,
-  SHARED_PG_INFO_PATH,
+  SHARED_PG_INFO_ENV,
 } from "./postgres-image.js";
 
 const execFileAsync = promisify(execFile);
@@ -191,45 +192,99 @@ async function launchContainer(): Promise<FixtureContainer> {
   }
 }
 
-function sharedFixtureInfo(): {
+type SharedPgInfo = {
+  version: 1;
+  runId: string;
   containerId: string;
   port: number;
   password: string;
-} | null {
+};
+
+function sharedFixtureInfo(): SharedPgInfo | null {
+  const path = process.env[SHARED_PG_INFO_ENV];
+  if (path === undefined || path.length === 0) return null;
+  let parsed: Record<string, unknown>;
   try {
-    const path =
-      process.env.BLOODY_COMPAT_SHARED_PG_INFO ?? SHARED_PG_INFO_PATH;
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<
-      string,
-      unknown
-    >;
-    if (
-      typeof parsed.containerId === "string" &&
-      /^[0-9a-f]{12,64}$/i.test(parsed.containerId) &&
-      typeof parsed.port === "number" &&
-      Number.isInteger(parsed.port) &&
-      parsed.port > 0 &&
-      parsed.port < 65536 &&
-      typeof parsed.password === "string" &&
-      parsed.password.length > 0
-    ) {
-      return {
-        containerId: parsed.containerId,
-        port: parsed.port,
-        password: parsed.password,
-      };
-    }
-  } catch {
-    // No shared fixture configured for this run.
+    parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      "Shared PostgreSQL fixture metadata is missing or unreadable",
+      { cause: error },
+    );
   }
-  return null;
+  if (
+    parsed.version !== 1 ||
+    typeof parsed.runId !== "string" ||
+    parsed.runId.length === 0 ||
+    typeof parsed.containerId !== "string" ||
+    !/^[0-9a-f]{12,64}$/i.test(parsed.containerId) ||
+    typeof parsed.port !== "number" ||
+    !Number.isInteger(parsed.port) ||
+    parsed.port < 1 ||
+    parsed.port > 65535 ||
+    typeof parsed.password !== "string" ||
+    parsed.password.length === 0
+  ) {
+    throw new Error("Shared PostgreSQL fixture metadata is invalid");
+  }
+  return {
+    version: 1,
+    runId: parsed.runId,
+    containerId: parsed.containerId,
+    port: parsed.port,
+    password: parsed.password,
+  };
 }
 
-async function connectSharedFixture(info: {
-  containerId: string;
-  port: number;
-  password: string;
-}): Promise<FixtureContainer> {
+async function validateSharedContainer(info: SharedPgInfo): Promise<void> {
+  const identity = await docker([
+    "inspect",
+    "--format",
+    '{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels "bloody-auth.compat.shared"}}\n{{index .Config.Labels "bloody-auth.compat.run"}}',
+    info.containerId,
+  ]).catch((error: unknown) => {
+    throw new Error(
+      "Shared PostgreSQL fixture container is missing or stale",
+      { cause: error },
+    );
+  });
+  const [id, running, sharedLabel, runLabel] = identity.split("\n");
+  if (
+    id !== info.containerId ||
+    running !== "true" ||
+    sharedLabel !== "1" ||
+    runLabel !== info.runId
+  ) {
+    throw new Error(
+      "Shared PostgreSQL fixture container identity does not match metadata",
+    );
+  }
+  const portsRaw = await docker([
+    "inspect",
+    "--format",
+    "{{json .NetworkSettings.Ports}}",
+    info.containerId,
+  ]);
+  const ports = JSON.parse(portsRaw) as Record<
+    string,
+    Array<{ HostIp?: string; HostPort?: string }> | null
+  >;
+  const binding = ports["5432/tcp"]?.[0];
+  if (
+    !binding ||
+    binding.HostIp !== "127.0.0.1" ||
+    binding.HostPort !== String(info.port)
+  ) {
+    throw new Error(
+      "Shared PostgreSQL fixture port does not match metadata",
+    );
+  }
+}
+
+async function connectSharedFixture(
+  info: SharedPgInfo,
+): Promise<FixtureContainer> {
+  await validateSharedContainer(info);
   const adminPool = new Pool({
     connectionString: connectionUrl(info.password, info.port, "postgres"),
     max: 4,
@@ -253,18 +308,16 @@ async function connectSharedFixture(info: {
 async function ensureFixture(): Promise<FixtureContainer> {
   if (fixture) return fixture;
   if (!fixtureStartup) {
-    const shared = sharedFixtureInfo();
-    fixtureStartup = (shared
-      ? connectSharedFixture(shared).catch(() => launchContainer())
-      : launchContainer()
-    )
-      .then((started) => {
-        fixture = started;
-        return started;
-      })
-      .finally(() => {
-        fixtureStartup = null;
-      });
+    fixtureStartup = (async () => {
+      const shared = sharedFixtureInfo();
+      const started = shared
+        ? await connectSharedFixture(shared)
+        : await launchContainer();
+      fixture = started;
+      return started;
+    })().finally(() => {
+      fixtureStartup = null;
+    });
   }
   return fixtureStartup;
 }
@@ -279,6 +332,16 @@ export type WithDatabaseOptions = {
   retainDatabase?: boolean;
 };
 
+export function templateDatabaseName(key: string, shared: boolean): string {
+  return shared
+    ? `bloody_auth_tpl_${createHash("sha256").update(key).digest("hex").slice(0, 20)}`
+    : `bloody_auth_tpl_${randomBytes(8).toString("hex")}`;
+}
+
+function templateCompletionToken(key: string): string {
+  return `bloody_auth_template_ready:${createHash("sha256").update(key).digest("hex")}`;
+}
+
 async function ensureTemplateDatabase(
   active: FixtureContainer,
   key: string,
@@ -289,9 +352,8 @@ async function ensureTemplateDatabase(
     await existing.ready;
     return existing.name;
   }
-  const name = active.shared
-    ? `bloody_auth_tpl_${createHash("sha256").update(key).digest("hex").slice(0, 20)}`
-    : `bloody_auth_tpl_${randomBytes(8).toString("hex")}`;
+  const name = templateDatabaseName(key, Boolean(active.shared));
+  const completionToken = templateCompletionToken(key);
   let resolveReady!: () => void;
   let rejectReady!: (error: unknown) => void;
   const ready = new Promise<void>((resolve, reject) => {
@@ -301,26 +363,40 @@ async function ensureTemplateDatabase(
   ready.catch(() => {});
   const entry: TemplateDatabase = { name, ready };
   templateDatabases.set(key, entry);
-  const client = await active.adminPool.connect();
+  let client: PoolClient | null = null;
   let locked = false;
   try {
+    client = await active.adminPool.connect();
     if (active.shared) {
       await client.query("SELECT pg_advisory_lock(hashtext($1)::bigint)", [
         key,
       ]);
       locked = true;
-      const found = await client.query(
-        "SELECT 1 FROM pg_database WHERE datname = $1",
+      const found = await client.query<{ comment: string | null }>(
+        "SELECT shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname = $1",
         [name],
       );
       if ((found.rowCount ?? 0) > 0) {
-        resolveReady();
-        return name;
+        if (found.rows[0]?.comment === completionToken) {
+          resolveReady();
+          return name;
+        }
+        // A previous creator died before recording completion; never clone a
+        // partially migrated template.
+        await client.query(
+          `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+        );
+        ownedDatabases.delete(name);
       }
     }
     await client.query(`CREATE DATABASE "${name}"`);
     ownedDatabases.add(name);
     await migrate(connectionUrl(active.password, active.port, name));
+    if (active.shared) {
+      await client.query(
+        `COMMENT ON DATABASE "${name}" IS '${completionToken}'`,
+      );
+    }
     resolveReady();
     return name;
   } catch (error) {
@@ -329,24 +405,28 @@ async function ensureTemplateDatabase(
       templateDatabases.delete(key);
     }
     try {
-      const owned = assertOwnedUrl(
-        connectionUrl(active.password, active.port, name),
-      );
-      await client.query(
-        `DROP DATABASE IF EXISTS "${owned.database}" WITH (FORCE)`,
-      );
-      ownedDatabases.delete(owned.database);
+      if (client && ownedDatabases.has(name)) {
+        const owned = assertOwnedUrl(
+          connectionUrl(active.password, active.port, name),
+        );
+        await client.query(
+          `DROP DATABASE IF EXISTS "${owned.database}" WITH (FORCE)`,
+        );
+        ownedDatabases.delete(owned.database);
+      }
     } catch {
       // Left in ownedDatabases for fixture teardown when still present.
     }
     throw error;
   } finally {
-    if (locked) {
-      await client
-        .query("SELECT pg_advisory_unlock(hashtext($1)::bigint)", [key])
-        .catch(() => {});
+    if (client) {
+      if (locked) {
+        await client
+          .query("SELECT pg_advisory_unlock(hashtext($1)::bigint)", [key])
+          .catch(() => {});
+      }
+      client.release();
     }
-    client.release();
   }
 }
 
@@ -356,6 +436,9 @@ export async function withDatabase<T>(
 ): Promise<T> {
   if (typeof run !== "function") {
     throw new TypeError("withDatabase requires a run function");
+  }
+  if (options?.templateKey && !options.migrate) {
+    throw new TypeError("withDatabase templateKey requires migrate");
   }
   const active = await ensureFixture();
   const database = `bloody_auth_${randomBytes(8).toString("hex")}`;
@@ -390,6 +473,7 @@ export async function withDatabase<T>(
     } else {
       await active.adminPool.query(`CREATE DATABASE "${database}"`);
       ownedDatabases.add(database);
+      if (options?.migrate) await options.migrate(url);
     }
   } catch (error) {
     if (ownedDatabases.has(database)) {
