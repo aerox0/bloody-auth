@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rewriteFixtureEnv } from "./fixture-origins.js";
 import { currentResourceOwner } from "./ownership.js";
 import {
   assertLoopbackPostgresUrl,
@@ -4492,6 +4493,7 @@ export async function startBlood(
     env.BETTER_AUTH_SECRET = keys.secret;
     delete env.BETTER_AUTH_SECRETS;
   }
+  rewriteFixtureEnv(env);
 
   const processes: SpawnedProcess[] = [];
   const effectListeners = new Set<PeerEffectListener>();

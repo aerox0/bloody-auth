@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
@@ -29,6 +29,7 @@ import {
   runReferenceDelivery,
   runReferenceDeliveryTransaction,
 } from "./delivery.js";
+import { rewriteFixtureEnv } from "./fixture-origins.js";
 import { currentResourceOwner } from "./ownership.js";
 import {
   assertLoopbackPostgresUrl,
@@ -1209,6 +1210,117 @@ export async function migrateReference(
 }
 
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(",")}}`;
+}
+
+/// Migration schema depends only on schema/model configuration and plugin
+/// schema definitions, not on pairing origins, keys, delivery endpoints or
+/// runtime options such as session lifetimes or rate-limit budgets. Return a
+/// canonical signature for template database caching, or null when the
+/// profile cannot be serialized safely (fall back to direct migration).
+export function referenceMigrationCacheKey(profile: Profile): string | null {
+  try {
+    const reference = referenceProfile(profile);
+    const options = reference.options as Record<string, unknown>;
+    const advanced = isRecord(options.advanced) ? options.advanced : undefined;
+    const advancedDatabase =
+      advanced && isRecord(advanced.database) ? advanced.database : undefined;
+    const rateLimit = isRecord(options.rateLimit) ? options.rateLimit : undefined;
+    const rateLimitSchema =
+      rateLimit?.storage === "database"
+        ? {
+            storage: "database",
+            modelName: rateLimit.modelName,
+            fields: rateLimit.fields,
+          }
+        : undefined;
+    const schemaModel = (value: unknown): unknown => {
+      if (!isRecord(value)) return undefined;
+      const picked: Record<string, unknown> = {};
+      for (const field of [
+        "modelName",
+        "fields",
+        "additionalFields",
+        "storeSessionInDatabase",
+        "storeInDatabase",
+      ]) {
+        if (value[field] !== undefined) picked[field] = value[field];
+      }
+      return Object.keys(picked).length > 0 ? picked : undefined;
+    };
+    const generateId = advancedDatabase?.generateId;
+    const idMode =
+      generateId === "uuid" ? "uuid" : generateId === "serial" ? "serial" : "text";
+    const twoFactor = reference.twoFactor
+      ? {
+          twoFactorTable: reference.twoFactor.twoFactorTable,
+          schema: reference.twoFactor.schema,
+        }
+      : undefined;
+    const organization = reference.organization
+      ? {
+          schema: reference.organization.schema,
+          teams: reference.organization.teams
+            ? { enabled: reference.organization.teams.enabled }
+            : undefined,
+          dynamicAccessControl: reference.organization.dynamicAccessControl
+            ? { enabled: reference.organization.dynamicAccessControl.enabled }
+            : undefined,
+        }
+      : undefined;
+    const admin = reference.admin ? { schema: reference.admin.schema } : undefined;
+    const anonymous = reference.anonymous
+      ? { schema: reference.anonymous.schema }
+      : undefined;
+    const username = reference.username
+      ? {
+          schema: reference.username.schema,
+          displayUsername: reference.username.displayUsername,
+        }
+      : undefined;
+    const emailOtp = reference.emailOtp
+      ? {
+          schema: (reference.emailOtp as { schema?: unknown }).schema,
+        }
+      : undefined;
+    const phoneNumber = reference.phoneNumber
+      ? { schema: reference.phoneNumber.schema }
+      : undefined;
+    return canonicalJson({
+      schema: reference.schema,
+      user: schemaModel(options.user),
+      session: schemaModel(options.session),
+      account: schemaModel(options.account),
+      verification: schemaModel(options.verification),
+      rateLimit: rateLimitSchema,
+      generateId: idMode,
+      plugins: options.plugins,
+      twoFactor,
+      organization,
+      admin,
+      anonymous,
+      username,
+      emailOtp,
+      phoneNumber,
+    });
+  } catch {
+    return null;
+  }
+}
+
 type WorkerEnvValue = (name: string, label: string) => string;
 
 function referenceSocialProviderOptions(
@@ -1747,14 +1859,7 @@ async function referenceGenericOAuthBuild(
   return { factory, configs, rewrites: expanded };
 }
 
-export async function startReference(
-  profile: Profile,
-  url: string,
-): Promise<Peer> {
-  assertLoopbackPostgresUrl(url);
-  const cloneRoot = await pinnedCloneRoot();
-  const config = referenceProfile(profile);
-
+function referenceWorkerEnv(config: ReferenceProfile): NodeJS.ProcessEnv {
   const workerEnv: NodeJS.ProcessEnv = {
     ...process.env,
     BLOODY_REFERENCE_WORKER: "1",
@@ -1772,6 +1877,75 @@ export async function startReference(
       workerEnv.NODE_EXTRA_CA_CERTS = caPath;
     }
   }
+  rewriteFixtureEnv(workerEnv);
+  return workerEnv;
+}
+
+function serializedWorkerEnv(
+  env: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+function referenceEnvKey(env: NodeJS.ProcessEnv): string {
+  return `${env.NODE_ENV ?? ""}\u0000${env.NODE_EXTRA_CA_CERTS ?? ""}`;
+}
+
+type ReferenceWorkerHandle = {
+  child: ChildProcess;
+  envKey: string;
+  exited: boolean;
+  poolable: boolean;
+  effectListeners: Set<PeerEffectListener>;
+  redact: (text: string) => string;
+  init(
+    profile: ReferenceProfile,
+    databaseUrl: string,
+    cloneRoot: string,
+    env: Record<string, string>,
+  ): Promise<string>;
+  direct(operation: string, input: object): Promise<unknown>;
+  reset(): Promise<void>;
+  rejectPending(error: Error): void;
+  kill(): Promise<void>;
+};
+
+const referenceIdleWorkers = new Map<string, ReferenceWorkerHandle[]>();
+const liveReferenceWorkers = new Set<ReferenceWorkerHandle>();
+const REFERENCE_POOL_MAX_IDLE = (() => {
+  const raw = process.env.BLOODY_REFERENCE_POOL_SIZE;
+  if (raw === undefined || raw === "") return 4;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 4;
+})();
+let closingReferencePool = false;
+
+process.once("exit", () => {
+  for (const handle of liveReferenceWorkers) {
+    try {
+      handle.child.kill("SIGKILL");
+    } catch {
+      // Process already exited.
+    }
+  }
+});
+
+function removeIdleReferenceWorker(handle: ReferenceWorkerHandle): void {
+  const list = referenceIdleWorkers.get(handle.envKey);
+  if (!list) return;
+  const index = list.indexOf(handle);
+  if (index >= 0) list.splice(index, 1);
+  if (list.length === 0) referenceIdleWorkers.delete(handle.envKey);
+}
+
+function spawnReferenceWorker(
+  envKey: string,
+  workerEnv: NodeJS.ProcessEnv,
+): ReferenceWorkerHandle {
   const child = spawn(
     process.execPath,
     [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"],
@@ -1785,13 +1959,13 @@ export async function startReference(
   let exited = false;
   let stderr = "";
   let nextId = 1;
-  let peerRef: Peer | null = null;
-  let closePromise: Promise<void> | null = null;
+  let redact: (text: string) => string = (text) => text;
+  let readyResolve: ((url: string) => void) | null = null;
+  let readyReject: ((error: Error) => void) | null = null;
+  let resetResolve: (() => void) | null = null;
+  let resetReject: ((error: Error) => void) | null = null;
+  let killPromise: Promise<void> | null = null;
   const effectListeners = new Set<PeerEffectListener>();
-  let exitResolve!: () => void;
-  const exitPromise = new Promise<void>((resolve) => {
-    exitResolve = resolve;
-  });
   const pending = new Map<
     number,
     {
@@ -1800,22 +1974,11 @@ export async function startReference(
       timer: NodeJS.Timeout;
     }
   >();
-  let readyResolve!: (url: string) => void;
-  let readyReject!: (error: Error) => void;
-  const ready = new Promise<string>((resolve, reject) => {
-    readyResolve = resolve;
-    readyReject = reject;
+  let exitResolve!: () => void;
+  const exitPromise = new Promise<void>((resolve) => {
+    exitResolve = resolve;
   });
-
-  const secrets = redactionSecrets(url, profile);
-  const redact = (text: string): string => redactSecrets(text, secrets);
-  const appendBounded = (current: string, chunk: Buffer): string =>
-    (current + chunk.toString("utf8")).slice(-8192);
-
-  child.stdout?.resume();
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr = appendBounded(stderr, chunk);
-  });
+  let handle!: ReferenceWorkerHandle;
 
   const rejectPending = (error: Error): void => {
     for (const [id, entry] of pending) {
@@ -1827,12 +1990,28 @@ export async function startReference(
   const markExited = (error: Error): void => {
     if (exited) return;
     exited = true;
-    if (peerRef) livePeers.delete(peerRef);
+    handle.exited = true;
+    removeIdleReferenceWorker(handle);
+    liveReferenceWorkers.delete(handle);
     effectListeners.clear();
     rejectPending(error);
-    readyReject(error);
+    const rejectReady = readyReject;
+    readyResolve = null;
+    readyReject = null;
+    rejectReady?.(error);
+    const rejectReset = resetReject;
+    resetResolve = null;
+    resetReject = null;
+    rejectReset?.(error);
     exitResolve();
   };
+
+  const appendBounded = (current: string, chunk: Buffer): string =>
+    (current + chunk.toString("utf8")).slice(-8192);
+  child.stdout?.resume();
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr = appendBounded(stderr, chunk);
+  });
   child.once("error", (error) => {
     markExited(
       new Error(`Reference peer failed to start: ${redact(error.message)}`),
@@ -1855,14 +2034,36 @@ export async function startReference(
   child.on("message", (message: unknown) => {
     if (!isRecord(message)) return;
     if (message.type === "ready" && typeof message.url === "string") {
-      readyResolve(message.url);
+      const resolveReady = readyResolve;
+      readyResolve = null;
+      readyReject = null;
+      resolveReady?.(message.url);
       return;
     }
     if (message.type === "init-error" && typeof message.message === "string") {
-      readyReject(
+      const rejectReady = readyReject;
+      readyResolve = null;
+      readyReject = null;
+      rejectReady?.(
         new Error(
           `Reference peer failed to initialize: ${redact(message.message)}`,
         ),
+      );
+      return;
+    }
+    if (message.type === "reset-done") {
+      const resolveReset = resetResolve;
+      resetResolve = null;
+      resetReject = null;
+      resolveReset?.();
+      return;
+    }
+    if (message.type === "reset-error" && typeof message.message === "string") {
+      const rejectReset = resetReject;
+      resetResolve = null;
+      resetReject = null;
+      rejectReset?.(
+        new Error(`Reference peer failed to reset: ${redact(message.message)}`),
       );
       return;
     }
@@ -1898,124 +2099,309 @@ export async function startReference(
     }
   });
 
-  const cleanupFailedStart = async (): Promise<void> => {
-    if (exited) return;
-    child.kill("SIGTERM");
-    const terminated = await Promise.race([
-      exitPromise.then(() => true),
-      delay(2000).then(() => false),
-    ]);
-    if (!terminated) {
-      child.kill("SIGKILL");
-      await exitPromise;
-    }
-  };
-  const initTimer = setTimeout(() => {
-    readyReject(new Error("Timed out waiting for the reference peer"));
-    child.kill("SIGTERM");
-  }, READY_TIMEOUT_MS);
-
-  try {
-    child.send({
-      type: "init",
-      profile: config,
-      databaseUrl: url,
-      cloneRoot,
-    });
-    const localUrl = await ready;
-    clearTimeout(initTimer);
-    const peer: Peer = {
-      url: localUrl,
-      async direct(operation, input) {
-        if (typeof operation !== "string" || operation.length === 0) {
-          throw new TypeError("direct operation must be a non-empty string");
+  handle = {
+    child,
+    envKey,
+    exited: false,
+    poolable: true,
+    effectListeners,
+    get redact() {
+      return redact;
+    },
+    set redact(value: (text: string) => string) {
+      redact = value;
+    },
+    async init(profile, databaseUrl, cloneRoot, env) {
+      if (exited) throw new Error("Reference peer is closed");
+      stderr = "";
+      const ready = new Promise<string>((resolve, reject) => {
+        readyResolve = resolve;
+        readyReject = reject;
+      });
+      const initTimer = setTimeout(() => {
+        const rejectReady = readyReject;
+        readyResolve = null;
+        readyReject = null;
+        rejectReady?.(new Error("Timed out waiting for the reference peer"));
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process already exited.
         }
-        if (typeof input !== "object" || input === null || Array.isArray(input)) {
-          throw new TypeError("direct input must be an object");
+      }, READY_TIMEOUT_MS);
+      try {
+        child.send(
+          {
+            type: "init",
+            profile,
+            databaseUrl,
+            cloneRoot,
+            env,
+          },
+          (error) => {
+            if (error) {
+              const rejectReady = readyReject;
+              readyResolve = null;
+              readyReject = null;
+              rejectReady?.(new Error(redact(error.message)));
+            }
+          },
+        );
+        return await ready;
+      } finally {
+        clearTimeout(initTimer);
+      }
+    },
+    async direct(operation, input) {
+      if (typeof operation !== "string" || operation.length === 0) {
+        throw new TypeError("direct operation must be a non-empty string");
+      }
+      if (typeof input !== "object" || input === null || Array.isArray(input)) {
+        throw new TypeError("direct input must be an object");
+      }
+      const payload = normalizeDirectInput(input);
+      if (exited) throw new Error("Reference peer is closed");
+      const id = nextId++;
+      return await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Direct operation timed out: ${operation}`));
+        }, DIRECT_TIMEOUT_MS);
+        pending.set(id, { resolve, reject, timer });
+        try {
+          child.send(
+            { type: "direct", id, operation, input: payload },
+            (error) => {
+              if (error) {
+                clearTimeout(timer);
+                pending.delete(id);
+                reject(new Error(redact(error.message)));
+              }
+            },
+          );
+        } catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(
+            error instanceof Error
+              ? new Error(redact(error.message))
+              : new Error(redact(String(error))),
+          );
         }
-        const payload = normalizeDirectInput(input);
-        if (exited) throw new Error("Reference peer is closed");
-        const id = nextId++;
-        return await new Promise<unknown>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(new Error(`Direct operation timed out: ${operation}`));
-          }, DIRECT_TIMEOUT_MS);
-          pending.set(id, { resolve, reject, timer });
-          try {
-            child.send(
-              { type: "direct", id, operation, input: payload },
-              (error) => {
-                if (error) {
-                  clearTimeout(timer);
-                  pending.delete(id);
-                  reject(new Error(redact(error.message)));
-                }
-              },
-            );
-          } catch (error) {
-            clearTimeout(timer);
-            pending.delete(id);
-            reject(
-              error instanceof Error
-                ? new Error(redact(error.message))
-                : new Error(redact(String(error))),
-            );
+      });
+    },
+    async reset() {
+      if (exited) throw new Error("Reference peer is closed");
+      const resetPromise = new Promise<void>((resolve, reject) => {
+        resetResolve = resolve;
+        resetReject = reject;
+      });
+      const resetTimer = setTimeout(() => {
+        const rejectReset = resetReject;
+        resetResolve = null;
+        resetReject = null;
+        rejectReset?.(new Error("Timed out waiting for the reference peer reset"));
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process already exited.
+        }
+      }, 15_000);
+      try {
+        child.send({ type: "reset" }, (error) => {
+          if (error) {
+            const rejectReset = resetReject;
+            resetResolve = null;
+            resetReject = null;
+            rejectReset?.(new Error(redact(error.message)));
           }
         });
-      },
-      onEffect(listener) {
-        if (typeof listener !== "function") {
-          throw new TypeError("effect listener must be a function");
+        await resetPromise;
+      } finally {
+        clearTimeout(resetTimer);
+      }
+    },
+    rejectPending,
+    async kill() {
+      if (killPromise) return killPromise;
+      killPromise = (async () => {
+        effectListeners.clear();
+        if (exited) return;
+        try {
+          child.send({ type: "shutdown" });
+        } catch {
+          // The channel may already be closed.
         }
-        effectListeners.add(listener);
-        return () => {
-          effectListeners.delete(listener);
-        };
-      },
-      async close() {
-        if (closePromise) return closePromise;
-        closePromise = (async () => {
-          effectListeners.clear();
-          if (!exited) {
-            try {
-              child.send({ type: "shutdown" });
-            } catch {
-              // The channel may already be closed.
-            }
-            const stopped = await Promise.race([
-              exitPromise.then(() => true),
-              delay(5000).then(() => false),
-            ]);
-            if (!stopped) {
-              child.kill("SIGTERM");
-              const terminated = await Promise.race([
-                exitPromise.then(() => true),
-                delay(2000).then(() => false),
-              ]);
-              if (!terminated) {
-                child.kill("SIGKILL");
-                await exitPromise;
-              }
-            }
+        const stopped = await Promise.race([
+          exitPromise.then(() => true),
+          delay(5000).then(() => false),
+        ]);
+        if (stopped) return;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process already exited.
+        }
+        const terminated = await Promise.race([
+          exitPromise.then(() => true),
+          delay(2000).then(() => false),
+        ]);
+        if (!terminated) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
           }
-          livePeers.delete(peer);
-        })();
-        return closePromise;
-      },
-    };
-    peerRef = peer;
-    livePeers.add(peer);
-    currentResourceOwner()?.peers.add(peer);
-    return peer;
-  } catch (error) {
-    clearTimeout(initTimer);
-    await cleanupFailedStart();
-    if (error instanceof Error) throw error;
-    throw new Error(String(error));
+          await exitPromise;
+        }
+      })();
+      return killPromise;
+    },
+  };
+  liveReferenceWorkers.add(handle);
+  return handle;
+}
+
+function acquireReferenceWorker(
+  envKey: string,
+  workerEnv: NodeJS.ProcessEnv,
+): ReferenceWorkerHandle {
+  const list = referenceIdleWorkers.get(envKey);
+  while (list && list.length > 0) {
+    const candidate = list.pop()!;
+    if (list.length === 0) referenceIdleWorkers.delete(envKey);
+    if (!candidate.exited && candidate.child.connected) {
+      return candidate;
+    }
+    void candidate.kill().catch(() => {});
+  }
+  return spawnReferenceWorker(envKey, workerEnv);
+}
+
+function referenceUsesProcessMemoryRateLimit(
+  config: ReferenceProfile,
+): boolean {
+  const options = config.options as Record<string, unknown>;
+  const rateLimit = isRecord(options.rateLimit) ? options.rateLimit : undefined;
+  const enabled = rateLimit?.enabled ?? (config.nodeEnv === "production");
+  const storage = rateLimit?.storage ?? "memory";
+  return enabled === true && storage === "memory";
+}
+
+async function releaseReferenceWorker(
+  handle: ReferenceWorkerHandle,
+): Promise<void> {
+  if (
+    handle.exited ||
+    !handle.poolable ||
+    closingReferencePool ||
+    process.env.BLOODY_REFERENCE_POOL === "0"
+  ) {
+    await handle.kill().catch(() => {});
+    return;
+  }
+  try {
+    await handle.reset();
+  } catch {
+    await handle.kill().catch(() => {});
+    return;
+  }
+  if (handle.exited || closingReferencePool) {
+    await handle.kill().catch(() => {});
+    return;
+  }
+  const list = referenceIdleWorkers.get(handle.envKey) ?? [];
+  if (list.length >= REFERENCE_POOL_MAX_IDLE) {
+    await handle.kill().catch(() => {});
+    return;
+  }
+  list.push(handle);
+  referenceIdleWorkers.set(handle.envKey, list);
+}
+
+export async function closeReferencePool(): Promise<void> {
+  closingReferencePool = true;
+  const handles = [...liveReferenceWorkers].reverse();
+  referenceIdleWorkers.clear();
+  const errors: unknown[] = [];
+  for (const handle of handles) {
+    try {
+      await handle.kill();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  closingReferencePool = false;
+  if (errors.length > 0) {
+    const message = errors
+      .map((error) => (error instanceof Error ? error.message : String(error)))
+      .join("; ");
+    throw new Error(`Reference worker pool teardown failed: ${message}`);
   }
 }
 
+export async function startReference(
+  profile: Profile,
+  url: string,
+): Promise<Peer> {
+  assertLoopbackPostgresUrl(url);
+  const cloneRoot = await pinnedCloneRoot();
+  const config = referenceProfile(profile);
+  const workerEnv = referenceWorkerEnv(config);
+  const envKey = referenceEnvKey(workerEnv);
+  const secrets = redactionSecrets(url, profile);
+  const redact = (text: string): string => redactSecrets(text, secrets);
+  const handle = acquireReferenceWorker(envKey, workerEnv);
+  handle.redact = redact;
+  handle.poolable = !referenceUsesProcessMemoryRateLimit(config);
+
+  let peerRef: Peer | null = null;
+  let closePromise: Promise<void> | null = null;
+  const peer: Peer = {
+    url: "",
+    async direct(operation, input) {
+      return await handle.direct(operation, input);
+    },
+    onEffect(listener) {
+      if (typeof listener !== "function") {
+        throw new TypeError("effect listener must be a function");
+      }
+      handle.effectListeners.add(listener);
+      return () => {
+        handle.effectListeners.delete(listener);
+      };
+    },
+    async close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        handle.effectListeners.clear();
+        handle.rejectPending(new Error("Reference peer is closed"));
+        if (peerRef) livePeers.delete(peerRef);
+        await releaseReferenceWorker(handle);
+      })();
+      return closePromise;
+    },
+  };
+
+  try {
+    const localUrl = await handle.init(
+      config,
+      url,
+      cloneRoot,
+      serializedWorkerEnv(workerEnv),
+    );
+    peer.url = localUrl;
+  } catch (error) {
+    handle.effectListeners.clear();
+    await handle.kill().catch(() => {});
+    if (error instanceof Error) throw error;
+    throw new Error(String(error));
+  }
+  peerRef = peer;
+  livePeers.add(peer);
+  currentResourceOwner()?.peers.add(peer);
+  return peer;
+}
 type WorkerConfig = {
   profile: ReferenceProfile;
   databaseUrl: string;
@@ -4566,18 +4952,42 @@ async function runReferenceWorker(): Promise<void> {
   let referenceFixtureConfig: ReferenceFixtureConfig | null = null;
   let lastOAuthState: unknown = null;
   let shuttingDown = false;
+  const baseFetch = globalThis.fetch.bind(globalThis);
 
-  const shutdown = async (code: number): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const resetState = async (): Promise<void> => {
     if (server) {
       const activeServer = server;
+      server = null;
       await new Promise<void>((resolveClose) => {
         activeServer.close(() => resolveClose());
         activeServer.closeAllConnections();
       });
     }
-    if (pool) await pool.end().catch(() => {});
+    if (pool) {
+      const activePool = pool;
+      pool = null;
+      await activePool.end().catch(() => {});
+    }
+    globalThis.fetch = baseFetch;
+    authApi = null;
+    internalAdapter = null;
+    schema = "public";
+    activeProfile = null;
+    envelopeCrypto = null;
+    purposeCrypto = null;
+    joseModule = null;
+    cookiesModule = null;
+    betterCallModule = null;
+    credentialFixtureCookie = undefined;
+    authContextRef = null;
+    referenceFixtureConfig = null;
+    lastOAuthState = null;
+  };
+
+  const shutdown = async (code: number): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await resetState().catch(() => {});
     process.exit(code);
   };
   process.once("disconnect", () => {
@@ -4591,8 +5001,31 @@ async function runReferenceWorker(): Promise<void> {
         await shutdown(0);
         return;
       }
+      if (message.type === "reset") {
+        try {
+          await resetState();
+          send({ type: "reset-done" });
+        } catch (error) {
+          send({
+            type: "reset-error",
+            message: error instanceof Error ? error.message : String(error),
+          });
+          await shutdown(1);
+        }
+        return;
+      }
       if (message.type === "init") {
         try {
+          if (isRecord(message.env)) {
+            for (const key of Object.keys(process.env)) {
+              if (!Object.prototype.hasOwnProperty.call(message.env, key)) {
+                delete process.env[key];
+              }
+            }
+            for (const [key, value] of Object.entries(message.env)) {
+              if (typeof value === "string") process.env[key] = value;
+            }
+          }
           const config = message.profile;
           if (
             !isRecord(config) ||
@@ -4602,6 +5035,7 @@ async function runReferenceWorker(): Promise<void> {
             throw new Error("Invalid reference worker initialization message");
           }
           validateReferenceProfile(config);
+          await resetState();
           const workerConfig: WorkerConfig = {
             profile: config,
             databaseUrl: message.databaseUrl,
@@ -5636,7 +6070,11 @@ async function runReferenceWorker(): Promise<void> {
                   rawUrl.startsWith(`${from}?`) ||
                   rawUrl.startsWith(`${from}/`)
                 ) {
-                  target = `${to}${rawUrl.slice(from.length)}`;
+                  const suffix = rawUrl.slice(from.length);
+                  target =
+                    to.includes("?") && suffix.startsWith("?")
+                      ? `${to}&${suffix.slice(1)}`
+                      : `${to}${suffix}`;
                   break;
                 }
               }

@@ -697,7 +697,13 @@ scenario("synchronized logout survives a due refresh", async (s) => {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const result = await s.db.query<{ waiting: number }>(
-          "SELECT COUNT(*)::int AS waiting FROM pg_locks WHERE NOT granted",
+          `SELECT COUNT(*)::int AS waiting
+             FROM pg_locks
+            WHERE NOT granted
+              AND pid IN (
+                SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database()
+              )`,
         );
         waiting = result.rows[0]?.waiting ?? 0;
         if (waiting >= 2) break;

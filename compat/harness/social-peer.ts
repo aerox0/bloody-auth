@@ -13,6 +13,13 @@ import {
   generateDeliveryCertificates,
   type DeliveryCertificates,
 } from "./delivery-sink.js";
+import {
+  registerFixtureOrigin,
+  splitPairingPath,
+  unregisterFixtureOrigin,
+} from "./fixture-origins.js";
+import { withPairingId } from "./ownership.js";
+import { pairingState } from "./pairing-state.js";
 import { isRecord } from "./peer-common.js";
 import {
   SOCIAL_APPID_PROVIDERS,
@@ -273,15 +280,15 @@ export async function startSocialPeer(options: {
   const microsoftAuthority =
     options.microsoftAuthority ?? "https://login.microsoftonline.com";
 
-  const authorizations: SocialAuthorization[] = [];
-  const tokenRequests: SocialTokenRequest[] = [];
-  const userRequests: SocialUserRequest[] = [];
-  const codes = new Map<string, StoredCode>();
-  const issuedCodes: string[] = [];
-  const accessTokens: string[] = [];
-  const refreshTokens: string[] = [];
-  const tokenOwners = new Map<string, string>();
-  const refreshOwners = new Map<string, string>();
+  const authorizations = pairingState((): SocialAuthorization[] => []);
+  const tokenRequests = pairingState((): SocialTokenRequest[] => []);
+  const userRequests = pairingState((): SocialUserRequest[] => []);
+  const codes = pairingState(() => new Map<string, StoredCode>());
+  const issuedCodes = pairingState((): string[] => []);
+  const accessTokens = pairingState((): string[] => []);
+  const refreshTokens = pairingState((): string[] => []);
+  const tokenOwners = pairingState(() => new Map<string, string>());
+  const refreshOwners = pairingState(() => new Map<string, string>());
   const sockets = new Set<Socket>();
   let origin = "";
 
@@ -446,6 +453,8 @@ export async function startSocialPeer(options: {
     } catch {
       throw new Error(`${provider} authorize URL is malformed`);
     }
+    const split = splitPairingPath(parsed.pathname);
+    if (split.pairingId) parsed.pathname = split.pathname;
     const expected = endpoints(provider);
     const expectedUrl = new URL(expected.authorizeUrl);
     if (
@@ -456,6 +465,7 @@ export async function startSocialPeer(options: {
         `${provider} authorize URL must target the controlled peer (got ${parsed.origin}${parsed.pathname})`,
       );
     }
+    const cleanUrl = parsed.toString();
     const query = queryRecord(parsed);
     const responseType = query.response_type ?? "";
     if (
@@ -501,7 +511,7 @@ export async function startSocialPeer(options: {
     const authorization: SocialAuthorization = {
       provider,
       code,
-      url,
+      url: cleanUrl,
       query,
       redirectUri: query.redirect_uri,
       clientId: query[clientParam] ?? "",
@@ -909,7 +919,8 @@ export async function startSocialPeer(options: {
   ): Promise<void> => {
     const method = request.method ?? "GET";
     const parsed = new URL(request.url ?? "/", origin);
-    const path = parsed.pathname;
+    const split = splitPairingPath(parsed.pathname);
+    const path = split.pathname;
     const query = queryRecord(parsed);
     const prefix = `${SOCIAL_PREFIX}/`;
     if (!path.startsWith(prefix)) {
@@ -1204,7 +1215,17 @@ export async function startSocialPeer(options: {
       keepAliveTimeout: 0,
     },
     (request, response) => {
-      Promise.resolve(handler(request, response)).catch(() => {
+      let pairingId = "";
+      try {
+        pairingId = splitPairingPath(
+          new URL(request.url ?? "/", "https://localhost").pathname,
+        ).pairingId;
+      } catch {
+        pairingId = "";
+      }
+      Promise.resolve(
+        withPairingId(pairingId, () => handler(request, response)),
+      ).catch(() => {
         if (!response.headersSent) {
           sendJson(response, 500, { message: "synthetic peer failure" });
         } else {
@@ -1228,6 +1249,7 @@ export async function startSocialPeer(options: {
     throw new Error("social peer did not bind to a TCP port");
   }
   origin = `https://127.0.0.1:${address.port}`;
+  registerFixtureOrigin(origin);
 
   return {
     url: origin,
@@ -1262,6 +1284,7 @@ export async function startSocialPeer(options: {
     issueProviderIdToken,
     issueGoogleIdToken,
     async close() {
+      unregisterFixtureOrigin(origin);
       for (const socket of sockets) {
         try {
           socket.destroy();

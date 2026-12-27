@@ -28,7 +28,7 @@ describe("isolated reference pair", () => {
       expect(peer.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       expect(livePeers.size).toBe(1);
       throw new Error("fixture abort");
-    }).then(
+    }, { retainDatabase: false }).then(
       () => {
         throw new Error("expected setup to fail");
       },
@@ -71,7 +71,7 @@ describe("isolated reference pair", () => {
         body: { email: fixture.user.email, password: fixture.user.password },
       });
       signedInEmail = (signedIn as { user?: { email?: string } }).user?.email;
-    });
+    }, { retainDatabase: false });
     const remaining = await queryAdmin(
       "SELECT datname FROM pg_database WHERE datname = $1",
       [databaseName],
@@ -107,7 +107,7 @@ describe("isolated reference pair", () => {
       expect(failure.message).not.toContain(url);
       expect(failure.message).not.toContain(password);
       expect(failure.message).not.toContain(secret);
-    });
+    }, { retainDatabase: false });
     expect(livePeers.size).toBe(0);
   });
 
@@ -148,7 +148,7 @@ describe("isolated reference pair", () => {
         await setupPool.end();
       }
       await migrateReference(migrationProfile, url);
-    }).then(
+    }, { retainDatabase: false }).then(
       () => {
         throw new Error("expected migration to fail");
       },
@@ -195,7 +195,7 @@ describe("isolated reference pair", () => {
       })) as { user?: { email?: string } } | null;
       expect(fromHeaders?.user?.email).toBe(fixture.user.email);
       expect(fromPlain?.user?.email).toBe(fixture.user.email);
-    });
+    }, { retainDatabase: false });
     expect(livePeers.size).toBe(0);
   });
 });

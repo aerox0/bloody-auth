@@ -2004,49 +2004,6 @@ it(
     expect(standaloneRejected.stderr).not.toContain(dbUrl);
     expect(standaloneRejected.stderr).not.toContain(dbPassword);
 
-    // Schema CLI parity for the mapped UUID/renamed two-factor schema.
-    const schemaTool = await ensureSchemaTool();
-    await runPair(twoFactorMappedProfile, async (s) => {
-      const configPath = join(
-        "/tmp/opencode",
-        `two-factor-schema-${randomBytes(6).toString("hex")}.toml`,
-      );
-      const text = renderBloodHostConfig(s.profile);
-      await writeFile(configPath, text, "utf8");
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        BETTER_AUTH_URL: s.profile.origin,
-        BETTER_AUTH_SECRET: s.profile.keys.secret,
-        DATABASE_URL: s.db.options.connectionString ?? "",
-      };
-      delete env.BETTER_AUTH_SECRETS;
-      try {
-        const check = spawnSync(schemaTool, ["check", configPath], {
-          cwd: join(process.cwd(), ".."),
-          env,
-          encoding: "utf8",
-          timeout: 30_000,
-        });
-        expect(check.status, check.stderr).toBe(0);
-        const preview = spawnSync(schemaTool, ["preview", configPath], {
-          cwd: join(process.cwd(), ".."),
-          env,
-          encoding: "utf8",
-          timeout: 30_000,
-        });
-        expect(preview.status, preview.stderr).toBe(0);
-        expect(preview.stdout.trim()).toBe("");
-        const apply = spawnSync(schemaTool, ["apply", configPath], {
-          cwd: join(process.cwd(), ".."),
-          env,
-          encoding: "utf8",
-          timeout: 30_000,
-        });
-        expect(apply.status, apply.stderr).toBe(0);
-      } finally {
-        await rm(configPath, { force: true });
-      }
-    });
   },
 );
 
@@ -2356,6 +2313,57 @@ scenario("two_factor dont remember session semantics", async (s) => {
   expect(expiresMs - createdMs).toBeGreaterThan(23 * 60 * 60 * 1000);
   expect(expiresMs - createdMs).toBeLessThan(25 * 60 * 60 * 1000);
 });
+
+it(
+  "two_factor mapped schema CLI parity",
+  { timeout: 300_000 },
+  async () => {
+    await withDatabase(async (url) => {
+      const profile = twoFactorMappedProfile;
+      await migrateReference(profile, url);
+      const schemaTool = await ensureSchemaTool();
+      const configPath = join(
+        "/tmp/opencode",
+        `two-factor-schema-${randomBytes(6).toString("hex")}.toml`,
+      );
+      const text = renderBloodHostConfig(profile);
+      await writeFile(configPath, text, "utf8");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        BETTER_AUTH_URL: profile.origin,
+        BETTER_AUTH_SECRET: profile.keys.secret,
+        DATABASE_URL: url,
+      };
+      delete env.BETTER_AUTH_SECRETS;
+      try {
+        const check = spawnSync(schemaTool, ["check", configPath], {
+          cwd: join(process.cwd(), ".."),
+          env,
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(check.status, check.stderr).toBe(0);
+        const preview = spawnSync(schemaTool, ["preview", configPath], {
+          cwd: join(process.cwd(), ".."),
+          env,
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(preview.status, preview.stderr).toBe(0);
+        expect(preview.stdout.trim()).toBe("");
+        const apply = spawnSync(schemaTool, ["apply", configPath], {
+          cwd: join(process.cwd(), ".."),
+          env,
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(apply.status, apply.stderr).toBe(0);
+      } finally {
+        await rm(configPath, { force: true });
+      }
+    });
+  },
+);
 
 it(
   "two_factor additive migration stays compatible with reference migrations",

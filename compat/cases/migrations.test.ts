@@ -15,6 +15,7 @@ import {
   type MappingIdMode,
   type MappingSchemaMode,
 } from "../profiles/mappings.js";
+import { migrationsProfile } from "../profiles/migrations.js";
 
 const REPO_ROOT = resolve(
   fileURLToPath(new URL(".", import.meta.url)),
@@ -265,43 +266,60 @@ async function signupAndSession(
   expect(sessionBody.session.userId).toBe(signupBody.user.id);
 }
 
+it(
+  "migrations schema CLI check/preview/apply is idempotent on a fresh migrated database",
+  { timeout: 300_000 },
+  async () => {
+    await withDatabase(async (url) => {
+      const profile = migrationsProfile;
+      await migrateReference(profile, url);
+      const pool = new Pool({ connectionString: url, max: 4 });
+      pool.on("error", () => {});
+      try {
+        const tool = await ensureSchemaTool();
+        const dbUrl = databaseUrl(pool);
+        await withConfigFile(profile, async (configPath) => {
+          const before = await catalogSnapshot(pool);
+          const check = runTool(tool, ["check", configPath], toolEnv(dbUrl, profile));
+          expect(check.status, check.stderr).toBe(0);
+          expect(check.stderr).toBe("");
+          expectRedacted(check.stdout + check.stderr, dbUrl, profile.keys.secret);
+
+          const preview = runTool(
+            tool,
+            ["preview", configPath],
+            toolEnv(dbUrl, profile),
+          );
+          expect(preview.status, preview.stderr).toBe(0);
+          expect(preview.stderr).toBe("");
+          expect(preview.stdout.trim()).toBe("");
+          expectRedacted(
+            preview.stdout + preview.stderr,
+            dbUrl,
+            profile.keys.secret,
+          );
+          const afterPreview = await catalogSnapshot(pool);
+          expect(afterPreview).toEqual(before);
+
+          const apply = runTool(
+            tool,
+            ["apply", configPath],
+            toolEnv(dbUrl, profile),
+          );
+          expect(apply.status, apply.stderr).toBe(0);
+          expect(apply.stderr).toBe("");
+          expectRedacted(apply.stdout + apply.stderr, dbUrl, profile.keys.secret);
+          const afterApply = await catalogSnapshot(pool);
+          expect(afterApply).toEqual(before);
+        });
+      } finally {
+        await pool.end();
+      }
+    });
+  },
+);
+
 scenario("migrations", async (s) => {
-  const tool = await ensureSchemaTool();
-  const url = databaseUrl(s.db);
-  await withConfigFile(s.profile, async (configPath) => {
-    const before = await catalogSnapshot(s.db);
-    const check = runTool(tool, ["check", configPath], toolEnv(url, s.profile));
-    expect(check.status, check.stderr).toBe(0);
-    expect(check.stderr).toBe("");
-    expectRedacted(check.stdout + check.stderr, url, s.profile.keys.secret);
-
-    const preview = runTool(
-      tool,
-      ["preview", configPath],
-      toolEnv(url, s.profile),
-    );
-    expect(preview.status, preview.stderr).toBe(0);
-    expect(preview.stderr).toBe("");
-    expect(preview.stdout.trim()).toBe("");
-    expectRedacted(
-      preview.stdout + preview.stderr,
-      url,
-      s.profile.keys.secret,
-    );
-    const afterPreview = await catalogSnapshot(s.db);
-    expect(afterPreview).toEqual(before);
-
-    const apply = runTool(
-      tool,
-      ["apply", configPath],
-      toolEnv(url, s.profile),
-    );
-    expect(apply.status, apply.stderr).toBe(0);
-    expect(apply.stderr).toBe("");
-    expectRedacted(apply.stdout + apply.stderr, url, s.profile.keys.secret);
-    const afterApply = await catalogSnapshot(s.db);
-    expect(afterApply).toEqual(before);
-  });
   const fixture = s.profile.fixture();
   const response = await s.a.request("/sign-up/email", {
     method: "POST",

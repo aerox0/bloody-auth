@@ -1141,9 +1141,9 @@ it("teams hooks effects, veto and allow removing all teams", { timeout: 600_000 
     }
     if (sideEmitsEffects(s, s.a)) {
       const trace = await waitForHookTrace(s, (candidate) =>
-        candidate.effects.hooks.some(
+        candidate.effects.hooks.filter(
           (hook) => hook.peer === "a" && hook.name === TEAMS_AFTER_DELETE_HOOK,
-        ),
+        ).length >= 2,
       );
       const hooks = trace.effects.hooks.filter((hook) => hook.peer === "a");
       expect(hooks.map((hook) => hook.name)).toEqual([

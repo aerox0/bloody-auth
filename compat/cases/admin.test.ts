@@ -1681,7 +1681,11 @@ it("admin atomic refresh guard blocks ban race on Blood", { timeout: 600_000 }, 
           `SELECT count(*)::int AS waiting
              FROM pg_locks l
              JOIN pg_class c ON c.oid = l.relation
-            WHERE c.relname = 'session' AND NOT l.granted`,
+            WHERE c.relname = 'session' AND NOT l.granted
+              AND l.pid IN (
+                SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database()
+              )`,
         );
         return Number(
           (waiting.rows[0] as { waiting?: number } | undefined)?.waiting ?? 0,

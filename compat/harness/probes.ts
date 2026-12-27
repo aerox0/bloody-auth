@@ -323,7 +323,9 @@ async function buildProbe(
   await rename(stampTemporary, stampPath);
 }
 
-async function ensureTarget(
+const verifiedTargets = new Map<BuildTargetName, Promise<string>>();
+
+async function ensureTargetUncached(
   name: BuildTargetName,
   definition: ProbeDefinition,
   options?: EnsureProbeOptions,
@@ -351,6 +353,26 @@ async function ensureTarget(
     return output;
   } finally {
     await release();
+  }
+}
+
+async function ensureTarget(
+  name: BuildTargetName,
+  definition: ProbeDefinition,
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  if (options !== undefined) {
+    return await ensureTargetUncached(name, definition, options);
+  }
+  const cached = verifiedTargets.get(name);
+  if (cached) return await cached;
+  const pending = ensureTargetUncached(name, definition, undefined);
+  verifiedTargets.set(name, pending);
+  try {
+    return await pending;
+  } catch (error) {
+    if (verifiedTargets.get(name) === pending) verifiedTargets.delete(name);
+    throw error;
   }
 }
 

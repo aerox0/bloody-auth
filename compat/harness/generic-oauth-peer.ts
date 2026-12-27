@@ -13,6 +13,14 @@ import {
   generateDeliveryCertificates,
   type DeliveryCertificates,
 } from "./delivery-sink.js";
+import {
+  prefixFixturePath,
+  registerFixtureOrigin,
+  splitPairingPath,
+  unregisterFixtureOrigin,
+} from "./fixture-origins.js";
+import { withPairingId } from "./ownership.js";
+import { pairingState } from "./pairing-state.js";
 import { isRecord } from "./peer-common.js";
 
 const GENERIC_PREFIX = "/generic";
@@ -368,24 +376,27 @@ export async function startGenericOAuthPeer(options: {
   const clientAssertionKid = "client-assertion-key-1";
 
   const providerConfigs = options.providers ?? {};
-  const behaviors = new Map<string, GenericOAuthProviderBehavior>();
-  for (const [providerId, patch] of Object.entries(options.behaviors ?? {})) {
-    behaviors.set(providerId, { ...defaultBehavior(), ...patch });
-  }
-  const authorizations: GenericOAuthAuthorization[] = [];
-  const tokenRequests: GenericOAuthRequestRecord[] = [];
-  const userInfoRequests: GenericOAuthRequestRecord[] = [];
-  const discoveryRequests: GenericOAuthRequestRecord[] = [];
-  const jwksRequests: GenericOAuthRequestRecord[] = [];
-  const logoutRequests: GenericOAuthRequestRecord[] = [];
-  const codes = new Map<string, StoredCode>();
-  const issuedCodes: string[] = [];
-  const accessTokens: string[] = [];
-  const refreshTokens: string[] = [];
-  const tokenOwners = new Map<string, string>();
-  const refreshOwners = new Map<string, string>();
-  const refreshScopes = new Map<string, string>();
-  const discoveryFetches = new Map<string, number>();
+  const behaviors = pairingState(() => {
+    const map = new Map<string, GenericOAuthProviderBehavior>();
+    for (const [providerId, patch] of Object.entries(options.behaviors ?? {})) {
+      map.set(providerId, { ...defaultBehavior(), ...patch });
+    }
+    return map;
+  });
+  const authorizations = pairingState((): GenericOAuthAuthorization[] => []);
+  const tokenRequests = pairingState((): GenericOAuthRequestRecord[] => []);
+  const userInfoRequests = pairingState((): GenericOAuthRequestRecord[] => []);
+  const discoveryRequests = pairingState((): GenericOAuthRequestRecord[] => []);
+  const jwksRequests = pairingState((): GenericOAuthRequestRecord[] => []);
+  const logoutRequests = pairingState((): GenericOAuthRequestRecord[] => []);
+  const codes = pairingState(() => new Map<string, StoredCode>());
+  const issuedCodes = pairingState((): string[] => []);
+  const accessTokens = pairingState((): string[] => []);
+  const refreshTokens = pairingState((): string[] => []);
+  const tokenOwners = pairingState(() => new Map<string, string>());
+  const refreshOwners = pairingState(() => new Map<string, string>());
+  const refreshScopes = pairingState(() => new Map<string, string>());
+  const discoveryFetches = pairingState(() => new Map<string, number>());
   const sockets = new Set<Socket>();
   let origin = "";
   let altOrigin = "";
@@ -527,6 +538,8 @@ export async function startGenericOAuthPeer(options: {
     } catch {
       throw new Error(`${providerId} authorize URL is malformed`);
     }
+    const split = splitPairingPath(parsed.pathname);
+    if (split.pairingId) parsed.pathname = split.pathname;
     const expected = endpoints(providerId);
     const expectedUrl = new URL(expected.authorizeUrl);
     if (
@@ -537,6 +550,7 @@ export async function startGenericOAuthPeer(options: {
         `${providerId} authorize URL must target the controlled peer (got ${parsed.origin}${parsed.pathname})`,
       );
     }
+    const cleanUrl = parsed.toString();
     const query = queryRecord(parsed);
     const expectedId = expectedClientId(providerId);
     if (query.client_id !== expectedId) {
@@ -562,7 +576,7 @@ export async function startGenericOAuthPeer(options: {
     const authorization: GenericOAuthAuthorization = {
       providerId,
       code,
-      url,
+      url: cleanUrl,
       query,
       redirectUri: query.redirect_uri,
       clientId: query.client_id ?? "",
@@ -827,6 +841,14 @@ export async function startGenericOAuthPeer(options: {
     }
   };
 
+  const markLocalUrl = (url: string, pairingId: string): string => {
+    if (!pairingId) return url;
+    if (!url.startsWith(origin) && !url.startsWith(altOrigin)) return url;
+    const marked = new URL(url);
+    marked.pathname = prefixFixturePath(marked.pathname, pairingId);
+    return marked.toString();
+  };
+
   const handler = async (
     request: IncomingMessage,
     response: ServerResponse,
@@ -835,7 +857,10 @@ export async function startGenericOAuthPeer(options: {
     const requestHost = String(request.headers.host ?? `127.0.0.1:${port}`);
     const reqOrigin = `https://${requestHost}`;
     const parsed = new URL(request.url ?? "/", reqOrigin);
-    const path = parsed.pathname;
+    const requestHref = parsed.href;
+    const split = splitPairingPath(parsed.pathname);
+    const path = split.pathname;
+    const pairingId = split.pairingId;
     const query = queryRecord(parsed);
     const prefix = `${GENERIC_PREFIX}/`;
     if (!path.startsWith(prefix)) {
@@ -872,7 +897,7 @@ export async function startGenericOAuthPeer(options: {
         providerId,
         method,
         path,
-        url: parsed.href,
+        url: requestHref,
         host: requestHost,
         headers,
         body: {},
@@ -885,14 +910,20 @@ export async function startGenericOAuthPeer(options: {
       }
       if (cfg.sameOriginRedirect && action === ".well-known/openid-configuration") {
         response.writeHead(302, {
-          location: `${GENERIC_PREFIX}/${providerId}/discovery-final`,
+          location: markLocalUrl(
+            `${reqOrigin}${GENERIC_PREFIX}/${providerId}/discovery-final`,
+            pairingId,
+          ),
         });
         response.end();
         return;
       }
       if (cfg.crossOriginRedirect && action === ".well-known/openid-configuration") {
         response.writeHead(302, {
-          location: `${altOrigin}${GENERIC_PREFIX}/${providerId}/discovery-final`,
+          location: markLocalUrl(
+            `${altOrigin}${GENERIC_PREFIX}/${providerId}/discovery-final`,
+            pairingId,
+          ),
         });
         response.end();
         return;
@@ -915,9 +946,15 @@ export async function startGenericOAuthPeer(options: {
         doc.authorization_endpoint = `${reqOrigin}${GENERIC_PREFIX}/${providerId}/authorize`;
       }
       if (!cfg.missingTokenEndpoint) {
-        doc.token_endpoint = `${reqOrigin}${GENERIC_PREFIX}/${providerId}/token`;
+        doc.token_endpoint = markLocalUrl(
+          `${reqOrigin}${GENERIC_PREFIX}/${providerId}/token`,
+          pairingId,
+        );
       }
-      doc.userinfo_endpoint = `${reqOrigin}${GENERIC_PREFIX}/${providerId}/userinfo`;
+      doc.userinfo_endpoint = markLocalUrl(
+        `${reqOrigin}${GENERIC_PREFIX}/${providerId}/userinfo`,
+        pairingId,
+      );
       if (!cfg.omitEndSessionEndpoint) {
         doc.end_session_endpoint =
           cfg.endSessionEndpointOverride ??
@@ -926,9 +963,12 @@ export async function startGenericOAuthPeer(options: {
       if (!cfg.omitJwksUri) {
         doc.jwks_uri = cfg.malformedJwksUri
           ? "http://[malformed"
-          : cfg.jwksAltOrigin
-            ? `${altOrigin}${GENERIC_PREFIX}/${providerId}/jwks`
-            : `${reqOrigin}${GENERIC_PREFIX}/${providerId}/jwks`;
+          : markLocalUrl(
+              cfg.jwksAltOrigin
+                ? `${altOrigin}${GENERIC_PREFIX}/${providerId}/jwks`
+                : `${reqOrigin}${GENERIC_PREFIX}/${providerId}/jwks`,
+              pairingId,
+            );
       }
       if (cfg.signingAlgs.length > 0) {
         doc.id_token_signing_alg_values_supported = cfg.signingAlgs;
@@ -942,7 +982,7 @@ export async function startGenericOAuthPeer(options: {
         providerId,
         method,
         path,
-        url: parsed.href,
+        url: requestHref,
         host: requestHost,
         headers,
         body: {},
@@ -961,7 +1001,7 @@ export async function startGenericOAuthPeer(options: {
         providerId,
         method,
         path,
-        url: parsed.href,
+        url: requestHref,
         host: requestHost,
         headers,
         body: {},
@@ -980,7 +1020,7 @@ export async function startGenericOAuthPeer(options: {
         providerId,
         method,
         path,
-        url: parsed.href,
+        url: requestHref,
         host: requestHost,
         headers,
         body,
@@ -999,7 +1039,10 @@ export async function startGenericOAuthPeer(options: {
         });
         return;
       }
-      const tokenUrl = `${reqOrigin}${GENERIC_PREFIX}/${providerId}/token`;
+      const tokenUrl = markLocalUrl(
+        `${reqOrigin}${GENERIC_PREFIX}/${providerId}/token`,
+        pairingId,
+      );
       if (!tokenAuthOk(providerId, headers, body, tokenUrl)) {
         sendJson(response, 401, {
           error: "invalid_client",
@@ -1107,7 +1150,7 @@ export async function startGenericOAuthPeer(options: {
         providerId,
         method,
         path,
-        url: parsed.href,
+        url: requestHref,
         host: requestHost,
         headers,
         body: {},
@@ -1152,7 +1195,17 @@ export async function startGenericOAuthPeer(options: {
       keepAliveTimeout: 0,
     },
     (request, response) => {
-      Promise.resolve(handler(request, response)).catch(() => {
+      let pairingId = "";
+      try {
+        pairingId = splitPairingPath(
+          new URL(request.url ?? "/", "https://localhost").pathname,
+        ).pairingId;
+      } catch {
+        pairingId = "";
+      }
+      Promise.resolve(
+        withPairingId(pairingId, () => handler(request, response)),
+      ).catch(() => {
         if (!response.headersSent) {
           sendJson(response, 500, { message: "synthetic peer failure" });
         } else {
@@ -1178,6 +1231,8 @@ export async function startGenericOAuthPeer(options: {
   port = address.port;
   origin = `https://127.0.0.1:${port}`;
   altOrigin = `https://localhost:${port}`;
+  registerFixtureOrigin(origin);
+  registerFixtureOrigin(altOrigin);
 
   return {
     url: origin,
@@ -1249,6 +1304,8 @@ export async function startGenericOAuthPeer(options: {
     authorizeFromUrl,
     issueIdToken,
     async close() {
+      unregisterFixtureOrigin(origin);
+      unregisterFixtureOrigin(altOrigin);
       for (const socket of sockets) {
         try {
           socket.destroy();

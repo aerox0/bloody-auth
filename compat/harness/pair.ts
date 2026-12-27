@@ -1,14 +1,21 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { chromium, type Browser } from "playwright";
+import type { BrowserContext, Page } from "playwright";
 import { Pool } from "pg";
 import { it } from "vitest";
 import { startBlood, type BloodHostMode } from "./blood.js";
+import { getSharedBrowser } from "./browser-runtime.js";
+import { withPairingId } from "./ownership.js";
 import { withDatabase } from "./database.js";
-import { migrateReference, startReference, type Peer } from "./peer.js";
+import {
+  migrateReference,
+  referenceMigrationCacheKey,
+  startReference,
+  type Peer,
+} from "./peer.js";
 import {
   parseSyntheticKeys,
   withOrigin,
@@ -23,13 +30,20 @@ import {
   type TestProxy,
 } from "./proxy.js";
 import { resolveCompatSdkEntry } from "./reference.js";
-import { attachPairRecorder, createPairRecorder } from "./trace.js";
+import {
+  attachPairRecorder,
+  createPairRecorder,
+  type PairRecorder,
+} from "./trace.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROFILES_ROOT = resolve(COMPAT_ROOT, "profiles");
 const SCENARIO_TIMEOUT_MS = 120_000;
 const ALL_MODE_SCENARIO_TIMEOUT_MS = 480_000;
 const BASELINE_CASE_STEMS = new Set(["control", "transport", "trace"]);
+if (!process.env.BLOODY_PAIR_MODE && process.env.BLOOD_PAIR_MODE) {
+  process.env.BLOODY_PAIR_MODE = process.env.BLOOD_PAIR_MODE;
+}
 
 export type Side = SideClient & {
   direct(operation: string, input: object): Promise<unknown>;
@@ -203,222 +217,372 @@ async function startSide(
   return await startBlood(hostMode, profile, url);
 }
 
+type CaseTraits = {
+  usesBrowser: boolean;
+  usesRecorder: boolean;
+};
+
+const passiveRecorder: PairRecorder = {
+  wrapHttpClient(_side, client) {
+    return client;
+  },
+  wrapDirect(_side, direct) {
+    return direct;
+  },
+  async installSdkCapture() {},
+  observeEffect() {},
+  async snapshot() {
+    throw new Error("Pair has no trace recorder");
+  },
+};
+
+const caseTraitsCache = new Map<string, CaseTraits>();
+
+function caseTraits(casePath: string): CaseTraits {
+  const cached = caseTraitsCache.get(casePath);
+  if (cached) return cached;
+  let source = "";
+  try {
+    source = readFileSync(casePath, "utf8");
+  } catch {
+    // Unknown source: stay conservative and assume browser and trace use.
+    const fallback = { usesBrowser: true, usesRecorder: true };
+    caseTraitsCache.set(casePath, fallback);
+    return fallback;
+  }
+  const usesBrowser =
+    /\b(?:s|pair)\.page\b/.test(source) ||
+    source.includes("harness/browser.js") ||
+    source.includes("browser/vanilla.js") ||
+    /\brunSdk\s*\(/.test(source);
+  const usesRecorder =
+    source.includes("harness/trace.js") && /\brecord\s*\(/.test(source);
+  const traits = { usesBrowser, usesRecorder };
+  caseTraitsCache.set(casePath, traits);
+  return traits;
+}
+
+function pairingConcurrency(): number {
+  const raw = process.env.BLOODY_PAIR_CONCURRENCY;
+  if (raw === undefined || raw === "") return 4;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Unsupported BLOODY_PAIR_CONCURRENCY: ${raw}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`Unsupported BLOODY_PAIR_CONCURRENCY: ${raw}`);
+  }
+  return parsed;
+}
+
 async function runScenario(
   profile: Profile,
   run: (s: Pair) => Promise<void>,
-  mode: PairMode = pairMode(),
+  options: { mode?: PairMode; casePath?: string } = {},
 ): Promise<void> {
-  const pairings = pairingsForMode(mode);
-  for (const pairing of pairings) {
-    await runPairing(profile, pairing, run);
+  const pairings = pairingsForMode(options.mode ?? pairMode());
+  const traits = options.casePath
+    ? caseTraits(options.casePath)
+    : { usesBrowser: true, usesRecorder: true };
+  const concurrency = Math.max(
+    1,
+    Math.min(pairingConcurrency(), pairings.length),
+  );
+  const callbackSource = Function.prototype.toString.call(run);
+  const usesRecorder =
+    traits.usesRecorder &&
+    (/\brecord\s*\(|\.record\)\s*\(/.test(callbackSource) ||
+      /\bwaitFor\w*\s*\(/.test(callbackSource) ||
+      /\bhookEffects\s*\(/.test(callbackSource));
+  if (concurrency <= 1) {
+    for (const pairing of pairings) {
+      await runPairing(
+        profile,
+        pairing,
+        run,
+        traits.usesBrowser,
+        usesRecorder,
+      );
+    }
+    return;
   }
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const workers = Array.from({ length: concurrency }, async () => {
+    for (;;) {
+      if (failed) return;
+      const index = next++;
+      if (index >= pairings.length) return;
+      try {
+        await runPairing(
+          profile,
+          pairings[index]!,
+          run,
+          traits.usesBrowser,
+          usesRecorder,
+        );
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failed) throw firstError;
 }
 
 async function runPairing(
   profile: Profile,
   pairing: Pairing,
   run: (s: Pair) => Promise<void>,
+  usesBrowser: boolean,
+  usesRecorder: boolean,
 ): Promise<void> {
-  await withDatabase(async (url) => {
-    const proxy: TestProxy = await startProxy({
-      origin: "http://127.0.0.1:0",
-      basePath: profile.basePath,
-    });
-    let db: Pool | null = null;
-    let browser: Browser | null = null;
-    const effectUnsubscribes: Array<() => void> = [];
-    let failed = false;
-    let runError: unknown;
-    try {
-      let runProfile = withOrigin(profile, proxy.url);
-      await migrateReference(runProfile, url);
-      let peerA = await startSide(
-        pairing.a,
-        pairing.bloodMode,
-        runProfile,
-        url,
-      );
-      let peerB = await startSide(
-        pairing.b,
-        pairing.bloodMode,
-        runProfile,
-        url,
-      );
-      proxy.setUpstreams({ a: peerA.url, b: peerB.url });
-
-      db = new Pool({ connectionString: url, max: 4 });
-      db.on("error", () => {});
-      browser = await chromium.launch({
-        headless: true,
-        args: ["--no-sandbox"],
-      });
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      const page = await context.newPage();
-      const cdp = await context.newCDPSession(page);
-      await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-      await page.route(`${runProfile.origin}/__bloody_harness__`, (route) =>
-        route.fulfill({
-          status: 200,
-          contentType: "text/html",
-          body: "<!doctype html><html><body></body></html>",
-        }),
-      );
-      await page.goto(`${runProfile.origin}/__bloody_harness__`);
-      await page.addScriptTag({ content: await loadSdkBundle() });
-
-      const recorder = createPairRecorder({
-        profile: runProfile,
-        databaseUrl: url,
-        db,
-        page,
-        origin: runProfile.origin,
-      });
-      await recorder.installSdkCapture();
-      effectUnsubscribes.push(
-        peerA.onEffect((event) => recorder.observeEffect("a", event)),
-        peerB.onEffect((event) => recorder.observeEffect("b", event)),
-      );
-
-      const sideA: Side = {
-        ...recorder.wrapHttpClient("a", proxy.side("a")),
-        direct: recorder.wrapDirect("a", (operation, input) =>
-          peerA.direct(operation, input),
-        ),
-      };
-      const sideB: Side = {
-        ...recorder.wrapHttpClient("b", proxy.side("b")),
-        direct: recorder.wrapDirect("b", (operation, input) =>
-          peerB.direct(operation, input),
-        ),
-      };
-      const sideIds = new Map<Side, SideId>([
-        [sideA, "a"],
-        [sideB, "b"],
-      ]);
-      const pair: Pair = {
-        profile: runProfile,
-        pairing: { ...pairing },
-        urls: { a: peerA.url, b: peerB.url },
-        a: sideA,
-        b: sideB,
-        db,
-        page,
-        async route(side) {
-          const id = sideIds.get(side);
-          if (!id) {
-            throw new Error("route requires one of the pair's sides");
-          }
-          proxy.route(id);
-        },
-        requests: proxy.requests,
-        async rotateKeys() {
-          const oldKeys = parseSyntheticKeys(runProfile.keys, "Profile");
-          const newSecret = randomBytes(32).toString("base64url");
-          let nextKeys: SyntheticKeys;
-          if (oldKeys.version !== undefined) {
-            nextKeys = {
-              secret: newSecret,
-              version: oldKeys.version + 1,
-              previous: [
-                { version: oldKeys.version, secret: oldKeys.secret },
-                ...(oldKeys.previous ?? []),
-              ],
-              ...(oldKeys.legacySecret !== undefined
-                ? { legacySecret: oldKeys.legacySecret }
-                : {}),
-            };
-          } else {
-            nextKeys = {
-              secret: newSecret,
-              version: 1,
-              previous: [{ version: 0, secret: oldKeys.secret }],
-              legacySecret: oldKeys.secret,
-            };
-          }
-          const rotated: Profile = { ...runProfile, keys: nextKeys };
-          const nextA = await startSide(
+  const proxy: TestProxy = await startProxy({
+    origin: "http://127.0.0.1:0",
+    basePath: profile.basePath,
+  });
+  let runProfile = withOrigin(profile, proxy.url);
+  const templateKey = referenceMigrationCacheKey(profile);
+  const pairingId = randomBytes(8).toString("hex");
+  let failed = false;
+  let runError: unknown;
+  try {
+    await withDatabase(
+      async (url) =>
+        await withPairingId(pairingId, async () => {
+        let db: Pool | null = null;
+        let context: BrowserContext | null = null;
+        const effectUnsubscribes: Array<() => void> = [];
+        let bodyFailed = false;
+        let bodyError: unknown;
+        try {
+          let peerA = await startSide(
             pairing.a,
             pairing.bloodMode,
-            rotated,
+            runProfile,
             url,
           );
-          let nextB: Peer;
-          try {
-            nextB = await startSide(
-              pairing.b,
-              pairing.bloodMode,
-              rotated,
-              url,
-            );
-          } catch (error) {
-            await nextA.close().catch(() => {});
-            throw error;
-          }
-          const previousA = peerA;
-          const previousB = peerB;
-          peerA = nextA;
-          peerB = nextB;
-          runProfile = rotated;
-          effectUnsubscribes.push(
-            nextA.onEffect((event) => recorder.observeEffect("a", event)),
-            nextB.onEffect((event) => recorder.observeEffect("b", event)),
+          let peerB = await startSide(
+            pairing.b,
+            pairing.bloodMode,
+            runProfile,
+            url,
           );
-          proxy.setUpstreams({ a: nextA.url, b: nextB.url });
-          pair.profile = rotated;
-          pair.urls.a = nextA.url;
-          pair.urls.b = nextB.url;
-          await Promise.all([
-            previousA.close().catch(() => {}),
-            previousB.close().catch(() => {}),
-          ]);
-          return rotated;
-        },
-      };
-      attachPairRecorder(pair, recorder);
-      await run(pair);
-    } catch (error) {
-      failed = true;
-      runError = error;
-    }
+          proxy.setUpstreams({ a: peerA.url, b: peerB.url });
 
-    const cleanupErrors: unknown[] = [];
-    for (const unsubscribe of effectUnsubscribes.splice(0).reverse()) {
-      try {
-        unsubscribe();
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
-    if (browser) {
-      try {
-        await browser.close();
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
-    if (db) {
-      try {
-        await db.end();
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
-    try {
-      await proxy.close();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    if (cleanupErrors.length > 0) {
-      const message = cleanupErrors
-        .map((error) => (error instanceof Error ? error.message : String(error)))
-        .join("; ");
-      throw new Error(
-        `Scenario cleanup failed: ${message}`,
-        failed ? { cause: runError } : undefined,
-      );
-    }
-    if (failed) throw runError;
-  });
+          db = new Pool({ connectionString: url, max: 4 });
+          db.on("error", () => {});
+          let page: Page | undefined;
+          if (usesBrowser) {
+            const browser = await getSharedBrowser();
+            context = await browser.newContext({ ignoreHTTPSErrors: true });
+            page = await context.newPage();
+            const cdp = await context.newCDPSession(page);
+            await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+            await page.route(
+              `${runProfile.origin}/__bloody_harness__`,
+              (route) =>
+                route.fulfill({
+                  status: 200,
+                  contentType: "text/html",
+                  body: "<!doctype html><html><body></body></html>",
+                }),
+            );
+            await page.goto(`${runProfile.origin}/__bloody_harness__`);
+            await page.addScriptTag({ content: await loadSdkBundle() });
+          }
+
+          const recorder = usesRecorder
+            ? createPairRecorder({
+                profile: runProfile,
+                databaseUrl: url,
+                db,
+                ...(page ? { page } : {}),
+                origin: runProfile.origin,
+              })
+            : passiveRecorder;
+          if (page && usesRecorder) await recorder.installSdkCapture();
+          effectUnsubscribes.push(
+            peerA.onEffect((event) => recorder.observeEffect("a", event)),
+            peerB.onEffect((event) => recorder.observeEffect("b", event)),
+          );
+
+          const sideA: Side = {
+            ...recorder.wrapHttpClient("a", proxy.side("a")),
+            direct: recorder.wrapDirect("a", (operation, input) =>
+              peerA.direct(operation, input),
+            ),
+          };
+          const sideB: Side = {
+            ...recorder.wrapHttpClient("b", proxy.side("b")),
+            direct: recorder.wrapDirect("b", (operation, input) =>
+              peerB.direct(operation, input),
+            ),
+          };
+          const sideIds = new Map<Side, SideId>([
+            [sideA, "a"],
+            [sideB, "b"],
+          ]);
+          const pair: Pair = {
+            profile: runProfile,
+            pairing: { ...pairing },
+            urls: { a: peerA.url, b: peerB.url },
+            a: sideA,
+            b: sideB,
+            db,
+            get page() {
+              if (!page) {
+                throw new Error(
+                  "Pair.page is unavailable for this non-browser scenario",
+                );
+              }
+              return page;
+            },
+            async route(side) {
+              const id = sideIds.get(side);
+              if (!id) {
+                throw new Error("route requires one of the pair's sides");
+              }
+              proxy.route(id);
+            },
+            requests: proxy.requests,
+            async rotateKeys() {
+              const oldKeys = parseSyntheticKeys(runProfile.keys, "Profile");
+              const newSecret = randomBytes(32).toString("base64url");
+              let nextKeys: SyntheticKeys;
+              if (oldKeys.version !== undefined) {
+                nextKeys = {
+                  secret: newSecret,
+                  version: oldKeys.version + 1,
+                  previous: [
+                    { version: oldKeys.version, secret: oldKeys.secret },
+                    ...(oldKeys.previous ?? []),
+                  ],
+                  ...(oldKeys.legacySecret !== undefined
+                    ? { legacySecret: oldKeys.legacySecret }
+                    : {}),
+                };
+              } else {
+                nextKeys = {
+                  secret: newSecret,
+                  version: 1,
+                  previous: [{ version: 0, secret: oldKeys.secret }],
+                  legacySecret: oldKeys.secret,
+                };
+              }
+              const rotated: Profile = { ...runProfile, keys: nextKeys };
+              const nextA = await startSide(
+                pairing.a,
+                pairing.bloodMode,
+                rotated,
+                url,
+              );
+              let nextB: Peer;
+              try {
+                nextB = await startSide(
+                  pairing.b,
+                  pairing.bloodMode,
+                  rotated,
+                  url,
+                );
+              } catch (error) {
+                await nextA.close().catch(() => {});
+                throw error;
+              }
+              const previousA = peerA;
+              const previousB = peerB;
+              peerA = nextA;
+              peerB = nextB;
+              runProfile = rotated;
+              pair.profile = rotated;
+              pair.urls.a = nextA.url;
+              pair.urls.b = nextB.url;
+              effectUnsubscribes.push(
+                nextA.onEffect((event) => recorder.observeEffect("a", event)),
+                nextB.onEffect((event) => recorder.observeEffect("b", event)),
+              );
+              proxy.setUpstreams({ a: nextA.url, b: nextB.url });
+              await Promise.all([
+                previousA.close().catch(() => {}),
+                previousB.close().catch(() => {}),
+              ]);
+              return rotated;
+            },
+          };
+          attachPairRecorder(pair, recorder);
+          await run(pair);
+        } catch (error) {
+          bodyFailed = true;
+          bodyError = error;
+        }
+
+        const cleanupErrors: unknown[] = [];
+        for (const unsubscribe of effectUnsubscribes.splice(0).reverse()) {
+          try {
+            unsubscribe();
+          } catch (error) {
+            cleanupErrors.push(error);
+          }
+        }
+        if (context) {
+          try {
+            await context.close();
+          } catch (error) {
+            cleanupErrors.push(error);
+          }
+        }
+        if (db) {
+          try {
+            await db.end();
+          } catch (error) {
+            cleanupErrors.push(error);
+          }
+        }
+        if (cleanupErrors.length > 0) {
+          const message = cleanupErrors
+            .map((error) =>
+              error instanceof Error ? error.message : String(error),
+            )
+            .join("; ");
+          throw new Error(
+            `Scenario cleanup failed: ${message}`,
+            bodyFailed ? { cause: bodyError } : undefined,
+          );
+        }
+        if (bodyFailed) throw bodyError;
+        }),
+      templateKey
+        ? {
+            templateKey,
+            migrate: (url: string) => migrateReference(runProfile, url),
+          }
+        : undefined,
+    );
+  } catch (error) {
+    failed = true;
+    runError = error;
+  }
+
+  let proxyError: unknown;
+  try {
+    await proxy.close();
+  } catch (error) {
+    proxyError = error;
+  }
+  if (proxyError) {
+    const message =
+      proxyError instanceof Error ? proxyError.message : String(proxyError);
+    throw new Error(
+      `Scenario cleanup failed: ${message}`,
+      failed ? { cause: runError } : undefined,
+    );
+  }
+  if (failed) throw runError;
 }
 
 export async function runPair(
@@ -439,7 +603,16 @@ export async function runPair(
   ) {
     throw new TypeError(`Unsupported pair mode: ${String(options.mode)}`);
   }
-  await runScenario(profile, run, options?.mode ?? pairMode());
+  let casePath: string | undefined;
+  try {
+    casePath = callingCasePath();
+  } catch {
+    casePath = undefined;
+  }
+  await runScenario(profile, run, {
+    mode: options?.mode ?? pairMode(),
+    ...(casePath ? { casePath } : {}),
+  });
 }
 
 export function scenario(
@@ -457,6 +630,6 @@ export function scenario(
     pairMode() === "all" ? ALL_MODE_SCENARIO_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
   it(name, { timeout }, async () => {
     const profile = await profileForCase(casePath);
-    await runScenario(profile, run);
+    await runScenario(profile, run, { casePath });
   });
 }
