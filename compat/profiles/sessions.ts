@@ -436,6 +436,12 @@ export const sessionsLastLoginResolverProfile: Profile = profileFor({
   extra: {
     username: {},
     anonymous: {},
+    phoneNumber: {},
+    twoFactor: {
+      totp: { digits: 6, period: 30 },
+      backupCodes: { storeBackupCodes: "encrypted", amount: 10, length: 10 },
+    },
+    admin: { defaultRole: "user" },
   },
 });
 

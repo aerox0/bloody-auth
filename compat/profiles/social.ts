@@ -288,6 +288,21 @@ export const socialSecretlessProfile: Profile = socialProfileFor({
   oauth: socialSecretlessOAuth(),
 });
 
+export const socialCloudflarePostProfile: Profile = socialProfileFor({
+  id: "social-cloudflare-post",
+  oauth: (() => {
+    const oauth = socialOAuth();
+    const providers: Record<string, ProfileOAuthProvider> = {
+      ...oauth.providers,
+    };
+    providers.cloudflare = {
+      ...providers.cloudflare!,
+      tokenEndpointAuth: "client_secret_post",
+    };
+    return { ...oauth, providers };
+  })(),
+});
+
 export const socialDisabledProfile: Profile = socialProfileFor({
   id: "social-disabled",
 });

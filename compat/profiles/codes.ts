@@ -111,6 +111,7 @@ type CodesProfileInput = {
   id: string;
   emailOtp?: ProfileEmailOtpConfig;
   phoneNumber?: ProfilePhoneNumberConfig;
+  username?: Profile["username"];
   base?: Profile;
   options?: Record<string, unknown>;
   disableOriginCheck?: boolean;
@@ -150,6 +151,7 @@ function codesProfileFor(input: CodesProfileInput): Profile {
     delivery: codesDeliveryConfig(input.deliveryEnv ?? CODES_ENV),
     ...(input.emailOtp !== undefined ? { emailOtp: input.emailOtp } : {}),
     ...(input.phoneNumber !== undefined ? { phoneNumber: input.phoneNumber } : {}),
+    ...(input.username !== undefined ? { username: input.username } : {}),
     ...(input.effects !== undefined ? { effects: input.effects } : {}),
     fixture: () => {
       const suffix = randomBytes(8).toString("hex");
@@ -592,6 +594,7 @@ export const codesPhoneTwoFactorAdminProfile: Profile = codesProfileFor({
   id: "codes-phone-two-factor-admin",
   emailOtp: defaultEmailOtp(),
   phoneNumber: defaultPhoneNumber(),
+  username: {},
   base: {
     ...defaultProfile,
     twoFactor: {

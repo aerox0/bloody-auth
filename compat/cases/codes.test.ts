@@ -3740,6 +3740,104 @@ it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_
         entry.startsWith("better-auth.session_token="),
       ),
     ).toBe(false);
+
+    // Banned email/username sign-in with 2FA enabled also returns BANNED_USER
+    // before issuing a challenge or consuming a backup code.
+    const bannedEmail = uniqueEmail("banned-2fa-email");
+    const bannedUsername = `banned_${randomBytes(3).toString("hex")}`;
+    const bannedPassword = syntheticPassword();
+    const bannedSignup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Banned Two Factor",
+      email: bannedEmail,
+      username: bannedUsername,
+      password: bannedPassword,
+    });
+    expect(bannedSignup.status).toBe(200);
+    const bannedSignupBody = (await bannedSignup.json() as any) as {
+      user: { id: string };
+    };
+    const bannedSignupCookie = cookieHeaderFromValues(
+      setCookieValues(bannedSignup),
+    );
+    const bannedEnable = await postJson(
+      s.a,
+      origin,
+      "/two-factor/enable",
+      { password: bannedPassword, method: "totp" },
+      bannedSignupCookie,
+    );
+    expect(bannedEnable.status).toBe(200);
+    const bannedEnrollment = (await bannedEnable.json() as any) as {
+      totpURI?: string;
+      backupCodes?: string[];
+    };
+    expect(typeof bannedEnrollment.totpURI).toBe("string");
+    expect(bannedEnrollment.backupCodes).toHaveLength(10);
+    const bannedConfirm = await postJson(
+      s.a,
+      origin,
+      "/two-factor/verify-totp",
+      { code: totpFromUri(bannedEnrollment.totpURI!) },
+      bannedSignupCookie,
+    );
+    expect(bannedConfirm.status).toBe(200);
+    await s.db.query(
+      `UPDATE "user" SET "banned" = true WHERE "id" = $1`,
+      [bannedSignupBody.user.id],
+    );
+    for (const [label, path, body] of [
+      [
+        "email",
+        "/sign-in/email",
+        { email: bannedEmail, password: bannedPassword },
+      ],
+      [
+        "username",
+        "/sign-in/username",
+        { username: bannedUsername, password: bannedPassword },
+      ],
+    ] as const) {
+      const rejected = await postJson(s.a, origin, path, body);
+      expect(rejected.status, label).toBe(403);
+      expect((await rejected.json() as any).code, label).toBe("BANNED_USER");
+      const rejectedCookies = rejected.headers.getSetCookie();
+      expect(
+        rejectedCookies.some((entry) =>
+          entry.startsWith("better-auth.two_factor="),
+        ),
+        label,
+      ).toBe(false);
+      expect(
+        rejectedCookies.some((entry) =>
+          entry.startsWith("better-auth.session_token="),
+        ),
+        label,
+      ).toBe(false);
+    }
+    await s.db.query(
+      `UPDATE "user" SET "banned" = false WHERE "id" = $1`,
+      [bannedSignupBody.user.id],
+    );
+    const unbannedChallenge = await postJson(s.a, origin, "/sign-in/email", {
+      email: bannedEmail,
+      password: bannedPassword,
+    });
+    expect(unbannedChallenge.status).toBe(200);
+    expect(
+      ((await unbannedChallenge.json()) as { twoFactorRedirect?: boolean })
+        .twoFactorRedirect,
+    ).toBe(true);
+    const unbannedVerify = await postJson(
+      s.a,
+      origin,
+      "/two-factor/verify-backup-code",
+      { code: bannedEnrollment.backupCodes![0]! },
+      cookieHeaderFromValues(setCookieValues(unbannedChallenge)),
+    );
+    expect(unbannedVerify.status).toBe(200);
+    expect(
+      typeof ((await unbannedVerify.json()) as { token?: string }).token,
+    ).toBe("string");
   });
 });
 

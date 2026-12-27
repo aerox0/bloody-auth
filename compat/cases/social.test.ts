@@ -20,6 +20,7 @@ import {
 import {
   SOCIAL_ENV,
   SOCIAL_TRUST_ROOTS_ENV,
+  socialCloudflarePostProfile,
   socialDisabledProfile,
   socialOneTapClientIdProfile,
   socialOneTapDisableImplicitSignUpProfile,
@@ -674,6 +675,69 @@ it(
     }
   }
 
+    });
+  },
+);
+
+it(
+  "runs Cloudflare client_secret_post token auth with a secret",
+  { timeout: 600_000 },
+  async () => {
+    await runPair(socialCloudflarePostProfile, async (s) => {
+      const socialPeer = requirePeer();
+      socialPeer.reset();
+      await s.db.query(
+        'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
+      );
+      const fixture = socialProfileFixture("cloudflare");
+      const start = await postJson(
+        s.a,
+        s.profile.origin,
+        "/sign-in/social",
+        {
+          provider: "cloudflare",
+          callbackURL: "/done",
+          disableRedirect: true,
+        },
+      );
+      expect(start.status).toBe(200);
+      const startBody = (await start.json()) as { url?: string };
+      const auth = socialPeer.authorizeFromUrl("cloudflare", startBody.url!);
+      const callback = await s.b.get(
+        `/callback/cloudflare?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}`,
+      );
+      expect(callback.status).toBe(302);
+      expect(callback.headers.get("location")).toBe("/done");
+      const accounts = await accountRows(s);
+      expect(accounts).toHaveLength(1);
+      const account = accounts[0]!;
+      expect(account.providerId).toBe("cloudflare");
+      expect(account.accountId).toBe(fixture.subject);
+      const tokenRequests = socialPeer.tokenRequests.filter(
+        (entry) => entry.provider === "cloudflare",
+      );
+      expect(tokenRequests).toHaveLength(1);
+      const tokenRequest = tokenRequests[0]!;
+      expect(tokenRequest.method).toBe("POST");
+      expect(tokenRequest.body.client_id).toBe(CLIENT_ID);
+      expect(tokenRequest.body.client_secret).toBe(CLIENT_SECRET);
+      expect(tokenRequest.headers.authorization).toBeUndefined();
+      const refresh = await postJson(
+        s.a,
+        s.profile.origin,
+        "/refresh-token",
+        { accountId: account.id },
+      );
+      expect(refresh.status).toBe(200);
+      const refreshRequests = socialPeer.tokenRequests.filter(
+        (entry) => entry.provider === "cloudflare",
+      );
+      expect(refreshRequests).toHaveLength(2);
+      const refreshRequest = refreshRequests[1]!;
+      expect(refreshRequest.body.grant_type).toBe("refresh_token");
+      expect(refreshRequest.body.client_id).toBe(CLIENT_ID);
+      expect(refreshRequest.body.client_secret).toBe(CLIENT_SECRET);
+      expect(refreshRequest.headers.authorization).toBeUndefined();
     });
   },
 );

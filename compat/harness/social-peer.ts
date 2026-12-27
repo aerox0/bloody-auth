@@ -870,13 +870,21 @@ export async function startSocialPeer(options: {
           body.client_secret === options.clientSecret
         );
       }
-      if (
-        provider === "cloudflare" &&
-        body.client_id === options.clientId &&
-        !("client_secret" in body) &&
-        !headers.authorization
-      ) {
-        return true;
+      if (provider === "cloudflare") {
+        if (
+          body.client_id === options.clientId &&
+          !("client_secret" in body) &&
+          !headers.authorization
+        ) {
+          return true;
+        }
+        if (
+          body.client_id === options.clientId &&
+          body.client_secret === options.clientSecret &&
+          !headers.authorization
+        ) {
+          return true;
+        }
       }
       return (
         !("client_secret" in body) &&

@@ -374,6 +374,7 @@ describe("versioned contract inventory", () => {
         magicLink?: string;
         sessions?: string;
         checks?: string;
+        deferredAssignments?: string;
       };
       summary: {
         totalRows: number;
@@ -462,6 +463,24 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.sessions).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.sessions).toMatch(/withheld|rejected/i);
     expect(matrix.claimBoundary.sessions).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/fault-injected|fault injection/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/after-hook.*lookup/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/uncovered|deferred/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/phone.*2FA.*admin|2FA.*admin/i);
+    expect(matrix.claimBoundary.sessions).toMatch(/ASCII-only|ASCII/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/client_secret_post/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/server_context_json/i);
+    expect(matrix.claimBoundary.socialProviderModes).toMatch(/untested/i);
+    expect(matrix.claimBoundary.codes).toMatch(/Plan 06 Task 6\.7/);
+    expect(matrix.claimBoundary.organization).toMatch(/Plan 06 Task 6\.7/);
+    expect(matrix.claimBoundary.redirects).toMatch(/Plan 06 Task 6\.9/);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/verification\.update/);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/hook.*data|data-return/i);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/link-session/);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/uppercase/i);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/account_data/);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/Plan 06 Task 6\.9/);
+    expect(matrix.claimBoundary.deferredAssignments).toMatch(/Plan 05\.1/);
     expect(matrix.claimBoundary.checks).toMatch(/captcha/i);
     expect(matrix.claimBoundary.checks).toMatch(/haveibeenpwned|have-i-been-pwned/i);
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
@@ -544,6 +563,11 @@ describe("versioned contract inventory", () => {
       const row = socialRows.find((candidate) => candidate.operation === provider);
       expect(row?.notes, provider).toMatch(/secretless/i);
     }
+    const cloudflareRow = socialRows.find(
+      (candidate) => candidate.operation === "cloudflare",
+    );
+    expect(cloudflareRow?.notes).toMatch(/client_secret_post/i);
+    expect(cloudflareRow?.notes).toMatch(/Vercel client_secret_post.*untested/i);
     const oneTapCallback = matrix.rows.find(
       (row) =>
         row.feature === "one-tap" && row.operation === "oneTapCallback",

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -294,6 +294,146 @@ function multiSessionSetCookies(response: Response): string[] {
     .filter((entry) =>
       cookiePair(entry).name.startsWith("better-auth.session_token_multi-"),
     );
+}
+
+function uniquePhone(): string {
+  return `+1${Math.floor(100000000 + Math.random() * 900000000)}`;
+}
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Decode(text: string): Buffer {
+  const clean = text.toUpperCase().replace(/=+$/g, "");
+  let buffer = 0;
+  let bits = 0;
+  const out: number[] = [];
+  for (const char of clean) {
+    const value = BASE32_ALPHABET.indexOf(char);
+    if (value < 0) throw new Error(`invalid base32 character: ${char}`);
+    buffer = (buffer << 5) | value;
+    bits += 5;
+    while (bits >= 8) {
+      bits -= 8;
+      out.push((buffer >> bits) & 0xff);
+    }
+  }
+  return Buffer.from(out);
+}
+
+function totpFromUri(uri: string, timeMs: number = Date.now()): string {
+  const parsed = new URL(uri);
+  const secret = parsed.searchParams.get("secret");
+  if (!secret) throw new Error("totp URI missing secret");
+  const digits = Number(parsed.searchParams.get("digits") ?? "6");
+  const period = Number(parsed.searchParams.get("period") ?? "30");
+  const key = base32Decode(secret);
+  const counter = Math.floor(timeMs / 1000 / period);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac("sha1", key).update(msg).digest();
+  const offset = digest[digest.length - 1]! & 0x0f;
+  const binary =
+    ((digest[offset]! & 0x7f) << 24) |
+    ((digest[offset + 1]! & 0xff) << 16) |
+    ((digest[offset + 2]! & 0xff) << 8) |
+    (digest[offset + 3]! & 0xff);
+  return String(binary % 10 ** digits).padStart(digits, "0");
+}
+
+function sqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+async function withRenamedPublicTable<T>(
+  s: Pair,
+  table: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  const suffix = randomBytes(6).toString("hex");
+  const hidden = `${table}_hidden_${suffix}`;
+  await s.db.query(`ALTER TABLE "public"."${table}" RENAME TO "${hidden}"`);
+  try {
+    return await run();
+  } finally {
+    await s.db.query(
+      `ALTER TABLE IF EXISTS "public"."${hidden}" RENAME TO "${table}"`,
+    );
+  }
+}
+
+async function installSessionDeleteFailure(
+  s: Pair,
+  token: string,
+): Promise<() => Promise<void>> {
+  const suffix = randomBytes(6).toString("hex");
+  const fn = `sessions_fail_delete_fn_${suffix}`;
+  const trg = `sessions_fail_delete_trg_${suffix}`;
+  await s.db.query(
+    `CREATE OR REPLACE FUNCTION public."${fn}"()
+     RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF OLD."token" = TG_ARGV[0] THEN
+         RAISE EXCEPTION 'injected session delete failure';
+       END IF;
+       RETURN OLD;
+     END
+     $$`,
+  );
+  await s.db.query(
+    `CREATE TRIGGER "${trg}" BEFORE DELETE ON "public"."session"
+     FOR EACH ROW EXECUTE FUNCTION public."${fn}"(${sqlLiteral(token)})`,
+  );
+  return async () => {
+    await s.db
+      .query(`DROP TRIGGER IF EXISTS "${trg}" ON "public"."session"`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP FUNCTION IF EXISTS public."${fn}"()`)
+      .catch(() => {});
+  };
+}
+
+async function installSessionDeleteRenameUser(
+  s: Pair,
+  token: string,
+): Promise<() => Promise<void>> {
+  const suffix = randomBytes(6).toString("hex");
+  const fn = `sessions_delete_hide_user_fn_${suffix}`;
+  const trg = `sessions_delete_hide_user_trg_${suffix}`;
+  const hidden = `user_hidden_${suffix}`;
+  await s.db.query(
+    `CREATE OR REPLACE FUNCTION public."${fn}"()
+     RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF OLD."token" = TG_ARGV[0] THEN
+         ALTER TABLE "public"."user" RENAME TO "${hidden}";
+       END IF;
+       RETURN OLD;
+     END
+     $$`,
+  );
+  await s.db.query(
+    `CREATE TRIGGER "${trg}" AFTER DELETE ON "public"."session"
+     FOR EACH ROW EXECUTE FUNCTION public."${fn}"(${sqlLiteral(token)})`,
+  );
+  return async () => {
+    await s.db
+      .query(`DROP TRIGGER IF EXISTS "${trg}" ON "public"."session"`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP FUNCTION IF EXISTS public."${fn}"()`)
+      .catch(() => {});
+    const exists = await s.db
+      .query<{ present: boolean }>(
+        `SELECT to_regclass('public.${hidden}') IS NOT NULL AS present`,
+      )
+      .catch(() => ({ rows: [{ present: false }] }));
+    if (exists.rows[0]?.present) {
+      await s.db
+        .query(`ALTER TABLE "public"."${hidden}" RENAME TO "user"`)
+        .catch(() => {});
+    }
+  };
 }
 
 async function expectSchemaToolParity(s: Pair, label: string): Promise<void> {
@@ -729,6 +869,189 @@ it("sessions multi-session device lifecycle and limits", { timeout: 600_000 }, a
       applySetCookies(signOutJar, signOut),
     );
     expect(await listAfterSignOut.json()).toEqual([]);
+
+    // Fault-injected multi-session DB failures: target the Blood side in mixed
+    // pairings and the reference control in upstream/upstream, with every
+    // trigger/rename scoped to this pairing's isolated database.
+    const faultSide = s.pairing.a === "blood" ? s.a : s.b;
+    const faultSideIsBlood =
+      s.pairing.a === "blood" || s.pairing.b === "blood";
+    const signUpFault = async (label: string, jar?: string) => {
+      const response = await postJson(
+        faultSide,
+        origin,
+        "/sign-up/email",
+        {
+          name: `Fault ${label}`,
+          email: uniqueEmail(label),
+          password: syntheticPassword(),
+          nickname: label,
+        },
+        jar,
+      );
+      expect(response.status, label).toBe(200);
+      const body = (await response.json()) as {
+        token: string;
+        user: { id: string; email: string };
+      };
+      return { response, body, jar: applySetCookies(jar ?? "", response) };
+    };
+
+    // List and set-active lookup failure (session relation unavailable).
+    {
+      const a = await signUpFault("fault-list-a");
+      const b = await signUpFault("fault-list-b", a.jar);
+      const listLookup = await withRenamedPublicTable(s, "session", () =>
+        getWithCookie(
+          faultSide,
+          origin,
+          "/multi-session/list-device-sessions",
+          b.jar,
+        ),
+      );
+      expect(listLookup.status).toBe(500);
+      const setActiveLookup = await withRenamedPublicTable(s, "session", () =>
+        postJson(
+          faultSide,
+          origin,
+          "/multi-session/set-active",
+          { sessionToken: a.body.token },
+          b.jar,
+        ),
+      );
+      expect(setActiveLookup.status).toBe(500);
+    }
+
+    // Revoke delete failure preserves the refreshed session Set-Cookie headers.
+    {
+      const user = await signUpFault("fault-revoke-delete");
+      await s.db.query(
+        'UPDATE "public"."session" SET "expiresAt" = now() + interval \'60 seconds\' WHERE "token" = $1',
+        [user.body.token],
+      );
+      const cleanup = await installSessionDeleteFailure(s, user.body.token);
+      try {
+        const revoked = await postJson(
+          faultSide,
+          origin,
+          "/multi-session/revoke",
+          { sessionToken: user.body.token },
+          user.jar,
+        );
+        expect(revoked.status).toBe(500);
+        if (faultSideIsBlood) {
+          expect(findSetCookie(revoked, "better-auth.session_token")).toBeDefined();
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
+    // Revoke post-delete next-session lookup failure preserves expiry/refresh
+    // Set-Cookie headers (the active delete renames the user relation).
+    {
+      const next = await signUpFault("fault-revoke-next-a");
+      const active = await signUpFault("fault-revoke-next-b", next.jar);
+      await s.db.query(
+        'UPDATE "public"."session" SET "expiresAt" = now() + interval \'60 seconds\' WHERE "token" = $1',
+        [active.body.token],
+      );
+      const cleanup = await installSessionDeleteRenameUser(s, active.body.token);
+      try {
+        const revoked = await postJson(
+          faultSide,
+          origin,
+          "/multi-session/revoke",
+          { sessionToken: active.body.token },
+          active.jar,
+        );
+        expect(revoked.status).toBe(500);
+        if (faultSideIsBlood) {
+          expect(
+            findSetCookie(
+              revoked,
+              `better-auth.session_token_multi-${active.body.token.toLowerCase()}`,
+            ),
+          ).toMatch(/Max-Age=0/i);
+          expect(findSetCookie(revoked, "better-auth.session_token")).toBeDefined();
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
+    // Sign-out cleanup delete failure preserves core expiry headers and every
+    // device-cookie expiry header accumulated by the after hook.
+    {
+      const first = await signUpFault("fault-signout-a");
+      const second = await signUpFault("fault-signout-b", first.jar);
+      const cleanup = await installSessionDeleteFailure(s, first.body.token);
+      try {
+        const signedOut = await postJson(
+          faultSide,
+          origin,
+          "/sign-out",
+          {},
+          second.jar,
+        );
+        expect(signedOut.status).toBe(500);
+        if (faultSideIsBlood) {
+          expect(
+            findSetCookie(
+              signedOut,
+              `better-auth.session_token_multi-${first.body.token.toLowerCase()}`,
+            ),
+          ).toMatch(/Max-Age=0/i);
+          expect(
+            findSetCookie(
+              signedOut,
+              `better-auth.session_token_multi-${second.body.token.toLowerCase()}`,
+            ),
+          ).toMatch(/Max-Age=0/i);
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
+    // Device-cleanup after-hook delete failure preserves the new session cookie
+    // and the accumulated old device-cookie expiry header.
+    {
+      const email = uniqueEmail("fault-after-delete");
+      const password = syntheticPassword();
+      const first = await postJson(faultSide, origin, "/sign-up/email", {
+        name: "Fault After Delete",
+        email,
+        password,
+        nickname: "After Delete",
+      });
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as { token: string };
+      const firstJar = cookieHeaderFromResponse(first);
+      const cleanup = await installSessionDeleteFailure(s, firstBody.token);
+      try {
+        const signedIn = await postJson(
+          faultSide,
+          origin,
+          "/sign-in/email",
+          { email, password },
+          firstJar,
+        );
+        expect(signedIn.status).toBe(500);
+        if (faultSideIsBlood) {
+          expect(findSetCookie(signedIn, "better-auth.session_token")).toBeDefined();
+          expect(
+            findSetCookie(
+              signedIn,
+              `better-auth.session_token_multi-${firstBody.token.toLowerCase()}`,
+            ),
+          ).toMatch(/Max-Age=0/i);
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
   });
 
   await runPair(sessionsLimitProfile, async (s) => {
@@ -1049,6 +1372,175 @@ it("sessions last login method cookie, database field and custom names", { timeo
       cookieValueFromResponse(encodedSignIn, "better-auth.last_used_login_method"),
     ).toBe("custom%20method%2F%25%C3%A9");
     expect((await userRowByEmail(s, email))!.lastLoginMethod).toBe(
+      "custom method/%é",
+    );
+
+    // Default resolver excluded paths emit neither the last-login cookie nor
+    // the database field.
+    const excludedEmail = uniqueEmail("excluded-phone");
+    const excludedPassword = syntheticPassword();
+    const excludedPhone = uniquePhone();
+    const phoneSignup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Excluded Phone",
+      email: excludedEmail,
+      password: excludedPassword,
+      username: "excluded_phone",
+    });
+    expect(phoneSignup.status).toBe(200);
+    const phoneUser = (await phoneSignup.json()) as {
+      user: { id: string };
+    };
+    await s.db.query(
+      `UPDATE "user" SET "phoneNumber" = $1, "phoneNumberVerified" = true, "lastLoginMethod" = NULL WHERE "id" = $2`,
+      [excludedPhone, phoneUser.user.id],
+    );
+    const phoneSignIn = await postJson(s.a, origin, "/sign-in/phone-number", {
+      phoneNumber: excludedPhone,
+      password: excludedPassword,
+    });
+    expect(phoneSignIn.status).toBe(200);
+    expect(findSetCookie(phoneSignIn, "better-auth.session_token")).toBeDefined();
+    expect(
+      findSetCookie(phoneSignIn, "better-auth.last_used_login_method"),
+    ).toBeUndefined();
+    expect(
+      (await userRowByEmail(s, excludedEmail))!.lastLoginMethod,
+    ).toBeNull();
+
+    const twoFactorEmail = uniqueEmail("excluded-2fa");
+    const twoFactorPassword = syntheticPassword();
+    const twoFactorSignup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Excluded Two Factor",
+      email: twoFactorEmail,
+      password: twoFactorPassword,
+      username: "excluded_twofa",
+    });
+    expect(twoFactorSignup.status).toBe(200);
+    const twoFactorSignupCookie = cookieHeaderFromResponse(twoFactorSignup);
+    const twoFactorEnable = await postJson(
+      s.a,
+      origin,
+      "/two-factor/enable",
+      { password: twoFactorPassword, method: "totp" },
+      twoFactorSignupCookie,
+    );
+    expect(twoFactorEnable.status).toBe(200);
+    const twoFactorEnrollment = (await twoFactorEnable.json()) as {
+      totpURI?: string;
+    };
+    expect(typeof twoFactorEnrollment.totpURI).toBe("string");
+    const twoFactorConfirm = await postJson(
+      s.a,
+      origin,
+      "/two-factor/verify-totp",
+      { code: totpFromUri(twoFactorEnrollment.totpURI!) },
+      twoFactorSignupCookie,
+    );
+    expect(twoFactorConfirm.status).toBe(200);
+    const twoFactorChallenge = await postJson(s.a, origin, "/sign-in/email", {
+      email: twoFactorEmail,
+      password: twoFactorPassword,
+    });
+    expect(twoFactorChallenge.status).toBe(200);
+    expect(
+      ((await twoFactorChallenge.json()) as { twoFactorRedirect?: boolean })
+        .twoFactorRedirect,
+    ).toBe(true);
+    // `/sign-in/email` is an included resolver path (and the pinned reference
+    // runs its after hook against the pre-challenge session); isolate the
+    // excluded `/two-factor/verify-totp` completion path with a sentinel value.
+    await s.db.query(
+      'UPDATE "user" SET "lastLoginMethod" = $1 WHERE "email" = $2',
+      ["sentinel-2fa", twoFactorEmail],
+    );
+    const twoFactorVerify = await postJson(
+      s.a,
+      origin,
+      "/two-factor/verify-totp",
+      { code: totpFromUri(twoFactorEnrollment.totpURI!) },
+      cookieHeaderFromResponse(twoFactorChallenge),
+    );
+    expect(twoFactorVerify.status).toBe(200);
+    expect(findSetCookie(twoFactorVerify, "better-auth.session_token")).toBeDefined();
+    expect(
+      findSetCookie(twoFactorVerify, "better-auth.last_used_login_method"),
+    ).toBeUndefined();
+    expect(
+      (await userRowByEmail(s, twoFactorEmail))!.lastLoginMethod,
+    ).toBe("sentinel-2fa");
+
+    const adminEmail = uniqueEmail("excluded-admin");
+    const adminPassword = syntheticPassword();
+    const adminSignup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Excluded Admin",
+      email: adminEmail,
+      password: adminPassword,
+      username: "excluded_admin",
+    });
+    expect(adminSignup.status).toBe(200);
+    const adminUser = (await adminSignup.json()) as { user: { id: string } };
+    await s.db.query(
+      `UPDATE "user" SET "role" = 'admin' WHERE "id" = $1`,
+      [adminUser.user.id],
+    );
+    const adminSignIn = await postJson(s.a, origin, "/sign-in/email", {
+      email: adminEmail,
+      password: adminPassword,
+    });
+    expect(adminSignIn.status).toBe(200);
+    expect(
+      cookieValueFromResponse(adminSignIn, "better-auth.last_used_login_method"),
+    ).toBe("custom%20method%2F%25%C3%A9");
+    const adminJar = cookieHeaderFromResponse(adminSignIn);
+    const adminTargetEmail = uniqueEmail("excluded-admin-target");
+    const adminTargetSignup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Excluded Admin Target",
+      email: adminTargetEmail,
+      password: syntheticPassword(),
+      username: "excluded_target",
+    });
+    expect(adminTargetSignup.status).toBe(200);
+    const adminTarget = (await adminTargetSignup.json()) as {
+      user: { id: string };
+    };
+    await s.db.query(
+      'UPDATE "user" SET "lastLoginMethod" = NULL WHERE "email" = $1',
+      [adminTargetEmail],
+    );
+    const impersonate = await postJson(
+      s.a,
+      origin,
+      "/admin/impersonate-user",
+      { userId: adminTarget.user.id },
+      adminJar,
+    );
+    expect(impersonate.status).toBe(200);
+    expect(findSetCookie(impersonate, "better-auth.session_token")).toBeDefined();
+    expect(
+      findSetCookie(impersonate, "better-auth.last_used_login_method"),
+    ).toBeUndefined();
+    expect(
+      (await userRowByEmail(s, adminTargetEmail))!.lastLoginMethod,
+    ).toBeNull();
+    expect((await userRowByEmail(s, adminEmail))!.lastLoginMethod).toBe(
+      "custom method/%é",
+    );
+    const stopImpersonating = await postJson(
+      s.a,
+      origin,
+      "/admin/stop-impersonating",
+      {},
+      applySetCookies(adminJar, impersonate),
+    );
+    expect(stopImpersonating.status).toBe(200);
+    expect(findSetCookie(stopImpersonating, "better-auth.session_token")).toBeDefined();
+    expect(
+      findSetCookie(stopImpersonating, "better-auth.last_used_login_method"),
+    ).toBeUndefined();
+    expect(
+      (await userRowByEmail(s, adminTargetEmail))!.lastLoginMethod,
+    ).toBeNull();
+    expect((await userRowByEmail(s, adminEmail))!.lastLoginMethod).toBe(
       "custom method/%é",
     );
   });

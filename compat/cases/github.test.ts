@@ -2489,6 +2489,13 @@ describe("github profile and TOML validation", () => {
     expect(serverContextToml).toContain(
       `server_context_json = ${JSON.stringify(JSON.stringify({ tenant: "acme", role: "member" }))}`,
     );
+    const standaloneServerContextToml = renderBloodHostConfig(
+      githubServerContextProfile,
+      { includeProbeFixtures: false },
+    );
+    expect(standaloneServerContextToml).toContain(
+      `server_context_json = ${JSON.stringify(JSON.stringify({ tenant: "acme", role: "member" }))}`,
+    );
   });
 
   it("rejects unsupported OAuth/account callbacks, providers and fields", () => {
@@ -2639,6 +2646,22 @@ describe("github profile and TOML validation", () => {
           label: "unknown-oauth-key",
           toml: base.replace("[auth.oauth]\n", "[auth.oauth]\nunknown_key = true\n"),
           code: "unknown_config_key",
+        },
+        {
+          label: "invalid-server-context-json",
+          toml: base.replace(
+            "[auth.oauth]\n",
+            '[auth.oauth]\nserver_context_json = "{bad"\n',
+          ),
+          code: "invalid_config",
+        },
+        {
+          label: "non-object-server-context-json",
+          toml: base.replace(
+            "[auth.oauth]\n",
+            '[auth.oauth]\nserver_context_json = "[1,2]"\n',
+          ),
+          code: "invalid_config",
         },
         {
           label: "unknown-github-key",
