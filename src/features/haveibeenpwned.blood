@@ -1,0 +1,326 @@
+namespace bloody_auth
+
+// Have I Been Pwned password exposure checks implementing the pinned Better
+// Auth v1.7.31 `have-i-been-pwned` plugin. Only the first five uppercase hex
+// characters of the SHA-1 digest leave the host; response suffix/count lines
+// are parsed strictly locally.
+
+pub const HAVEIBEENPWNED_ERROR_CODE: str = "PASSWORD_COMPROMISED"
+pub const HAVEIBEENPWNED_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+pub const HAVEIBEENPWNED_INVALID_COUNT: str = "Invalid password compromise count"
+pub const HAVEIBEENPWNED_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991u64
+
+pub fn haveibeenpwned_sha1_hex_upper(password: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(password)
+    let digest: [u8; 20] = std.crypto.sha1(bytes.view_of())
+    let lower: str = std.enc.hex_str(digest)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < lower.len() {
+        let b: u8 = lower.byte(i)
+        let upper: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        std.text.push_byte(mut out, upper)
+        i += 1u64
+    }
+    out
+}
+
+pub fn haveibeenpwned_hash_prefix(password: str) -> str {
+    let hash: str = haveibeenpwned_sha1_hex_upper(password)
+    hash[0u64..5u64].clone()
+}
+
+pub fn haveibeenpwned_hash_suffix(password: str) -> str {
+    let hash: str = haveibeenpwned_sha1_hex_upper(password)
+    hash[5u64..hash.len()].clone()
+}
+
+priv fn hibp_ascii_eq_ignore_case(left: str, right: str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        let a: u8 = left.byte(i)
+        let b: u8 = right.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hibp_parse_canonical_count(text: str) -> Option<u64> {
+    if text == "0" {
+        return Option.Some(0u64)
+    }
+    if text.is_empty() {
+        return Option.None
+    }
+    let first: u8 = text.byte(0u64)
+    if first < 49u8 || first > 57u8 {
+        return Option.None
+    }
+    let mut_value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if mut_value > (HAVEIBEENPWNED_MAX_SAFE_INTEGER - digit) / 10u64 {
+            return Option.None
+        }
+        mut_value = mut_value * 10u64 + digit
+        i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+/// Strict local parse of a Pwned Passwords range response mirroring upstream
+/// `getPasswordCompromiseCount`: split on LF with optional CR, compare the
+/// first matching suffix line case-insensitively, require a canonical
+/// non-negative safe-integer count, and return the first matching count.
+pub fn haveibeenpwned_parse_count(
+    response: str,
+    suffix_upper: str,
+) -> Result<u64, AuthError> {
+    let suffix: str = suffix_upper.clone()
+    let prefix_len: u64 = suffix.len() + 1u64
+    for raw_line in response.split("\n") {
+        let mut_line: str = raw_line.clone()
+        if mut_line.len() > 0u64
+            && mut_line.byte(mut_line.len() - 1u64) == 13u8
+        {
+            mut_line = mut_line[0u64..mut_line.len() - 1u64].clone()
+        }
+        if mut_line.len() < prefix_len {
+            continue
+        }
+        let line_prefix: str = mut_line[0u64..prefix_len].clone()
+        let expected_prefix: str = "${suffix}:"
+        if !hibp_ascii_eq_ignore_case(line_prefix, expected_prefix) {
+            continue
+        }
+        let count_text: str = mut_line[prefix_len..mut_line.len()].clone()
+        match hibp_parse_canonical_count(count_text) {
+            .Some(count) => return Result.Ok(count),
+            .None => return Result.Err(AuthError.new(
+                .Internal,
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                HAVEIBEENPWNED_INVALID_COUNT.clone(),
+            )),
+        }
+    }
+    Result.Ok(0u64)
+}
+
+priv fn hibp_generic_error() -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "".clone(),
+        HIBP_SERVICE_UNAVAILABLE_MESSAGE.clone(),
+    )
+}
+
+priv fn hibp_status_error(status: u16) -> AuthError {
+    AuthError.new(
+        .Internal,
+        500u16,
+        "".clone(),
+        "Failed to check password. Status: ${status}",
+    )
+}
+
+pub fn hibp_compromised_error(config: Config) -> AuthError {
+    let message: str = if config.haveibeenpwned.custom_password_compromised_message.is_empty() {
+        HIBP_DEFAULT_MESSAGE.clone()
+    } else {
+        config.haveibeenpwned.custom_password_compromised_message.clone()
+    };
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        HAVEIBEENPWNED_ERROR_CODE.clone(),
+        message,
+    )
+}
+
+priv fn hibp_endpoint_base(endpoint: str) -> str {
+    let end: u64 = endpoint.len
+    while end > 0u64 && endpoint.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    endpoint[0u64..end].clone()
+}
+
+pub fn haveibeenpwned_range_url(config: Config, prefix: str) -> str {
+    let base: str = hibp_endpoint_base(config.haveibeenpwned.endpoint.clone())
+    "${base}/range/${prefix}"
+}
+
+priv fn hibp_timeout(settings: HaveIBeenPwnedSettings) -> http.ClientTimeout {
+    let ms: u64 = settings.timeout_ms
+    http.ClientTimeout {
+        connect_ms: ms,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+}
+
+/// Query the Pwned Passwords range API using only the five-character SHA-1
+/// prefix. Network failures, timeouts, non-2xx responses and malformed counts
+/// fail closed with the pinned internal error messages.
+pub fn haveibeenpwned_check_password(
+    config: Config,
+    password: str,
+) -> Result<bool, AuthError> needs { http.Client } {
+    let settings: HaveIBeenPwnedSettings = config.haveibeenpwned
+    let hash: str = haveibeenpwned_sha1_hex_upper(password)
+    let prefix: str = hash[0u64..5u64].clone()
+    let suffix: str = hash[5u64..hash.len()].clone()
+    let url: str = haveibeenpwned_range_url(config.clone(), prefix.clone())
+    let base: http.ClientRequest = http.ClientRequest.get(url)
+    let header_attempt: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(base
+            .with_header("Add-Padding".clone(), "true".clone())?
+            .with_header("User-Agent".clone(), "BetterAuth Password Checker".clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let prepared: http.ClientRequest = match header_attempt {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(hibp_generic_error()),
+    };
+    let request: http.ClientRequest = prepared
+        .with_timeout(hibp_timeout(settings.clone()))
+        .with_max_response_bytes(HAVEIBEENPWNED_MAX_RESPONSE_BYTES)
+    let attempt: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(request)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let response: http.ClientResponse = match attempt {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(hibp_generic_error()),
+    };
+    if response.status < 200u16 || response.status >= 300u16 {
+        return Result.Err(hibp_status_error(response.status))
+    }
+    let text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => return Result.Err(hibp_generic_error()),
+    };
+    let count: Result<u64, AuthError> =
+        haveibeenpwned_parse_count(text, suffix.clone())
+    match count {
+        .Ok(value) => Result.Ok(value > 0u64),
+        .Err(_) => Result.Err(hibp_generic_error()),
+    }
+}
+
+/// Pinned `isPasswordCompromised(password)` behavior over the configured
+/// endpoint. Exposed through the trusted typed façade and direct probes only.
+pub fn is_password_compromised(
+    config: Config,
+    password: str,
+) -> Result<bool, AuthError> needs { http.Client } {
+    haveibeenpwned_check_password(config, password)
+}
+
+pub fn haveibeenpwned_path_selected(
+    config: Config,
+    endpoint_path: str,
+) -> bool {
+    if !config.features.haveibeenpwned || !config.haveibeenpwned.enabled {
+        return false
+    }
+    if endpoint_path.is_empty() || endpoint_path == "/" {
+        return false
+    }
+    for path in config.haveibeenpwned.paths.clone() {
+        if path == endpoint_path {
+            return true
+        }
+    }
+    false
+}
+
+/// Wrapped password hashing for request handlers: when the current endpoint
+/// path is configured for exposure checks, query HIBP before the scrypt hash
+/// and before any credential/user write.
+pub fn password_hash_at(
+    config: Config,
+    endpoint_path: str,
+    password: str,
+) -> Result<str, AuthError> needs { http.Client, std.sys.Random, PasswordKdfBudget } {
+    if haveibeenpwned_path_selected(config.clone(), endpoint_path) {
+        let compromised: bool =
+            haveibeenpwned_check_password(config.clone(), password.clone())?
+        if compromised {
+            return Result.Err(hibp_compromised_error(config))
+        }
+    }
+    let outcome: Result<str, AuthError> = try {
+        Result.Ok(hash_password(password)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    outcome
+}
+
+/// Convert a HIBP rejection into the route error reply; other hashing failures
+/// keep the existing empty 500 behavior.
+pub fn password_hash_error_reply(err: AuthError) -> Option<Reply> {
+    if err.code == HAVEIBEENPWNED_ERROR_CODE {
+        return Option.Some(error_reply(err))
+    }
+    if err.status == 500u16 && err.code.is_empty() {
+        // Upstream INTERNAL_SERVER_ERROR bodies carry only `message` (no code).
+        let body: str = "{\"message\":${json_quote(err.message.clone())}}"
+        let reply: Reply = Reply.bytes(500u16, std.bytes.of_str(body))
+        return Option.Some(reply.with_added_header(
+            "Content-Type".clone(),
+            "application/json".clone(),
+        ))
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and dispatch interface
+// ---------------------------------------------------------------------------
+
+pub fn haveibeenpwned_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.haveibeenpwned || !config.haveibeenpwned.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "haveibeenpwned feature is not enabled".clone(),
+        )
+    }
+    Feature {
+        name: "haveibeenpwned".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        ..Feature.new("haveibeenpwned")
+    }
+}
+
+/// HIBP adds password-hash wrapping only; no synthetic HTTP routes are mounted.
+pub fn haveibeenpwned_handle(_call: Call) -> Reply fails { AuthError } {
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}

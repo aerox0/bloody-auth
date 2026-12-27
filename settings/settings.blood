@@ -2717,6 +2717,217 @@ priv fn resolve_oauth_runtime(
     }
 }
 
+priv fn parse_captcha_provider_name(
+    text: str,
+) -> bloody_auth.CaptchaProvider fails { HostError } {
+    if text == "cloudflare-turnstile" {
+        .CloudflareTurnstile
+    } else if text == "google-recaptcha" {
+        .GoogleRecaptcha
+    } else if text == "hcaptcha" {
+        .HCaptcha
+    } else if text == "captchafox" {
+        .CaptchaFox
+    } else if text == "vercel-botid" {
+        .VercelBotId
+    } else {
+        fail invalid_config("unknown captcha provider")
+    }
+}
+
+priv fn parse_captcha_botid_validation(
+    text: str,
+) -> bloody_auth.CaptchaBotIdValidation fails { HostError } {
+    if text == "default" {
+        .Default
+    } else if text == "allow" {
+        .Allow
+    } else if text == "deny" {
+        .Deny
+    } else if text == "verified_bot" {
+        .VerifiedBot
+    } else {
+        fail invalid_config("unknown captcha botid validation")
+    }
+}
+
+priv fn parse_captcha(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.CaptchaSettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.CaptchaSettings =
+        bloody_auth.CaptchaSettings.default()
+    match table_field(auth, "captcha")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "provider".clone(),
+                "secret_key_env".clone(),
+                "endpoints".clone(),
+                "site_verify_url_env".clone(),
+                "site_verify_url_override".clone(),
+                "expected_action".clone(),
+                "allowed_hostnames".clone(),
+                "min_score".clone(),
+                "site_key".clone(),
+                "timeout_ms".clone(),
+                "botid_endpoint_env".clone(),
+                "botid_endpoint".clone(),
+                "botid_token_env".clone(),
+                "botid_validation".clone(),
+                "botid_verified_bot_name".clone(),
+                "botid_verified_bot_category".clone(),
+            ], "auth.captcha")?
+            let provider: bloody_auth.CaptchaProvider =
+                parse_captcha_provider_name(required_str(table.clone(), "provider")?)?
+            let secret_key: str = match opt_str_option(table.clone(), "secret_key_env".clone())? {
+                .Some(name) => resolve_env_required(name, "missing_check_config")?,
+                .None => "".clone(),
+            };
+            let mut_endpoints: Vec<str> = opt_str_array(
+                table.clone(),
+                "endpoints".clone(),
+                defaults.endpoints.clone(),
+            )?
+            if mut_endpoints.len() == 0u64 {
+                mut_endpoints = defaults.endpoints.clone()
+            }
+            let direct_verify_url: str = opt_str(
+                table.clone(),
+                "site_verify_url_override".clone(),
+                "".clone(),
+            )?
+            let verify_env: str = opt_str(
+                table.clone(),
+                "site_verify_url_env".clone(),
+                "".clone(),
+            )?
+            if !direct_verify_url.is_empty() && !verify_env.is_empty() {
+                fail invalid_config("site_verify_url_override and site_verify_url_env cannot both be set")
+            }
+            let site_verify_url_override: Option<str> = if !verify_env.is_empty() {
+                let value: str = resolve_env_required(verify_env, "missing_check_config")?
+                if !valid_https_endpoint(value.clone()) {
+                    fail invalid_config("invalid captcha site verify URL")
+                }
+                Option.Some(value)
+            } else if !direct_verify_url.is_empty() {
+                Option.Some(direct_verify_url)
+            } else {
+                Option.None
+            };
+            let min_score: f64 = match opt_f64_option(table.clone(), "min_score".clone())? {
+                .Some(value) => value,
+                .None => defaults.min_score,
+            };
+            let botid_endpoint: str = match opt_str_option(table.clone(), "botid_endpoint_env".clone())? {
+                .Some(name) => {
+                    let value: str = resolve_env_required(name, "missing_check_config")?
+                    if !valid_https_endpoint(value.clone()) {
+                        fail invalid_config("invalid captcha botid endpoint")
+                    }
+                    value
+                },
+                .None => match opt_str_option(table.clone(), "botid_endpoint".clone())? {
+                    .Some(value) => value,
+                    .None => defaults.botid_endpoint.clone(),
+                },
+            };
+            let botid_token: str = match opt_str_option(table.clone(), "botid_token_env".clone())? {
+                .Some(name) => resolve_env_required(name, "missing_check_config")?,
+                .None => "".clone(),
+            };
+            let botid_validation: bloody_auth.CaptchaBotIdValidation =
+                parse_captcha_botid_validation(opt_str(
+                    table.clone(),
+                    "botid_validation".clone(),
+                    "default".clone(),
+                )?)?
+            bloody_auth.CaptchaSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.captcha)?,
+                provider: provider,
+                secret_key: secret_key,
+                endpoints: mut_endpoints,
+                site_verify_url_override: site_verify_url_override,
+                expected_action: opt_str_option(table.clone(), "expected_action".clone())?,
+                allowed_hostnames: opt_str_array(
+                    table.clone(),
+                    "allowed_hostnames".clone(),
+                    defaults.allowed_hostnames.clone(),
+                )?,
+                min_score: min_score,
+                site_key: opt_str_option(table.clone(), "site_key".clone())?,
+                timeout_ms: opt_u64(table.clone(), "timeout_ms", defaults.timeout_ms)?,
+                botid_endpoint: botid_endpoint,
+                botid_token: botid_token,
+                botid_validation: botid_validation,
+                botid_verified_bot_name: opt_str_option(
+                    table.clone(),
+                    "botid_verified_bot_name".clone(),
+                )?,
+                botid_verified_bot_category: opt_str_option(
+                    table,
+                    "botid_verified_bot_category".clone(),
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_haveibeenpwned(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.HaveIBeenPwnedSettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.HaveIBeenPwnedSettings =
+        bloody_auth.HaveIBeenPwnedSettings.default()
+    match table_field(auth, "haveibeenpwned")? {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "custom_password_compromised_message".clone(),
+                "paths".clone(),
+                "endpoint_env".clone(),
+                "endpoint".clone(),
+                "timeout_ms".clone(),
+            ], "auth.haveibeenpwned")?
+            let endpoint: str = match opt_str_option(table.clone(), "endpoint_env".clone())? {
+                .Some(name) => {
+                    let value: str = resolve_env_required(name, "missing_check_config")?
+                    if !valid_https_endpoint(value.clone()) {
+                        fail invalid_config("invalid haveibeenpwned endpoint")
+                    }
+                    value
+                },
+                .None => match opt_str_option(table.clone(), "endpoint".clone())? {
+                    .Some(value) => value,
+                    .None => defaults.endpoint.clone(),
+                },
+            };
+            let paths: Vec<str> = match table.get("paths") {
+                .None => defaults.paths.clone(),
+                .Some(_) => opt_str_array(
+                    table.clone(),
+                    "paths".clone(),
+                    defaults.paths.clone(),
+                )?,
+            };
+            bloody_auth.HaveIBeenPwnedSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.haveibeenpwned)?,
+                custom_password_compromised_message: opt_str(
+                    table.clone(),
+                    "custom_password_compromised_message",
+                    defaults.custom_password_compromised_message.clone(),
+                )?,
+                paths: paths,
+                endpoint: endpoint,
+                timeout_ms: opt_u64(table, "timeout_ms", defaults.timeout_ms)?,
+            }
+        },
+    }
+}
+
 priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostError } {
     let defaults: bloody_auth.Features = bloody_auth.Features.default()
     match table_field(auth, "features")? {
@@ -2741,6 +2952,8 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "multi_session".clone(),
                 "last_login_method".clone(),
                 "custom_session".clone(),
+                "captcha".clone(),
+                "haveibeenpwned".clone(),
             ], "auth.features")?
             bloody_auth.Features {
                 email_and_password: opt_bool(table.clone(), "email_and_password", defaults.email_and_password)?,
@@ -2760,7 +2973,9 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 additional_fields: opt_bool(table.clone(), "additional_fields", defaults.additional_fields)?,
                 multi_session: opt_bool(table.clone(), "multi_session", defaults.multi_session)?,
                 last_login_method: opt_bool(table.clone(), "last_login_method", defaults.last_login_method)?,
-                custom_session: opt_bool(table, "custom_session", defaults.custom_session)?,
+                custom_session: opt_bool(table.clone(), "custom_session", defaults.custom_session)?,
+                captcha: opt_bool(table.clone(), "captcha", defaults.captcha)?,
+                haveibeenpwned: opt_bool(table, "haveibeenpwned", defaults.haveibeenpwned)?,
             }
         },
     }
@@ -5104,6 +5319,8 @@ pub fn load_settings(
         "multi_session".clone(),
         "last_login_method".clone(),
         "custom_session".clone(),
+        "captcha".clone(),
+        "haveibeenpwned".clone(),
         "max_body_bytes".clone(),
         "max_header_bytes".clone(),
         "rate_limit_enabled".clone(),
@@ -5158,6 +5375,10 @@ pub fn load_settings(
         parse_last_login_method(auth.clone(), features.clone())?
     let custom_session: bloody_auth.CustomSessionSettings =
         parse_custom_session(auth.clone(), features.clone())?
+    let captcha: bloody_auth.CaptchaSettings =
+        parse_captcha(auth.clone(), features.clone())?
+    let haveibeenpwned: bloody_auth.HaveIBeenPwnedSettings =
+        parse_haveibeenpwned(auth.clone(), features.clone())?
     let generic_oauth: bloody_auth.GenericOAuthSettings =
         parse_generic_oauth(auth.clone(), features.clone())?
     let oauth_popup: bloody_auth.OAuthPopupSettings =
@@ -5368,6 +5589,8 @@ pub fn load_settings(
         multi_session: multi_session,
         last_login_method: last_login_method,
         custom_session: custom_session,
+        captcha: captcha,
+        haveibeenpwned: haveibeenpwned,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

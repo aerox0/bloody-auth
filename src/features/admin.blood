@@ -970,6 +970,7 @@ pub fn admin_handle_op(
     std.sys.Random,
     PasswordKdfBudget,
     CacheSigner,
+    http.Client,
 } {
     if op_id == "setRole" {
         admin_handle_set_role(call)
@@ -1007,6 +1008,7 @@ pub fn admin_handle_op(
 }
 
 pub fn admin_handle(call: Call) -> Reply needs {
+    http.Client,
     sql.Db,
     IdentityHooks,
     std.sys.Clock,
@@ -1234,8 +1236,10 @@ pub fn admin_handle_create_user(call: Call) -> Reply needs {
     std.sys.Random,
     PasswordKdfBudget,
     CacheSigner,
+    http.Client,
 } {
     let config: Config = call.config.clone()
+    let endpoint_path: str = relative_path(call.path.clone(), call.base_path.clone())
     let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
     let (keys, values) = match parsed {
         .Ok(pair) => pair,
@@ -1247,7 +1251,7 @@ pub fn admin_handle_create_user(call: Call) -> Reply needs {
             .Err(reply) => return reply,
         }
     let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(admin_create_user_inner(config, auth_opt, keys, values)?)
+        Result.Ok(admin_create_user_inner(config, auth_opt, keys, values, endpoint_path)?)
     } catch {
         err => Result.Err(err)
     };
@@ -1262,12 +1266,14 @@ priv fn admin_create_user_inner(
     auth_opt: Option<AdminAuth>,
     keys: Vec<str>,
     values: Vec<std.json.Value>,
+    endpoint_path: str,
 ) -> Reply needs {
     sql.Db,
     IdentityHooks,
     std.sys.Clock,
     std.sys.Random,
     PasswordKdfBudget,
+    http.Client,
 } fails { AuthError } {
     match auth_opt.clone() {
         .Some(auth) => if !admin_can(config.clone(), auth, "user".clone(), "create".clone()) {
@@ -1420,9 +1426,12 @@ priv fn admin_create_user_inner(
         .None => (),
     }
     let encoded_password: Option<str> = match password {
-        .Some(text) => match try_hash_password(text) {
+        .Some(text) => match password_hash_at(config.clone(), endpoint_path.clone(), text) {
             .Ok(value) => Option.Some(value),
-            .Err(_) => fail admin_auth_error(500u16, "FAILED_TO_CREATE_USER".clone(), admin_code_message("FAILED_TO_CREATE_USER".clone())),
+            .Err(err) => match password_hash_error_reply(err) {
+                .Some(reply) => return reply,
+                .None => fail admin_auth_error(500u16, "FAILED_TO_CREATE_USER".clone(), admin_code_message("FAILED_TO_CREATE_USER".clone())),
+            },
         },
         .None => Option.None,
     }
@@ -2801,8 +2810,10 @@ pub fn admin_handle_set_user_password(call: Call) -> Reply needs {
     std.sys.Random,
     PasswordKdfBudget,
     CacheSigner,
+    http.Client,
 } {
     let config: Config = call.config.clone()
+    let endpoint_path: str = relative_path(call.path.clone(), call.base_path.clone())
     let parsed: Result<(Vec<str>, Vec<std.json.Value>), Reply> = org_parse_body(call.clone())
     let (keys, values) = match parsed {
         .Ok(pair) => pair,
@@ -2814,7 +2825,7 @@ pub fn admin_handle_set_user_password(call: Call) -> Reply needs {
             .Err(reply) => return reply,
         }
     let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(admin_set_user_password_inner(config, auth, keys, values)?)
+        Result.Ok(admin_set_user_password_inner(config, auth, keys, values, endpoint_path)?)
     } catch {
         err => Result.Err(err)
     };
@@ -2829,7 +2840,8 @@ priv fn admin_set_user_password_inner(
     auth: AdminAuth,
     keys: Vec<str>,
     values: Vec<std.json.Value>,
-) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random, PasswordKdfBudget } fails { AuthError } {
+    endpoint_path: str,
+) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random, PasswordKdfBudget, http.Client } fails { AuthError } {
     if !admin_can(config.clone(), auth, "user".clone(), "set-password".clone()) {
         fail admin_auth_error(403u16, "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PASSWORD".clone(), admin_code_message("YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PASSWORD".clone()))
     }
@@ -2884,9 +2896,12 @@ priv fn admin_set_user_password_inner(
         .Some(_) => (),
         .None => return admin_error(404u16, "USER_NOT_FOUND".clone()),
     }
-    let encoded: str = match try_hash_password(password) {
+    let encoded: str = match password_hash_at(config.clone(), endpoint_path.clone(), password) {
         .Ok(value) => value,
-        .Err(_) => return Reply.empty(500u16),
+        .Err(err) => match password_hash_error_reply(err) {
+            .Some(reply) => return reply,
+            .None => return Reply.empty(500u16),
+        },
     }
     let account_opt: Option<Account> =
         find_credential_account_with_config(config.clone(), target_id.clone())?

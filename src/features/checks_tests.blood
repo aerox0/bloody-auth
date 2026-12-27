@@ -1,0 +1,857 @@
+namespace bloody_auth
+
+priv fn checks_test_secret() -> str {
+    "synthetic-checks-test-secret-0123456789".clone()
+}
+
+priv fn checks_test_base() -> Config {
+    let secret: str = checks_test_secret()
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn checks_test_config() -> Config {
+    Config {
+        features: Features {
+            captcha: true,
+            haveibeenpwned: true,
+            ..Features.default()
+        },
+        captcha: CaptchaSettings {
+            enabled: true,
+            provider: .CloudflareTurnstile,
+            secret_key: "synthetic-captcha-secret".clone(),
+            timeout_ms: 2000u64,
+            ..CaptchaSettings.default()
+        },
+        haveibeenpwned: HaveIBeenPwnedSettings {
+            enabled: true,
+            endpoint: "https://api.pwnedpasswords.com".clone(),
+            timeout_ms: 2000u64,
+            ..HaveIBeenPwnedSettings.default()
+        },
+        ..checks_test_base()
+    }
+}
+
+priv fn checks_test_call(config: Config, path: str, headers: Vec<Header>) -> Call {
+    let route_path: str = relative_path(
+        "/api/auth/sign-up/email".clone(),
+        config.base_path.clone(),
+    )
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        allowed_media_types_for_path(route_path),
+        .None,
+        .None,
+        .None,
+    )
+    Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.Some("http://127.0.0.1".clone()),
+        method: http.Method.Post,
+        path: path.clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "127.0.0.1".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 2u64,
+        cookie: Option.None,
+        user_agent: Option.Some("synthetic-checks-agent".clone()),
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        headers: headers.clone(),
+    }
+}
+
+priv fn checks_header(name: str, value: str) -> Vec<Header> {
+    let headers: Vec<Header> = Vec.new<Header>()
+    headers.push(Header { name: name.clone(), value: value.clone() })
+    headers
+}
+
+priv fn checks_json_route(
+    method: http.Method,
+    path: str,
+    status: u16,
+    body: str,
+) -> http.StubRoute {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Type".clone(), "application/json".clone()) ?? ()
+    http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        status,
+        headers,
+        std.bytes.of_str(body),
+    )
+}
+
+test "checks_sha1_vectors_and_hibp_parse" {
+    assert haveibeenpwned_sha1_hex_upper("".clone())
+        == "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709"
+    assert haveibeenpwned_sha1_hex_upper("abc".clone())
+        == "A9993E364706816ABA3E25717850C26C9CD0D89D"
+    assert haveibeenpwned_sha1_hex_upper("password".clone())
+        == "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8"
+    assert haveibeenpwned_hash_prefix("password".clone()) == "5BAA6"
+    assert haveibeenpwned_hash_suffix("password".clone())
+        == "1E4C9B93F3F0682250B6CF8331B7EE68FD8"
+
+    let suffix: str = "1E4C9B93F3F0682250B6CF8331B7EE68FD8".clone()
+    let response: str =
+        "0000000000000000000000000000000000:0\r\n1e4c9b93f3f0682250b6cf8331b7ee68fd8:42\r\n${suffix}:99\n"
+    assert haveibeenpwned_parse_count(response, suffix.clone())? == 42u64
+    assert haveibeenpwned_parse_count(
+        "${suffix}:0\n".clone(),
+        suffix.clone(),
+    )? == 0u64
+    assert haveibeenpwned_parse_count(
+        "0000000000000000000000000000000000:9\n".clone(),
+        suffix.clone(),
+    )? == 0u64
+    assert haveibeenpwned_parse_count("".clone(), suffix.clone())? == 0u64
+    // First matching line wins; later lines are ignored.
+    assert haveibeenpwned_parse_count(
+        "${suffix}:3\n${suffix}:8\n".clone(),
+        suffix.clone(),
+    )? == 3u64
+    // Partial suffix matches are ignored.
+    assert haveibeenpwned_parse_count(
+        "${suffix}:bad\n".clone(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".clone(),
+    )? == 0u64
+
+    for bad in ["", "   ", "invalid", "00", "01", "+1", "-1", "1.0", "1e3"] {
+        let outcome: Result<u64, AuthError> = try {
+            Result.Ok(haveibeenpwned_parse_count(
+                "${suffix}:${bad}\n".clone(),
+                suffix.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message == HAVEIBEENPWNED_INVALID_COUNT,
+        }
+    }
+    let too_large: Result<u64, AuthError> = try {
+        Result.Ok(haveibeenpwned_parse_count(
+            "${suffix}:9007199254740992\n".clone(),
+            suffix.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    assert too_large is Result.Err { .. }
+}
+
+test "checks_hibp_http_requests_errors_and_hash_wrapping" {
+    let config: Config = checks_test_config()
+    validate_config(config.clone())?
+    let password: str = "password".clone()
+    let prefix: str = "5BAA6".clone()
+    let suffix: str = "1E4C9B93F3F0682250B6CF8331B7EE68FD8".clone()
+    let path: str = "/range/5BAA6".clone()
+
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Get,
+            path.clone(),
+            200u16,
+            "${suffix}:42\r\n0000000000000000000000000000000000:0\r\n".clone(),
+        ))
+    provide { http.Client.Stub(stub), std.sys.Random.Fixed, PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES) } {
+        let compromised: bool =
+            haveibeenpwned_check_password(config.clone(), password.clone())?
+        assert compromised
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].method is http.Method.Get
+        assert requests[0u64].url
+            == "https://api.pwnedpasswords.com/range/${prefix}"
+        assert requests[0u64].headers.get("add-padding".clone())
+            == Option.Some("true".clone())
+        assert requests[0u64].headers.get("user-agent".clone())
+            == Option.Some("BetterAuth Password Checker".clone())
+        assert !requests[0u64].url.contains(suffix.clone())
+
+        let compromised_result: Result<str, AuthError> = try {
+            Result.Ok(password_hash_at(
+                config.clone(),
+                "/sign-up/email".clone(),
+                password.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match compromised_result {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 400u16
+                assert err.code == "PASSWORD_COMPROMISED"
+                assert err.message == HIBP_DEFAULT_MESSAGE
+            },
+        }
+
+        // Non-configured endpoint skips the check entirely.
+        http.ClientStubCtrl.clear_requests()
+        let hashed: str = password_hash_at(
+            config.clone(),
+            "/sign-in/email".clone(),
+            password.clone(),
+        )?
+        assert hashed.len == PASSWORD_RECORD_LEN
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Configured custom paths and custom error message.
+        let custom: Config = Config {
+            haveibeenpwned: HaveIBeenPwnedSettings {
+                custom_password_compromised_message: "Pick another password".clone(),
+                paths: ["/sign-in/email".clone()],
+                ..config.haveibeenpwned.clone()
+            },
+            ..config.clone()
+        }
+        let custom_result: Result<str, AuthError> = try {
+            Result.Ok(password_hash_at(
+                custom.clone(),
+                "/sign-in/email".clone(),
+                password.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match custom_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message == "Pick another password",
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Disabled feature skips checks.
+        let disabled: Config = Config {
+            features: Features {
+                haveibeenpwned: false,
+                ..config.features.clone()
+            },
+            haveibeenpwned: HaveIBeenPwnedSettings {
+                enabled: false,
+                ..config.haveibeenpwned.clone()
+            },
+            ..config.clone()
+        }
+        let disabled_hash: str = password_hash_at(
+            disabled,
+            "/sign-up/email".clone(),
+            password.clone(),
+        )?
+        assert disabled_hash.len == PASSWORD_RECORD_LEN
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let zero_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Get,
+            path.clone(),
+            200u16,
+            "${suffix}:0\n".clone(),
+        ))
+    provide { http.Client.Stub(zero_stub) } {
+        assert !haveibeenpwned_check_password(config.clone(), password.clone())?
+    }
+
+    let status_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Get,
+            path.clone(),
+            503u16,
+            "{\"error\":\"synthetic\"}".clone(),
+        ))
+    provide { http.Client.Stub(status_stub) } {
+        let outcome: Result<bool, AuthError> = try {
+            Result.Ok(haveibeenpwned_check_password(config.clone(), password.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 500u16
+                assert err.message == "Failed to check password. Status: 503"
+            },
+        }
+    }
+
+    let malformed_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Get,
+            path.clone(),
+            200u16,
+            "${suffix}:01\n".clone(),
+        ))
+    provide { http.Client.Stub(malformed_stub) } {
+        let outcome: Result<bool, AuthError> = try {
+            Result.Ok(haveibeenpwned_check_password(config.clone(), password.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 500u16
+                assert err.message == HIBP_SERVICE_UNAVAILABLE_MESSAGE
+            },
+        }
+    }
+
+    let network_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(network_stub) } {
+        let outcome: Result<bool, AuthError> = try {
+            Result.Ok(haveibeenpwned_check_password(config.clone(), password.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 500u16
+                assert err.message == HIBP_SERVICE_UNAVAILABLE_MESSAGE
+            },
+        }
+    }
+
+    let auth: Auth = configure(config.clone())?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let untrusted: Result<bool, AuthError> = try {
+            Result.Ok(api_is_password_compromised(
+                auth.clone(),
+                TrustedContext.untrusted(),
+                password.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match untrusted {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "untrusted_context",
+        }
+    }
+}
+
+test "checks_captcha_paths_wildcards_and_requests" {
+    assert captcha_normalize_pathname(
+        "/api/auth/sign-up/email/".clone(),
+        "/api/auth".clone(),
+    ) == "/sign-up/email"
+    assert captcha_normalize_pathname(
+        "/api/auth/sign-up//email".clone(),
+        "/api/auth".clone(),
+    ) == "/sign-up//email"
+    assert captcha_normalize_pathname(
+        "/api/auth/./sign-in/email".clone(),
+        "/api/auth".clone(),
+    ) == "/sign-in/email"
+    assert captcha_normalize_pathname(
+        "/api/auth/x/../sign-in/email".clone(),
+        "/api/auth".clone(),
+    ) == "/sign-in/email"
+    assert captcha_normalize_pathname(
+        "/api/authx/sign-in/email".clone(),
+        "/api/auth".clone(),
+    ) == "/api/authx/sign-in/email"
+    assert captcha_normalize_pathname(
+        "/custom/auth/sign-in/email/".clone(),
+        "/custom/auth".clone(),
+    ) == "/sign-in/email"
+    assert captcha_normalize_pathname(
+        "/custom/auth".clone(),
+        "/custom/auth".clone(),
+    ) == "/"
+    assert captcha_normalize_pathname(
+        "/sign-in/email".clone(),
+        "/".clone(),
+    ) == "/sign-in/email"
+
+    let settings: CaptchaSettings = CaptchaSettings.default()
+    assert captcha_request_matches(settings.clone(), "/sign-up/email".clone())
+    assert captcha_request_matches(settings.clone(), "/sign-in/email".clone())
+    assert captcha_request_matches(settings.clone(), "/request-password-reset".clone())
+    assert !captcha_request_matches(settings.clone(), "/sign-in".clone())
+    assert !captcha_request_matches(settings.clone(), "/sign-in/email/extra".clone())
+    let single: CaptchaSettings = CaptchaSettings {
+        endpoints: ["/sign-in/*".clone()],
+        ..settings.clone()
+    }
+    assert captcha_request_matches(single.clone(), "/sign-in/email-otp".clone())
+    assert !captcha_request_matches(single.clone(), "/sign-in/social/google".clone())
+    let nested: CaptchaSettings = CaptchaSettings {
+        endpoints: ["/sign-in/**".clone()],
+        ..settings.clone()
+    }
+    assert captcha_request_matches(nested.clone(), "/sign-in/social/google".clone())
+    let custom: CaptchaSettings = CaptchaSettings {
+        endpoints: ["/request-password-reset".clone()],
+        ..settings.clone()
+    }
+    assert !captcha_request_matches(custom.clone(), "/sign-up/email".clone())
+
+    // Missing response, missing secret and provider verification.
+    let config: Config = checks_test_config()
+    validate_config(config.clone())?
+    let no_header: Call = checks_test_call(
+        config.clone(),
+        "/api/auth/sign-up/email".clone(),
+        Vec.new<Header>(),
+    )
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        match captcha_on_request(config.clone(), no_header) {
+            .Some(reply) => {
+                assert reply.status == 400u16
+                assert reply.header("Content-Type".clone())
+                    == Option.Some("application/json".clone())
+                let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+                assert text.contains("\"code\":\"MISSING_RESPONSE\"")
+                assert text.contains("\"message\":\"Missing CAPTCHA response\"")
+            },
+            .None => assert false,
+        }
+    }
+    let missing_secret_config: Config = Config {
+        captcha: CaptchaSettings {
+            secret_key: "".clone(),
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let call: Call = checks_test_call(
+            missing_secret_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            checks_header("x-captcha-response".clone(), "token".clone()),
+        );
+        match captcha_on_request(missing_secret_config.clone(), call) {
+            .Some(reply) => {
+                assert reply.status == 500u16
+                let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+                assert text.contains("\"code\":\"UNKNOWN_ERROR\"")
+                assert text.contains("\"message\":\"Something went wrong\"")
+            },
+            .None => assert false,
+        }
+    }
+
+    let cloudflare_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/turnstile/v0/siteverify".clone(),
+            200u16,
+            "{\"success\":true,\"action\":\"login\",\"hostname\":\"example.test\"}".clone(),
+        ))
+    let cloudflare_config: Config = Config {
+        captcha: CaptchaSettings {
+            expected_action: Option.Some("login".clone()),
+            allowed_hostnames: ["example.test".clone()],
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(cloudflare_stub) } {
+        let call: Call = checks_test_call(
+            cloudflare_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            checks_header("x-captcha-response".clone(), "token".clone()),
+        );
+        assert captcha_on_request(cloudflare_config.clone(), call) is Option.None
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].method is http.Method.Post
+        assert requests[0u64].url
+            == "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+        assert requests[0u64].headers.get("content-type".clone())
+            == Option.Some("application/json".clone())
+        match requests[0u64].body {
+            .Json { data } => {
+                assert data.contains("\"secret\":\"synthetic-captcha-secret\"")
+                assert data.contains("\"response\":\"token\"")
+                assert data.contains("\"remoteip\":\"127.0.0.1\"")
+            },
+            _ => assert false,
+        }
+    }
+
+    let google_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/recaptcha/api/siteverify".clone(),
+            200u16,
+            "{\"success\":true,\"score\":0.4,\"action\":\"login\",\"hostname\":\"example.test\"}".clone(),
+        ))
+    let google_config: Config = Config {
+        captcha: CaptchaSettings {
+            provider: .GoogleRecaptcha,
+            min_score: 0.5,
+            expected_action: Option.Some("login".clone()),
+            allowed_hostnames: ["example.test".clone()],
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(google_stub) } {
+        let call: Call = checks_test_call(
+            google_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            checks_header("x-captcha-response".clone(), "token".clone()),
+        );
+        match captcha_on_request(google_config.clone(), call) {
+            .Some(reply) => assert reply.status == 403u16,
+            .None => assert false,
+        }
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].headers.get("content-type".clone())
+            == Option.Some("application/x-www-form-urlencoded".clone())
+        match requests[0u64].body {
+            .Text { data } => {
+                assert data == "secret=synthetic-captcha-secret&response=token&remoteip=127.0.0.1"
+            },
+            _ => assert false,
+        }
+    }
+
+    let hcaptcha_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/siteverify".clone(),
+            200u16,
+            "{\"success\":true}".clone(),
+        ))
+    let hcaptcha_config: Config = Config {
+        captcha: CaptchaSettings {
+            provider: .HCaptcha,
+            site_key: Option.Some("hcaptcha-site".clone()),
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(hcaptcha_stub) } {
+        let call: Call = checks_test_call(
+            hcaptcha_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            checks_header("x-captcha-response".clone(), "token".clone()),
+        );
+        assert captcha_on_request(hcaptcha_config.clone(), call) is Option.None
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].url == "https://api.hcaptcha.com/siteverify"
+        match requests[0u64].body {
+            .Text { data } => {
+                assert data.contains("sitekey=hcaptcha-site")
+                assert data.contains("remoteip=127.0.0.1")
+            },
+            _ => assert false,
+        }
+    }
+
+    let fox_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/siteverify".clone(),
+            200u16,
+            "{\"success\":true}".clone(),
+        ))
+    let fox_config: Config = Config {
+        captcha: CaptchaSettings {
+            provider: .CaptchaFox,
+            site_key: Option.Some("fox-site".clone()),
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(fox_stub) } {
+        let call: Call = checks_test_call(
+            fox_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            checks_header("x-captcha-response".clone(), "token".clone()),
+        );
+        assert captcha_on_request(fox_config.clone(), call) is Option.None
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].url == "https://api.captchafox.com/siteverify"
+        match requests[0u64].body {
+            .Text { data } => {
+                assert data.contains("sitekey=fox-site")
+                assert data.contains("remoteIp=127.0.0.1")
+            },
+            _ => assert false,
+        }
+    }
+
+    // BotID typed service: human allowed, bot rejected, verified policy.
+    let botid_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/bot-protection/v1/is-bot".clone(),
+            200u16,
+            "{\"isBot\":false,\"isVerifiedBot\":false}".clone(),
+        ))
+    let botid_config: Config = Config {
+        captcha: CaptchaSettings {
+            provider: .VercelBotId,
+            secret_key: "".clone(),
+            botid_token: "synthetic-botid-token".clone(),
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    validate_config(botid_config.clone())?
+    provide { http.Client.Stub(botid_stub) } {
+        let call: Call = checks_test_call(
+            botid_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        assert captcha_on_request(botid_config.clone(), call) is Option.None
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0u64].headers.get("x-vercel-oidc-token".clone())
+            == Option.Some("synthetic-botid-token".clone())
+    }
+
+    let bot_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/bot-protection/v1/is-bot".clone(),
+            200u16,
+            "{\"isBot\":true,\"isVerifiedBot\":true,\"verifiedBotName\":\"trusted-agent\"}".clone(),
+        ))
+    let verified_config: Config = Config {
+        captcha: CaptchaSettings {
+            botid_validation: .VerifiedBot,
+            botid_verified_bot_name: Option.Some("trusted-agent".clone()),
+            ..botid_config.captcha.clone()
+        },
+        ..botid_config.clone()
+    }
+    provide { http.Client.Stub(bot_stub) } {
+        let call: Call = checks_test_call(
+            verified_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        assert captcha_on_request(verified_config.clone(), call) is Option.None
+        let denied_config: Config = Config {
+            captcha: CaptchaSettings {
+                botid_validation: .Default,
+                botid_verified_bot_name: Option.None,
+                ..verified_config.captcha.clone()
+            },
+            ..verified_config.clone()
+        }
+        let denied_call: Call = checks_test_call(
+            denied_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        match captcha_on_request(denied_config.clone(), denied_call) {
+            .Some(reply) => assert reply.status == 403u16,
+            .None => assert false,
+        }
+    }
+
+    let no_token_config: Config = Config {
+        captcha: CaptchaSettings {
+            botid_token: "".clone(),
+            ..botid_config.captcha.clone()
+        },
+        ..botid_config.clone()
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let call: Call = checks_test_call(
+            no_token_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        match captcha_on_request(no_token_config.clone(), call) {
+            .Some(reply) => assert reply.status == 500u16,
+            .None => assert false,
+        }
+    }
+}
+
+test "checks_captcha_provider_failures_map_to_unknown_error" {
+    let config: Config = checks_test_config()
+    let call: Call = checks_test_call(
+        config.clone(),
+        "/api/auth/sign-up/email".clone(),
+        checks_header("x-captcha-response".clone(), "token".clone()),
+    )
+
+    // Malformed JSON body -> generic 500 UNKNOWN_ERROR.
+    let malformed_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/turnstile/v0/siteverify".clone(),
+            200u16,
+            "not-json".clone(),
+        ))
+    provide { http.Client.Stub(malformed_stub) } {
+        match captcha_on_request(config.clone(), call.clone()) {
+            .Some(reply) => {
+                assert reply.status == 500u16
+                let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+                assert text.contains("\"code\":\"UNKNOWN_ERROR\"")
+            },
+            .None => assert false,
+        }
+    }
+
+    // Non-2xx provider response -> generic 500 UNKNOWN_ERROR.
+    let status_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/turnstile/v0/siteverify".clone(),
+            503u16,
+            "{\"success\":true}".clone(),
+        ))
+    provide { http.Client.Stub(status_stub) } {
+        match captcha_on_request(config.clone(), call.clone()) {
+            .Some(reply) => assert reply.status == 500u16,
+            .None => assert false,
+        }
+    }
+
+    // Transport failure / timeout -> generic 500 UNKNOWN_ERROR.
+    let transport_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(
+            .Post,
+            http.StubMatch.Exact { path: "/turnstile/v0/siteverify".clone() },
+            http.RequestError.Timeout { phase: .Total },
+        ))
+    provide { http.Client.Stub(transport_stub) } {
+        match captcha_on_request(config.clone(), call.clone()) {
+            .Some(reply) => assert reply.status == 500u16,
+            .None => assert false,
+        }
+    }
+
+    // Missing hostname fails closed when allowedHostnames is configured.
+    let missing_host_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/turnstile/v0/siteverify".clone(),
+            200u16,
+            "{\"success\":true,\"action\":\"login\"}".clone(),
+        ))
+    let host_config: Config = Config {
+        captcha: CaptchaSettings {
+            allowed_hostnames: ["example.test".clone()],
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    provide { http.Client.Stub(missing_host_stub) } {
+        match captcha_on_request(host_config.clone(), call) {
+            .Some(reply) => assert reply.status == 403u16,
+            .None => assert false,
+        }
+    }
+}
+
+test "checks_feature_metadata_handlers_and_config_validation" {
+    let config: Config = checks_test_config()
+    validate_config(config.clone())?
+    let captcha: Feature = captcha_feature(config.clone())?
+    assert captcha.name == "captcha"
+    assert captcha.operations.len() == 0u64
+    let hibp: Feature = haveibeenpwned_feature(config.clone())?
+    assert hibp.name == "haveibeenpwned"
+    assert hibp.operations.len() == 0u64
+    let call: Call = checks_test_call(
+        config.clone(),
+        "/api/auth/sign-up/email".clone(),
+        Vec.new<Header>(),
+    )
+    let captcha_reply: Reply = captcha_handle(call.clone())?
+    assert captcha_reply.status == 404u16
+    let hibp_reply: Reply = haveibeenpwned_handle(call.clone())?
+    assert hibp_reply.status == 404u16
+
+    let disabled: Config = Config {
+        features: Features {
+            captcha: false,
+            haveibeenpwned: false,
+            ..Features.default()
+        },
+        ..checks_test_base()
+    }
+    validate_config(disabled.clone())?
+    assert try { let _ = captcha_feature(disabled.clone())?; false } catch { _ => true }
+    assert try { let _ = haveibeenpwned_feature(disabled.clone())?; false } catch { _ => true }
+
+    // Feature/settings equality and bounds.
+    let mismatch_captcha: Config = Config {
+        features: Features {
+            captcha: false,
+            ..config.features.clone()
+        },
+        ..config.clone()
+    }
+    assert try { validate_config(mismatch_captcha)?; false } catch { _ => true }
+    let bad_timeout: Config = Config {
+        captcha: CaptchaSettings {
+            timeout_ms: 0u64,
+            ..config.captcha.clone()
+        },
+        ..config.clone()
+    }
+    assert try { validate_config(bad_timeout)?; false } catch { _ => true }
+    let bad_hibp_endpoint: Config = Config {
+        haveibeenpwned: HaveIBeenPwnedSettings {
+            endpoint: "http://insecure.example".clone(),
+            ..config.haveibeenpwned.clone()
+        },
+        ..config.clone()
+    }
+    assert try { validate_config(bad_hibp_endpoint)?; false } catch { _ => true }
+    let bad_hibp_timeout: Config = Config {
+        haveibeenpwned: HaveIBeenPwnedSettings {
+            timeout_ms: 0u64,
+            ..config.haveibeenpwned.clone()
+        },
+        ..config.clone()
+    }
+    assert try { validate_config(bad_hibp_timeout)?; false } catch { _ => true }
+    // HIBP enabled:false accepts pinned custom paths/options.
+    let hibp_disabled_with_paths: Config = Config {
+        features: Features {
+            haveibeenpwned: false,
+            ..config.features.clone()
+        },
+        haveibeenpwned: HaveIBeenPwnedSettings {
+            enabled: false,
+            paths: ["/sign-in/email".clone()],
+            ..config.haveibeenpwned.clone()
+        },
+        ..config.clone()
+    }
+    validate_config(hibp_disabled_with_paths)?
+}

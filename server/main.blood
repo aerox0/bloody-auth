@@ -318,6 +318,7 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
+    http.Client,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -693,6 +694,7 @@ priv fn execute_direct(
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
+    http.Client,
 } {
     if operation.starts_with("identity.")
         || operation.starts_with("mapping.")
@@ -782,6 +784,7 @@ priv fn execute_direct(
         || operation.starts_with("customSession.direct.")
         || operation == "lastLoginMethod.describe"
         || operation.starts_with("additionalFields.")
+        || operation.starts_with("haveIBeenPwned.")
         || operation == "access.authorize"
     {
         return ProbeDirect.execute(auth, settings, operation, input)
@@ -885,6 +888,7 @@ priv fn ipc_handle_line(
     bloody_auth.OAuthProviderService,
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
+    http.Client,
 } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
@@ -964,6 +968,7 @@ priv fn ipc_loop(
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
     bloody_auth.EmailServices,
+    http.Client,
 } {
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
@@ -1103,19 +1108,30 @@ priv fn run_ipc_context(
         },
     }
     let outcome: Result<bool, bloody_auth_settings.HostError> = try {
-        provide {
-            sql.pg.Open(pool_cfg),
-            bloody_auth.IdentityHooks.None,
-            bloody_auth.VerificationHooks.None,
-            bloody_auth.VerificationCleanup.Default,
-            bloody_auth.PasswordKdfBudget.Limited(
-                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-            ),
-            bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
-        } {
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
-            Result.Ok(ok)
+        let ipc_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
+        let ipc_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
+        let ipc_roots: Option<std.sys.RootSource> =
+            host_root_source(ipc_delivery.clone(), ipc_oauth.clone())
+        provide { bloody_auth.DeliveryTlsRoots(ipc_roots) } {
+            provide {
+                sql.pg.Open(pool_cfg),
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.VerificationHooks.None,
+                bloody_auth.VerificationCleanup.Default,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+                bloody_auth.CacheSigner.Default,
+                bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig {
+                    allow_http: false,
+                    allow_private_ips: ipc_delivery.allow_private_ips || ipc_oauth.allow_private_ips,
+                }),
+            } {
+                let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+                Result.Ok(ok)
+            }
         }
     } catch {
         _ => Result.Err(bloody_auth_settings.HostError.new("database_error", "database operation failed")),
@@ -1188,21 +1204,32 @@ pub fn run_sidecar(path: str) -> u8 needs {
     }
     let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let outcome: Result<bool, bloody_auth_settings.HostError> = try {
-        provide {
-            sql.pg.Open(pool_cfg),
-            bloody_auth.IdentityHooks.None,
-            bloody_auth.VerificationHooks.None,
-            bloody_auth.VerificationCleanup.Default,
-            bloody_auth.PasswordKdfBudget.Limited(
-                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-            ),
-            bloody_auth.CacheSigner.Default,
-            bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
-        } {
-            check_schema_host(ctx.settings.config.clone())?
+        let sidecar_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
+        let sidecar_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
+        let sidecar_roots: Option<std.sys.RootSource> =
+            host_root_source(sidecar_delivery.clone(), sidecar_oauth.clone())
+        provide { bloody_auth.DeliveryTlsRoots(sidecar_roots) } {
+            provide {
+                sql.pg.Open(pool_cfg),
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.VerificationHooks.None,
+                bloody_auth.VerificationCleanup.Default,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+                bloody_auth.CacheSigner.Default,
+                bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig {
+                    allow_http: false,
+                    allow_private_ips: sidecar_delivery.allow_private_ips || sidecar_oauth.allow_private_ips,
+                }),
+            } {
+                check_schema_host(ctx.settings.config.clone())?
             print_ready(0u16, 0u16, false)?
-            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
-            Result.Ok(ok)
+                let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+                Result.Ok(ok)
+            }
         }
     } catch {
         bloody_auth_settings.HostError { code, message } => Result.Err(bloody_auth_settings.HostError {

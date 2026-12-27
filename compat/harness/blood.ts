@@ -33,6 +33,8 @@ import {
   parseMultiSessionConfig,
   parseLastLoginMethodConfig,
   parseCustomSessionConfig,
+  parseCaptchaConfig,
+  parseHaveIBeenPwnedConfig,
   resolvedUsernameNormalization,
   validateOrganizationDeliveryConsistency,
   type ProfileDeliveryFixture,
@@ -2675,6 +2677,14 @@ function hostConfigToml(
     profile.customSession !== undefined
       ? parseCustomSessionConfig(profile.customSession)
       : undefined;
+  const captchaConfig =
+    profile.captcha !== undefined
+      ? parseCaptchaConfig(profile.captcha)
+      : undefined;
+  const hibpConfig =
+    profile.haveIBeenPwned !== undefined
+      ? parseHaveIBeenPwnedConfig(profile.haveIBeenPwned)
+      : undefined;
   const additionalFieldsEnabled = profileHasAdditionalFields(profile);
   const genericOAuthConfig =
     profile.genericOAuth !== undefined
@@ -3081,6 +3091,8 @@ function hostConfigToml(
     `multi_session = ${multiSessionConfig !== undefined ? "true" : "false"}`,
     `last_login_method = ${lastLoginMethodConfig !== undefined ? "true" : "false"}`,
     `custom_session = ${customSessionConfig !== undefined && customSessionConfig.enabled ? "true" : "false"}`,
+    `captcha = ${captchaConfig !== undefined ? "true" : "false"}`,
+    `haveibeenpwned = ${hibpConfig !== undefined && hibpConfig.enabled !== false ? "true" : "false"}`,
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
@@ -4015,6 +4027,91 @@ function hostConfigToml(
           `maximum_sessions = ${multiSessionConfig.maximumSessions}`,
         ]
       : []),
+    ...(captchaConfig !== undefined
+      ? [
+          "",
+          "[auth.captcha]",
+          "enabled = true",
+          `provider = ${tomlString(captchaConfig.provider)}`,
+          ...(captchaConfig.secretKey !== undefined &&
+          captchaConfig.secretKey.length > 0
+            ? ['secret_key_env = "BLOOD_PROFILE_CAPTCHA_SECRET"']
+            : []),
+          ...(captchaConfig.endpoints !== undefined
+            ? [`endpoints = ${JSON.stringify(captchaConfig.endpoints)}`]
+            : []),
+          ...(captchaConfig.siteVerifyURLEnv !== undefined
+            ? [
+                `site_verify_url_env = ${tomlString(captchaConfig.siteVerifyURLEnv)}`,
+              ]
+            : []),
+          ...(captchaConfig.expectedAction !== undefined
+            ? [`expected_action = ${tomlString(captchaConfig.expectedAction)}`]
+            : []),
+          ...(captchaConfig.allowedHostnames !== undefined
+            ? [
+                `allowed_hostnames = ${JSON.stringify(captchaConfig.allowedHostnames)}`,
+              ]
+            : []),
+          ...(captchaConfig.minScore !== undefined
+            ? [`min_score = ${captchaConfig.minScore}`]
+            : []),
+          ...(captchaConfig.siteKey !== undefined
+            ? [`site_key = ${tomlString(captchaConfig.siteKey)}`]
+            : []),
+          ...(captchaConfig.timeoutMs !== undefined
+            ? [`timeout_ms = ${captchaConfig.timeoutMs}`]
+            : []),
+          ...(captchaConfig.botId !== undefined
+            ? [
+                ...(captchaConfig.botId.endpointEnv !== undefined
+                  ? [
+                      `botid_endpoint_env = ${tomlString(captchaConfig.botId.endpointEnv)}`,
+                    ]
+                  : []),
+                ...(captchaConfig.botId.tokenEnv !== undefined
+                  ? [
+                      `botid_token_env = ${tomlString(captchaConfig.botId.tokenEnv)}`,
+                    ]
+                  : []),
+                `botid_validation = ${tomlString(captchaConfig.botId.validation ?? "default")}`,
+                ...(captchaConfig.botId.verifiedBotName !== undefined
+                  ? [
+                      `botid_verified_bot_name = ${tomlString(captchaConfig.botId.verifiedBotName)}`,
+                    ]
+                  : []),
+                ...(captchaConfig.botId.verifiedBotCategory !== undefined
+                  ? [
+                      `botid_verified_bot_category = ${tomlString(captchaConfig.botId.verifiedBotCategory)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ]
+      : []),
+    ...(hibpConfig !== undefined
+      ? [
+          "",
+          "[auth.haveibeenpwned]",
+          `enabled = ${hibpConfig.enabled !== false ? "true" : "false"}`,
+          ...(hibpConfig.customPasswordCompromisedMessage !== undefined
+            ? [
+                `custom_password_compromised_message = ${tomlString(
+                  hibpConfig.customPasswordCompromisedMessage,
+                )}`,
+              ]
+            : []),
+          ...(hibpConfig.paths !== undefined
+            ? [`paths = ${JSON.stringify(hibpConfig.paths)}`]
+            : []),
+          ...(hibpConfig.endpointEnv !== undefined
+            ? [`endpoint_env = ${tomlString(hibpConfig.endpointEnv)}`]
+            : []),
+          ...(hibpConfig.timeoutMs !== undefined
+            ? [`timeout_ms = ${hibpConfig.timeoutMs}`]
+            : []),
+        ]
+      : []),
     ...(lastLoginMethodConfig !== undefined
       ? (() => {
           const policy = lastLoginMethodConfig.beforeStoreCookie;
@@ -4595,6 +4692,15 @@ export async function startBlood(
     profile.oauthProxy.secretEnv === undefined
   ) {
     env.BLOOD_PROFILE_OAUTH_PROXY_SECRET = profile.oauthProxy.secret;
+  }
+  if (
+    profile.captcha !== undefined &&
+    typeof profile.captcha.secretKey === "string" &&
+    profile.captcha.secretKey.length > 0
+  ) {
+    env.BLOOD_PROFILE_CAPTCHA_SECRET = profile.captcha.secretKey;
+  } else {
+    delete env.BLOOD_PROFILE_CAPTCHA_SECRET;
   }
   // Match the requested NODE_ENV mode; an inherited Vitest TEST flag would
   // otherwise force the development/test IP fallback in production profiles.

@@ -65,6 +65,18 @@ pub const DEFAULT_MULTI_SESSION_MAXIMUM_SESSIONS: u64 = 5u64
 pub const DEFAULT_LAST_LOGIN_METHOD_COOKIE_NAME: str = "better-auth.last_used_login_method"
 pub const DEFAULT_LAST_LOGIN_METHOD_MAX_AGE_SECONDS: u64 = 2_592_000u64
 pub const DEFAULT_LAST_LOGIN_METHOD_FIELD_COLUMN: str = "lastLoginMethod"
+pub const DEFAULT_CAPTCHA_TIMEOUT_MS: u64 = 10_000u64
+pub const CAPTCHA_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const CAPTCHA_DEFAULT_MIN_SCORE: f64 = 0.5
+pub const CAPTCHA_DEFAULT_BOTID_ENDPOINT: str = "https://api.vercel.com/bot-protection/v1/is-bot?v=3"
+pub const DEFAULT_HIBP_ENDPOINT: str = "https://api.pwnedpasswords.com"
+pub const DEFAULT_HIBP_TIMEOUT_MS: u64 = 10_000u64
+pub const HIBP_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const HIBP_DEFAULT_MESSAGE: str =
+    "The password you entered has been compromised. Please choose a different password."
+pub const HIBP_SERVICE_UNAVAILABLE_MESSAGE: str =
+    "Failed to check password. Please try again later."
+pub const HIBP_INVALID_COUNT_MESSAGE: str = "Invalid password compromise count"
 
 /// Explicit authority for durable authentication state. Only PostgreSQL is
 /// supported by the first fixture; secondary stores and unknown authorities
@@ -807,6 +819,8 @@ pub struct Features {
     pub multi_session: bool = false,
     pub last_login_method: bool = false,
     pub custom_session: bool = false,
+    pub captcha: bool = false,
+    pub haveibeenpwned: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -953,6 +967,105 @@ pub fn MagicLinkSettings.default() -> MagicLinkSettings {
         send_magic_link_configured: false,
         send_magic_link_template: "".clone(),
         send_magic_link_effects: Vec.new<str>(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CaptchaProvider {
+    CloudflareTurnstile,
+    GoogleRecaptcha,
+    HCaptcha,
+    CaptchaFox,
+    VercelBotId,
+}
+
+@derive(Copy, Eq)
+pub enum CaptchaBotIdValidation {
+    Default,
+    Allow,
+    Deny,
+    VerifiedBot,
+}
+
+pub fn captcha_default_endpoints() -> Vec<str> {
+    let endpoints: Vec<str> = Vec.new<str>()
+    endpoints.push("/sign-up/email".clone())
+    endpoints.push("/sign-in/email".clone())
+    endpoints.push("/request-password-reset".clone())
+    endpoints
+}
+
+/// Matched `captcha` plugin options. Upstream JavaScript `checkBotId` and
+/// `validateRequest` callbacks map to a typed BotID HTTP service and declarative
+/// validation policy.
+@derive(Eq)
+pub struct CaptchaSettings {
+    pub enabled: bool,
+    pub provider: CaptchaProvider,
+    pub secret_key: str,
+    pub endpoints: Vec<str>,
+    pub site_verify_url_override: Option<str>,
+    pub expected_action: Option<str>,
+    pub allowed_hostnames: Vec<str>,
+    pub min_score: f64,
+    pub site_key: Option<str>,
+    pub timeout_ms: u64,
+    pub botid_endpoint: str,
+    pub botid_token: str,
+    pub botid_validation: CaptchaBotIdValidation,
+    pub botid_verified_bot_name: Option<str>,
+    pub botid_verified_bot_category: Option<str>,
+}
+
+pub fn CaptchaSettings.default() -> CaptchaSettings {
+    CaptchaSettings {
+        enabled: false,
+        provider: .CloudflareTurnstile,
+        secret_key: "".clone(),
+        endpoints: captcha_default_endpoints(),
+        site_verify_url_override: Option.None,
+        expected_action: Option.None,
+        allowed_hostnames: Vec.new<str>(),
+        min_score: CAPTCHA_DEFAULT_MIN_SCORE,
+        site_key: Option.None,
+        timeout_ms: DEFAULT_CAPTCHA_TIMEOUT_MS,
+        botid_endpoint: CAPTCHA_DEFAULT_BOTID_ENDPOINT.clone(),
+        botid_token: "".clone(),
+        botid_validation: .Default,
+        botid_verified_bot_name: Option.None,
+        botid_verified_bot_category: Option.None,
+    }
+}
+
+pub fn haveibeenpwned_default_paths() -> Vec<str> {
+    let paths: Vec<str> = Vec.new<str>()
+    paths.push("/sign-up/email".clone())
+    paths.push("/change-password".clone())
+    paths.push("/reset-password".clone())
+    paths.push("/email-otp/reset-password".clone())
+    paths.push("/phone-number/reset-password".clone())
+    paths.push("/admin/create-user".clone())
+    paths.push("/admin/set-user-password".clone())
+    paths
+}
+
+/// Matched `have-i-been-pwned` plugin options.
+@derive(Eq)
+pub struct HaveIBeenPwnedSettings {
+    pub enabled: bool,
+    pub custom_password_compromised_message: str,
+    pub paths: Vec<str>,
+    pub endpoint: str,
+    pub timeout_ms: u64,
+}
+
+pub fn HaveIBeenPwnedSettings.default() -> HaveIBeenPwnedSettings {
+    HaveIBeenPwnedSettings {
+        enabled: false,
+        custom_password_compromised_message: "".clone(),
+        paths: haveibeenpwned_default_paths(),
+        endpoint: DEFAULT_HIBP_ENDPOINT.clone(),
+        timeout_ms: DEFAULT_HIBP_TIMEOUT_MS,
     }
 }
 
@@ -2691,6 +2804,8 @@ pub struct Config {
     pub multi_session: MultiSessionSettings = MultiSessionSettings.default(),
     pub last_login_method: LastLoginMethodSettings = LastLoginMethodSettings.default(),
     pub custom_session: CustomSessionSettings = CustomSessionSettings.default(),
+    pub captcha: CaptchaSettings = CaptchaSettings.default(),
+    pub haveibeenpwned: HaveIBeenPwnedSettings = HaveIBeenPwnedSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -2781,6 +2896,8 @@ pub fn Config.default() -> Config {
         multi_session: MultiSessionSettings.default(),
         last_login_method: LastLoginMethodSettings.default(),
         custom_session: CustomSessionSettings.default(),
+        captcha: CaptchaSettings.default(),
+        haveibeenpwned: HaveIBeenPwnedSettings.default(),
     }
 }
 
@@ -5483,6 +5600,144 @@ priv fn validate_magic_link(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn same_str_vec(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_captcha(config: Config) -> () fails { AuthError } {
+    let settings: CaptchaSettings = config.captcha
+    if config.features.captcha != settings.enabled {
+        fail invalid_config()
+    }
+    let defaults: CaptchaSettings = CaptchaSettings.default()
+    if !settings.enabled {
+        if settings.provider != defaults.provider
+            || !settings.secret_key.is_empty()
+            || !same_str_vec(settings.endpoints.clone(), defaults.endpoints.clone())
+            || settings.site_verify_url_override is Option.Some { .. }
+            || settings.expected_action is Option.Some { .. }
+            || settings.allowed_hostnames.len() != 0u64
+            || settings.min_score != defaults.min_score
+            || settings.site_key is Option.Some { .. }
+            || settings.timeout_ms != defaults.timeout_ms
+            || settings.botid_endpoint != defaults.botid_endpoint
+            || !settings.botid_token.is_empty()
+            || settings.botid_validation != defaults.botid_validation
+            || settings.botid_verified_bot_name is Option.Some { .. }
+            || settings.botid_verified_bot_category is Option.Some { .. }
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if settings.secret_key.len > 2048u64
+        || settings.timeout_ms == 0u64
+        || settings.timeout_ms > CAPTCHA_MAX_TIMEOUT_MS
+        || !settings.min_score.is_finite()
+    {
+        fail invalid_config()
+    }
+    match settings.site_verify_url_override {
+        .Some(url) => if !valid_oauth_endpoint(url) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.expected_action {
+        .Some(action) => if action.len > 256u64
+            || !valid_bounded_option_text(action, 256u64)
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    for host in settings.allowed_hostnames {
+        if host.len > 256u64 || !valid_bounded_option_text(host, 256u64) {
+            fail invalid_config()
+        }
+    }
+    for endpoint in settings.endpoints {
+        if endpoint.len > 512u64
+            || !valid_bounded_option_text(endpoint, 512u64)
+        {
+            fail invalid_config()
+        }
+    }
+    match settings.site_key {
+        .Some(key) => if key.len > 1024u64
+            || !valid_bounded_option_text(key, 1024u64)
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.provider {
+        .VercelBotId => {
+            if !valid_oauth_endpoint(settings.botid_endpoint.clone())
+                || settings.botid_token.len > 4096u64
+                || !valid_bounded_option_text(settings.botid_token.clone(), 4096u64)
+            {
+                fail invalid_config()
+            }
+            match settings.botid_verified_bot_name {
+                .Some(name) => if name.len > 256u64
+                    || !valid_bounded_option_text(name, 256u64)
+                {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match settings.botid_verified_bot_category {
+                .Some(category) => if category.len > 256u64
+                    || !valid_bounded_option_text(category, 256u64)
+                {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        },
+        _ => {
+            if settings.botid_endpoint != defaults.botid_endpoint
+                || !settings.botid_token.is_empty()
+                || settings.botid_validation != defaults.botid_validation
+                || settings.botid_verified_bot_name is Option.Some { .. }
+                || settings.botid_verified_bot_category is Option.Some { .. }
+            {
+                fail invalid_config()
+            }
+        },
+    }
+}
+
+priv fn validate_haveibeenpwned(config: Config) -> () fails { AuthError } {
+    let settings: HaveIBeenPwnedSettings = config.haveibeenpwned
+    if config.features.haveibeenpwned != settings.enabled {
+        fail invalid_config()
+    }
+    if settings.timeout_ms == 0u64
+        || settings.timeout_ms > HIBP_MAX_TIMEOUT_MS
+        || !valid_oauth_endpoint(settings.endpoint.clone())
+        || settings.custom_password_compromised_message.len > 4096u64
+    {
+        fail invalid_config()
+    }
+    for path in settings.paths {
+        if path.len > 512u64 || !valid_bounded_option_text(path, 512u64) {
+            fail invalid_config()
+        }
+    }
+}
+
 priv fn valid_generic_provider_id(text: str) -> bool {
     if text.is_empty() || text.len > 128u64 {
         return false
@@ -6352,6 +6607,8 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?
+    validate_captcha(config.clone())?
+    validate_haveibeenpwned(config.clone())?
 }
 
 test "config_maps_session_lifetime_and_requires_postgres_authority" {

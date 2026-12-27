@@ -269,6 +269,66 @@ async function loadReferenceMagicLinkFactory(
   return factory;
 }
 
+type ReferenceCaptchaFactory = (
+  options: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceCaptchaFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceCaptchaFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/captcha");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    captcha?: ReferenceCaptchaFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.captcha ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.captcha === "function"
+      ? (loaded.default.captcha as ReferenceCaptchaFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference captcha plugin is unavailable");
+  }
+  return factory;
+}
+
+type ReferenceHaveIBeenPwnedFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+type ReferenceHaveIBeenPwnedModule = {
+  factory: ReferenceHaveIBeenPwnedFactory;
+  isPasswordCompromised: (password: string) => Promise<boolean>;
+};
+
+async function loadReferenceHaveIBeenPwnedModule(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceHaveIBeenPwnedModule> {
+  const entry = cloneRequire.resolve("better-auth/plugins/haveibeenpwned");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    haveIBeenPwned?: ReferenceHaveIBeenPwnedFactory;
+    isPasswordCompromised?: (password: string) => Promise<boolean>;
+    default?: unknown;
+  };
+  const factory =
+    loaded.haveIBeenPwned ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.haveIBeenPwned === "function"
+      ? (loaded.default.haveIBeenPwned as ReferenceHaveIBeenPwnedFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference have-i-been-pwned plugin is unavailable");
+  }
+  if (typeof loaded.isPasswordCompromised !== "function") {
+    throw new Error("Reference isPasswordCompromised is unavailable");
+  }
+  return {
+    factory,
+    isPasswordCompromised: loaded.isPasswordCompromised,
+  };
+}
+
 type ReferenceMultiSessionFactory = (
   options?: Record<string, unknown>,
 ) => unknown;
@@ -5809,6 +5869,9 @@ async function runReferenceWorker(): Promise<void> {
   let authContextRef: Record<string, unknown> | null = null;
   let referenceFixtureConfig: ReferenceFixtureConfig | null = null;
   let lastOAuthState: unknown = null;
+  let hibpIsPasswordCompromised:
+    | ((password: string) => Promise<boolean>)
+    | null = null;
   let shuttingDown = false;
   const baseFetch = globalThis.fetch.bind(globalThis);
 
@@ -5840,6 +5903,7 @@ async function runReferenceWorker(): Promise<void> {
     authContextRef = null;
     referenceFixtureConfig = null;
     lastOAuthState = null;
+    hibpIsPasswordCompromised = null;
   };
 
   const shutdown = async (code: number): Promise<void> => {
@@ -6970,10 +7034,124 @@ async function runReferenceWorker(): Promise<void> {
               proxyFactory(pluginOptions),
             ];
           }
+          const captchaConfig = workerConfig.profile.captcha;
+          const captchaSiteVerifyUrl = captchaConfig?.siteVerifyURLEnv
+            ? envValue(
+                captchaConfig.siteVerifyURLEnv,
+                "captcha siteverify URL",
+              )
+            : undefined;
+          if (captchaConfig) {
+            const captchaFactory =
+              await loadReferenceCaptchaFactory(cloneRequire);
+            const pluginOptions: Record<string, unknown> = {
+              provider: captchaConfig.provider,
+              secretKey: captchaConfig.secretKey ?? "",
+            };
+            if (captchaConfig.endpoints !== undefined) {
+              pluginOptions.endpoints = [...captchaConfig.endpoints];
+            }
+            if (captchaSiteVerifyUrl !== undefined) {
+              pluginOptions.siteVerifyURLOverride = captchaSiteVerifyUrl;
+            }
+            if (captchaConfig.expectedAction !== undefined) {
+              pluginOptions.expectedAction = captchaConfig.expectedAction;
+            }
+            if (captchaConfig.allowedHostnames !== undefined) {
+              pluginOptions.allowedHostnames = [...captchaConfig.allowedHostnames];
+            }
+            if (captchaConfig.minScore !== undefined) {
+              pluginOptions.minScore = captchaConfig.minScore;
+            }
+            if (captchaConfig.siteKey !== undefined) {
+              pluginOptions.siteKey = captchaConfig.siteKey;
+            }
+            if (captchaConfig.provider === "vercel-botid") {
+              const botId = captchaConfig.botId!;
+              const timeoutMs = captchaConfig.timeoutMs ?? 10_000;
+              pluginOptions.checkBotId = async (): Promise<
+                Record<string, unknown>
+              > => {
+                if (botId.hang === true) {
+                  await delay(timeoutMs);
+                  throw new Error("Operation timed out");
+                }
+                if (botId.error !== undefined) {
+                  throw new Error(botId.error);
+                }
+                return { ...(botId.verdict ?? { isBot: false }) };
+              };
+              const validation = botId.validation ?? "default";
+              if (validation === "allow") {
+                pluginOptions.validateRequest = () => true;
+              } else if (validation === "deny") {
+                pluginOptions.validateRequest = () => false;
+              } else if (validation === "verified_bot") {
+                pluginOptions.validateRequest = (ctx: unknown): boolean => {
+                  const verification =
+                    isRecord(ctx) && isRecord(ctx.verification)
+                      ? ctx.verification
+                      : {};
+                  if (verification.isVerifiedBot !== true) return false;
+                  if (
+                    botId.verifiedBotName !== undefined &&
+                    verification.verifiedBotName !== botId.verifiedBotName
+                  ) {
+                    return false;
+                  }
+                  if (
+                    botId.verifiedBotCategory !== undefined &&
+                    verification.verifiedBotCategory !==
+                      botId.verifiedBotCategory
+                  ) {
+                    return false;
+                  }
+                  return true;
+                };
+              }
+            }
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [...existingPlugins, captchaFactory(pluginOptions)];
+          }
+          const hibpConfig = workerConfig.profile.haveIBeenPwned;
+          const hibpBaseUrl = hibpConfig?.endpointEnv
+            ? envValue(hibpConfig.endpointEnv, "have-i-been-pwned endpoint")
+            : undefined;
+          if (hibpConfig) {
+            const hibpModule =
+              await loadReferenceHaveIBeenPwnedModule(cloneRequire);
+            hibpIsPasswordCompromised = hibpModule.isPasswordCompromised;
+            const pluginOptions: Record<string, unknown> = {};
+            if (hibpConfig.enabled !== undefined) {
+              pluginOptions.enabled = hibpConfig.enabled;
+            }
+            if (hibpConfig.customPasswordCompromisedMessage !== undefined) {
+              pluginOptions.customPasswordCompromisedMessage =
+                hibpConfig.customPasswordCompromisedMessage;
+            }
+            if (hibpConfig.paths !== undefined) {
+              pluginOptions.paths = [...hibpConfig.paths];
+            }
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              hibpModule.factory(pluginOptions),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
-          if (rewrites.length > 0) {
+          if (
+            rewrites.length > 0 ||
+            captchaSiteVerifyUrl !== undefined ||
+            hibpBaseUrl !== undefined
+          ) {
             const originalFetch = globalThis.fetch.bind(globalThis);
+            const hibpTimeoutMs = hibpConfig?.timeoutMs;
+            const captchaTimeoutMs = captchaConfig?.timeoutMs;
             globalThis.fetch = ((
               input: string | URL | Request,
               init?: RequestInit,
@@ -6999,10 +7177,56 @@ async function runReferenceWorker(): Promise<void> {
                   break;
                 }
               }
-              if (target !== rawUrl) {
-                return originalFetch(target, init);
+              const isHibpRange = rawUrl.startsWith(
+                "https://api.pwnedpasswords.com/range/",
+              );
+              if (
+                target === rawUrl &&
+                isHibpRange &&
+                hibpBaseUrl !== undefined
+              ) {
+                target = `${hibpBaseUrl.replace(/\/+$/, "")}${rawUrl.slice(
+                  "https://api.pwnedpasswords.com".length,
+                )}`;
               }
-              return originalFetch(input, init);
+              let timeoutMs = 0;
+              if (
+                captchaSiteVerifyUrl !== undefined &&
+                rawUrl === captchaSiteVerifyUrl &&
+                captchaTimeoutMs !== undefined &&
+                captchaTimeoutMs < 10_000
+              ) {
+                timeoutMs = captchaTimeoutMs;
+              }
+              if (
+                isHibpRange &&
+                hibpBaseUrl !== undefined &&
+                hibpTimeoutMs !== undefined
+              ) {
+                timeoutMs = hibpTimeoutMs;
+              }
+              const pending =
+                target !== rawUrl
+                  ? originalFetch(target, init)
+                  : originalFetch(input, init);
+              if (timeoutMs <= 0) return pending;
+              return new Promise<Response>((resolveFetch, rejectFetch) => {
+                const timer = setTimeout(() => {
+                  rejectFetch(
+                    new DOMException("The operation was aborted.", "AbortError"),
+                  );
+                }, timeoutMs);
+                pending.then(
+                  (response) => {
+                    clearTimeout(timer);
+                    resolveFetch(response);
+                  },
+                  (error: unknown) => {
+                    clearTimeout(timer);
+                    rejectFetch(error);
+                  },
+                );
+              });
             }) as typeof fetch;
           }
           const auth = betterAuth(options);
@@ -7368,6 +7592,44 @@ async function runReferenceWorker(): Promise<void> {
               message.operation,
               message.input,
             );
+          } else if (
+            message.operation ===
+              "haveIBeenPwned.direct.isPasswordCompromised" ||
+            message.operation ===
+              "haveIBeenPwned.facade.isPasswordCompromised"
+          ) {
+            if (!hibpIsPasswordCompromised) {
+              throw new Error(
+                "Reference isPasswordCompromised is unavailable",
+              );
+            }
+            const password =
+              typeof message.input.password === "string"
+                ? message.input.password
+                : "";
+            try {
+              const compromised = await hibpIsPasswordCompromised(password);
+              value = { ok: true, status: 200, value: compromised };
+            } catch (error) {
+              const statusCode =
+                isRecord(error) && typeof error.statusCode === "number"
+                  ? error.statusCode
+                  : 500;
+              const body =
+                isRecord(error) && isRecord(error.body) ? error.body : {};
+              value = {
+                ok: false,
+                status: statusCode,
+                code: typeof body.code === "string" ? body.code : "",
+                message:
+                  typeof body.message === "string"
+                    ? body.message
+                    : error instanceof Error
+                      ? error.message
+                      : "",
+                headers: [],
+              };
+            }
           } else if (message.operation === "additionalFields.declare") {
             if (!activeProfile) {
               throw new Error("Reference peer is not initialized");

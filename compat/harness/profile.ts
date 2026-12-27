@@ -588,6 +588,52 @@ export type ProfileMagicLinkConfig = {
   sendMagicLink?: ProfileOtpDeliveryConfig;
 };
 
+export type ProfileCaptchaProvider =
+  | "cloudflare-turnstile"
+  | "google-recaptcha"
+  | "hcaptcha"
+  | "captchafox"
+  | "vercel-botid";
+
+export type ProfileCaptchaBotIdVerdict = {
+  isBot: boolean;
+  isVerifiedBot?: boolean;
+  verifiedBotName?: string;
+  verifiedBotCategory?: string;
+};
+
+export type ProfileCaptchaBotIdConfig = {
+  verdict?: ProfileCaptchaBotIdVerdict;
+  error?: string;
+  hang?: boolean;
+  validation?: "default" | "allow" | "deny" | "verified_bot";
+  verifiedBotName?: string;
+  verifiedBotCategory?: string;
+  endpointEnv?: string;
+  tokenEnv?: string;
+};
+
+export type ProfileCaptchaConfig = {
+  provider: ProfileCaptchaProvider;
+  secretKey?: string;
+  endpoints?: string[];
+  siteVerifyURLEnv?: string;
+  expectedAction?: string;
+  allowedHostnames?: string[];
+  minScore?: number;
+  siteKey?: string;
+  timeoutMs?: number;
+  botId?: ProfileCaptchaBotIdConfig;
+};
+
+export type ProfileHaveIBeenPwnedConfig = {
+  enabled?: boolean;
+  customPasswordCompromisedMessage?: string;
+  paths?: string[];
+  endpointEnv?: string;
+  timeoutMs?: number;
+};
+
 export type ProfileMultiSessionConfig = {
   maximumSessions: number;
 };
@@ -651,6 +697,8 @@ export type Profile = {
   multiSession?: ProfileMultiSessionConfig;
   lastLoginMethod?: ProfileLastLoginMethodConfig;
   customSession?: ProfileCustomSessionConfig;
+  captcha?: ProfileCaptchaConfig;
+  haveIBeenPwned?: ProfileHaveIBeenPwnedConfig;
   effects?: ProfileEffects;
   nodeEnv?: "test" | "production";
   fixture: () => ProfileFixture;
@@ -698,6 +746,8 @@ const PROFILE_KEYS = new Set([
   "multiSession",
   "lastLoginMethod",
   "customSession",
+  "captcha",
+  "haveIBeenPwned",
   "effects",
   "nodeEnv",
   "fixture",
@@ -727,6 +777,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "multiSession",
   "lastLoginMethod",
   "customSession",
+  "captcha",
+  "haveIBeenPwned",
   "effects",
   "nodeEnv",
 ]);
@@ -3435,6 +3487,313 @@ export function parseMagicLinkConfig(value: unknown): ProfileMagicLinkConfig {
   }
   if (config.sendMagicLink === undefined) {
     throw new TypeError("magicLink.sendMagicLink is required");
+  }
+  return config;
+}
+
+function parseCaptchaProvider(value: unknown): ProfileCaptchaProvider {
+  if (
+    value !== "cloudflare-turnstile" &&
+    value !== "google-recaptcha" &&
+    value !== "hcaptcha" &&
+    value !== "captchafox" &&
+    value !== "vercel-botid"
+  ) {
+    throw new TypeError("captcha.provider is not supported");
+  }
+  return value;
+}
+
+function parseCaptchaBotIdConfig(value: unknown): ProfileCaptchaBotIdConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("captcha.botId must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "verdict",
+      "error",
+      "hang",
+      "validation",
+      "verifiedBotName",
+      "verifiedBotCategory",
+      "endpointEnv",
+      "tokenEnv",
+    ]),
+    "captcha.botId",
+  );
+  rejectCallbackValue(value, "captcha.botId");
+  const config: ProfileCaptchaBotIdConfig = {};
+  if (value.verdict !== undefined) {
+    if (!isPlainRecord(value.verdict)) {
+      throw new TypeError("captcha.botId.verdict must be a plain object");
+    }
+    assertKnownKeys(
+      value.verdict,
+      new Set([
+        "isBot",
+        "isVerifiedBot",
+        "verifiedBotName",
+        "verifiedBotCategory",
+      ]),
+      "captcha.botId.verdict",
+    );
+    if (typeof value.verdict.isBot !== "boolean") {
+      throw new TypeError("captcha.botId.verdict.isBot must be a boolean");
+    }
+    const verdict: ProfileCaptchaBotIdVerdict = {
+      isBot: value.verdict.isBot,
+    };
+    if (value.verdict.isVerifiedBot !== undefined) {
+      if (typeof value.verdict.isVerifiedBot !== "boolean") {
+        throw new TypeError(
+          "captcha.botId.verdict.isVerifiedBot must be a boolean",
+        );
+      }
+      verdict.isVerifiedBot = value.verdict.isVerifiedBot;
+    }
+    if (value.verdict.verifiedBotName !== undefined) {
+      verdict.verifiedBotName = profileOptionText(
+        value.verdict.verifiedBotName,
+        "captcha.botId.verdict.verifiedBotName",
+        256,
+      );
+    }
+    if (value.verdict.verifiedBotCategory !== undefined) {
+      verdict.verifiedBotCategory = profileOptionText(
+        value.verdict.verifiedBotCategory,
+        "captcha.botId.verdict.verifiedBotCategory",
+        256,
+      );
+    }
+    config.verdict = verdict;
+  }
+  if (value.error !== undefined) {
+    config.error = profileOptionText(value.error, "captcha.botId.error", 1024);
+  }
+  if (value.hang !== undefined) {
+    if (typeof value.hang !== "boolean") {
+      throw new TypeError("captcha.botId.hang must be a boolean");
+    }
+    config.hang = value.hang;
+  }
+  if (value.validation !== undefined) {
+    if (
+      value.validation !== "default" &&
+      value.validation !== "allow" &&
+      value.validation !== "deny" &&
+      value.validation !== "verified_bot"
+    ) {
+      throw new TypeError("captcha.botId.validation is not supported");
+    }
+    config.validation = value.validation;
+  }
+  if (value.verifiedBotName !== undefined) {
+    config.verifiedBotName = profileOptionText(
+      value.verifiedBotName,
+      "captcha.botId.verifiedBotName",
+      256,
+    );
+  }
+  if (value.verifiedBotCategory !== undefined) {
+    config.verifiedBotCategory = profileOptionText(
+      value.verifiedBotCategory,
+      "captcha.botId.verifiedBotCategory",
+      256,
+    );
+  }
+  for (const key of ["endpointEnv", "tokenEnv"] as const) {
+    if (value[key] !== undefined) {
+      if (
+        typeof value[key] !== "string" ||
+        !DELIVERY_ENV_NAME.test(value[key] as string)
+      ) {
+        throw new TypeError(
+          `captcha.botId.${key} must be an environment variable name`,
+        );
+      }
+      config[key] = value[key] as string;
+    }
+  }
+  if (
+    config.verdict === undefined &&
+    config.error === undefined &&
+    config.hang !== true
+  ) {
+    throw new TypeError(
+      "captcha.botId requires a verdict, error or hang fixture",
+    );
+  }
+  return config;
+}
+
+export function parseCaptchaConfig(value: unknown): ProfileCaptchaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile captcha must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "provider",
+      "secretKey",
+      "endpoints",
+      "siteVerifyURLEnv",
+      "expectedAction",
+      "allowedHostnames",
+      "minScore",
+      "siteKey",
+      "timeoutMs",
+      "botId",
+    ]),
+    "captcha",
+  );
+  rejectCallbackValue(value, "captcha");
+  if (value.provider === undefined) {
+    throw new TypeError("captcha.provider is required");
+  }
+  const config: ProfileCaptchaConfig = {
+    provider: parseCaptchaProvider(value.provider),
+  };
+  if (value.secretKey !== undefined) {
+    config.secretKey = profileOptionText(
+      value.secretKey,
+      "captcha.secretKey",
+      2048,
+    );
+  }
+  if (value.endpoints !== undefined) {
+    if (!Array.isArray(value.endpoints)) {
+      throw new TypeError("captcha.endpoints must be a string array");
+    }
+    config.endpoints = value.endpoints.map((entry, index) =>
+      profileOptionText(entry, `captcha.endpoints[${index}]`, 512),
+    );
+  }
+  if (value.siteVerifyURLEnv !== undefined) {
+    if (
+      typeof value.siteVerifyURLEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.siteVerifyURLEnv)
+    ) {
+      throw new TypeError(
+        "captcha.siteVerifyURLEnv must be an environment variable name",
+      );
+    }
+    config.siteVerifyURLEnv = value.siteVerifyURLEnv;
+  }
+  if (value.expectedAction !== undefined) {
+    config.expectedAction = profileOptionText(
+      value.expectedAction,
+      "captcha.expectedAction",
+      256,
+    );
+  }
+  if (value.allowedHostnames !== undefined) {
+    if (!Array.isArray(value.allowedHostnames)) {
+      throw new TypeError("captcha.allowedHostnames must be a string array");
+    }
+    config.allowedHostnames = value.allowedHostnames.map((entry, index) =>
+      profileOptionText(
+        entry,
+        `captcha.allowedHostnames[${index}]`,
+        256,
+      ),
+    );
+  }
+  if (value.minScore !== undefined) {
+    if (
+      typeof value.minScore !== "number" ||
+      !Number.isFinite(value.minScore)
+    ) {
+      throw new TypeError("captcha.minScore must be a finite number");
+    }
+    config.minScore = value.minScore;
+  }
+  if (value.siteKey !== undefined) {
+    config.siteKey = profileOptionText(value.siteKey, "captcha.siteKey", 1024);
+  }
+  if (value.timeoutMs !== undefined) {
+    config.timeoutMs = profilePositiveIntegerValue(
+      value.timeoutMs,
+      "captcha.timeoutMs",
+    );
+    if (config.timeoutMs <= 0 || config.timeoutMs > 60_000) {
+      throw new TypeError("captcha.timeoutMs must be between 1 and 60000");
+    }
+  }
+  if (value.botId !== undefined) {
+    if (config.provider !== "vercel-botid") {
+      throw new TypeError(
+        "captcha.botId is only supported for vercel-botid",
+      );
+    }
+    config.botId = parseCaptchaBotIdConfig(value.botId);
+  } else if (config.provider === "vercel-botid") {
+    throw new TypeError("captcha.botId is required for vercel-botid");
+  }
+  return config;
+}
+
+export function parseHaveIBeenPwnedConfig(
+  value: unknown,
+): ProfileHaveIBeenPwnedConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile haveIBeenPwned must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "enabled",
+      "customPasswordCompromisedMessage",
+      "paths",
+      "endpointEnv",
+      "timeoutMs",
+    ]),
+    "haveIBeenPwned",
+  );
+  rejectCallbackValue(value, "haveIBeenPwned");
+  const config: ProfileHaveIBeenPwnedConfig = {};
+  if (value.enabled !== undefined) {
+    if (typeof value.enabled !== "boolean") {
+      throw new TypeError("haveIBeenPwned.enabled must be a boolean");
+    }
+    config.enabled = value.enabled;
+  }
+  if (value.customPasswordCompromisedMessage !== undefined) {
+    config.customPasswordCompromisedMessage = profileOptionText(
+      value.customPasswordCompromisedMessage,
+      "haveIBeenPwned.customPasswordCompromisedMessage",
+      4096,
+    );
+  }
+  if (value.paths !== undefined) {
+    if (!Array.isArray(value.paths)) {
+      throw new TypeError("haveIBeenPwned.paths must be a string array");
+    }
+    config.paths = value.paths.map((entry, index) =>
+      profileOptionText(entry, `haveIBeenPwned.paths[${index}]`, 512),
+    );
+  }
+  if (value.endpointEnv !== undefined) {
+    if (
+      typeof value.endpointEnv !== "string" ||
+      !DELIVERY_ENV_NAME.test(value.endpointEnv)
+    ) {
+      throw new TypeError(
+        "haveIBeenPwned.endpointEnv must be an environment variable name",
+      );
+    }
+    config.endpointEnv = value.endpointEnv;
+  }
+  if (value.timeoutMs !== undefined) {
+    config.timeoutMs = profilePositiveIntegerValue(
+      value.timeoutMs,
+      "haveIBeenPwned.timeoutMs",
+    );
+    if (config.timeoutMs <= 0 || config.timeoutMs > 60_000) {
+      throw new TypeError(
+        "haveIBeenPwned.timeoutMs must be between 1 and 60000",
+      );
+    }
   }
   return config;
 }
@@ -6365,6 +6724,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.customSession !== undefined) {
     reference.customSession = parseCustomSessionConfig(profile.customSession);
   }
+  if (profile.captcha !== undefined) {
+    reference.captcha = parseCaptchaConfig(profile.captcha);
+  }
+  if (profile.haveIBeenPwned !== undefined) {
+    reference.haveIBeenPwned = parseHaveIBeenPwnedConfig(profile.haveIBeenPwned);
+  }
   if (profile.effects !== undefined) {
     reference.effects = cloneEffects(profile.effects);
   }
@@ -6421,6 +6786,10 @@ export function validateReferenceProfile(
     parseLastLoginMethodConfig(value.lastLoginMethod);
   }
   if (value.customSession !== undefined) parseCustomSessionConfig(value.customSession);
+  if (value.captcha !== undefined) parseCaptchaConfig(value.captcha);
+  if (value.haveIBeenPwned !== undefined) {
+    parseHaveIBeenPwnedConfig(value.haveIBeenPwned);
+  }
   const effects =
     value.effects !== undefined ? cloneEffects(value.effects) : undefined;
   if (

@@ -57,6 +57,7 @@ export async function setup(): Promise<() => Promise<void>> {
           "--detach",
           "--publish",
           "127.0.0.1::5432",
+          "--shm-size=512m",
           "--label",
           "bloody-auth.compat.shared=1",
           "--label",
