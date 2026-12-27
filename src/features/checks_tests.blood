@@ -125,6 +125,24 @@ test "checks_sha1_vectors_and_hibp_parse" {
         suffix.clone(),
     )? == 0u64
     assert haveibeenpwned_parse_count(
+        "${suffix}:0\r\n".clone(),
+        suffix.clone(),
+    )? == 0u64
+    for bare_cr in [
+        "${suffix}:0\r".clone(),
+        "${suffix}:1\r".clone(),
+    ] {
+        let bare_cr_outcome: Result<u64, AuthError> = try {
+            Result.Ok(haveibeenpwned_parse_count(bare_cr, suffix.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match bare_cr_outcome {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message == HAVEIBEENPWNED_INVALID_COUNT,
+        }
+    }
+    assert haveibeenpwned_parse_count(
         "0000000000000000000000000000000000:9\n".clone(),
         suffix.clone(),
     )? == 0u64
@@ -267,6 +285,9 @@ test "checks_hibp_http_requests_errors_and_hash_wrapping" {
         assert disabled_hash.len == PASSWORD_RECORD_LEN
         assert http.ClientStubCtrl.request_count() == 1u64
     }
+    assert !haveibeenpwned_path_selected(config.clone(), "".clone())
+    assert !haveibeenpwned_path_selected(config.clone(), "/".clone())
+    assert haveibeenpwned_path_selected(config.clone(), "/sign-up/email".clone())
 
     let zero_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
         .with_route(checks_json_route(
@@ -413,6 +434,26 @@ test "checks_captcha_paths_wildcards_and_requests" {
         ..settings.clone()
     }
     assert !captcha_request_matches(custom.clone(), "/sign-up/email".clone())
+
+    // Pinned wildcard-match semantics: one-or-more separators, backslash
+    // separators, escapes, and ** matching the bare prefix.
+    assert captcha_wildcard_match("/sign-in/*".clone(), "/sign-in/email".clone())
+    assert captcha_wildcard_match("/sign-in/*".clone(), "/sign-in//email".clone())
+    assert captcha_wildcard_match("/sign-in/*".clone(), "/sign-in/".clone())
+    assert !captcha_wildcard_match("/sign-in/*".clone(), "/sign-in".clone())
+    assert !captcha_wildcard_match("/sign-in/*".clone(), "/sign-in/social/google".clone())
+    assert captcha_wildcard_match("/sign-in/**".clone(), "/sign-in".clone())
+    assert captcha_wildcard_match("/sign-in/**".clone(), "/sign-in/email".clone())
+    assert captcha_wildcard_match("/sign-in/**".clone(), "/sign-in/social/google".clone())
+    assert captcha_wildcard_match("/sign-in/**".clone(), "/sign-in//email".clone())
+    assert captcha_wildcard_match("/sign-in/*".clone(), "\\sign-in\\email".clone())
+    assert captcha_wildcard_match("/sign-in/\\*".clone(), "/sign-in/*".clone())
+    assert !captcha_wildcard_match("/sign-in/\\*".clone(), "/sign-in/email".clone())
+    assert captcha_wildcard_match("/sign-in/".clone(), "/sign-in/".clone())
+    assert captcha_wildcard_match("/sign-in/".clone(), "/sign-in//".clone())
+    assert !captcha_wildcard_match("/sign-in/".clone(), "/sign-in".clone())
+    assert captcha_wildcard_match("/sign-in/?".clone(), "/sign-in/x".clone())
+    assert !captcha_wildcard_match("/sign-in/?".clone(), "/sign-in/xy".clone())
 
     // Missing response, missing secret and provider verification.
     let config: Config = checks_test_config()
@@ -677,6 +718,43 @@ test "checks_captcha_paths_wildcards_and_requests" {
         }
     }
 
+    let botid_truthy_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/bot-protection/v1/is-bot".clone(),
+            200u16,
+            "true".clone(),
+        ))
+    provide { http.Client.Stub(botid_truthy_stub) } {
+        let call: Call = checks_test_call(
+            botid_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        match captcha_on_request(botid_config.clone(), call) {
+            .Some(reply) => assert reply.status == 403u16,
+            .None => assert false,
+        }
+    }
+    let botid_null_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/bot-protection/v1/is-bot".clone(),
+            200u16,
+            "null".clone(),
+        ))
+    provide { http.Client.Stub(botid_null_stub) } {
+        let call: Call = checks_test_call(
+            botid_config.clone(),
+            "/api/auth/sign-up/email".clone(),
+            Vec.new<Header>(),
+        );
+        match captcha_on_request(botid_config.clone(), call) {
+            .Some(reply) => assert reply.status == 500u16,
+            .None => assert false,
+        }
+    }
+
     let no_token_config: Config = Config {
         captcha: CaptchaSettings {
             botid_token: "".clone(),
@@ -705,7 +783,8 @@ test "checks_captcha_provider_failures_map_to_unknown_error" {
         checks_header("x-captcha-response".clone(), "token".clone()),
     )
 
-    // Malformed JSON body -> generic 500 UNKNOWN_ERROR.
+    // Non-empty malformed JSON stays truthy text in pinned betterFetch and
+    // reaches provider success checks (403); empty body is falsy -> 500.
     let malformed_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
         .with_route(checks_json_route(
             .Post,
@@ -714,6 +793,19 @@ test "checks_captcha_provider_failures_map_to_unknown_error" {
             "not-json".clone(),
         ))
     provide { http.Client.Stub(malformed_stub) } {
+        match captcha_on_request(config.clone(), call.clone()) {
+            .Some(reply) => assert reply.status == 403u16,
+            .None => assert false,
+        }
+    }
+    let empty_body_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(checks_json_route(
+            .Post,
+            "/turnstile/v0/siteverify".clone(),
+            200u16,
+            "".clone(),
+        ))
+    provide { http.Client.Stub(empty_body_stub) } {
         match captcha_on_request(config.clone(), call.clone()) {
             .Some(reply) => {
                 assert reply.status == 500u16

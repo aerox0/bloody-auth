@@ -84,13 +84,6 @@ const additionalFieldsCoveredOperations = new Set([
   "options.session.additionalFields",
 ]);
 
-const captchaCoveredOperations = new Set(["captcha"]);
-
-const haveIBeenPwnedCoveredOperations = new Set([
-  "haveIBeenPwned",
-  "isPasswordCompromised",
-]);
-
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -224,7 +217,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(144);
+    expect(coveredNonCore).toHaveLength(141);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -285,12 +278,6 @@ describe("versioned contract inventory", () => {
           (row.feature === "core" &&
             row.mode === "option" &&
             additionalFieldsCoveredOperations.has(row.operation)) ||
-          (row.feature === "captcha" &&
-            row.mode === "plugin-export" &&
-            captchaCoveredOperations.has(row.operation)) ||
-          (row.feature === "haveibeenpwned" &&
-            row.mode === "plugin-export" &&
-            haveIBeenPwnedCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -356,16 +343,6 @@ describe("versioned contract inventory", () => {
               row.feature === "core" &&
               row.mode === "option" &&
               additionalFieldsCoveredOperations.has(row.operation)
-            ) &&
-            !(
-              row.feature === "captcha" &&
-              row.mode === "plugin-export" &&
-              captchaCoveredOperations.has(row.operation)
-            ) &&
-            !(
-              row.feature === "haveibeenpwned" &&
-              row.mode === "plugin-export" &&
-              haveIBeenPwnedCoveredOperations.has(row.operation)
             ) &&
             !isRedirectsCovered(row),
         )
@@ -504,8 +481,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(177);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 177);
+    expect(matrix.summary.coveredRows).toBe(174);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 174);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -889,32 +866,32 @@ describe("versioned contract inventory", () => {
     );
     expect(captchaRows).toHaveLength(1);
     for (const row of captchaRows) {
-      expect(row.status, row.operation).toBe("covered");
-      expect(row.planGate, row.operation).toBe("04");
-      expect(row.configs, row.operation).toContain("checks");
-      expect(row.cases, row.operation).toContain("compat/cases/checks.test.ts");
-      expect(row.results, row.operation).toBe("passed");
-      expect(row.pairings, row.operation).toEqual(allPairings);
-      expect(row.hosts, row.operation).toEqual(allHosts);
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.mode, row.operation).toBe("plugin-export");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.pairings, row.operation).toEqual([]);
+      expect(row.hosts, row.operation).toEqual([]);
+      expect(row.cases, row.operation).toEqual([]);
       expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
       expect(row.notes, row.operation).toMatch(/uncovered/i);
-      expect(row.notes, row.operation).toMatch(/no production|not.*production/i);
+      expect(row.notes, row.operation).toMatch(/JavaScript/i);
     }
     const haveIBeenPwnedRows = matrix.rows.filter(
       (row) => row.feature === "haveibeenpwned",
     );
     expect(haveIBeenPwnedRows).toHaveLength(2);
     for (const row of haveIBeenPwnedRows) {
-      expect(row.status, row.operation).toBe("covered");
-      expect(row.planGate, row.operation).toBe("04");
-      expect(row.configs, row.operation).toContain("checks");
-      expect(row.cases, row.operation).toContain("compat/cases/checks.test.ts");
-      expect(row.results, row.operation).toBe("passed");
-      expect(row.pairings, row.operation).toEqual(allPairings);
-      expect(row.hosts, row.operation).toEqual(allHosts);
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.mode, row.operation).toBe("plugin-export");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.configs, row.operation).toEqual([]);
+      expect(row.pairings, row.operation).toEqual([]);
+      expect(row.hosts, row.operation).toEqual([]);
+      expect(row.cases, row.operation).toEqual([]);
       expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
       expect(row.notes, row.operation).toMatch(/uncovered/i);
-      expect(row.notes, row.operation).toMatch(/no production|not.*production/i);
+      expect(row.notes, row.operation).toMatch(/JavaScript/i);
     }
     const usernameRows = matrix.rows.filter(
       (row) => row.feature === "username",

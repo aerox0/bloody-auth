@@ -4,14 +4,12 @@ namespace bloody_auth
 // `captcha` plugin for all five provider entries: Cloudflare Turnstile,
 // Google reCAPTCHA, hCaptcha, CaptchaFox and Vercel BotID.
 
-pub const CAPTCHA_VERIFY_TIMEOUT_MS: u64 = 10_000u64
 pub const CAPTCHA_MISSING_RESPONSE_CODE: str = "MISSING_RESPONSE"
 pub const CAPTCHA_MISSING_RESPONSE_MESSAGE: str = "Missing CAPTCHA response"
 pub const CAPTCHA_VERIFICATION_FAILED_CODE: str = "VERIFICATION_FAILED"
 pub const CAPTCHA_VERIFICATION_FAILED_MESSAGE: str = "Captcha verification failed"
 pub const CAPTCHA_UNKNOWN_ERROR_CODE: str = "UNKNOWN_ERROR"
 pub const CAPTCHA_UNKNOWN_ERROR_MESSAGE: str = "Something went wrong"
-pub const CAPTCHA_MISSING_SECRET_MESSAGE: str = "Missing secret key"
 pub const CAPTCHA_SERVICE_UNAVAILABLE_MESSAGE: str = "CAPTCHA service unavailable"
 pub const CAPTCHA_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
 
@@ -149,6 +147,295 @@ priv fn captcha_remote_ip(call: Call) -> Option<str> {
     }
 }
 
+// Port of pinned `utils/wildcard.ts` (wildcard-match with default separator
+// true): `/` and `\` are separators, explicit pattern separators match one or
+// more sample separators, `*`/`?` stay within a segment, `**` crosses
+// segments, backslash escapes the next pattern character, and a trailing
+// pattern slash requires a trailing separator.
+@derive(Copy, Eq)
+priv enum CaptchaWcQuant {
+    One,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+@derive(Copy, Eq)
+priv enum CaptchaWcSep {
+    None,
+    Required,
+    Optional,
+}
+
+@derive(Copy, Eq)
+priv enum CaptchaWcEdgeKind {
+    Epsilon,
+    Sep,
+    NonSep,
+    Literal { byte: u8 },
+}
+
+@derive(Eq)
+priv struct CaptchaWcEdge {
+    pub kind: CaptchaWcEdgeKind,
+    pub to: u64,
+}
+
+@derive(Eq)
+priv struct CaptchaWcNfa {
+    pub edges: Vec<Vec<CaptchaWcEdge>>,
+}
+
+priv fn captcha_wc_new_state(mut nfa: CaptchaWcNfa) -> u64 {
+    let id: u64 = nfa.edges.len()
+    let row: Vec<CaptchaWcEdge> = Vec.new<CaptchaWcEdge>()
+    nfa.edges.push(row)
+    id
+}
+
+priv fn captcha_wc_add(
+    mut nfa: CaptchaWcNfa,
+    from: u64,
+    kind: CaptchaWcEdgeKind,
+    to: u64,
+) {
+    nfa.edges[from].push(CaptchaWcEdge { kind: kind, to: to })
+}
+
+priv fn captcha_wc_append_quant(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    kind: CaptchaWcEdgeKind,
+    quant: CaptchaWcQuant,
+) -> u64 {
+    let start: u64 = captcha_wc_new_state(mut nfa)
+    let end: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, start)
+    match quant {
+        .One => {
+            captcha_wc_add(mut nfa, start, kind, end)
+        },
+        .ZeroOrMore => {
+            captcha_wc_add(mut nfa, start, .Epsilon, end)
+            let middle: u64 = captcha_wc_new_state(mut nfa)
+            captcha_wc_add(mut nfa, start, kind, middle)
+            captcha_wc_add(mut nfa, middle, .Epsilon, start)
+            captcha_wc_add(mut nfa, middle, .Epsilon, end)
+        },
+        .OneOrMore => {
+            let middle: u64 = captcha_wc_new_state(mut nfa)
+            captcha_wc_add(mut nfa, start, kind, middle)
+            captcha_wc_add(mut nfa, middle, .Epsilon, start)
+            captcha_wc_add(mut nfa, middle, .Epsilon, end)
+        },
+    }
+    end
+}
+
+priv fn captcha_wc_append_fragment(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    frag_start: u64,
+    frag_end: u64,
+) -> u64 {
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, frag_start)
+    frag_end
+}
+
+priv fn captcha_wc_append_sep(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    sep: CaptchaWcSep,
+) -> u64 {
+    match sep {
+        .None => mut_end,
+        .Required => captcha_wc_append_quant(mut nfa, mut_end, .Sep, .OneOrMore),
+        .Optional => captcha_wc_append_quant(mut nfa, mut_end, .Sep, .ZeroOrMore),
+    }
+}
+
+priv fn captcha_wc_append_starred_group(
+    mut nfa: CaptchaWcNfa,
+    mut_end: u64,
+    sep: CaptchaWcSep,
+) -> u64 {
+    let inner_start: u64 = captcha_wc_new_state(mut nfa)
+    let mut_inner_end: u64 = inner_start
+    mut_inner_end = captcha_wc_append_quant(
+        mut nfa,
+        mut_inner_end,
+        .NonSep,
+        .ZeroOrMore,
+    )
+    mut_inner_end = captcha_wc_append_sep(mut nfa, mut_inner_end, sep)
+    let star_start: u64 = captcha_wc_new_state(mut nfa)
+    let star_end: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, star_start, .Epsilon, star_end)
+    captcha_wc_add(mut nfa, star_start, .Epsilon, inner_start)
+    captcha_wc_add(mut nfa, mut_inner_end, .Epsilon, inner_start)
+    captcha_wc_add(mut nfa, mut_inner_end, .Epsilon, star_end)
+    captcha_wc_append_fragment(mut nfa, mut_end, star_start, star_end)
+}
+
+priv fn captcha_wc_build(pattern: str) -> CaptchaWcNfa {
+    let nfa: CaptchaWcNfa = CaptchaWcNfa { edges: Vec.new<Vec<CaptchaWcEdge>>() }
+    let start: u64 = captcha_wc_new_state(mut nfa)
+    let mut_end: u64 = start
+    let segments: Vec<str> = pattern.split("/")
+    let count: u64 = segments.len()
+    let mut_s: u64 = 0u64
+    while mut_s < count {
+        let segment: str = segments[mut_s].clone()
+        if segment.is_empty() && mut_s > 0u64 {
+            mut_s += 1u64
+            continue
+        }
+        let next_segment: str = if mut_s + 1u64 < count {
+            segments[mut_s + 1u64].clone()
+        } else {
+            "".clone()
+        };
+        let sep: CaptchaWcSep = if mut_s + 1u64 == count {
+            .Optional
+        } else if next_segment != "**" {
+            .Required
+        } else {
+            .None
+        };
+        if segment == "**" {
+            match sep {
+                .None => (),
+                _ => {
+                    if mut_s != 0u64 {
+                        mut_end = captcha_wc_append_sep(mut nfa, mut_end, sep)
+                    }
+                    mut_end = captcha_wc_append_starred_group(mut nfa, mut_end, sep)
+                },
+            }
+            mut_s += 1u64
+            continue
+        }
+        let mut_c: u64 = 0u64
+        while mut_c < segment.len() {
+            let b: u8 = segment.byte(mut_c)
+            if b == 92u8 {
+                if mut_c + 1u64 < segment.len() {
+                    mut_c += 1u64
+                    let escaped: u8 = segment.byte(mut_c)
+                    mut_end = captcha_wc_append_quant(
+                        mut nfa,
+                        mut_end,
+                        .Literal { byte: escaped },
+                        .One,
+                    )
+                }
+            } else if b == 63u8 {
+                mut_end = captcha_wc_append_quant(mut nfa, mut_end, .NonSep, .One)
+            } else if b == 42u8 {
+                mut_end = captcha_wc_append_quant(mut nfa, mut_end, .NonSep, .ZeroOrMore)
+            } else {
+                mut_end = captcha_wc_append_quant(
+                    mut nfa,
+                    mut_end,
+                    .Literal { byte: b },
+                    .One,
+                )
+            }
+            mut_c += 1u64
+        }
+        mut_end = captcha_wc_append_sep(mut nfa, mut_end, sep)
+        mut_s += 1u64
+    }
+    let accept: u64 = captcha_wc_new_state(mut nfa)
+    captcha_wc_add(mut nfa, mut_end, .Epsilon, accept)
+    nfa
+}
+
+priv fn captcha_wc_edge_matches(kind: CaptchaWcEdgeKind, b: u8) -> bool {
+    match kind {
+        .Epsilon => false,
+        .Sep => b == 47u8 || b == 92u8,
+        .NonSep => b != 47u8 && b != 92u8,
+        .Literal { byte } => b == byte,
+    }
+}
+
+priv fn captcha_wc_closure(
+    nfa: CaptchaWcNfa,
+    seeds: Vec<bool>,
+) -> Vec<bool> {
+    let total: u64 = nfa.edges.len()
+    let result: Vec<bool> = Vec.new<bool>()
+    let i: u64 = 0u64
+    while i < total {
+        result.push(false)
+        i += 1u64
+    }
+    let stack: Vec<u64> = Vec.new<u64>()
+    let s: u64 = 0u64
+    while s < total {
+        if seeds[s] {
+            result[s] = true
+            stack.push(s)
+        }
+        s += 1u64
+    }
+    let pos: u64 = 0u64
+    while pos < stack.len() {
+        let state: u64 = stack[pos]
+        pos += 1u64
+        for edge in nfa.edges[state].clone() {
+            if edge.kind is CaptchaWcEdgeKind.Epsilon && !result[edge.to] {
+                result[edge.to] = true
+                stack.push(edge.to)
+            }
+        }
+    }
+    result
+}
+
+pub fn captcha_wildcard_match(pattern: str, sample: str) -> bool {
+    let nfa: CaptchaWcNfa = captcha_wc_build(pattern.clone())
+    let total: u64 = nfa.edges.len()
+    let start_seeds: Vec<bool> = Vec.new<bool>()
+    let i: u64 = 0u64
+    while i < total {
+        start_seeds.push(false)
+        i += 1u64
+    }
+    start_seeds[0u64] = true
+    let mut_active: Vec<bool> = captcha_wc_closure(nfa.clone(), start_seeds)
+    let mut_pos: u64 = 0u64
+    while mut_pos < sample.len() {
+        let b: u8 = sample.byte(mut_pos)
+        let next_seeds: Vec<bool> = Vec.new<bool>()
+        let j: u64 = 0u64
+        while j < total {
+            next_seeds.push(false)
+            j += 1u64
+        }
+        let mut_any: bool = false
+        let k: u64 = 0u64
+        while k < total {
+            if mut_active[k] {
+                for edge in nfa.edges[k].clone() {
+                    if captcha_wc_edge_matches(edge.kind, b) {
+                        next_seeds[edge.to] = true
+                        mut_any = true
+                    }
+                }
+            }
+            k += 1u64
+        }
+        if !mut_any {
+            return false
+        }
+        mut_active = captcha_wc_closure(nfa.clone(), next_seeds)
+        mut_pos += 1u64
+    }
+    // Accept state is the final state created by the builder.
+    mut_active[total - 1u64]
+}
+
 priv fn captcha_request_matches(settings: CaptchaSettings, pathname: str) -> bool {
     let endpoints: Vec<str> = if settings.endpoints.len() == 0u64 {
         captcha_default_endpoints()
@@ -157,7 +444,7 @@ priv fn captcha_request_matches(settings: CaptchaSettings, pathname: str) -> boo
     };
     for endpoint in endpoints {
         if endpoint.contains("*") {
-            if wildcard_match(endpoint.clone(), pathname.clone()) {
+            if captcha_wildcard_match(endpoint.clone(), pathname.clone()) {
                 return true
             }
         } else if endpoint == pathname {
@@ -249,6 +536,7 @@ priv fn captcha_execute(
 
 priv fn captcha_parse_response(
     response: http.ClientResponse,
+    allow_text: bool,
 ) -> Result<std.json.Value, AuthError> {
     let text: str = try {
         std.bytes.to_str(response.body.view_of())?
@@ -256,7 +544,7 @@ priv fn captcha_parse_response(
         _ => return Result.Err(captcha_service_unavailable()),
     };
     let parsed: Result<std.json.Value, std.json.Bad> = try {
-        Result.Ok(std.json.Value.parse(text)?)
+        Result.Ok(std.json.Value.parse(text.clone())?)
     } catch {
         err => Result.Err(err),
     };
@@ -267,7 +555,18 @@ priv fn captcha_parse_response(
             }
             Result.Ok(value)
         },
-        .Err(_) => Result.Err(captcha_service_unavailable()),
+        .Err(_) => {
+            // Pinned betterFetch jsonParse returns the raw text on invalid
+            // JSON; non-empty text is truthy and reaches provider success
+            // checks (403), while an empty body is falsy (500). The typed
+            // BotID HTTP service requires a JSON verdict object/value and
+            // treats malformed provider bodies as service failures (500).
+            if allow_text && !text.is_empty() {
+                Result.Ok(std.json.Value.Str { value: text })
+            } else {
+                Result.Err(captcha_service_unavailable())
+            }
+        },
     }
 }
 
@@ -288,7 +587,7 @@ priv fn captcha_post_json(
     };
     let with_body: http.ClientRequest = with_type.with_json_body(payload)
     let response: http.ClientResponse = captcha_execute(settings, with_body)?
-    captcha_parse_response(response)
+    captcha_parse_response(response, true)
 }
 
 priv fn captcha_post_form(
@@ -311,7 +610,7 @@ priv fn captcha_post_form(
     };
     let response: http.ClientResponse =
         captcha_execute(settings, with_type.with_text_body(body))?
-    captcha_parse_response(response)
+    captcha_parse_response(response, true)
 }
 
 priv fn captcha_verify_failed() -> Reply {
@@ -600,10 +899,11 @@ priv fn captcha_verify_botid(
     };
     let response: http.ClientResponse =
         captcha_execute(settings.clone(), with_headers.with_json_body(payload))?
-    let verdict: std.json.Value = captcha_parse_response(response)?
-    if !(verdict is .Object { .. }) {
-        return Result.Err(captcha_service_unavailable())
-    }
+    let verdict: std.json.Value = captcha_parse_response(response, false)?
+    // Pinned vercelBotId evaluates `verification.isBot === false` (or the
+    // custom validator) against whatever truthy callback result was returned;
+    // truthy non-object JSON therefore rejects under the default policy (403)
+    // rather than becoming a service failure.
     if captcha_botid_policy_allows(settings.clone(), verdict) {
         Result.Ok(Option.None)
     } else {

@@ -34,19 +34,16 @@ export type ChecksPeerBehavior = {
   captchaBody: Record<string, unknown>;
   captchaRawBody: string | null;
   captchaContentType: string;
-  captchaDelayMs: number;
   captchaHang: boolean;
   hibpStatus: number;
   hibpBody: string;
   hibpRanges: Record<string, string>;
   hibpHang: boolean;
   hibpNetworkError: boolean;
-  hibpDelayMs: number;
   botidStatus: number;
   botidBody: Record<string, unknown>;
   botidRawBody: string | null;
   botidHang: boolean;
-  botidDelayMs: number;
 };
 
 export type ChecksPeer = {
@@ -83,19 +80,16 @@ function defaultBehavior(): ChecksPeerBehavior {
     captchaBody: defaultCaptchaBody(),
     captchaRawBody: null,
     captchaContentType: "application/json",
-    captchaDelayMs: 0,
     captchaHang: false,
     hibpStatus: 200,
     hibpBody: "0000000000000000000000000000000000:0\r\n",
     hibpRanges: {},
     hibpHang: false,
     hibpNetworkError: false,
-    hibpDelayMs: 0,
     botidStatus: 200,
     botidBody: { isBot: false, isVerifiedBot: false },
     botidRawBody: null,
     botidHang: false,
-    botidDelayMs: 0,
   };
 }
 
@@ -169,7 +163,6 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
   const botidRequests = pairingState((): ChecksRequestRecord[] => []);
   const sockets = new Set<Socket>();
   const pendingResponses = new Set<ServerResponse>();
-  const pendingTimers = new Set<NodeJS.Timeout>();
   let origin = "";
 
   const respondJson = (
@@ -181,18 +174,6 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
     if (response.destroyed || response.writableEnded) return;
     response.writeHead(status, { "content-type": contentType });
     response.end(JSON.stringify(body));
-  };
-
-  const schedule = (delayMs: number, run: () => void): void => {
-    if (delayMs <= 0) {
-      run();
-      return;
-    }
-    const timer = setTimeout(() => {
-      pendingTimers.delete(timer);
-      run();
-    }, delayMs);
-    pendingTimers.add(timer);
   };
 
   const hold = (response: ServerResponse): void => {
@@ -232,22 +213,20 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
         hold(response);
         return;
       }
-      schedule(behavior.captchaDelayMs, () => {
-        if (behavior.captchaRawBody !== null) {
-          if (response.destroyed || response.writableEnded) return;
-          response.writeHead(behavior.captchaStatus, {
-            "content-type": behavior.captchaContentType,
-          });
-          response.end(behavior.captchaRawBody);
-          return;
-        }
-        respondJson(
-          response,
-          behavior.captchaStatus,
-          behavior.captchaBody,
-          behavior.captchaContentType,
-        );
-      });
+      if (behavior.captchaRawBody !== null) {
+        if (response.destroyed || response.writableEnded) return;
+        response.writeHead(behavior.captchaStatus, {
+          "content-type": behavior.captchaContentType,
+        });
+        response.end(behavior.captchaRawBody);
+        return;
+      }
+      respondJson(
+        response,
+        behavior.captchaStatus,
+        behavior.captchaBody,
+        behavior.captchaContentType,
+      );
       return;
     }
 
@@ -273,21 +252,19 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
         hold(response);
         return;
       }
-      schedule(behavior.hibpDelayMs, () => {
-        if (response.destroyed || response.writableEnded) return;
-        if (behavior.hibpStatus < 200 || behavior.hibpStatus >= 300) {
-          response.writeHead(behavior.hibpStatus, {
-            "content-type": "application/json",
-          });
-          response.end(JSON.stringify({ error: "synthetic hibp failure" }));
-          return;
-        }
-        const body =
-          behavior.hibpRanges[prefix] ??
-          (prefix.length === 5 ? behavior.hibpBody : "");
-        response.writeHead(200, { "content-type": "text/plain" });
-        response.end(body);
-      });
+      if (response.destroyed || response.writableEnded) return;
+      if (behavior.hibpStatus < 200 || behavior.hibpStatus >= 300) {
+        response.writeHead(behavior.hibpStatus, {
+          "content-type": "application/json",
+        });
+        response.end(JSON.stringify({ error: "synthetic hibp failure" }));
+        return;
+      }
+      const body =
+        behavior.hibpRanges[prefix] ??
+        (prefix.length === 5 ? behavior.hibpBody : "");
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end(body);
       return;
     }
 
@@ -307,17 +284,15 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
         hold(response);
         return;
       }
-      schedule(behavior.botidDelayMs, () => {
-        if (behavior.botidRawBody !== null) {
-          if (response.destroyed || response.writableEnded) return;
-          response.writeHead(behavior.botidStatus, {
-            "content-type": "application/json",
-          });
-          response.end(behavior.botidRawBody);
-          return;
-        }
-        respondJson(response, behavior.botidStatus, behavior.botidBody);
-      });
+      if (behavior.botidRawBody !== null) {
+        if (response.destroyed || response.writableEnded) return;
+        response.writeHead(behavior.botidStatus, {
+          "content-type": "application/json",
+        });
+        response.end(behavior.botidRawBody);
+        return;
+      }
+      respondJson(response, behavior.botidStatus, behavior.botidBody);
       return;
     }
 
@@ -402,8 +377,6 @@ export async function startChecksPeer(): Promise<ChecksPeer> {
     },
     async close() {
       unregisterFixtureOrigin(origin);
-      for (const timer of pendingTimers) clearTimeout(timer);
-      pendingTimers.clear();
       for (const pending of pendingResponses) {
         try {
           pending.destroy();

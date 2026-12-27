@@ -29,9 +29,11 @@ import {
   checksBotIdBotProfile,
   checksBotIdDenyProfile,
   checksBotIdErrorProfile,
+  checksBotIdHttpErrorProfile,
   checksBotIdProfile,
   checksBotIdTimeoutProfile,
   checksBotIdVerifiedProfile,
+  checksCaptchaDisabledProfile,
   checksCaptchaFoxProfile,
   checksCaptchaMissingSecretProfile,
   checksCaptchaTimeoutProfile,
@@ -44,12 +46,14 @@ import {
   checksHibpNoPathsProfile,
   checksHibpOptionsProfile,
   checksHibpPathsProfile,
+  checksHibpSignupDuplicateProfile,
   checksHibpTimeoutProfile,
   checksHibpUsernamePathProfile,
   checksOriginProfile,
   checksPasswordPathsProfile,
   checksProfile,
   checksRateLimitProfile,
+  checksTwoFactorPathsProfile,
   checksWildcardNestedProfile,
   checksWildcardSingleProfile,
 } from "../profiles/checks.js";
@@ -265,6 +269,14 @@ scenario("checks", async (s) => {
   // @ts-expect-error Response.json() is typed unknown in the harness
   expect((await blocked.json()).code).toBe("PASSWORD_COMPROMISED")
   expect(createdUserRows).toHaveLength(0)
+  const sessionRows = (
+    await s.db.query('SELECT "id" FROM "session"')
+  ).rows;
+  const verificationRows = (
+    await s.db.query('SELECT "id" FROM "verification"')
+  ).rows;
+  expect(sessionRows).toHaveLength(0);
+  expect(verificationRows).toHaveLength(0);
 });
 
 // ---------------------------------------------------------------------------
@@ -291,6 +303,17 @@ it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600
       code: "MISSING_RESPONSE",
     });
     expect(await userRowsByEmail(s, missingEmail)).toHaveLength(0);
+
+    // Captcha runs before body validation: malformed JSON without a token is
+    // blocked as MISSING_RESPONSE rather than a body validation error.
+    const malformedBody = await s.a.request("/sign-up/email", {
+      method: "POST",
+      credentials: "omit",
+      headers: { "content-type": "application/json", origin },
+      body: "{",
+    });
+    expect(malformedBody.status).toBe(400);
+    expect((await malformedBody.json() as any).code).toBe("MISSING_RESPONSE");
 
     // Trailing slash is normalized and still protected.
     const trailing = await s.a.request("/sign-up/email/", {
@@ -393,7 +416,7 @@ it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600
         email: acceptedEmail,
         password: syntheticPassword(),
       },
-      { "x-captcha-response": "accepted-token", "x-forwarded-for": "127.0.0.1" },
+      { "X-CAPTCHA-RESPONSE": "accepted-token", "x-forwarded-for": "127.0.0.1" },
     );
     expect(accepted.status).toBe(200);
     expect(await userRowsByEmail(s, acceptedEmail)).toHaveLength(1);
@@ -405,6 +428,71 @@ it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600
     expect(captchaRequest.body.secret).toBe(CHECKS_CAPTCHA_SECRET);
     expect(captchaRequest.body.response).toBe("accepted-token");
     expect(captchaRequest.body.remoteip).toBe("127.0.0.1");
+
+    // Malformed provider response and non-2xx provider status fail closed 500.
+    checksPeer.setBehavior({ captchaRawBody: "not-json" });
+    const malformedProviderEmail = uniqueEmail("captcha-malformed-provider");
+    const malformedProvider = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      {
+        name: "Malformed Provider",
+        email: malformedProviderEmail,
+        password: syntheticPassword(),
+      },
+      { "x-captcha-response": "token" },
+    );
+    expect(malformedProvider.status).toBe(403);
+    expect(await malformedProvider.json()).toEqual({
+      message: "Captcha verification failed",
+      code: "VERIFICATION_FAILED",
+    });
+    expect(await userRowsByEmail(s, malformedProviderEmail)).toHaveLength(0);
+    checksPeer.setBehavior({ captchaRawBody: "" });
+    const emptyProviderEmail = uniqueEmail("captcha-empty-provider");
+    const emptyProvider = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      {
+        name: "Empty Provider",
+        email: emptyProviderEmail,
+        password: syntheticPassword(),
+      },
+      { "x-captcha-response": "token" },
+    );
+    expect(emptyProvider.status).toBe(500);
+    expect((await emptyProvider.json() as any).code).toBe("UNKNOWN_ERROR");
+    expect(await userRowsByEmail(s, emptyProviderEmail)).toHaveLength(0);
+    checksPeer.setBehavior({
+      captchaRawBody: null,
+      captchaStatus: 503,
+      captchaBody: { success: true },
+    });
+    const statusProviderEmail = uniqueEmail("captcha-status-provider");
+    const statusProvider = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      {
+        name: "Status Provider",
+        email: statusProviderEmail,
+        password: syntheticPassword(),
+      },
+      { "x-captcha-response": "token" },
+    );
+    expect(statusProvider.status).toBe(500);
+    expect((await statusProvider.json() as any).code).toBe("UNKNOWN_ERROR");
+    expect(await userRowsByEmail(s, statusProviderEmail)).toHaveLength(0);
+    checksPeer.setBehavior({ captchaStatus: 200, captchaBody: {
+      success: true,
+      challenge_ts: "2026-01-01T00:00:00.000Z",
+      hostname: "example.test",
+      action: "login",
+      score: 0.9,
+      "error-codes": [],
+    } });
   });
 
   await runPair(checksGoogleProfile, async (s) => {
@@ -671,6 +759,34 @@ it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600
       code: "UNKNOWN_ERROR",
     });
     expect(await userRowsByEmail(s, email)).toHaveLength(0);
+  });
+
+  await runPair(checksBotIdHttpErrorProfile, async (s) => {
+    const origin = s.profile.origin;
+    const checksPeer = requirePeer();
+    checksPeer.reset();
+    checksPeer.setBehavior({ botidStatus: 500, botidBody: { error: "synthetic" } });
+    const statusEmail = uniqueEmail("botid-http-status");
+    const statusFailed = await postJson(s.a, origin, "/sign-up/email", {
+      name: "BotID HTTP Status",
+      email: statusEmail,
+      password: syntheticPassword(),
+    });
+    expect(statusFailed.status).toBe(500);
+    expect((await statusFailed.json() as any).code).toBe("UNKNOWN_ERROR");
+    expect(await userRowsByEmail(s, statusEmail)).toHaveLength(0);
+
+    checksPeer.setBehavior({ botidStatus: 200, botidRawBody: "not-json" });
+    const malformedEmail = uniqueEmail("botid-http-malformed");
+    const malformedFailed = await postJson(s.a, origin, "/sign-up/email", {
+      name: "BotID HTTP Malformed",
+      email: malformedEmail,
+      password: syntheticPassword(),
+    });
+    expect(malformedFailed.status).toBe(500);
+    expect((await malformedFailed.json() as any).code).toBe("UNKNOWN_ERROR");
+    expect(await userRowsByEmail(s, malformedEmail)).toHaveLength(0);
+    checksPeer.setBehavior({ botidRawBody: null });
   });
 
   await runPair(checksBotIdTimeoutProfile, async (s) => {
@@ -947,6 +1063,28 @@ it("checks have i been pwned ranges, parsing and failures", { timeout: 600_000 }
       expect(await userRowsByEmail(s, malformedEmail)).toHaveLength(0);
     }
 
+    // A bare trailing CR (no following LF) is not stripped by the pinned
+    // /\r?\n/ split and fails closed as a malformed count.
+    const trailingCr = "Trailing-CR-Pass";
+    configureHibpRange(
+      checksPeer,
+      trailingCr,
+      (suffix) => `${suffix}:0\r`,
+    );
+    const trailingCrEmail = uniqueEmail("hibp-trailing-cr");
+    const trailingCrSignup = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      { name: "Trailing CR", email: trailingCrEmail, password: trailingCr },
+      { "x-captcha-response": "token" },
+    );
+    expect(trailingCrSignup.status).toBe(500);
+    expect(await trailingCrSignup.json()).toMatchObject({
+      message: "Failed to check password. Please try again later.",
+    });
+    expect(await userRowsByEmail(s, trailingCrEmail)).toHaveLength(0);
+
     // Non-2xx range response reports its status.
     checksPeer.setBehavior({ hibpStatus: 503 });
     const statusEmail = uniqueEmail("hibp-status");
@@ -1114,6 +1252,96 @@ it("checks have i been pwned ranges, parsing and failures", { timeout: 600_000 }
     expect((await signIn.json() as any).code).toBe("PASSWORD_COMPROMISED");
     expect(checksPeer.hibpRequests).toHaveLength(1);
   });
+
+  await runPair(checksHibpSignupDuplicateProfile, async (s) => {
+    const origin = s.profile.origin;
+    const checksPeer = requirePeer();
+    checksPeer.reset();
+    const email = uniqueEmail("hibp-duplicate");
+    const safe = syntheticPassword();
+    const first = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      { name: "Duplicate", email, password: safe },
+      { "x-captcha-response": "token" },
+    );
+    expect(first.status).toBe(200);
+    const duplicatePassword = "Duplicate-Compromised-Pass";
+    configureHibpRange(
+      checksPeer,
+      duplicatePassword,
+      (suffix) => `${suffix}:6\n`,
+    );
+    checksPeer.clearRequests();
+    const duplicate = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      { name: "Duplicate", email, password: duplicatePassword },
+      { "x-captcha-response": "token" },
+    );
+    expect(duplicate.status).toBe(400);
+    expect((await duplicate.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    expect(checksPeer.hibpRequests).toHaveLength(1);
+  });
+
+  await runPair(checksTwoFactorPathsProfile, async (s) => {
+    const origin = s.profile.origin;
+    const checksPeer = requirePeer();
+    checksPeer.reset();
+    const email = uniqueEmail("hibp-two-factor");
+    const safe = syntheticPassword();
+    const signup = await postJson(
+      s.a,
+      origin,
+      "/sign-up/email",
+      { name: "Two Factor", email, password: safe },
+      { "x-captcha-response": "token" },
+    );
+    expect(signup.status).toBe(200);
+    const cookie = cookieHeaderFromResponse(signup);
+    const enabled = await postJson(
+      s.a,
+      origin,
+      "/two-factor/enable",
+      { password: safe },
+      { cookie },
+    );
+    expect(enabled.status).toBe(200);
+    const enabledCookie = cookieHeaderFromResponse(enabled);
+    const activeCookie = enabledCookie.length > 0 ? enabledCookie : cookie;
+    const userRows = await userRowsByEmail(s, email);
+    const userId = String(userRows[0]!.id);
+    await s.db.query('DELETE FROM "account" WHERE "userId" = $1', [userId]);
+    const compromised = "TwoFactor-Path-Compromised";
+    configureHibpRange(
+      checksPeer,
+      compromised,
+      (suffix) => `${suffix}:7\n`,
+    );
+    checksPeer.clearRequests();
+    const totpUri = await postJson(
+      s.a,
+      origin,
+      "/two-factor/get-totp-uri",
+      { password: compromised },
+      { cookie: activeCookie },
+    );
+    expect(totpUri.status).toBe(400);
+    expect((await totpUri.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    expect(checksPeer.hibpRequests).toHaveLength(1);
+    const backupCodes = await postJson(
+      s.a,
+      origin,
+      "/two-factor/generate-backup-codes",
+      { password: compromised },
+      { cookie: activeCookie },
+    );
+    expect(backupCodes.status).toBe(400);
+    expect((await backupCodes.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    expect(checksPeer.hibpRequests).toHaveLength(2);
+  });
 });
 
 it("checks password paths across reset, change and admin flows", { timeout: 600_000 }, async () => {
@@ -1203,25 +1431,28 @@ it("checks password paths across reset, change and admin flows", { timeout: 600_
     );
     expect(adminSignIn.status).toBe(200);
     const adminCookie = cookieHeaderFromResponse(adminSignIn);
+    const adminCreatedEmail = uniqueEmail("paths-admin-created");
     const adminCreate = await postJson(
       s.a,
       origin,
       "/admin/create-user",
       {
         name: "Admin Created",
-        email: uniqueEmail("paths-admin-created"),
+        email: adminCreatedEmail,
         password: compromised,
       },
       { cookie: adminCookie },
     );
     expect(adminCreate.status).toBe(400);
     expect((await adminCreate.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    expect(await userRowsByEmail(s, adminCreatedEmail)).toHaveLength(0);
     const targetEmail = uniqueEmail("paths-admin-target");
+    const targetPassword = syntheticPassword();
     const targetSignup = await postJson(
       s.a,
       origin,
       "/sign-up/email",
-      { name: "Target", email: targetEmail, password: syntheticPassword() },
+      { name: "Target", email: targetEmail, password: targetPassword },
       { "x-captcha-response": "token" },
     );
     expect(targetSignup.status).toBe(200);
@@ -1236,6 +1467,14 @@ it("checks password paths across reset, change and admin flows", { timeout: 600_
     );
     expect(adminSet.status).toBe(400);
     expect((await adminSet.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    const targetSignIn = await postJson(
+      s.a,
+      origin,
+      "/sign-in/email",
+      { email: targetEmail, password: targetPassword },
+      { "x-captcha-response": "token" },
+    );
+    expect(targetSignIn.status).toBe(200);
 
     // email-otp/reset-password
     const emailOtpBefore = receiptStart();
@@ -1344,12 +1583,12 @@ it("checks disabled sibling has no checks and no peer calls", { timeout: 600_000
     expect(await userRowsByEmail(s, email)).toHaveLength(1);
     expect(checksPeer.captchaRequests).toHaveLength(0);
     expect(checksPeer.hibpRequests).toHaveLength(0);
-    expect(await s.a.direct("fixture.tables", {})).toEqual([
-      "account",
-      "session",
-      "user",
-      "verification",
-    ]);
+    const tables = (
+      await s.db.query<{ table_name: string }>(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+      )
+    ).rows.map((row) => row.table_name);
+    expect(tables).toEqual(["account", "session", "user", "verification"]);
     const bloodSide =
       s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
     if (bloodSide !== null) {
@@ -1372,6 +1611,40 @@ it("checks disabled sibling has no checks and no peer calls", { timeout: 600_000
     expect(toml).toContain("haveibeenpwned = false");
     expect(toml).not.toContain("[auth.captcha]");
     expect(toml).not.toContain("[auth.haveibeenpwned]");
+  });
+
+  await runPair(checksCaptchaDisabledProfile, async (s) => {
+    const origin = s.profile.origin;
+    const checksPeer = requirePeer();
+    checksPeer.reset();
+    const password = "Captcha-Disabled-Compromised";
+    configureHibpRange(checksPeer, password, (suffix) => `${suffix}:42\n`);
+    checksPeer.clearRequests();
+    const email = uniqueEmail("captcha-disabled-hibp");
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Captcha Disabled",
+      email,
+      password,
+    });
+    expect(signup.status).toBe(400);
+    expect((await signup.json() as any).code).toBe("PASSWORD_COMPROMISED");
+    expect(await userRowsByEmail(s, email)).toHaveLength(0);
+    expect(checksPeer.captchaRequests).toHaveLength(0);
+    expect(checksPeer.hibpRequests).toHaveLength(1);
+    const bloodSide =
+      s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+    if (bloodSide !== null) {
+      const summary = (await directOp(bloodSide, "registry.inventory", {})) as {
+        features: string[];
+      };
+      expect(summary.features).not.toContain("captcha");
+      expect(summary.features).toContain("haveibeenpwned");
+    }
+    const toml = renderBloodHostConfig(checksCaptchaDisabledProfile);
+    expect(toml).toContain("captcha = false");
+    expect(toml).toContain("haveibeenpwned = true");
+    expect(toml).not.toContain("[auth.captcha]");
+    expect(toml).toContain("[auth.haveibeenpwned]");
   });
 });
 
@@ -1562,14 +1835,8 @@ it("checks config, TOML rendering and startup validation", { timeout: 600_000 },
     },
   ];
   for (const entry of invalidCases) {
-    if (entry.toml === toml && entry.label !== "captcha-bad-min-score") {
+    if (entry.toml === toml || entry.toml === botIdToml) {
       throw new Error(`mutation did not apply for ${entry.label}`);
-    }
-    if (entry.toml === toml) {
-      throw new Error(`mutation did not apply for ${entry.label}`);
-    }
-    if (entry.toml === botIdToml && entry.label === "bad-botid-validation") {
-      // expected replacement applied to botIdToml
     }
     const directory = await mkdtemp("/tmp/opencode/checks-startup-");
     const configPath = join(directory, "config.toml");
@@ -1618,6 +1885,38 @@ it("checks typed facade and probe isolation", { timeout: 600_000 }, async () => 
       )) as { ok: boolean; status: number; value: boolean };
       expect(safe).toMatchObject({ ok: true, status: 200, value: false });
     }
+    const malformedPassword = "Facade-Malformed-Pass-1";
+    configureHibpRange(
+      checksPeer,
+      malformedPassword,
+      (suffix) => `${suffix}:invalid\n`,
+    );
+    for (const side of [s.a, s.b]) {
+      const malformed = (await directOp(
+        side,
+        "haveIBeenPwned.direct.isPasswordCompromised",
+        { password: malformedPassword },
+      )) as { ok: boolean; status: number; message: string };
+      expect(malformed).toMatchObject({
+        ok: false,
+        status: 500,
+        message: "Failed to check password. Please try again later.",
+      });
+    }
+    checksPeer.setBehavior({ hibpStatus: 503 });
+    for (const side of [s.a, s.b]) {
+      const statusFailure = (await directOp(
+        side,
+        "haveIBeenPwned.direct.isPasswordCompromised",
+        { password: "Unique-Safe-Pass-1" },
+      )) as { ok: boolean; status: number; message: string };
+      expect(statusFailure).toMatchObject({
+        ok: false,
+        status: 500,
+        message: "Failed to check password. Status: 503",
+      });
+    }
+    checksPeer.setBehavior({ hibpStatus: 200 });
     for (const path of [
       "/haveIBeenPwned/direct/isPasswordCompromised",
       "/haveIBeenPwned/facade/isPasswordCompromised",

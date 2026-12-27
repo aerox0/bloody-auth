@@ -8,6 +8,7 @@ import type {
   ProfileHaveIBeenPwnedConfig,
   ProfileOptions,
   ProfilePhoneNumberConfig,
+  ProfileTwoFactorConfig,
   ProfileUsernameConfig,
 } from "../harness/profile.js";
 import { defaultProfile } from "./default.js";
@@ -115,6 +116,7 @@ type ChecksProfileInput = {
   emailOtp?: ProfileEmailOtpConfig;
   phoneNumber?: ProfilePhoneNumberConfig;
   username?: ProfileUsernameConfig;
+  twoFactor?: ProfileTwoFactorConfig;
   basePath?: string;
   options?: Record<string, unknown>;
   disableOriginCheck?: boolean;
@@ -184,6 +186,7 @@ function checksProfileFor(input: ChecksProfileInput): Profile {
       ? { phoneNumber: input.phoneNumber }
       : {}),
     ...(input.username !== undefined ? { username: input.username } : {}),
+    ...(input.twoFactor !== undefined ? { twoFactor: input.twoFactor } : {}),
     ...(input.effects !== undefined ? { effects: input.effects } : {}),
     fixture: () => {
       const suffix = randomBytes(8).toString("hex");
@@ -451,6 +454,54 @@ export const checksHibpNoPathsProfile: Profile = checksProfileFor({
   id: "checks-hibp-no-paths",
   captcha: defaultCaptcha(),
   haveIBeenPwned: defaultHibp({ paths: [] }),
+});
+
+export const checksCaptchaDisabledProfile: Profile = checksProfileFor({
+  id: "checks-captcha-disabled",
+  haveIBeenPwned: defaultHibp(),
+});
+
+export const checksHibpSignupDuplicateProfile: Profile = checksProfileFor({
+  id: "checks-hibp-signup-duplicate",
+  captcha: defaultCaptcha(),
+  haveIBeenPwned: defaultHibp(),
+  options: {
+    emailAndPassword: {
+      enabled: true,
+      autoSignIn: false,
+    },
+  },
+});
+
+export const checksTwoFactorPathsProfile: Profile = checksProfileFor({
+  id: "checks-two-factor-paths",
+  captcha: defaultCaptcha(),
+  haveIBeenPwned: defaultHibp({
+    paths: [
+      "/two-factor/get-totp-uri",
+      "/two-factor/generate-backup-codes",
+    ],
+  }),
+  twoFactor: {
+    issuer: "Bloody Auth Checks",
+    skipVerificationOnEnable: true,
+    totp: { digits: 6, period: 30 },
+    backupCodes: { storeBackupCodes: "plain", amount: 10, length: 10 },
+  },
+});
+
+export const checksBotIdHttpErrorProfile: Profile = checksProfileFor({
+  id: "checks-botid-http-error",
+  captcha: {
+    provider: "vercel-botid",
+    timeoutMs: 2000,
+    botId: {
+      error: "private BotID failure",
+      endpointEnv: CHECKS_ENV.botidUrl,
+      tokenEnv: CHECKS_ENV.botidToken,
+    },
+  },
+  haveIBeenPwned: defaultHibp(),
 });
 
 export const checksHibpUsernamePathProfile: Profile = checksProfileFor({
