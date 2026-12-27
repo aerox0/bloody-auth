@@ -63,6 +63,7 @@ type FormatsContract = {
     blood: {
       version: string;
       compilerRevision: string;
+      releaseCommit: string;
       storeVintage: string;
       versionOutput: string;
     };
@@ -78,6 +79,8 @@ type FormatsContract = {
   blood: {
     version: string;
     compilerRevision: string;
+    releaseCommit: string;
+    storeVintage: string;
     availablePrimitives: Record<string, string>;
     missingPrimitives: Record<string, unknown>;
   };
@@ -384,16 +387,27 @@ it("runs the native probe and records every missing capability", async () => {
   expect(bloodVersionOutput).toBe(
     contract.provenance.blood.versionOutput,
   );
-  const bloodVersionMatch = /^blood\s+(\S+)\s+\(#([0-9a-f]+)/.exec(
-    bloodVersionOutput,
-  );
+  const bloodVersionMatch =
+    /^blood\s+(\S+)\s+\((?:#([0-9a-f]+),?\s+)?store vintage #([0-9a-f]+)\)$/.exec(
+      bloodVersionOutput,
+    );
   expect(bloodVersionMatch?.[1]).toBe(contract.provenance.blood.version);
-  expect(bloodVersionMatch?.[2]).toBe(
+  expect(bloodVersionMatch?.[2] ?? "").toBe(
     contract.provenance.blood.compilerRevision,
+  );
+  expect(bloodVersionMatch?.[3]).toBe(contract.provenance.blood.storeVintage);
+  expect(contract.provenance.blood.releaseCommit).toBe(
+    "427981f4d5a53da52eaa1f70b75170bd23c2de46",
   );
   expect(contract.blood.version).toBe(contract.provenance.blood.version);
   expect(contract.blood.compilerRevision).toBe(
     contract.provenance.blood.compilerRevision,
+  );
+  expect(contract.blood.releaseCommit).toBe(
+    contract.provenance.blood.releaseCommit,
+  );
+  expect(contract.blood.storeVintage).toBe(
+    contract.provenance.blood.storeVintage,
   );
   expect(contract.blood.missingPrimitives).toEqual({});
   expect(contract.blood.availablePrimitives.nfkc_normalization).toBeTruthy();

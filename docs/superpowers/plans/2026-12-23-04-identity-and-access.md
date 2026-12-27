@@ -6,7 +6,7 @@
 
 **Architecture:** Extend the registry and shared handler from plans 01–03 in [the root plan](2026-12-23-bloody-auth.md). Provider adapters reuse the OAuth flow. Plugins contribute their own schema, policies, hooks and public metadata.
 
-**Tech Stack:** Blood 0.0.19, typed SQL with `sql.pg`, PostgreSQL, pnpm and Vitest for compatibility tests.
+**Tech Stack:** Blood 0.0.25, typed SQL with `sql.pg`, PostgreSQL, pnpm and Vitest for compatibility tests.
 
 **Spec:** [Approved design](../specs/2026-12-23-bloody-auth-design.md)
 

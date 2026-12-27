@@ -6,7 +6,7 @@
 
 **Architecture:** Build a reference harness before implementing the shared handler. Prove a reversible email sign-in first, then extend the same registry, PostgreSQL operations and test harness through the full first-party feature set. Each linked plan produces its own verifiable result.
 
-**Tech Stack:** Blood 0.0.19, `sql` and `sql.pg`, PostgreSQL, Blood HTTP and TLS. Test tooling uses Node 26, pnpm 12.23.0, Vitest and Playwright.
+**Tech Stack:** Blood 0.0.25, `sql` and `sql.pg`, PostgreSQL, Blood HTTP and TLS. Test tooling uses Node 26, pnpm 12.23.0, Vitest and Playwright.
 
 **Spec:** [Approved Bloody Auth design](../specs/2026-12-23-bloody-auth-design.md)
 
@@ -88,4 +88,4 @@ declare function scenario(name: string, run: (s: Pair) => Promise<void>): void
 
 Every cycle starts with the named failing assertion, verifies the failure reason, implements the stated interface, then reruns the targeted test and required project checks. Stage only that cycle's named files and test fixtures using `git add --` followed by their paths. Check the staged diff and commit by path if unrelated work is staged. Keep reports and fixtures free of real secrets.
 
-Extend 01's coverage matrix in the owning task. Include defaults, distinct modes, valid and invalid boundaries, interacting setting pairs, source regressions, denial and rollback cases. A pure Blood capability gap stays uncovered until independent vectors and interoperability pass. Record the [Blood cryptography and TLS warning](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/README.md) in release evidence. Compatibility, production readiness and security assessment have separate outcomes.
+Extend 01's coverage matrix in the owning task. Include defaults, distinct modes, valid and invalid boundaries, interacting setting pairs, source regressions, denial and rollback cases. A pure Blood capability gap stays uncovered until independent vectors and interoperability pass. Record the [Blood cryptography and TLS warning](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/README.md) in release evidence. Compatibility, production readiness and security assessment have separate outcomes.

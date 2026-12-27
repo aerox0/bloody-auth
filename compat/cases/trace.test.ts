@@ -284,11 +284,14 @@ function bloodVersion(): { version: string; commit: string } {
       `Could not run blood --version: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  const match = /^blood\s+(\S+)\s+\(#([0-9a-f]+)/.exec(output);
+  const match =
+    /^blood\s+(\S+)\s+\((?:#([0-9a-f]+),?\s+)?store vintage #[0-9a-f]+\)$/.exec(
+      output,
+    );
   if (!match) {
     throw new Error(`Unexpected blood --version output: ${output}`);
   }
-  return { version: match[1]!, commit: match[2]! };
+  return { version: match[1]!, commit: match[2] ?? "" };
 }
 
 it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
