@@ -10,6 +10,15 @@ pub enum VerificationHookDecision {
     Veto,
 }
 
+/// Result of one verification update.before hook. `Update` carries a JSON
+/// patch merged into the update fields (upstream `{data: {...}}` semantics).
+@derive(Eq)
+pub enum VerificationUpdateDecision {
+    Continue,
+    Veto,
+    Update { update_json: str },
+}
+
 @derive(Eq)
 pub struct VerificationEffect {
     pub hook: str,
@@ -35,6 +44,8 @@ pub service VerificationHooks {
     fn create_after(effect: VerificationEffect) -> ();
     fn delete_before(row: Verification) -> VerificationHookDecision;
     fn delete_after(effect: VerificationEffect) -> ();
+    fn update_before(update_json: str) -> VerificationUpdateDecision;
+    fn update_after(effect: VerificationEffect) -> ();
 }
 
 pub layer VerificationHooks.None: VerificationHooks {
@@ -42,6 +53,8 @@ pub layer VerificationHooks.None: VerificationHooks {
     fn create_after(_effect: VerificationEffect) -> () {}
     fn delete_before(_row: Verification) -> VerificationHookDecision { .Continue }
     fn delete_after(_effect: VerificationEffect) -> () {}
+    fn update_before(_update_json: str) -> VerificationUpdateDecision { .Continue }
+    fn update_after(_effect: VerificationEffect) -> () {}
 }
 
 /// Serialize one verification hook effect line in the probe IPC format shared
@@ -59,6 +72,104 @@ pub fn verification_hook_effect_line(name: str, row: Verification) -> str {
     out.push(json_quote(normalize_iso_millis(row.updated_at.clone())))
     out.push("}}}}")
     out
+}
+
+/// Build the sanitized effect line for one verification update.before hook.
+/// Update hooks receive the update fields object (not the full row), so the
+/// effect payload keeps only timestamp fields with an empty id.
+pub fn verification_update_before_effect_line(name: str, update_json: str) -> str {
+    let mut_expires: str = "".clone()
+    let mut_created: str = "".clone()
+    let mut_updated: str = "".clone()
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "expiresAt" {
+                    match values[i].clone() {
+                        .Str { value } => mut_expires = value,
+                        _ => (),
+                    }
+                } else if keys[i] == "createdAt" {
+                    match values[i].clone() {
+                        .Str { value } => mut_created = value,
+                        _ => (),
+                    }
+                } else if keys[i] == "updatedAt" {
+                    match values[i].clone() {
+                        .Str { value } => mut_updated = value,
+                        _ => (),
+                    }
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    verification_hook_effect_line(
+        name,
+        Verification {
+            id: "".clone(),
+            identifier: "".clone(),
+            value: "".clone(),
+            expires_at: mut_expires,
+            created_at: mut_created,
+            updated_at: mut_updated,
+        },
+    )
+}
+
+priv fn verification_update_json_value_contains(
+    value: std.json.Value,
+    needle: str,
+) -> bool {
+    match value {
+        .Str { value } => value == needle,
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if verification_update_json_value_contains(items[i].clone(), needle.clone()) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let _ = keys[i].clone()
+                if verification_update_json_value_contains(values[i].clone(), needle.clone()) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Match a configured verification update.before veto sentinel against any
+/// string value in the update fields JSON.
+pub fn verification_update_json_matches_veto(
+    update_json: str,
+    veto_value: str,
+) -> bool {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(update_json)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => verification_update_json_value_contains(value, veto_value),
+        .None => false,
+    }
 }
 
 /// Per-host throttled expired-row sweep gate matching upstream
@@ -740,13 +851,47 @@ pub fn find_verification_with_config(
     found
 }
 
+priv fn select_verification_by_id(
+    config: Config,
+    row_id: str,
+) -> Option<Verification> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "verification".clone())
+    let table: str = qualified_table(config.clone(), "verification".clone())
+    let id_col: str = verification_col(config.clone(), "id".clone(), "id".clone())
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "verification".clone(),
+        "id".clone(),
+        row_id.clone(),
+    )?
+    let statement: str =
+        "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<Verification>, sql.Error> = try {
+        Result.Ok(sql.query_opt<Verification>(statement, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail storage_error_for(err, .Verification),
+    }
+}
+
 /// Update supplied fields on one verification row by id (used by OTP resend
-/// expiry extension and attempt write-back helpers).
+/// expiry extension and attempt write-back helpers). Runs
+/// `databaseHooks.verification.update.before` with the update fields object:
+/// a veto aborts without writing; `{data: ...}` patches merge into the update;
+/// update.after runs once with the updated row only when a row changed.
 pub fn update_verification_fields_with_config(
     config: Config,
     row_id: str,
     update_json: str,
-) -> bool needs { sql.Db } fails { AuthError } {
+) -> bool needs { sql.Db, VerificationHooks } fails { AuthError } {
+    let effective_json: str = match VerificationHooks.update_before(update_json.clone()) {
+        .Continue => update_json,
+        .Veto => return false,
+        .Update { update_json } => update_json,
+    };
     let id_bind: sql.Val = bind_field_text(
         config.clone(),
         "verification".clone(),
@@ -754,9 +899,9 @@ pub fn update_verification_fields_with_config(
         row_id.clone(),
     )?;
     let (statement, params) = build_update(
-        config,
+        config.clone(),
         "verification".clone(),
-        update_json,
+        effective_json,
         "id".clone(),
         id_bind,
     )?;
@@ -766,7 +911,22 @@ pub fn update_verification_fields_with_config(
         err => Result.Err(err)
     };
     match result {
-        .Ok(changes) => changes > 0i64,
+        .Ok(changes) => {
+            if changes > 0i64 {
+                match select_verification_by_id(config.clone(), row_id.clone())? {
+                    .Some(updated) => {
+                        VerificationHooks.update_after(VerificationEffect {
+                            hook: "verification.update.after".clone(),
+                            row: updated,
+                        })
+                    },
+                    .None => (),
+                }
+                true
+            } else {
+                false
+            }
+        },
         .Err(err) => fail storage_error_for(err, .Verification),
     }
 }

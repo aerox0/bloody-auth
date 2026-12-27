@@ -7,11 +7,15 @@ namespace bloody_auth
 pub service OAuthContext {
     fn server_context() -> Option<str>;
     fn record_state(state_json: str) -> ();
+    /// Typed host warning channel (no secrets/tokens in `kind`). Used by
+    /// OAuth popup completion to warn once when the bearer plugin is absent.
+    fn warn(kind: str) -> ();
 }
 
 pub layer OAuthContext.None: OAuthContext {
     fn server_context() -> Option<str> { Option.None }
     fn record_state(_state_json: str) -> () {}
+    fn warn(_kind: str) -> () {}
 }
 
 pub layer OAuthContext.Configured(server_context_json: Option<str>): OAuthContext {
@@ -20,6 +24,7 @@ pub layer OAuthContext.Configured(server_context_json: Option<str>): OAuthContex
     }
 
     fn record_state(_state_json: str) -> () {}
+    fn warn(_kind: str) -> () {}
 }
 
 pub const OAUTH_STATE_EXPIRES_MS: i64 = 600_000i64
@@ -667,15 +672,29 @@ priv fn oauth_generate_state(
     std.sys.Clock,
     OAuthContext,
 } {
+    oauth_generate_state_detailed(config, options).0
+}
+
+priv fn oauth_generate_state_detailed(
+    config: Config,
+    options: StateGenerateOptions,
+) -> (Result<StateGenerated, AuthError>, Vec<Header>) needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
+    std.sys.Clock,
+    OAuthContext,
+} {
     let state: str = match oauth_random_string(OAUTH_STATE_LENGTH) {
         .Ok(value) => value,
-        .Err(err) => return Result.Err(err),
+        .Err(err) => return (Result.Err(err), Vec.new<Header>()),
     }
     let code_verifier: str = match options.code_verifier.clone() {
         .Some(value) => value,
         .None => match oauth_random_string(OAUTH_CODE_VERIFIER_LENGTH) {
             .Ok(value) => value,
-            .Err(err) => return Result.Err(err),
+            .Err(err) => return (Result.Err(err), Vec.new<Header>()),
         },
     }
     let server_context_json: Option<str> = Option.None
@@ -748,7 +767,7 @@ priv fn oauth_generate_state(
         };
         let purpose: KeyRing = match purpose_result {
             .Ok(value) => value,
-            .Err(err) => return Result.Err(err),
+            .Err(err) => return (Result.Err(err), Vec.new<Header>()),
         };
         let encrypted_result: Result<str, AuthError> = try {
             Result.Ok(seal(payload, purpose)?)
@@ -757,7 +776,7 @@ priv fn oauth_generate_state(
         };
         let encrypted: str = match encrypted_result {
             .Ok(value) => value,
-            .Err(err) => return Result.Err(err),
+            .Err(err) => return (Result.Err(err), Vec.new<Header>()),
         };
         let wire: str = encode_cookie_value(encrypted)
         let header: Header = match oauth_cookie_header(
@@ -768,15 +787,18 @@ priv fn oauth_generate_state(
             OAUTH_STATE_COOKIE_LONG_MAX_AGE,
         ) {
             .Ok(value) => value,
-            .Err(err) => return Result.Err(err),
+            .Err(err) => return (Result.Err(err), Vec.new<Header>()),
         }
         let headers: Vec<Header> = Vec.with_capacity<Header>(1u64)
         headers.push(header)
-        return Result.Ok(StateGenerated {
-            state: state,
-            code_verifier: code_verifier,
-            headers: headers,
-        })
+        return (
+            Result.Ok(StateGenerated {
+                state: state,
+                code_verifier: code_verifier,
+                headers: headers.clone(),
+            }),
+            headers,
+        )
     }
     let wire: str = sign_cookie(state.clone(), config.cookies.secret.clone())
     let header: Header = match oauth_cookie_header(
@@ -787,7 +809,7 @@ priv fn oauth_generate_state(
         OAUTH_STATE_COOKIE_MAX_AGE,
     ) {
         .Ok(value) => value,
-        .Err(err) => return Result.Err(err),
+        .Err(err) => return (Result.Err(err), Vec.new<Header>()),
     }
     let expires_iso: str = oauth_iso_from_ms(expires_at)
     let identifier: str = "auth-state:${state}"
@@ -804,27 +826,36 @@ priv fn oauth_generate_state(
             },
         )?
     } catch {
-        err => return Result.Err(oauth_auth_error(
-            500u16,
-            "state_generation_error".clone(),
-            "Unable to create verification".clone(),
-        )),
+        err => return (
+            Result.Err(oauth_auth_error(
+                500u16,
+                "state_generation_error".clone(),
+                "Unable to create verification".clone(),
+            )),
+            [header].to_vec(),
+        ),
     }
     match saved {
-        .None => return Result.Err(oauth_auth_error(
-            500u16,
-            "state_generation_error".clone(),
-            "Unable to create verification".clone(),
-        )),
+        .None => return (
+            Result.Err(oauth_auth_error(
+                500u16,
+                "state_generation_error".clone(),
+                "Unable to create verification".clone(),
+            )),
+            [header].to_vec(),
+        ),
         .Some(_) => (),
     }
     let headers: Vec<Header> = Vec.with_capacity<Header>(1u64)
     headers.push(header)
-    Result.Ok(StateGenerated {
-        state: state,
-        code_verifier: code_verifier,
-        headers: headers,
-    })
+    (
+        Result.Ok(StateGenerated {
+            state: state,
+            code_verifier: code_verifier,
+            headers: headers.clone(),
+        }),
+        headers,
+    )
 }
 
 priv fn oauth_parse_state(
@@ -1648,16 +1679,16 @@ priv fn oauth_merge_scopes_opt(
 priv fn oauth_link_session_live(
     config: Config,
     link: LinkState,
-) -> bool needs {
+) -> Result<bool, AuthError> needs {
     sql.Db,
     std.sys.Clock,
 } {
     let encrypted: str = match link.encrypted_session_token.clone() {
         .Some(value) => value,
-        .None => return true,
+        .None => return Result.Ok(true),
     }
     if encrypted.is_empty() {
-        return true
+        return Result.Ok(true)
     }
     let purpose_result: Result<KeyRing, AuthError> = try {
         Result.Ok(purpose_keys(
@@ -1669,7 +1700,7 @@ priv fn oauth_link_session_live(
     };
     let purpose: KeyRing = match purpose_result {
         .Ok(value) => value,
-        .Err(_) => return false,
+        .Err(_) => return Result.Ok(false),
     };
     let token_result: Result<str, AuthError> = try {
         Result.Ok(open_sealed(encrypted, purpose)?)
@@ -1678,8 +1709,11 @@ priv fn oauth_link_session_live(
     };
     let token: str = match token_result {
         .Ok(value) => value,
-        .Err(_) => return false,
+        .Err(_) => return Result.Ok(false),
     };
+    // Upstream `isLinkSessionLive` does not catch `findSession` failures:
+    // database errors propagate as fail-closed 500s, while missing/expired
+    // sessions still return unable_to_link_account.
     let session_result: Result<Option<Session>, AuthError> = try {
         Result.Ok(find_session_by_token_with_config(config.clone(), token)?)
     } catch {
@@ -1687,18 +1721,18 @@ priv fn oauth_link_session_live(
     };
     let session: Option<Session> = match session_result {
         .Ok(value) => value,
-        .Err(_) => return false,
+        .Err(err) => return Result.Err(err),
     };
     let source: Session = match session {
         .Some(value) => value,
-        .None => return false,
+        .None => return Result.Ok(false),
     };
     if source.user_id != link.user_id {
-        return false
+        return Result.Ok(false)
     }
     match session_timestamp_ms(source.expires_at.clone()) {
-        .Some(ms) => ms > oauth_now_ms(),
-        .None => false,
+        .Some(ms) => Result.Ok(ms > oauth_now_ms()),
+        .None => Result.Ok(false),
     }
 }
 
@@ -1748,7 +1782,7 @@ priv fn oauth_link_account_inner(
     std.sys.Random,
     CacheSigner,
 } fails { AuthError } {
-    if !oauth_link_session_live(config.clone(), link.clone()) {
+    if !oauth_link_session_live(config.clone(), link.clone())? {
         return (
             LinkOutcome {
                 linked: false,
@@ -3199,6 +3233,51 @@ pub fn oauth_begin(call: Call) -> Reply needs {
 /// Generate and persist OAuth state for the popup start endpoint using the
 /// configured database/cookie strategy. Returns the state value and response
 /// cookie headers (state cookie for database, encrypted oauth_state for cookie).
+pub fn oauth_generate_state_public_with_headers(
+    config: Config,
+    callback_url: str,
+    code_verifier: str,
+    additional_data_json: Option<str>,
+    error_url: Option<str>,
+    new_user_url: Option<str>,
+    request_sign_up: Option<bool>,
+    id_token_nonce: Option<str>,
+) -> (Result<OAuthStateGenerated, AuthError>, Vec<Header>) needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Random,
+    std.sys.Clock,
+    OAuthContext,
+} {
+    let (generated, headers): (Result<StateGenerated, AuthError>, Vec<Header>) =
+        oauth_generate_state_detailed(
+            config,
+            StateGenerateOptions {
+                callback_url: callback_url.clone(),
+                code_verifier: Option.Some(code_verifier.clone()),
+                additional_data_json: additional_data_json.clone(),
+                error_url: error_url.clone(),
+                new_user_url: new_user_url.clone(),
+                link: Option.None,
+                request_sign_up: request_sign_up,
+                id_token_nonce: id_token_nonce.clone(),
+                include_server_context: false,
+            },
+        );
+    match generated {
+        .Ok(value) => (
+            Result.Ok(OAuthStateGenerated {
+                state: value.state,
+                code_verifier: value.code_verifier,
+                headers: value.headers,
+            }),
+            headers,
+        ),
+        .Err(err) => (Result.Err(err), headers),
+    }
+}
+
 pub fn oauth_generate_state_public(
     config: Config,
     callback_url: str,
@@ -3216,28 +3295,17 @@ pub fn oauth_generate_state_public(
     std.sys.Clock,
     OAuthContext,
 } {
-    let generated: Result<StateGenerated, AuthError> = oauth_generate_state(
+    oauth_generate_state_public_with_headers(
         config,
-        StateGenerateOptions {
-            callback_url: callback_url.clone(),
-            code_verifier: Option.Some(code_verifier.clone()),
-            additional_data_json: additional_data_json.clone(),
-            error_url: error_url.clone(),
-            new_user_url: new_user_url.clone(),
-            link: Option.None,
-            request_sign_up: request_sign_up,
-            id_token_nonce: id_token_nonce.clone(),
-            include_server_context: false,
-        },
-    );
-    match generated {
-        .Ok(value) => Result.Ok(OAuthStateGenerated {
-            state: value.state,
-            code_verifier: value.code_verifier,
-            headers: value.headers,
-        }),
-        .Err(err) => Result.Err(err),
-    }
+        callback_url,
+        code_verifier,
+        additional_data_json,
+        error_url,
+        new_user_url,
+        request_sign_up,
+        id_token_nonce,
+    )
+    .0
 }
 
 /// Restore OAuth state for the proxy completion endpoint, matching upstream
@@ -4250,15 +4318,7 @@ priv fn oauth_finish_inner(call: Call) -> Reply needs {
         };
         let outcome: (LinkOutcome, Vec<Header>) = match linked {
             .Ok(value) => value,
-            .Err(_) => {
-                return oauth_error_redirect_reply(
-                    config.clone(),
-                    error_url,
-                    "unable_to_link_account".clone(),
-                    Option.None,
-                    state_headers,
-                )
-            },
+            .Err(_) => return Reply.empty(500u16),
         };
         if !outcome.0.linked {
             return oauth_error_redirect_reply(

@@ -8,6 +8,7 @@ import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { startGithubPeer, type GithubPeer } from "../harness/github-peer.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
+import { record } from "../harness/trace.js";
 import { ensureBloodHosts } from "../harness/probes.js";
 import { referenceProfile, withOrigin } from "../harness/profile.js";
 import {
@@ -80,6 +81,12 @@ async function clearTables(s: Pair): Promise<void> {
   await s.db.query(
     'TRUNCATE "public"."account", "public"."user", "public"."session", "public"."verification" CASCADE',
   );
+}
+
+function sideEmitsEffectsForRedirects(s: Pair, side: Side): boolean {
+  const label = side === s.a ? "a" : "b";
+  const kind = label === "a" ? s.pairing.a : s.pairing.b;
+  return !(kind === "blood" && s.pairing.bloodMode === "standalone");
 }
 
 async function postJson(
@@ -274,6 +281,23 @@ function baseProxyPayload(overrides: Record<string, unknown> = {}): Record<strin
   };
 }
 
+async function withRenamedPublicTable<T>(
+  s: Pair,
+  table: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  const suffix = randomBytes(6).toString("hex");
+  const hidden = `${table}_hidden_${suffix}`;
+  await s.db.query(`ALTER TABLE "public"."${table}" RENAME TO "${hidden}"`);
+  try {
+    return await run();
+  } finally {
+    await s.db.query(
+      `ALTER TABLE IF EXISTS "public"."${hidden}" RENAME TO "${table}"`,
+    );
+  }
+}
+
 async function rawProxyRequest(
   s: Pair,
   host: string,
@@ -385,6 +409,178 @@ async function installResponseCookies(
   });
   await page.context().addCookies(cookies);
 }
+
+it("redirects popup bearer warning and DB state-generation failure", { timeout: 600_000 }, async () => {
+  await runPair(redirectsProfile, async (s) => {
+    {
+    const githubPeer = requirePeer();
+    githubPeer.reset();
+    await clearTables(s);
+    const emits = sideEmitsEffectsForRedirects(s, s.a);
+    const completePopup = async (nonce: string) => {
+      const start = await popupStartRaw(s.a, {
+        provider: "github",
+        popupOrigin: s.profile.origin,
+        popupNonce: nonce,
+      });
+      expect(start.status).toBe(302);
+      const auth = githubPeer.authorizeFromUrl(start.headers.get("location") ?? "");
+      const callback = await s.a.request(
+        `/callback/github?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}`,
+        {
+          method: "GET",
+          credentials: "omit",
+          headers: { cookie: cookieHeaderFromResponse(start) },
+        },
+      );
+      expect(callback.status).toBe(200);
+      const data = popupDataFromHtml(await callback.text());
+      expect(data.nonce).toBe(nonce);
+      expect(typeof data.token).toBe("string");
+      return data;
+    };
+    const first = await completePopup("n-warn-1");
+    const waitForWarning = async (expected: number) => {
+      const deadline = Date.now() + 3000;
+      let count = 0;
+      let hooks: Array<{ name: string; data?: unknown }> = [];
+      while (Date.now() <= deadline) {
+        const trace = await record(s);
+        hooks = trace.effects.hooks.filter(
+          (hook) => hook.peer === "a" && hook.name === "oauthPopup.missingBearer",
+        );
+        count = hooks.length;
+        if (count >= expected) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return { count, hooks };
+    };
+    if (emits) {
+      const firstWarning = await waitForWarning(1);
+      expect(firstWarning.count).toBe(1);
+      const data = firstWarning.hooks[0]!.data as
+        | { warning?: string; message?: string }
+        | undefined;
+      expect(data?.warning).toBe("missing_bearer");
+      expect(JSON.stringify(data)).not.toContain(String(first.token));
+      const second = await completePopup("n-warn-2");
+      expect(typeof second.token).toBe("string");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const afterSecond = await waitForWarning(1);
+      expect(afterSecond.count).toBe(1);
+    } else {
+      const second = await completePopup("n-warn-2");
+      expect(typeof second.token).toBe("string");
+      const trace = await record(s);
+      expect(
+        trace.effects.hooks.filter(
+          (hook) => hook.peer === "a" && hook.name === "oauthPopup.missingBearer",
+        ),
+      ).toHaveLength(0);
+    }
+    }
+    {
+    requirePeer().reset();
+    await clearTables(s);
+    const suffix = randomBytes(6).toString("hex");
+    const fn = `redirects_fail_verification_insert_${suffix}`;
+    const trg = `redirects_fail_verification_trg_${suffix}`;
+    await s.db.query(
+      `CREATE OR REPLACE FUNCTION public."${fn}"() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         RAISE EXCEPTION 'injected verification insert failure';
+       END
+       $$`,
+    );
+    await s.db.query(
+      `CREATE TRIGGER "${trg}" BEFORE INSERT ON "public"."verification"
+       FOR EACH ROW EXECUTE FUNCTION public."${fn}"()`,
+    );
+    let start: Response;
+    try {
+      start = await popupStartRaw(s.a, {
+        provider: "github",
+        popupOrigin: s.profile.origin,
+        popupNonce: "n-db-state-fail",
+      });
+    } finally {
+      await s.db
+        .query(`DROP TRIGGER IF EXISTS "${trg}" ON "public"."verification"`)
+        .catch(() => {});
+      await s.db
+        .query(`DROP FUNCTION IF EXISTS public."${fn}"()`)
+        .catch(() => {});
+    }
+    expect(start.status).toBe(200);
+    expect(start.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    const data = popupDataFromHtml(await start.text());
+    expect(data.nonce).toBe("n-db-state-fail");
+    expect(data.error).toEqual({
+      code: "popup_sign_in_failed",
+      description: "Failed to start the OAuth flow.",
+    });
+    const cookies = start.headers.getSetCookie();
+    expect(cookies.some((cookie) => cookie.startsWith("better-auth.state="))).toBe(
+      true,
+    );
+    expect(
+      cookies.some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
+    ).toBe(false);
+    }
+  });
+});
+
+it("redirects proxy link-session DB error propagates as empty 500", { timeout: 600_000 }, async () => {
+  await runPair(redirectsProfile, async (s) => {
+    const githubPeer = requirePeer();
+    githubPeer.reset();
+    await clearTables(s);
+    const email = `link-fault-${randomBytes(4).toString("hex")}@example.test`;
+    const password = "synthetic-pass-12345";
+    const signup = await postJson(s.a, s.profile.origin, "/sign-up/email", {
+      name: "Link Fault",
+      email,
+      password,
+    });
+    expect(signup.status).toBe(200);
+    const signin = await postJson(s.a, s.profile.origin, "/sign-in/email", {
+      email,
+      password,
+    });
+    expect(signin.status).toBe(200);
+    const sessionCookie = signin.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith("better-auth.session_token="))!
+      .split(";")[0]!;
+    const linkStart = await postJson(
+      s.a,
+      s.profile.origin,
+      "/link-social",
+      { provider: "github", callbackURL: "/settings" },
+      { cookie: sessionCookie },
+    );
+    expect(linkStart.status).toBe(200);
+    const linkBody = (await linkStart.json()) as { url?: string };
+    const linkAuth = githubPeer.authorizeFromUrl(linkBody.url!);
+    const production = await s.b.get(
+      `/callback/github?code=${encodeURIComponent(linkAuth.code)}&state=${encodeURIComponent(linkAuth.state)}`,
+    );
+    expect(production.status).toBe(302);
+    const proxyLocation = production.headers.get("location") ?? "";
+    expect(proxyLocation).toContain("/callback/github/oauth-proxy?");
+    const completion = await withRenamedPublicTable(s, "session", () =>
+      s.a.get(relativeAuthPath(proxyLocation, s.profile.basePath)),
+    );
+    expect(completion.status).toBe(500);
+    expect(completion.headers.get("location")).toBeNull();
+    expect(await completion.text()).toBe("");
+    const accounts = await s.db.query(
+      'SELECT id FROM "public"."account" WHERE "providerId" = $1',
+      ["github"],
+    );
+    expect(accounts.rows).toHaveLength(0);
+  });
+});
 
 scenario("redirects", async (s) => {
   const githubPeer = requirePeer();

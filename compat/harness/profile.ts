@@ -47,6 +47,13 @@ export type ProfileHookFixture =
   | { hook: "verification.create.after"; name: string }
   | { hook: "verification.delete.before"; name: string; vetoValue?: string }
   | { hook: "verification.delete.after"; name: string }
+  | {
+      hook: "verification.update.before";
+      name: string;
+      vetoValue?: string;
+      data?: Record<string, unknown>;
+    }
+  | { hook: "verification.update.after"; name: string }
   | { hook: "emailVerification.before"; name: string }
   | { hook: "emailVerification.after"; name: string }
   | { hook: "onPasswordReset"; name: string }
@@ -385,6 +392,7 @@ export type ProfileOrganizationHookFixture = {
   hook: string;
   name: string;
   vetoValue?: string;
+  data?: Record<string, unknown>;
 };
 
 export type ProfileOrganizationSchemaModel = {
@@ -1640,6 +1648,8 @@ function cloneEffects(effects: unknown): ProfileEffects {
         "verification.create.after",
         "verification.delete.before",
         "verification.delete.after",
+        "verification.update.before",
+        "verification.update.after",
         "emailVerification.before",
         "emailVerification.after",
         "onPasswordReset",
@@ -1654,13 +1664,17 @@ function cloneEffects(effects: unknown): ProfileEffects {
       const supportsVeto =
         hook.hook === "verification.create.before" ||
         hook.hook === "verification.delete.before" ||
+        hook.hook === "verification.update.before" ||
         hook.hook === "user.delete.before" ||
         hook.hook === "user.delete.after";
+      const supportsData = hook.hook === "verification.update.before";
       assertKnownKeys(
         hook,
-        supportsVeto
-          ? new Set(["hook", "name", "vetoValue"])
-          : new Set(["hook", "name"]),
+        supportsData
+          ? new Set(["hook", "name", "vetoValue", "data"])
+          : supportsVeto
+            ? new Set(["hook", "name", "vetoValue"])
+            : new Set(["hook", "name"]),
         `effects.hooks[${index}]`,
       );
       if (typeof hook.name !== "string" || hook.name.length === 0) {
@@ -1675,8 +1689,33 @@ function cloneEffects(effects: unknown): ProfileEffects {
           );
         }
       }
+      if (supportsData && hook.data !== undefined) {
+        if (!isPlainRecord(hook.data)) {
+          throw new TypeError(
+            `Profile effects.hooks[${index}].data must be a plain object`,
+          );
+        }
+        const serialized = JSON.stringify(hook.data);
+        if (serialized === undefined || serialized.length > 65_536) {
+          throw new TypeError(
+            `Profile effects.hooks[${index}].data must be JSON-serializable and <= 64 KiB`,
+          );
+        }
+      }
       if (hook.hook === "user.create.after") {
         return { hook: "user.create.after", name: hook.name };
+      }
+      if (supportsData) {
+        return {
+          hook: "verification.update.before",
+          name: hook.name,
+          ...(hook.vetoValue !== undefined
+            ? { vetoValue: hook.vetoValue as string }
+            : {}),
+          ...(hook.data !== undefined
+            ? { data: hook.data as Record<string, unknown> }
+            : {}),
+        };
       }
       if (supportsVeto) {
         return {
@@ -1695,6 +1734,7 @@ function cloneEffects(effects: unknown): ProfileEffects {
         hook: hook.hook as
           | "verification.create.after"
           | "verification.delete.after"
+          | "verification.update.after"
           | "emailVerification.before"
           | "emailVerification.after"
           | "onPasswordReset",
@@ -4683,7 +4723,7 @@ export function parseAdminConfig(value: unknown): ProfileAdminConfig {
   if (value.adminRoles !== undefined) {
     let rawRoles: unknown[];
     if (typeof value.adminRoles === "string") {
-      rawRoles = value.adminRoles.split(",").map((entry) => entry.trim());
+      rawRoles = value.adminRoles.split(",");
     } else if (Array.isArray(value.adminRoles)) {
       rawRoles = value.adminRoles;
     } else {
@@ -5067,7 +5107,7 @@ export function parseOrganizationConfig(
       }
       assertKnownKeys(
         hook,
-        new Set(["hook", "name", "vetoValue"]),
+        new Set(["hook", "name", "vetoValue", "data"]),
         label,
       );
       if (typeof hook.hook !== "string" || !hook.hook.startsWith("organization.")) {
@@ -5080,6 +5120,15 @@ export function parseOrganizationConfig(
       if (typeof hook.name !== "string" || !DELIVERY_NAME.test(hook.name)) {
         throw new TypeError(`${label}.name must be an effect name`);
       }
+      if (hook.data !== undefined) {
+        if (!isPlainRecord(hook.data)) {
+          throw new TypeError(`${label}.data must be a plain object`);
+        }
+        const serialized = JSON.stringify(hook.data);
+        if (serialized === undefined || serialized.length > 65_536) {
+          throw new TypeError(`${label}.data must be JSON-serializable and <= 64 KiB`);
+        }
+      }
       if (hook.vetoValue !== undefined) {
         if (
           typeof hook.vetoValue !== "string" ||
@@ -5089,9 +5138,22 @@ export function parseOrganizationConfig(
         ) {
           throw new TypeError(`${label}.vetoValue is invalid`);
         }
-        return { hook: hook.hook as string, name: hook.name, vetoValue: hook.vetoValue };
+        return {
+          hook: hook.hook as string,
+          name: hook.name,
+          vetoValue: hook.vetoValue,
+          ...(hook.data !== undefined
+            ? { data: hook.data as Record<string, unknown> }
+            : {}),
+        };
       }
-      return { hook: hook.hook as string, name: hook.name };
+      return {
+        hook: hook.hook as string,
+        name: hook.name,
+        ...(hook.data !== undefined
+          ? { data: hook.data as Record<string, unknown> }
+          : {}),
+      };
     });
   }
   if (value.teams !== undefined) {
@@ -5882,6 +5944,9 @@ function parseProfileOAuthProvider(
     provider.profilePhotoSize = size;
   }
   if (value.tokenEndpointAuth !== undefined) {
+    if (id !== "cloudflare" && id !== "vercel") {
+      throw new TypeError(`${label}.tokenEndpointAuth is not supported`);
+    }
     if (
       typeof value.tokenEndpointAuth !== "string" ||
       !["none", "client_secret_basic", "client_secret_post"].includes(
@@ -5894,24 +5959,22 @@ function parseProfileOAuthProvider(
       | "none"
       | "client_secret_basic"
       | "client_secret_post";
-    if (id === "cloudflare" || id === "vercel") {
-      if (
-        provider.tokenEndpointAuth === "none" &&
-        provider.clientSecretEnv !== undefined
-      ) {
-        throw new TypeError(
-          `${label}.tokenEndpointAuth none cannot be combined with clientSecretEnv`,
-        );
-      }
-      if (
-        (provider.tokenEndpointAuth === "client_secret_basic" ||
-          provider.tokenEndpointAuth === "client_secret_post") &&
-        provider.clientSecretEnv === undefined
-      ) {
-        throw new TypeError(
-          `${label}.tokenEndpointAuth ${provider.tokenEndpointAuth} requires clientSecretEnv`,
-        );
-      }
+    if (
+      provider.tokenEndpointAuth === "none" &&
+      provider.clientSecretEnv !== undefined
+    ) {
+      throw new TypeError(
+        `${label}.tokenEndpointAuth none cannot be combined with clientSecretEnv`,
+      );
+    }
+    if (
+      (provider.tokenEndpointAuth === "client_secret_basic" ||
+        provider.tokenEndpointAuth === "client_secret_post") &&
+      provider.clientSecretEnv === undefined
+    ) {
+      throw new TypeError(
+        `${label}.tokenEndpointAuth ${provider.tokenEndpointAuth} requires clientSecretEnv`,
+      );
     }
   }
   return provider;
@@ -6000,7 +6063,7 @@ function genericOAuthStringMap(
   for (const [key, entry] of Object.entries(value)) {
     if (
       key.length === 0 ||
-      key.length > 256 ||
+      key.length > (kind === "headers" ? 128 : 256) ||
       hasControlCharacter(key)
     ) {
       throw new TypeError(`${label} keys must be bounded strings`);
@@ -6072,6 +6135,18 @@ function validateGenericOAuthPrivateKeyJwk(value: string, label: string): void {
   const modulus = decode("n");
   const privateExponent = decode("d");
   if (modulus.length < 128 || modulus.length > 1024) {
+    throw new TypeError(`${label} RSA modulus size is out of bounds`);
+  }
+  let modulusBits = 0;
+  for (let index = 0; index < modulus.length; index++) {
+    const byte = modulus[index]!;
+    if (byte !== 0) {
+      modulusBits =
+        (modulus.length - index - 1) * 8 + (32 - Math.clz32(byte));
+      break;
+    }
+  }
+  if (modulusBits < 1024 || modulusBits > 8192) {
     throw new TypeError(`${label} RSA modulus size is out of bounds`);
   }
   if (privateExponent.length > 1024) {
@@ -6448,6 +6523,9 @@ function parseGenericOAuthProvider(
         `${label}.clientAssertion.kid`,
         128,
       );
+      if (kid !== undefined && /\s/.test(kid)) {
+        throw new TypeError(`${label}.clientAssertion.kid must not contain spaces`);
+      }
       const jwkValue = process.env[privateKeyJwkEnv];
       if (jwkValue !== undefined) {
         validateGenericOAuthPrivateKeyJwk(

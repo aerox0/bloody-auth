@@ -43,6 +43,7 @@ import {
   sessionsOriginProfile,
   sessionsProfile,
   sessionsSerialProfile,
+  sessionsUnicodeUpperProfile,
   sessionsZeroLimitProfile,
 } from "../profiles/sessions.js";
 
@@ -433,6 +434,106 @@ async function installSessionDeleteRenameUser(
         .query(`ALTER TABLE "public"."${hidden}" RENAME TO "user"`)
         .catch(() => {});
     }
+  };
+}
+
+async function installUserLookupFailureAfterSessionInsert(
+  s: Pair,
+): Promise<() => Promise<void>> {
+  const suffix = randomBytes(6).toString("hex");
+  const base = `user_base_${suffix}`;
+  const guard = `sessions_user_select_guard_${suffix}`;
+  const flagTable = `sessions_user_fail_flag_${suffix}`;
+  const setter = `sessions_user_fail_set_${suffix}`;
+  const trigger = `sessions_user_fail_trigger_${suffix}`;
+  await s.db.query(
+    `CREATE TABLE "public"."${flagTable}" (active boolean PRIMARY KEY DEFAULT true)`,
+  );
+  await s.db.query(
+    `ALTER TABLE "public"."user" RENAME TO "${base}"`,
+  );
+  await s.db.query(
+    `CREATE OR REPLACE FUNCTION public."${guard}"() RETURNS boolean LANGUAGE plpgsql AS $$
+     BEGIN
+       IF current_query() ILIKE 'SELECT "id"::text AS "id"%'
+         AND current_query() ILIKE '%WHERE "id" =%'
+         AND EXISTS (SELECT 1 FROM "public"."${flagTable}" WHERE active)
+       THEN
+         RAISE EXCEPTION 'injected user select failure';
+       END IF;
+       RETURN true;
+     END
+     $$`,
+  );
+  await s.db.query(
+    `CREATE VIEW "public"."user" AS SELECT * FROM "public"."${base}" WHERE public."${guard}"()`,
+  );
+  await s.db.query(
+    `CREATE OR REPLACE FUNCTION public."${setter}"() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       INSERT INTO "public"."${flagTable}" (active) VALUES (true) ON CONFLICT DO NOTHING;
+       RETURN NEW;
+     END
+     $$`,
+  );
+  await s.db.query(
+    `CREATE TRIGGER "${trigger}" AFTER INSERT ON "public"."session"
+     FOR EACH ROW EXECUTE FUNCTION public."${setter}"()`,
+  );
+  return async () => {
+    await s.db
+      .query(`DROP TRIGGER IF EXISTS "${trigger}" ON "public"."session"`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP VIEW IF EXISTS "public"."user"`)
+      .catch(() => {});
+    await s.db
+      .query(`ALTER TABLE IF EXISTS "public"."${base}" RENAME TO "user"`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP FUNCTION IF EXISTS public."${guard}"()`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP FUNCTION IF EXISTS public."${setter}"()`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP TABLE IF EXISTS "public"."${flagTable}"`)
+      .catch(() => {});
+  };
+}
+
+async function installSelectFailureView(
+  s: Pair,
+  table: "session" | "user",
+  guardSql: string,
+): Promise<() => Promise<void>> {
+  const suffix = randomBytes(6).toString("hex");
+  const base = `${table}_base_${suffix}`;
+  const fn = `sessions_${table}_select_guard_${suffix}`;
+  await s.db.query(
+    `ALTER TABLE "public"."${table}" RENAME TO "${base}"`,
+  );
+  await s.db.query(
+    `CREATE OR REPLACE FUNCTION public."${fn}"() RETURNS boolean LANGUAGE plpgsql AS $$
+     BEGIN
+       ${guardSql}
+       RETURN true;
+     END
+     $$`,
+  );
+  await s.db.query(
+    `CREATE VIEW "public"."${table}" AS SELECT * FROM "public"."${base}" WHERE public."${fn}"()`,
+  );
+  return async () => {
+    await s.db
+      .query(`DROP VIEW IF EXISTS "public"."${table}"`)
+      .catch(() => {});
+    await s.db
+      .query(`ALTER TABLE IF EXISTS "public"."${base}" RENAME TO "${table}"`)
+      .catch(() => {});
+    await s.db
+      .query(`DROP FUNCTION IF EXISTS public."${fn}"()`)
+      .catch(() => {});
   };
 }
 
@@ -1008,6 +1109,55 @@ it("sessions multi-session device lifecycle and limits", { timeout: 600_000 }, a
               `better-auth.session_token_multi-${second.body.token.toLowerCase()}`,
             ),
           ).toMatch(/Max-Age=0/i);
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
+    // After-hook new-session lookup failure (Blood re-queries the inserted
+    // session; the reference uses its in-memory newSession). A view guard makes
+    // only SELECTs on the session relation fail after the INSERT commits.
+    {
+      const cleanup = await installSelectFailureView(
+        s,
+        "session",
+        `IF current_query() ILIKE 'select%' THEN RAISE EXCEPTION 'injected session select failure'; END IF;`,
+      );
+      try {
+        const response = await postJson(faultSide, origin, "/sign-up/email", {
+          name: "Fault After Session Lookup",
+          email: uniqueEmail("fault-after-session"),
+          password: syntheticPassword(),
+          nickname: "After Session",
+        });
+        if (faultSideIsBlood) {
+          expect(response.status).toBe(500);
+          expect(findSetCookie(response, "better-auth.session_token")).toBeDefined();
+        } else {
+          expect(response.status).toBe(200);
+        }
+      } finally {
+        await cleanup();
+      }
+    }
+
+    // After-hook new-user lookup failure (Blood re-queries the inserted user).
+    // The session insert trigger arms the failure after the INSERT commits.
+    {
+      const cleanup = await installUserLookupFailureAfterSessionInsert(s);
+      try {
+        const response = await postJson(faultSide, origin, "/sign-up/email", {
+          name: "Fault After User Lookup",
+          email: uniqueEmail("fault-after-user"),
+          password: syntheticPassword(),
+          nickname: "After User",
+        });
+        if (faultSideIsBlood) {
+          expect(response.status).toBe(500);
+          expect(findSetCookie(response, "better-auth.session_token")).toBeDefined();
+        } else {
+          expect(response.status).toBe(200);
         }
       } finally {
         await cleanup();
@@ -1841,6 +1991,38 @@ it("sessions custom session projection, cache and device lists", { timeout: 600_
 // ---------------------------------------------------------------------------
 // Additional fields input/output policies, validation, admin and projections
 // ---------------------------------------------------------------------------
+
+it("sessions additional field uppercase transform matches JS Unicode", { timeout: 600_000 }, async () => {
+  await runPair(sessionsUnicodeUpperProfile, async (s) => {
+    const origin = s.profile.origin;
+    const email = uniqueEmail("unicode-upper");
+    const input = "straße ﬁle élan кириллица ıstanbul İstanbul ǆungla ΐ ᾀ ǰ և ŉ";
+    const expected = input.toUpperCase();
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Unicode Upper",
+      email,
+      password: syntheticPassword(),
+      upperCode: input,
+    });
+    expect(signup.status, await signup.clone().text()).toBe(200);
+    const body = (await signup.json()) as { user: Record<string, unknown> };
+    expect(body.user.upperCode).toBe(expected);
+    const row = await userRowByEmail(s, email);
+    expect(row!.upperCode).toBe(expected);
+    const cookie = cookieHeaderFromResponse(signup);
+    const updateInput = "ß ﬁ élan кириллица ı İ ǆ ΐ";
+    const updated = await postJson(
+      s.a,
+      origin,
+      "/update-user",
+      { upperCode: updateInput },
+      cookie,
+    );
+    expect(updated.status).toBe(200);
+    const updatedRow = await userRowByEmail(s, email);
+    expect(updatedRow!.upperCode).toBe(updateInput.toUpperCase());
+  });
+});
 
 it("sessions additional fields policies, projections and admin paths", { timeout: 600_000 }, async () => {
   await runPair(sessionsAdditionalFieldsProfile, async (s) => {

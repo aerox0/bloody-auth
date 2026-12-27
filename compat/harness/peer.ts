@@ -1423,6 +1423,7 @@ async function referenceOrganizationPluginOptions(
     }
     for (const [kind, fixtures] of byKind) {
       hooks[kind] = async (data: unknown) => {
+        let patch: Record<string, unknown> | null = null;
         for (const fixture of fixtures) {
           if (
             fixture.vetoValue !== undefined &&
@@ -1437,7 +1438,11 @@ async function referenceOrganizationPluginOptions(
               data,
             });
           }
+          if (fixture.data !== undefined) {
+            patch = { ...(patch ?? {}), ...fixture.data };
+          }
         }
+        return patch === null ? undefined : { data: patch };
       };
     }
     options.organizationHooks = hooks;
@@ -3189,6 +3194,10 @@ type ReferenceInternalAdapter = {
   ): Promise<ReferenceVerificationRow | null>;
   consumeVerificationValue(
     identifier: string,
+  ): Promise<ReferenceVerificationRow | null>;
+  updateVerificationByIdentifier(
+    identifier: string,
+    data: Record<string, unknown>,
   ): Promise<ReferenceVerificationRow | null>;
 };
 
@@ -6028,6 +6037,27 @@ async function runReferenceWorker(): Promise<void> {
           const options = applyReferenceOptionFixtures(
             referenceAuthOptions(workerConfig.profile, database),
           );
+          const baseLogger = isRecord(options.logger) ? options.logger : {};
+          options.logger = {
+            ...baseLogger,
+            disabled: false,
+            log(level: unknown, message: unknown) {
+              if (
+                level === "warn" &&
+                typeof message === "string" &&
+                message.includes("OAuth popup hands the session token")
+              ) {
+                send({
+                  type: "effect",
+                  effect: {
+                    kind: "hook",
+                    name: "oauthPopup.missingBearer",
+                    data: { warning: "missing_bearer" },
+                  },
+                });
+              }
+            },
+          };
           const effects = workerConfig.profile.effects;
           const hookFixtures: ProfileHookFixture[] = Array.isArray(
             effects?.hooks,
@@ -6143,6 +6173,62 @@ async function runReferenceWorker(): Promise<void> {
               }
               if (Object.keys(createHooks).length > 0) {
                 verificationHooks.create = createHooks;
+              }
+              const updateHooks = isRecord(verificationHooks.update)
+                ? { ...verificationHooks.update }
+                : {};
+              const updateBefore = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.update.before",
+              );
+              if (updateBefore.length > 0) {
+                updateHooks.before = async (data: unknown) => {
+                  let current: Record<string, unknown> = isRecord(data)
+                    ? { ...data }
+                    : {};
+                  for (const fixture of updateBefore) {
+                    if (
+                      !("vetoValue" in fixture) ||
+                      fixture.vetoValue === undefined ||
+                      organizationDataContains(current, fixture.vetoValue)
+                    ) {
+                      return false;
+                    }
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(current),
+                      },
+                    });
+                    if ("data" in fixture && isRecord(fixture.data)) {
+                      current = { ...current, ...fixture.data };
+                    }
+                  }
+                  return { data: current };
+                };
+              }
+              const updateAfter = verificationFixtures.filter(
+                (fixture) =>
+                  fixture.hook === "verification.update.after",
+              );
+              if (updateAfter.length > 0) {
+                updateHooks.after = async (verification: unknown) => {
+                  for (const fixture of updateAfter) {
+                    send({
+                      type: "effect",
+                      effect: {
+                        kind: "hook",
+                        name: fixture.name,
+                        data: verificationHookData(verification),
+                      },
+                    });
+                  }
+                };
+              }
+              if (Object.keys(updateHooks).length > 0) {
+                verificationHooks.update = updateHooks;
               }
               const deleteHooks = isRecord(verificationHooks.delete)
                 ? { ...verificationHooks.delete }
@@ -7459,13 +7545,39 @@ async function runReferenceWorker(): Promise<void> {
           } else if (
             message.operation === "saveVerification" ||
             message.operation === "findVerification" ||
-            message.operation === "consumeVerification"
+            message.operation === "consumeVerification" ||
+            message.operation === "updateVerification"
           ) {
             if (!internalAdapter) {
               throw new Error("Reference peer is not initialized");
             }
             const input = message.input;
-            if (message.operation === "saveVerification") {
+            if (message.operation === "updateVerification") {
+              const identifier = requiredVerificationString(input, "identifier");
+              const rawData = isRecord(input.data) ? input.data : null;
+              if (!rawData) {
+                throw new Error("verification update requires data object");
+              }
+              const update: Record<string, unknown> = { ...rawData };
+              for (const key of ["expiresAt", "createdAt", "updatedAt"]) {
+                if (update[key] !== undefined) {
+                  if (typeof update[key] !== "string") {
+                    throw new Error(`verification update field ${key} must be a string`);
+                  }
+                  update[key] = new Date(update[key] as string);
+                }
+              }
+              let row: ReferenceVerificationRow | null;
+              try {
+                row = await internalAdapter.updateVerificationByIdentifier(
+                  identifier,
+                  update,
+                );
+              } catch {
+                throw new Error("verification operation failed");
+              }
+              value = verificationView(row);
+            } else if (message.operation === "saveVerification") {
               const identifier = requiredVerificationString(input, "identifier");
               const valueText = requiredVerificationString(input, "value");
               const expiresAt = optionalVerificationDate(input, "expiresAt");

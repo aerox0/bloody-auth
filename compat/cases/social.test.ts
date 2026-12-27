@@ -1203,6 +1203,18 @@ describe("social configuration validation", () => {
     expect(() => renderBloodHostConfig(tiktokClientId as never)).toThrow(
       /clientIdEnv is not supported/i,
     );
+    const socialPromptCreate = clone();
+    socialPromptCreate.oauth.providers.google.prompt = "create";
+    expect(() => referenceProfile(socialPromptCreate as never)).toThrow(/prompt/i);
+    expect(() => renderBloodHostConfig(socialPromptCreate as never)).toThrow(/prompt/i);
+    const googleTokenEndpointAuth = clone();
+    googleTokenEndpointAuth.oauth.providers.google.tokenEndpointAuth = "none";
+    expect(() => referenceProfile(googleTokenEndpointAuth as never)).toThrow(
+      /tokenEndpointAuth/i,
+    );
+    expect(() => renderBloodHostConfig(googleTokenEndpointAuth as never)).toThrow(
+      /tokenEndpointAuth|unsupported|unknown/i,
+    );
     const badOneTap = { ...socialProfile, oneTap: { unknown: true } };
     expect(() => referenceProfile(badOneTap as never)).toThrow(/oneTap/i);
     expect(() => renderBloodHostConfig(badOneTap as never)).toThrow(/oneTap/i);

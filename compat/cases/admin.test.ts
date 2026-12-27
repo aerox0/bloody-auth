@@ -2442,6 +2442,15 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
       },
     } as never),
   ).toThrow(/adminRoles/i);
+  expect(() =>
+    referenceProfile({
+      ...adminProfile,
+      admin: {
+        ...adminProfile.admin!,
+        adminRoles: "admin, user",
+      },
+    } as never),
+  ).toThrow(/adminRoles/i);
   const edgeProfile = referenceProfile({
     ...adminProfile,
     admin: {

@@ -14,7 +14,10 @@ priv fn popup_test_config(popup: bool, proxy: bool) -> Config {
             oauth_proxy: proxy,
             ..Features.default()
         },
-        oauth_popup: OAuthPopupSettings { enabled: popup },
+        oauth_popup: OAuthPopupSettings {
+            enabled: popup,
+            bearer_plugin_enabled: false,
+        },
         oauth_proxy: OAuthProxySettings {
             enabled: proxy,
             ..OAuthProxySettings.default()
@@ -171,6 +174,8 @@ test "oauth_popup_marker_cookie_signed_roundtrip_and_expire" {
 priv service PopupStateCapture {
     fn set(state_json: str) -> ();
     fn get() -> Option<str>;
+    fn record_warning(kind: str) -> ();
+    fn warnings() -> Vec<str>;
 }
 
 priv layer PopupStateCapture.Default: PopupStateCapture {
@@ -196,11 +201,28 @@ priv layer PopupStateCapture.Default: PopupStateCapture {
             },
         )
     }
+
+    let warning_state: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+
+    fn record_warning(kind: str) -> () {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(warning_state, |mut xs: Vec<str>| {
+            xs.push(kind.clone())
+        })
+    }
+
+    fn warnings() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(
+            warning_state,
+            |mut xs: Vec<str>| -> Vec<str> { xs.clone() },
+        )
+    }
 }
 
 priv layer PopupRecordingOAuthContext: OAuthContext needs { PopupStateCapture } {
     fn server_context() -> Option<str> { Option.None }
     fn record_state(state_json: str) -> () { PopupStateCapture.set(state_json) }
+    fn warn(kind: str) -> () { PopupStateCapture.record_warning(kind) }
 }
 
 test "oauth_popup_cookie_token_parsing" {
@@ -419,6 +441,66 @@ test "oauth_popup_start_failure_preserves_headers_and_state_context" {
             assert state_json.contains("\"codeVerifier\"")
             assert state_json.contains("\"expiresAt\"")
             assert state_json.contains("\"callbackURL\"")
+        }
+    }
+}
+
+
+test "oauth_popup_missing_bearer_warning_channel_and_bearer_flag" {
+    let base: Config = popup_test_config(true, false)
+    let config: Config = base.clone()
+    let bearer: Config = Config {
+        oauth_popup: OAuthPopupSettings {
+            enabled: true,
+            bearer_plugin_enabled: true,
+        },
+        ..base.clone()
+    }
+    provide { PopupStateCapture.Default } {
+        provide { PopupRecordingOAuthContext } {
+            let reply: Reply = oauth_popup_completion_reply_configured(
+                config.clone(),
+                "https://app.example.test".clone(),
+                "n-warn".clone(),
+                Option.Some("secret-session-token".clone()),
+                Option.Some("/done".clone()),
+                Option.None,
+                Option.None,
+            )
+            assert reply.status == 200u16
+            let warnings: Vec<str> = PopupStateCapture.warnings()
+            assert warnings.len() == 1u64
+            assert warnings[0u64] == "missing_bearer"
+            let line: str =
+                oauth_popup_missing_bearer_effect_line("missing_bearer".clone())
+            assert line.contains("oauthPopup.missingBearer")
+            assert line.contains("\"warning\":\"missing_bearer\"")
+            assert !line.contains("secret-session-token")
+            assert !line.contains("n-warn")
+
+            let bearer_reply: Reply = oauth_popup_completion_reply_configured(
+                bearer,
+                "https://app.example.test".clone(),
+                "n-bearer".clone(),
+                Option.Some("secret-session-token".clone()),
+                Option.Some("/done".clone()),
+                Option.None,
+                Option.None,
+            )
+            assert bearer_reply.status == 200u16
+            assert PopupStateCapture.warnings().len() == 1u64
+
+            let error_reply: Reply = oauth_popup_completion_reply_configured(
+                config,
+                "https://app.example.test".clone(),
+                "n-error".clone(),
+                Option.None,
+                Option.None,
+                Option.Some("provider_not_found".clone()),
+                Option.None,
+            )
+            assert error_reply.status == 200u16
+            assert PopupStateCapture.warnings().len() == 1u64
         }
     }
 }

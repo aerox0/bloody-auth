@@ -2713,6 +2713,8 @@ function hostConfigToml(
     "verification.create.after",
     "verification.delete.before",
     "verification.delete.after",
+    "verification.update.before",
+    "verification.update.after",
     "emailVerification.before",
     "emailVerification.after",
     "onPasswordReset",
@@ -2942,6 +2944,8 @@ function hostConfigToml(
     if (hook === "verification.create.after") return "create_after";
     if (hook === "verification.delete.before") return "delete_before";
     if (hook === "verification.delete.after") return "delete_after";
+    if (hook === "verification.update.before") return "update_before";
+    if (hook === "verification.update.after") return "update_after";
     return null;
   };
   for (const hook of includeProbeFixtures ? hookFixtures : []) {
@@ -2965,6 +2969,20 @@ function hostConfigToml(
         throw new Error("Blood host verification hook vetoValue is invalid");
       }
       verificationHookLines.push(`veto_value = ${tomlString(hook.vetoValue)}`);
+    }
+    if ("data" in hook && hook.data !== undefined) {
+      if (
+        typeof hook.data !== "object" ||
+        hook.data === null ||
+        Array.isArray(hook.data)
+      ) {
+        throw new Error("Blood host verification hook data must be an object");
+      }
+      const dataJson = JSON.stringify(hook.data);
+      if (dataJson.length > 65_536) {
+        throw new Error("Blood host verification hook data is too large");
+      }
+      verificationHookLines.push(`data_json = ${tomlString(dataJson)}`);
     }
   }
   const identityAfterCreateHooks: string[] = [];
@@ -3804,6 +3822,9 @@ function hostConfigToml(
                 `name = ${tomlString(hook.name)}`,
                 ...(hook.vetoValue !== undefined
                   ? [`veto_value = ${tomlString(hook.vetoValue)}`]
+                  : []),
+                ...(hook.data !== undefined
+                  ? [`data_json = ${tomlString(JSON.stringify(hook.data))}`]
                   : []),
               ])
             : []),

@@ -42,6 +42,7 @@ pub service ProbeDirect {
         veto_value: Option<str>,
     ) -> Result<(), bloody_auth.AuthError>;
     fn oauth_state(state_json: str) -> ();
+    fn warning(kind: str) -> ();
 }
 
 pub layer ProbeDirect.None: ProbeDirect {
@@ -75,6 +76,7 @@ pub layer ProbeDirect.None: ProbeDirect {
         Result.Ok(())
     }
     fn oauth_state(_state_json: str) -> () {}
+    fn warning(_kind: str) -> () {}
 }
 
 priv layer IdentityHooksBridge(
@@ -186,19 +188,108 @@ priv layer VerificationHooksBridge(
             )
         }
     }
+
+    fn update_before(update_json: str) -> bloody_auth.VerificationUpdateDecision {
+        if !active {
+            return .Continue
+        }
+        let current: str = update_json.clone()
+        let changed: bool = false
+        for hook in hooks.update_before.clone() {
+            match hook.veto_value {
+                .Some(value) => if bloody_auth.verification_update_json_matches_veto(
+                    current.clone(),
+                    value,
+                ) {
+                    return .Veto
+                },
+                .None => return .Veto,
+            }
+            ProbeDirect.email_event(
+                bloody_auth.verification_update_before_effect_line(
+                    hook.name.clone(),
+                    current.clone(),
+                ),
+            )
+            match hook.data_json {
+                .Some(patch) => {
+                    let merged: Result<str, bloody_auth.AuthError> = try {
+                        Result.Ok(bloody_auth.merge_json_objects(current.clone(), patch.clone())?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match merged {
+                        .Ok(value) => {
+                            current = value
+                            changed = true
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if changed {
+            .Update { update_json: current }
+        } else {
+            .Continue
+        }
+    }
+
+    fn update_after(effect: bloody_auth.VerificationEffect) -> () {
+        if !active {
+            return
+        }
+        for hook in hooks.update_after.clone() {
+            ProbeDirect.email_event(
+                bloody_auth.verification_hook_effect_line(
+                    hook.name.clone(),
+                    effect.row.clone(),
+                ),
+            )
+        }
+    }
 }
 
 /// Bridges protected OAuth server context and probe state observation to the
 /// host `ProbeDirect` service. Production `ProbeDirect.None` records nothing.
 pub layer OAuthContextBridge(
+    ipc: bool,
     server_context: Option<str>,
-): bloody_auth.OAuthContext needs { ProbeDirect } {
+): bloody_auth.OAuthContext needs { ProbeDirect, std.sys.Stdio } {
+    let warned: std.sync.Shared<std.sync.Mutex<bool>> =
+        std.sync.Shared.new_mutex<bool>(false)
+
     fn server_context() -> Option<str> {
         server_context.clone()
     }
 
     fn record_state(state_json: str) -> () {
         ProbeDirect.oauth_state(state_json)
+    }
+
+    fn warn(kind: str) -> () {
+        let first: bool = std.sync.Shared.with_mutex<bool, bool>(
+            warned,
+            |mut already: bool| -> bool {
+                if already {
+                    false
+                } else {
+                    already = true
+                    true
+                }
+            },
+        )
+        if !first {
+            return
+        }
+        if ipc {
+            ProbeDirect.warning(kind)
+        } else {
+            std.sys.Stdio.eprintln(
+                "bloody_auth_server: warning: oauth popup completion token requires the bearer plugin for embedded cross-site apps (missing bearer plugin)",
+            )
+        }
     }
 }
 
@@ -217,16 +308,23 @@ priv layer OrganizationServicesBridge(
         payload_json: str,
         effect_name: str,
         veto_value: Option<str>,
-    ) -> bloody_auth.OrganizationHookDecision {
+        data_json: Option<str>,
+    ) -> bloody_auth.OrganizationHookResult {
         if !ipc {
-            return .Continue
+            return bloody_auth.OrganizationHookResult {
+                decision: .Continue,
+                data_json: Option.None,
+            }
         }
         match veto_value {
             .Some(value) => if bloody_auth.organization_payload_matches_veto(
                 payload_json.clone(),
                 value,
             ) {
-                return .Veto
+                return bloody_auth.OrganizationHookResult {
+                    decision: .Veto,
+                    data_json: Option.None,
+                }
             },
             .None => (),
         }
@@ -237,7 +335,10 @@ priv layer OrganizationServicesBridge(
                 payload_json.clone(),
             ),
         )
-        .Continue
+        bloody_auth.OrganizationHookResult {
+            decision: .Continue,
+            data_json: data_json.clone(),
+        }
     }
 
     fn after_hook(
@@ -702,6 +803,7 @@ priv fn execute_direct(
         || operation == "saveVerification"
         || operation == "findVerification"
         || operation == "consumeVerification"
+        || operation == "updateVerification"
         || operation == "seal"
         || operation == "openSealed"
         || operation == "sealPurpose"
@@ -1447,7 +1549,10 @@ priv fn serve_bound(
                     bloody_auth.EmailServices.Configured,
                     OrganizationServicesBridge(ipc),
                     bloody_auth.OAuthProviderService.Default,
-                    OAuthContextBridge(oauth_runtime.server_context_json.clone()),
+                    OAuthContextBridge(
+                        ipc,
+                        oauth_runtime.server_context_json.clone(),
+                    ),
                     http.DnsLookup,
                     http.ClientFetch(http.ClientFetchConfig {
                         allow_http: false,

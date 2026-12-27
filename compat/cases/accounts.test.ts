@@ -2136,6 +2136,14 @@ it("accounts admin interactions and schema additive migration", { timeout: 600_0
         code: "INVALID_DISPLAY_USERNAME",
         message: "Display username is invalid",
       },
+      {
+        data: {
+          username: "bad name!",
+          displayUsername: "Bad Display!",
+        },
+        code: "INVALID_USERNAME",
+        message: "Username is invalid",
+      },
     ];
     for (const entry of adminUpdateCases) {
       const response = await postJson(
@@ -2158,6 +2166,23 @@ it("accounts admin interactions and schema additive migration", { timeout: 600_0
       expect(rows[0]!.username).toBe("admin_updated");
       expect(rows[0]!.displayUsername).toBe("Updated Admin");
     }
+    // Upstream validates displayUsername only when username is truthy, so a
+    // display-only invalid value is persisted unvalidated on admin updates.
+    const displayOnlyAdmin = await postJson(
+      s.a,
+      origin,
+      "/admin/update-user",
+      {
+        userId: adminCreatedId,
+        data: { displayUsername: "Bad Display!" },
+      },
+      adminCookie,
+    );
+    expect(displayOnlyAdmin.status, await displayOnlyAdmin.clone().text()).toBe(200);
+    expect(
+      ((await displayOnlyAdmin.json()) as { displayUsername?: string })
+        .displayUsername,
+    ).toBe("Bad Display!");
 
     const adminBloodSide =
       s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;

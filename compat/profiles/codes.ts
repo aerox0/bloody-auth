@@ -447,6 +447,28 @@ export const codesHooksProfile: Profile = codesProfileFor({
   },
 });
 
+export const codesUpdateHooksProfile: Profile = codesProfileFor({
+  id: "codes-update-hooks",
+  emailOtp: { ...defaultEmailOtp(), resendStrategy: "reuse" },
+  phoneNumber: defaultPhoneNumber(),
+  effects: {
+    hooks: [
+      {
+        hook: "verification.update.before",
+        name: "verification.update.before",
+        vetoValue: "never-match-update-hook",
+        data: { expiresAt: "2035-01-01T00:00:00.000Z" },
+      },
+      {
+        hook: "verification.update.before",
+        name: "verification.update.veto",
+        vetoValue: "VETO-ME",
+      },
+      { hook: "verification.update.after", name: "verification.update.after" },
+    ],
+  },
+});
+
 export const codesFailureProfile: Profile = codesProfileFor({
   id: "codes-failure",
   deliveryEnv: CODES_FAIL_ENV,

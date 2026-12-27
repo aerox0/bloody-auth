@@ -57,6 +57,7 @@ import {
   codesStoreEncryptedProfile,
   codesStoreHashedProfile,
   codesValidateProfile,
+  codesUpdateHooksProfile,
   codesVetoProfile,
   codesZeroAttemptsProfile,
   codesZeroOtpLengthProfile,
@@ -2035,6 +2036,7 @@ it("codes delivery failure keeps stored OTP and reports server error", { timeout
       phoneNumber: phone,
     });
     expect(phoneSend.status).toBe(500);
+    expect(await phoneSend.text()).toBe("");
     const phoneRows = await rowsFor(
       s,
       "verification",
@@ -3297,6 +3299,7 @@ it("codes pinned numeric option values and zero otp length semantics", { timeout
       type: "sign-in",
     });
     expect(emailSend.status).toBe(500);
+    expect(await emailSend.text()).toBe("");
     expect(
       await rowsFor(
         s,
@@ -3814,6 +3817,43 @@ it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_
         label,
       ).toBe(false);
     }
+    // Banned email-OTP sign-in also fails before issuing a session cookie.
+    const bannedOtpEmail = uniqueEmail("banned-email-otp");
+    const bannedOtpPassword = syntheticPassword();
+    await signUpWithCookie(s, s.a, bannedOtpEmail, bannedOtpPassword);
+    await s.db.query(
+      `UPDATE "user" SET "emailVerified" = true WHERE "email" = $1`,
+      [bannedOtpEmail],
+    );
+    const bannedOtpBefore = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email: bannedOtpEmail,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const bannedOtp = await latestEmailOtp(
+      bannedOtpEmail,
+      CODES_EMAIL_TEMPLATE,
+      bannedOtpBefore,
+    );
+    await s.db.query(
+      `UPDATE "user" SET "banned" = true WHERE "email" = $1`,
+      [bannedOtpEmail],
+    );
+    const bannedOtpSignIn = await postJson(
+      s.a,
+      origin,
+      "/sign-in/email-otp",
+      { email: bannedOtpEmail, otp: bannedOtp },
+    );
+    expect(bannedOtpSignIn.status).toBe(403);
+    expect((await bannedOtpSignIn.json() as any).code).toBe("BANNED_USER");
+    expect(
+      bannedOtpSignIn.headers
+        .getSetCookie()
+        .some((entry) => entry.startsWith("better-auth.session_token=")),
+    ).toBe(false);
     await s.db.query(
       `UPDATE "user" SET "banned" = false WHERE "id" = $1`,
       [bannedSignupBody.user.id],
@@ -3839,6 +3879,189 @@ it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_
       typeof ((await unbannedVerify.json()) as { token?: string }).token,
     ).toBe("string");
   });
+});
+
+it("codes verification update hooks effects, mutation, veto and no-update", { timeout: 600_000 }, async () => {
+  const waitForHooks = async (
+    s: Pair,
+    predicate: (names: string[]) => boolean,
+  ): Promise<string[]> => {
+    const deadline = Date.now() + 3000;
+    let names: string[] = [];
+    while (Date.now() <= deadline) {
+      const trace = await record(s);
+      names = trace.effects.hooks
+        .filter((hook) => hook.peer === "a")
+        .map((hook) => hook.name);
+      if (predicate(names)) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return names;
+  };
+
+  await runPair(codesUpdateHooksProfile, async (s) => {
+    const emits = sideEmitsEffects(s, s.a);
+    const email = uniqueEmail("update-hooks");
+    const before = receiptStart();
+    expect(
+      (await s.a.post("/email-otp/send-verification-otp", {
+        email,
+        type: "sign-in",
+      })).status,
+    ).toBe(200);
+    const first = await latestEmailOtp(email, CODES_EMAIL_TEMPLATE, before);
+    const secondBefore = receiptStart();
+    const resend = await s.a.post("/email-otp/send-verification-otp", {
+      email,
+      type: "sign-in",
+    });
+    expect(resend.status).toBe(200);
+    const second = await latestEmailOtp(
+      email,
+      CODES_EMAIL_TEMPLATE,
+      secondBefore,
+    );
+    expect(second).toBe(first);
+    const emailRow = (await s.db.query(
+      'SELECT "id", "expiresAt", "value" FROM "public"."verification" WHERE "identifier" = $1',
+      [`sign-in-otp-${email}`],
+    )).rows[0] as { id: string; expiresAt: string | Date; value: string };
+    expect(emailRow).toBeDefined();
+    if (emits) {
+      expect(new Date(emailRow.expiresAt).toISOString()).toBe(
+        "2035-01-01T00:00:00.000Z",
+      );
+      const names = await waitForHooks(
+        s,
+        (list) =>
+          list.includes("verification.update.before") &&
+          list.includes("verification.update.after"),
+      );
+      expect(names).toContain("verification.update.before");
+      expect(names).toContain("verification.update.after");
+      const trace = await record(s);
+      const afterHook = trace.effects.hooks.find(
+        (hook) =>
+          hook.peer === "a" && hook.name === "verification.update.after",
+      );
+      const afterRow = (afterHook?.data as {
+        verification?: { expiresAt?: string };
+      } | undefined)?.verification;
+      expect(afterRow?.expiresAt).toBe("2035-01-01T00:00:00.000Z");
+    } else {
+      expect(new Date(emailRow.expiresAt).toISOString()).not.toBe(
+        "2035-01-01T00:00:00.000Z",
+      );
+    }
+
+    // Phone-shaped update write-back through the same verification update path.
+    const phone = uniquePhone();
+    const phoneIdentifier = `phone-number-otp-${phone}`;
+    const saved = (await s.a.direct("saveVerification", {
+      id: `phone-update-${randomBytes(6).toString("hex")}`,
+      identifier: phoneIdentifier,
+      value: "111111:0",
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      createdAt: new Date(Date.now() - 1_000).toISOString(),
+      updatedAt: new Date(Date.now() - 1_000).toISOString(),
+    })) as { id: string } | null;
+    expect(saved?.id).toBeTruthy();
+    const updated = (await s.a.direct("updateVerification", {
+      identifier: phoneIdentifier,
+      data: {
+        value: "222222:0",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        createdAt: new Date().toISOString(),
+      },
+    })) as { expiresAt?: string } | null;
+    expect(updated).not.toBeNull();
+    const phoneRow = (await s.db.query(
+      'SELECT "value", "expiresAt" FROM "public"."verification" WHERE "id" = $1',
+      [saved!.id],
+    )).rows[0] as { value: string; expiresAt: string | Date };
+    expect(phoneRow.value).toBe("222222:0");
+    // Direct probe calls run on the probe host with the full profile fixture,
+    // so update hook effects and mutation apply in both host modes.
+    expect(updated!.expiresAt).toBe("2035-01-01T00:00:00.000Z");
+    expect(new Date(phoneRow.expiresAt).toISOString()).toBe(
+      "2035-01-01T00:00:00.000Z",
+    );
+
+    // No row updated -> before hook runs, update.after does not, result null.
+    const beforeMissingTrace = await record(s);
+    const beforeMissing = beforeMissingTrace.effects.hooks.filter(
+      (hook) =>
+        hook.peer === "a" && hook.name === "verification.update.before",
+    ).length;
+    const afterBeforeMissing = beforeMissingTrace.effects.hooks.filter(
+      (hook) =>
+        hook.peer === "a" && hook.name === "verification.update.after",
+    ).length;
+    const missing = await s.a.direct("updateVerification", {
+      identifier: `missing-update-${randomBytes(6).toString("hex")}`,
+      data: { expiresAt: "2036-01-01T00:00:00.000Z" },
+    });
+    expect(missing).toBeNull();
+    await waitForHooks(
+      s,
+      (list) =>
+        list.filter((name) => name === "verification.update.before").length >
+        beforeMissing,
+    );
+    const afterMissingTrace = await record(s);
+    const beforeCount = afterMissingTrace.effects.hooks.filter(
+      (hook) =>
+        hook.peer === "a" && hook.name === "verification.update.before",
+    ).length;
+    expect(beforeCount).toBeGreaterThan(beforeMissing);
+    const afterCount = afterMissingTrace.effects.hooks.filter(
+      (hook) =>
+        hook.peer === "a" && hook.name === "verification.update.after",
+    ).length;
+    expect(afterCount).toBe(afterBeforeMissing);
+
+    // Direct update veto prevents the write and update.after. The veto hook
+    // matches a unique value marker so the same profile exercises both
+    // data-mutation and veto semantics in one all-pairings run.
+    const vetoPhone = uniquePhone();
+    const vetoIdentifier = `phone-number-otp-${vetoPhone}`;
+    const vetoId = `phone-veto-${randomBytes(6).toString("hex")}`;
+    const vetoSaved = (await s.a.direct("saveVerification", {
+      id: vetoId,
+      identifier: vetoIdentifier,
+      value: "333333:0",
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      createdAt: new Date(Date.now() - 1_000).toISOString(),
+      updatedAt: new Date(Date.now() - 1_000).toISOString(),
+    })) as { id: string } | null;
+    expect(vetoSaved?.id).toBe(vetoId);
+    const afterBeforeVeto = (await record(s)).effects.hooks.filter(
+      (hook) =>
+        hook.peer === "a" && hook.name === "verification.update.after",
+    ).length;
+    const vetoed = await s.a.direct("updateVerification", {
+      identifier: vetoIdentifier,
+      data: {
+        value: "VETO-ME",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+    });
+    const vetoRow = (await s.db.query(
+      'SELECT "value" FROM "public"."verification" WHERE "id" = $1',
+      [vetoId],
+    )).rows[0] as { value: string };
+    expect(vetoed).toBeNull();
+    expect(vetoRow.value).toBe("333333:0");
+    const vetoTrace = await record(s);
+    expect(
+      vetoTrace.effects.hooks.filter(
+        (hook) =>
+          hook.peer === "a" && hook.name === "verification.update.after",
+      ).length,
+    ).toBe(afterBeforeVeto);
+  });
+
+
 });
 
 it("codes email verification and password-reset hook effects", { timeout: 600_000 }, async () => {

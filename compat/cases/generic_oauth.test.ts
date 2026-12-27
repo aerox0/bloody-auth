@@ -1753,6 +1753,22 @@ describe("generic OAuth configuration validation", () => {
     loginConsent.genericOAuth.providers[0].prompt = "login consent";
     expect(() => referenceProfile(loginConsent as never)).not.toThrow();
     expect(() => renderBloodHostConfig(loginConsent as never)).not.toThrow();
+    const longHeaderName = clone();
+    longHeaderName.genericOAuth.providers[0].discoveryHeaders = {
+      ["X".repeat(129)]: "value",
+    };
+    expect(() => referenceProfile(longHeaderName as never)).toThrow(/keys/i);
+    expect(() => renderBloodHostConfig(longHeaderName as never)).toThrow(/keys/i);
+    const spacedKid = clone();
+    spacedKid.genericOAuth.providers[0].tokenEndpointAuth = "private_key_jwt";
+    delete spacedKid.genericOAuth.providers[0].clientSecretEnv;
+    spacedKid.genericOAuth.providers[0].clientAssertion = {
+      kind: "rs256_jwk",
+      privateKeyJwkEnv: GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV,
+      kid: "bad kid",
+    };
+    expect(() => referenceProfile(spacedKid as never)).toThrow(/kid/i);
+    expect(() => renderBloodHostConfig(spacedKid as never)).toThrow(/kid/i);
 
     // Profile validation parses env-provided private JWKs and pins RS256/RSA.
     const originalJwkEnv = process.env[GENERIC_OAUTH_CLIENT_ASSERTION_JWK_ENV];
@@ -1770,6 +1786,16 @@ describe("generic OAuth configuration validation", () => {
         JSON.stringify({ ...baseJwk, n: "A".repeat(17_000) }),
       ],
       ["small key", JSON.stringify({ ...baseJwk, n: "AQAB", d: "AQAB" })],
+      [
+        "128-byte leading-zero modulus",
+        JSON.stringify({
+          ...baseJwk,
+          n: Buffer.concat([
+            Buffer.from([0]),
+            Buffer.alloc(127, 0xff),
+          ]).toString("base64url"),
+        }),
+      ],
     ];
     try {
       for (const [label, value] of invalidJwkValues) {

@@ -567,6 +567,19 @@ const RICH_SESSION_FIELDS = {
   },
 };
 
+export const sessionsUnicodeUpperProfile: Profile = profileFor({
+  id: "sessions-unicode-upper",
+  userFields: {
+    upperCode: {
+      type: "string",
+      required: false,
+      input: true,
+      returned: true,
+      transform: { kind: "uppercase" },
+    },
+  },
+});
+
 export const sessionsAdditionalFieldsProfile: Profile = profileFor({
   id: "sessions-additional-fields",
   userFields: RICH_USER_FIELDS,

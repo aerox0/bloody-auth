@@ -35,6 +35,7 @@ import {
   organizationMappedProfile,
   organizationMultiHookProfile,
   organizationMultiHookVetoProfile,
+  organizationMutationHooksProfile,
   organizationNoCreateProfile,
   organizationOptionsProfile,
   organizationProfile,
@@ -725,6 +726,20 @@ scenario("organization access and permissions", async (s) => {
   expect(ignoredBody.name).toBe("Access Org 2");
   expect(ignoredBody.createdAt).toBe(createdBody.createdAt);
   expect(ignoredBody.unknownField).toBeUndefined();
+  const emptyUpdate = await postJson(
+    s.a,
+    origin,
+    "/organization/update",
+    {
+      organizationId,
+      data: {
+        createdAt: "2000-01-01T00:00:00.000Z",
+        unknownField: "drop",
+      },
+    },
+    owner.cookie,
+  );
+  expect(emptyUpdate.status).toBe(500);
 
   // Admin cannot remove/update owner or invite owner; owner updates member roles.
   const ownerMember = ((await fullBody.members as Array<{ id: string; role: string }>).find((m) => m.role === "owner"))!;
@@ -1137,6 +1152,169 @@ it("organization hook veto and hook effect ordering", { timeout: 600_000 }, asyn
         ),
       ).toBe(true);
     }
+  });
+});
+
+it("organization and team hook data mutations match pinned semantics", { timeout: 600_000 }, async () => {
+  await runPair(organizationMutationHooksProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const emits = sideEmitsEffects(s, s.a);
+    const owner = await signUpVerifiedUser(s, s.a, "mutation-owner");
+    const member = await signUpVerifiedUser(s, s.a, "mutation-member");
+
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "Original Org", slug: "original-org", metadata: { original: true } },
+      owner.cookie,
+    );
+    expect(created.status).toBe(200);
+    const createdBody = (await created.json()) as {
+      id: string;
+      name?: string;
+      slug?: string;
+      metadata?: Record<string, unknown>;
+    };
+    const organizationId = createdBody.id;
+    expect(createdBody.name).toBe(emits ? "Hooked Org" : "Original Org");
+    expect(createdBody.slug).toBe(emits ? "hooked-org" : "original-org");
+    expect(createdBody.metadata).toEqual(
+      emits ? { hooked: true } : { original: true },
+    );
+    const orgRows = await rowsFor(s, "organization", `"id" = '${organizationId}'`);
+    expect(orgRows[0]!.name).toBe(emits ? "Hooked Org" : "Original Org");
+    const creatorRows = await rowsFor(
+      s,
+      "member",
+      `"organizationId" = '${organizationId}' AND "userId" = '${owner.userId}'`,
+    );
+    expect(creatorRows[0]!.role).toBe(emits ? "admin" : "owner");
+    const defaultTeams = await rowsFor(
+      s,
+      "team",
+      `"organizationId" = '${organizationId}'`,
+    );
+    expect(defaultTeams).toHaveLength(1);
+    expect(defaultTeams[0]!.name).toBe(
+      emits ? "Hooked Team" : "Original Org",
+    );
+    const defaultTeamId = String(defaultTeams[0]!.id);
+    if (emits) expect(defaultTeamId).toBe("hooked-team-id");
+
+    const updatedOrg = await postJson(
+      s.a,
+      origin,
+      "/organization/update",
+      {
+        organizationId,
+        data: {
+          name: "Request Org",
+          slug: "request-org",
+          metadata: { request: true },
+          logo: "https://example.test/logo.png",
+        },
+      },
+      owner.cookie,
+    );
+    expect(updatedOrg.status, await updatedOrg.clone().text()).toBe(200);
+    const updatedBody = (await updatedOrg.json()) as {
+      name?: string;
+      slug?: string;
+      logo?: string;
+      metadata?: Record<string, unknown>;
+    };
+    expect(updatedBody.name, JSON.stringify(s.pairing)).toBe(emits ? "Hook Updated Org" : "Request Org");
+    expect(updatedBody.slug).toBe("request-org");
+    expect(updatedBody.logo).toBe("https://example.test/logo.png");
+    expect(updatedBody.metadata).toEqual(
+      emits ? { updated: true } : { request: true },
+    );
+
+    const added = await s.a.direct("organization.facade.addMember", {
+      body: { organizationId, userId: member.userId, role: "member" },
+    });
+    const addedValue = envelopeValue(added) as { id?: string; role?: string };
+    // Direct probe calls use the probe host with the full profile hooks.
+    expect(addedValue.role).toBe("admin");
+    const addedId = String(addedValue.id);
+
+    const roleUpdated = await postJson(
+      s.a,
+      origin,
+      "/organization/update-member-role",
+      { organizationId, memberId: addedId, role: "admin" },
+      owner.cookie,
+    );
+    expect(roleUpdated.status).toBe(200);
+    expect(((await roleUpdated.json()) as { role?: string }).role).toBe(
+      emits ? "member" : "admin",
+    );
+
+    const invite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: "invitee@example.test", role: "member" },
+      owner.cookie,
+    );
+    expect(invite.status).toBe(200);
+    const inviteBody = (await invite.json()) as {
+      id?: string;
+      email?: string;
+      role?: string;
+    };
+    expect(inviteBody.email).toBe(
+      emits ? "hooked-invitee@example.test" : "invitee@example.test",
+    );
+    expect(inviteBody.role).toBe(emits ? "admin" : "member");
+    const inviteRows = await rowsFor(
+      s,
+      "invitation",
+      `"id" = '${String(inviteBody.id)}'`,
+    );
+    expect(inviteRows[0]!.email).toBe(
+      emits ? "hooked-invitee@example.test" : "invitee@example.test",
+    );
+    expect(inviteRows[0]!.role).toBe(emits ? "admin" : "member");
+
+    const teamUpdated = await postJson(
+      s.a,
+      origin,
+      "/organization/update-team",
+      { teamId: defaultTeamId, data: { name: "Request Team", organizationId } },
+      owner.cookie,
+    );
+    expect(teamUpdated.status, await teamUpdated.clone().text()).toBe(200);
+    expect(((await teamUpdated.json()) as { name?: string }).name).toBe(
+      emits ? "Hooked Updated Team" : "Request Team",
+    );
+    const teamRows = await rowsFor(s, "team", `"id" = '${defaultTeamId}'`);
+    expect(teamRows[0]!.name).toBe(
+      emits ? "Hooked Updated Team" : "Request Team",
+    );
+
+    // Deleting returns the pre-delete organization snapshot (with metadata)
+    // and the afterDeleteOrganization hook receives that same snapshot.
+    await s.db.query(
+      `UPDATE "member" SET "role" = 'owner' WHERE "organizationId" = $1 AND "userId" = $2`,
+      [organizationId, owner.userId],
+    );
+    const deletedOrg = await postJson(
+      s.a,
+      origin,
+      "/organization/delete",
+      { organizationId },
+      owner.cookie,
+    );
+    expect(deletedOrg.status, await deletedOrg.clone().text()).toBe(200);
+    const deletedBody = (await deletedOrg.json()) as { metadata?: unknown };
+    expect(
+      typeof deletedBody.metadata === "string"
+        ? JSON.parse(deletedBody.metadata)
+        : deletedBody.metadata,
+    ).toEqual(emits ? { updated: true } : { request: true });
   });
 });
 

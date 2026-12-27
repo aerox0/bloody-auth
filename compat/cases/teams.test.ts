@@ -654,6 +654,37 @@ scenario("teams", async (s) => {
   );
   expect(brokenDelete.status).toBe(500);
   await s.db.query('DELETE FROM "organizationRole" WHERE "id" = $1', [brokenRoleId]);
+  const emptyRoleId = `empty-role-${randomBytes(6).toString("hex")}`;
+  await s.db.query(
+    'INSERT INTO "organizationRole" ("id", "organizationId", "role", "permission", "createdAt") VALUES ($1, $2, $3, $4, now())',
+    [emptyRoleId, organizationId, "empty-role", ""],
+  );
+  const emptyList = await getJson(s.a, origin, `/organization/list-roles?organizationId=${organizationId}`, owner.cookie);
+  expect(emptyList.status).toBe(500);
+  const emptyGet = await getJson(
+    s.a,
+    origin,
+    `/organization/get-role?organizationId=${organizationId}&roleName=empty-role`,
+    owner.cookie,
+  );
+  expect(emptyGet.status).toBe(500);
+  const emptyUpdate = await postJson(
+    s.a,
+    origin,
+    "/organization/update-role",
+    { organizationId, roleName: "empty-role", data: { roleName: "renamed-empty" } },
+    owner.cookie,
+  );
+  expect(emptyUpdate.status).toBe(500);
+  const emptyDelete = await postJson(
+    s.a,
+    origin,
+    "/organization/delete-role",
+    { organizationId, roleName: "empty-role" },
+    owner.cookie,
+  );
+  expect(emptyDelete.status).toBe(500);
+  await s.db.query('DELETE FROM "organizationRole" WHERE "id" = $1', [emptyRoleId]);
   const ownerOtherTeams = await getJson(s.a, origin, `/organization/list-user-teams?userId=${admin.userId}`, owner.cookie);
   expect(ownerOtherTeams.status).toBe(200);
   const memberOtherTeams = await s.b.get(`/organization/list-user-teams?userId=${admin.userId}`);

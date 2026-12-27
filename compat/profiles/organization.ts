@@ -461,6 +461,59 @@ export const organizationMultiHookVetoProfile: Profile = organizationProfileFor(
   },
 });
 
+export const organizationMutationHooksProfile: Profile = organizationProfileFor({
+  id: "organization-mutation-hooks",
+  env: ORGANIZATION_ENV,
+  organization: {
+    invitationEmail: {
+      template: ORGANIZATION_TEMPLATE,
+      effect: ORGANIZATION_EFFECT,
+    },
+    teams: { enabled: true },
+    hooks: [
+      {
+        hook: "organization.beforeCreateOrganization",
+        name: "organization.beforeCreateOrganization",
+        data: {
+          name: "Hooked Org",
+          slug: "hooked-org",
+          metadata: { hooked: true },
+        },
+      },
+      {
+        hook: "organization.beforeAddMember",
+        name: "organization.beforeAddMember",
+        data: { role: "admin" },
+      },
+      {
+        hook: "organization.beforeCreateTeam",
+        name: "organization.beforeCreateTeam",
+        data: { name: "Hooked Team", id: "hooked-team-id" },
+      },
+      {
+        hook: "organization.beforeUpdateOrganization",
+        name: "organization.beforeUpdateOrganization",
+        data: { name: "Hook Updated Org", metadata: { updated: true } },
+      },
+      {
+        hook: "organization.beforeUpdateMemberRole",
+        name: "organization.beforeUpdateMemberRole",
+        data: { role: "member" },
+      },
+      {
+        hook: "organization.beforeCreateInvitation",
+        name: "organization.beforeCreateInvitation",
+        data: { role: "admin", email: "hooked-invitee@example.test" },
+      },
+      {
+        hook: "organization.beforeUpdateTeam",
+        name: "organization.beforeUpdateTeam",
+        data: { name: "Hooked Updated Team" },
+      },
+    ],
+  },
+});
+
 export const organizationOptionsProfile: Profile = organizationProfileFor({
   id: "organization-options",
   env: ORGANIZATION_ENV,

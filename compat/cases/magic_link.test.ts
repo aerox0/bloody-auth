@@ -1638,22 +1638,47 @@ it("magic_link rate limiting and hook effects", { timeout: 600_000 }, async () =
     expect(verified.status).toBe(302);
     if (s.pairing.a === "upstream" || s.pairing.bloodMode === "embedded") {
       const deadline = Date.now() + 3000;
-      let names = new Set<string>();
-      while (Date.now() <= deadline) {
-        const trace = await record(s);
-        names = new Set(trace.effects.hooks.map((hook) => hook.name));
-        if (
-          names.has(MAGIC_LINK_USER_HOOK) &&
-          names.has(MAGIC_LINK_VERIFICATION_CREATE_HOOK) &&
-          names.has(MAGIC_LINK_VERIFICATION_DELETE_HOOK)
-        ) {
-          break;
-        }
+      let trace = await record(s);
+      let hooks = trace.effects.hooks.filter(
+        (hook) =>
+          hook.name === MAGIC_LINK_USER_HOOK ||
+          hook.name === MAGIC_LINK_VERIFICATION_CREATE_HOOK ||
+          hook.name === MAGIC_LINK_VERIFICATION_DELETE_HOOK,
+      );
+      while (
+        Date.now() <= deadline &&
+        !(
+          hooks.length >= 3 &&
+          hooks.some((hook) => hook.name === MAGIC_LINK_USER_HOOK) &&
+          hooks.some((hook) => hook.name === MAGIC_LINK_VERIFICATION_CREATE_HOOK) &&
+          hooks.some((hook) => hook.name === MAGIC_LINK_VERIFICATION_DELETE_HOOK)
+        )
+      ) {
         await new Promise((resolve) => setTimeout(resolve, 20));
+        trace = await record(s);
+        hooks = trace.effects.hooks.filter(
+          (hook) =>
+            hook.name === MAGIC_LINK_USER_HOOK ||
+            hook.name === MAGIC_LINK_VERIFICATION_CREATE_HOOK ||
+            hook.name === MAGIC_LINK_VERIFICATION_DELETE_HOOK,
+        );
       }
-      expect(names.has(MAGIC_LINK_USER_HOOK)).toBe(true);
-      expect(names.has(MAGIC_LINK_VERIFICATION_CREATE_HOOK)).toBe(true);
-      expect(names.has(MAGIC_LINK_VERIFICATION_DELETE_HOOK)).toBe(true);
+      expect(hooks.map((hook) => hook.name)).toEqual([
+        MAGIC_LINK_VERIFICATION_CREATE_HOOK,
+        MAGIC_LINK_VERIFICATION_DELETE_HOOK,
+        MAGIC_LINK_USER_HOOK,
+      ]);
+      const createData = hooks[0]!.data as {
+        verification?: { id?: string; createdAt?: string };
+      };
+      const deleteData = hooks[1]!.data as {
+        verification?: { id?: string; createdAt?: string };
+      };
+      const userData = hooks[2]!.data as { user?: { email?: string } };
+      expect(createData.verification?.id).toBeTruthy();
+      expect(createData.verification?.createdAt).toBeTruthy();
+      expect(deleteData.verification?.id).toBe(createData.verification?.id);
+      expect(userData.user?.email).toBe(email);
     }
   });
 });

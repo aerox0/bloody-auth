@@ -459,15 +459,23 @@ pub fn OneTapSettings.default() -> OneTapSettings {
 @derive(Eq)
 pub struct OAuthPopupSettings {
     pub enabled: bool,
+    /// Minimal plugin-detection flag matching upstream `hasPlugin("bearer")`.
+    /// Blood does not implement the bearer plugin yet; hosts may set this true
+    /// once a bearer-equivalent authentication path is registered.
+    pub bearer_plugin_enabled: bool,
 }
 
 pub fn OAuthPopupSettings.default() -> OAuthPopupSettings {
-    OAuthPopupSettings { enabled: false }
+    OAuthPopupSettings {
+        enabled: false,
+        bearer_plugin_enabled: false,
+    }
 }
 
 /// Matched `oauthProxy` plugin options. `secret` is a dedicated key ring for
 /// purpose encryption; `None` uses the main key ring. `vendor_url` is the
-/// resolved hosting-provider base URL (already validated as an origin).
+/// resolved hosting-provider base URL (validated as a parseable URL, matching
+/// pinned `getVendorBaseURL`).
 @derive(Eq)
 pub struct OAuthProxySettings {
     pub enabled: bool,
@@ -1311,6 +1319,7 @@ pub struct OrganizationHookEffect {
     pub kind: str,
     pub name: str,
     pub veto_value: Option<str>,
+    pub data_json: Option<str>,
 }
 
 /// Matched `organization` plugin options. Upstream JavaScript callbacks
@@ -2224,12 +2233,14 @@ pub fn VerificationSettings.default() -> VerificationSettings {
 }
 
 /// One configured verification database-hook fixture (`databaseHooks.verification`
-/// create/delete before/after). Production hosts use `VerificationHooks.None`;
-/// probe hosts map these names/veto values to real effect lines.
+/// create/update/delete before/after). Production hosts use `VerificationHooks.None`;
+/// probe hosts map these names/veto values to real effect lines. `data_json`
+/// carries an update.before `{data: ...}` merge patch.
 @derive(Eq)
 pub struct VerificationHookEffect {
     pub name: str,
     pub veto_value: Option<str>,
+    pub data_json: Option<str>,
 }
 
 @derive(Eq)
@@ -2238,6 +2249,8 @@ pub struct VerificationHookSettings {
     pub create_after: Vec<VerificationHookEffect>,
     pub delete_before: Vec<VerificationHookEffect>,
     pub delete_after: Vec<VerificationHookEffect>,
+    pub update_before: Vec<VerificationHookEffect>,
+    pub update_after: Vec<VerificationHookEffect>,
 }
 
 pub fn VerificationHookSettings.default() -> VerificationHookSettings {
@@ -2246,6 +2259,8 @@ pub fn VerificationHookSettings.default() -> VerificationHookSettings {
         create_after: Vec.new<VerificationHookEffect>(),
         delete_before: Vec.new<VerificationHookEffect>(),
         delete_after: Vec.new<VerificationHookEffect>(),
+        update_before: Vec.new<VerificationHookEffect>(),
+        update_after: Vec.new<VerificationHookEffect>(),
     }
 }
 
@@ -3478,6 +3493,14 @@ priv fn valid_oauth_prompt(prompt: str) -> bool {
         || prompt == "login consent"
 }
 
+priv fn valid_social_oauth_prompt(prompt: str) -> bool {
+    prompt == "select_account"
+        || prompt == "consent"
+        || prompt == "login"
+        || prompt == "none"
+        || prompt == "select_account consent"
+}
+
 priv fn validate_account(config: Config) -> () fails { AuthError } {
     let linking: AccountLinkingSettings = config.account_linking
     for provider in linking.trusted_providers {
@@ -3583,7 +3606,7 @@ priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
         }
     }
     match provider.prompt {
-        .Some(prompt) => if !valid_oauth_prompt(prompt) {
+        .Some(prompt) => if !valid_social_oauth_prompt(prompt) {
             return false
         },
         .None => (),
@@ -3841,7 +3864,7 @@ priv fn validate_oauth(config: Config) -> () fails { AuthError } {
                 }
             }
             match github.prompt {
-                .Some(prompt) => if !valid_oauth_prompt(prompt) {
+                .Some(prompt) => if !valid_social_oauth_prompt(prompt) {
                     fail invalid_config()
                 },
                 .None => (),
@@ -4150,6 +4173,21 @@ priv fn validate_delete_hook_effects(
     }
 }
 
+priv fn valid_hook_data_json(text: str) -> bool {
+    if text.is_empty() || text.len > 65_536u64 {
+        return false
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => value is .Object { .. },
+        .None => false,
+    }
+}
+
 priv fn validate_verification_hook_effects(
     effects: Vec<VerificationHookEffect>,
 ) -> () fails { AuthError } {
@@ -4159,6 +4197,12 @@ priv fn validate_verification_hook_effects(
         }
         match effect.veto_value.clone() {
             .Some(value) => if !valid_delete_veto_value(value) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match effect.data_json.clone() {
+            .Some(value) => if !valid_hook_data_json(value) {
                 fail invalid_config()
             },
             .None => (),
@@ -4181,6 +4225,8 @@ priv fn validate_verification_hooks(
     validate_verification_hook_effects(settings.create_after.clone())?
     validate_verification_hook_effects(settings.delete_before.clone())?
     validate_verification_hook_effects(settings.delete_after.clone())?
+    validate_verification_hook_effects(settings.update_before.clone())?
+    validate_verification_hook_effects(settings.update_after.clone())?
 }
 
 priv fn validate_user_delete(config: Config) -> () fails { AuthError } {
@@ -4544,6 +4590,12 @@ priv fn validate_organization_hooks(
         }
         match effect.veto_value.clone() {
             .Some(value) => if !valid_delete_veto_value(value) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match effect.data_json.clone() {
+            .Some(value) => if !valid_hook_data_json(value) {
                 fail invalid_config()
             },
             .None => (),

@@ -143,7 +143,7 @@ priv fn parse_admin_roles(
         .Some(.Str { v }) => {
             let out: Vec<str> = Vec.new<str>()
             for part in v.split(",") {
-                out.push(part.trim().clone())
+                out.push(part.clone())
             }
             out
         },
@@ -2104,16 +2104,13 @@ priv fn parse_oauth_provider(
     if id == "gitlab" || id == "paybin" {
         // Pinned GitLab/Paybin use `issuer` as the OAuth server base URL, not
         // as the RFC 9207 callback issuer parameter.
-        match parsed_endpoint_issuer {
-            .Some(value) => {
-                cfg.endpoint_issuer = Option.Some(value)
-                cfg.issuer = parsed_issuer
-            },
-            .None => {
-                cfg.endpoint_issuer = parsed_issuer
-                cfg.issuer = Option.None
-            },
+        cfg.endpoint_issuer = match parsed_endpoint_issuer {
+            .Some(value) => Option.Some(value),
+            .None => parsed_issuer,
         }
+        // Pinned GitLab/Paybin expose no RFC 9207 callback issuer; the
+        // provider-level `issuer` option is only the server base URL.
+        cfg.issuer = Option.None
     } else {
         cfg.issuer = parsed_issuer
         cfg.endpoint_issuer = parsed_endpoint_issuer
@@ -2988,9 +2985,14 @@ priv fn parse_oauth_popup(auth: toml.Value) -> bloody_auth.OAuthPopupSettings fa
     match table_field(auth, "oauth_popup")? {
         .None => defaults,
         .Some(table) => {
-            check_keys(table.clone(), ["enabled".clone()], "auth.oauth_popup")?
+            check_keys(table.clone(), ["enabled".clone(), "bearer_plugin_enabled".clone()], "auth.oauth_popup")?
             bloody_auth.OAuthPopupSettings {
-                enabled: opt_bool(table, "enabled", defaults.enabled)?,
+                enabled: opt_bool(table.clone(), "enabled", defaults.enabled)?,
+                bearer_plugin_enabled: opt_bool(
+                    table,
+                    "bearer_plugin_enabled",
+                    defaults.bearer_plugin_enabled,
+                )?,
             }
         },
     }
@@ -3018,18 +3020,16 @@ priv fn resolve_proxy_option(
 }
 
 priv fn resolve_proxy_vendor_url() -> Option<str> needs { std.sys.Env } {
+    // Match pinned `getVendorBaseURL`: the first truthy vendor environment
+    // variable wins, VERCEL_URL is always prefixed with `https://`, and an
+    // invalid winning URL falls back to baseURL instead of trying later vars.
     match std.sys.Env.var("VERCEL_URL".clone()) {
-        .Some(value) => {
-            let trimmed: str = value.trim().clone()
-            if !trimmed.is_empty() {
-                // Match pinned `getVendorBaseURL`: VERCEL_URL is always
-                // prefixed with `https://`; accept it only when the result is
-                // a parseable URL so startup validation does not fail.
-                let candidate: str = "https://${trimmed}"
-                if bloody_auth.valid_proxy_url(candidate.clone()) {
-                    return Option.Some(candidate)
-                }
+        .Some(value) => if !value.is_empty() {
+            let candidate: str = "https://${value}"
+            if bloody_auth.valid_proxy_url(candidate.clone()) {
+                return Option.Some(candidate)
             }
+            return Option.None
         },
         .None => (),
     }
@@ -3041,14 +3041,11 @@ priv fn resolve_proxy_vendor_url() -> Option<str> needs { std.sys.Env } {
         "AZURE_FUNCTION_NAME".clone(),
     ] {
         match std.sys.Env.var(name) {
-            .Some(value) => {
-                let trimmed: str = value.trim().clone()
-                let lower: str = std.text.lower(trimmed.clone())
-                if (lower.starts_with("https://") || lower.starts_with("http://"))
-                    && bloody_auth.valid_proxy_url(trimmed.clone())
-                {
-                    return Option.Some(trimmed)
+            .Some(value) => if !value.is_empty() {
+                if bloody_auth.valid_proxy_url(value.clone()) {
+                    return Option.Some(value)
                 }
+                return Option.None
             },
             .None => (),
         }
@@ -3429,17 +3426,32 @@ priv fn parse_organization(
                         for item in items {
                             match item {
                                 .Table { .. } => {
-                                    check_keys(item.clone(), ["kind".clone(), "name".clone(), "veto_value".clone()], "auth.organization.hooks")?
+                                    check_keys(item.clone(), ["kind".clone(), "name".clone(), "veto_value".clone(), "data_json".clone()], "auth.organization.hooks")?
                                     let veto_text: str = opt_str(item.clone(), "veto_value", "".clone())?
                                     let veto: Option<str> = if veto_text.is_empty() {
                                         Option.None
                                     } else {
                                         Option.Some(veto_text)
                                     };
+                                    let data_text: str = opt_str(item.clone(), "data_json", "".clone())?
+                                    let data_json: Option<str> = if data_text.is_empty() {
+                                        Option.None
+                                    } else {
+                                        let parsed: Result<std.json.Value, std.json.Bad> = try {
+                                            Result.Ok(std.json.Value.parse(data_text.clone())?)
+                                        } catch {
+                                            _ => fail invalid_config("data_json must be valid JSON")
+                                        };
+                                        match parsed {
+                                            .Ok(.Object { .. }) => Option.Some(data_text),
+                                            _ => fail invalid_config("data_json must be a JSON object"),
+                                        }
+                                    };
                                     mut_hooks.push(bloody_auth.OrganizationHookEffect {
                                         kind: required_str(item.clone(), "kind")?,
                                         name: required_str(item, "name")?,
                                         veto_value: veto,
+                                        data_json: data_json,
                                     })
                                 },
                                 _ => fail invalid_config("auth.organization.hooks entries must be tables"),
@@ -4777,6 +4789,7 @@ priv fn parse_change_email(
 priv struct HookEffectPair {
     pub name: str,
     pub veto_value: Option<str>,
+    pub data_json: Option<str>,
 }
 
 priv fn parse_hook_effect_pairs(
@@ -4792,6 +4805,7 @@ priv fn parse_hook_effect_pairs(
                         check_keys(item.clone(), [
                             "name".clone(),
                             "veto_value".clone(),
+                            "data_json".clone(),
                         ], label)?
                         let name: str = required_str(item.clone(), "name")?
                         let veto: Option<str> = match item.get("veto_value") {
@@ -4805,9 +4819,29 @@ priv fn parse_hook_effect_pairs(
                                 _ => fail invalid_config("veto_value must be a string"),
                             },
                         }
+                        let data_json: Option<str> = match item.get("data_json") {
+                            .None => Option.None,
+                            .Some(data_value) => match data_value {
+                                .Str { v } => if v.is_empty() {
+                                    fail invalid_config("data_json must be non-empty")
+                                } else {
+                                    let parsed: Result<std.json.Value, std.json.Bad> = try {
+                                        Result.Ok(std.json.Value.parse(v.clone())?)
+                                    } catch {
+                                        _ => fail invalid_config("data_json must be valid JSON")
+                                    };
+                                    match parsed {
+                                        .Ok(.Object { .. }) => Option.Some(v.clone()),
+                                        _ => fail invalid_config("data_json must be a JSON object"),
+                                    }
+                                },
+                                _ => fail invalid_config("data_json must be a string"),
+                            },
+                        }
                         out.push(HookEffectPair {
                             name: name,
                             veto_value: veto,
+                            data_json: data_json,
                         })
                     },
                     _ => fail invalid_config("${label} entries must be tables"),
@@ -4846,6 +4880,7 @@ priv fn parse_verification_hook_effects(
         out.push(bloody_auth.VerificationHookEffect {
             name: pair.name.clone(),
             veto_value: pair.veto_value.clone(),
+            data_json: pair.data_json.clone(),
         })
     }
     out
@@ -4877,6 +4912,8 @@ priv fn parse_verification_hooks(
                 "create_after".clone(),
                 "delete_before".clone(),
                 "delete_after".clone(),
+                "update_before".clone(),
+                "update_after".clone(),
             ], "auth.verification_hooks")?
             bloody_auth.VerificationHookSettings {
                 create_before: parse_verification_hook_field(
@@ -4892,8 +4929,16 @@ priv fn parse_verification_hooks(
                     "delete_before".clone(),
                 )?,
                 delete_after: parse_verification_hook_field(
-                    table,
+                    table.clone(),
                     "delete_after".clone(),
+                )?,
+                update_before: parse_verification_hook_field(
+                    table.clone(),
+                    "update_before".clone(),
+                )?,
+                update_after: parse_verification_hook_field(
+                    table,
+                    "update_after".clone(),
                 )?,
             }
         },
@@ -5209,6 +5254,8 @@ pub fn validate_standalone_settings(settings: Settings) -> () fails { HostError 
         || config.verification_hooks.create_after.len() > 0u64
         || config.verification_hooks.delete_before.len() > 0u64
         || config.verification_hooks.delete_after.len() > 0u64
+        || config.verification_hooks.update_before.len() > 0u64
+        || config.verification_hooks.update_after.len() > 0u64
         || config.identity_hooks.after_create.len() > 0u64
         || config.delivery.effects.len() > 0u64
         || config.two_factor.otp_delivery_effects.len() > 0u64

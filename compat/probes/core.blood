@@ -78,13 +78,28 @@ pub layer OAuthStateFixture.Default: OAuthStateFixture {
 /// Probe-only OAuth context: configured server context plus state capture.
 pub layer ProbeOAuthContext(
     server_context: Option<str>,
-): bloody_auth.OAuthContext needs { OAuthStateFixture } {
+): bloody_auth.OAuthContext needs { OAuthStateFixture, std.sys.Stdio } {
     fn server_context() -> Option<str> {
         server_context.clone()
     }
 
     fn record_state(state_json: str) -> () {
         OAuthStateFixture.set(state_json)
+    }
+
+    fn warn(kind: str) -> () {
+        let line: str = bloody_auth.oauth_popup_missing_bearer_effect_line(kind)
+        let output: str = "${line}\n"
+        let bytes: Vec<u8> = std.bytes.of_str(output)
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        };
+        if written.is_err() {
+            std.sys.Stdio.eprintln("bloody_auth_probe: popup warning write failed")
+        }
     }
 }
 
@@ -171,6 +186,27 @@ priv fn verification_emit_effect(
     }
 }
 
+priv fn verification_emit_update_before_effect(
+    name: str,
+    update_json: str,
+) needs { std.sys.Stdio } {
+    let line: str =
+        bloody_auth.verification_update_before_effect_line(name.clone(), update_json)
+    let output: str = "${line}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if written.is_err() {
+        std.sys.Stdio.eprintln(
+            "bloody_auth_probe: verification effect write failed",
+        )
+    }
+}
+
 /// Probe-only verification hooks implementing configured
 /// `databaseHooks.verification` veto/after-effect fixtures on the Blood side.
 /// Never provided by the production server.
@@ -211,6 +247,51 @@ pub layer ProbeVerificationHooks(
 
     fn delete_after(effect: bloody_auth.VerificationEffect) -> () {
         for hook in hooks.delete_after.clone() {
+            verification_emit_effect(hook.name.clone(), effect.row.clone())
+        }
+    }
+
+    fn update_before(update_json: str) -> bloody_auth.VerificationUpdateDecision {
+        let current: str = update_json.clone()
+        let changed: bool = false
+        for hook in hooks.update_before.clone() {
+            match hook.veto_value {
+                .Some(value) => if bloody_auth.verification_update_json_matches_veto(
+                    current.clone(),
+                    value,
+                ) {
+                    return .Veto
+                },
+                .None => return .Veto,
+            }
+            verification_emit_update_before_effect(hook.name.clone(), current.clone())
+            match hook.data_json {
+                .Some(patch) => {
+                    let merged: Result<str, bloody_auth.AuthError> = try {
+                        Result.Ok(bloody_auth.merge_json_objects(current.clone(), patch.clone())?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match merged {
+                        .Ok(value) => {
+                            current = value
+                            changed = true
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if changed {
+            .Update { update_json: current }
+        } else {
+            .Continue
+        }
+    }
+
+    fn update_after(effect: bloody_auth.VerificationEffect) -> () {
+        for hook in hooks.update_after.clone() {
             verification_emit_effect(hook.name.clone(), effect.row.clone())
         }
     }
@@ -382,6 +463,7 @@ pub fn core_probe_handles(operation: str) -> bool {
         || operation == "saveVerification"
         || operation == "findVerification"
         || operation == "consumeVerification"
+        || operation == "updateVerification"
         || operation == "delivery.deliver"
         || operation == "delivery.transaction"
         || operation == "seal"
@@ -3484,6 +3566,55 @@ pub fn core_probe_execute(
         }
         return match outcome {
             .Ok(.Some(found)) => verification_encode_view(found),
+            .Ok(.None) => Result.Ok(std.json.Value.Null),
+            .Err(err) => Result.Err(identity_auth_error(err)),
+        }
+    }
+    if operation == "updateVerification" {
+        let identifier: str = identity_required_str(input.clone(), "identifier")?
+        let data_json: str = match input.get_view("data") {
+            .Some(view) => view.to_owned().encode(),
+            .None => return Result.Err(identity_input_error(
+                "verification requires field data",
+            )),
+        }
+        let existing: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.find_verification_with_config(
+                auth.config.clone(),
+                identifier.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let row_id: str = match existing {
+            .Ok(.Some(value)) => value.id.clone(),
+            .Ok(.None) => identifier.clone(),
+            .Err(err) => return Result.Err(identity_auth_error(err)),
+        };
+        let updated: Result<bool, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.update_verification_fields_with_config(
+                auth.config.clone(),
+                row_id,
+                data_json,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match updated {
+            .Ok(true) => (),
+            .Ok(false) => return Result.Ok(std.json.Value.Null),
+            .Err(err) => return Result.Err(identity_auth_error(err)),
+        }
+        let after: Result<Option<bloody_auth.Verification>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.find_verification_with_config(
+                auth.config.clone(),
+                identifier,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match after {
+            .Ok(.Some(value)) => verification_encode_view(value),
             .Ok(.None) => Result.Ok(std.json.Value.Null),
             .Err(err) => Result.Err(identity_auth_error(err)),
         }

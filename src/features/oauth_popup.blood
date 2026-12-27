@@ -209,6 +209,44 @@ pub fn oauth_popup_completion_reply(
     reply
 }
 
+/// Probe effect line for the once-per-process missing-bearer popup warning.
+/// Never includes tokens, cookies or secrets.
+pub fn oauth_popup_missing_bearer_effect_line(kind: str) -> str {
+    let out: str = "{\"kind\":\"effect\",\"effect\":{\"kind\":\"hook\",\"name\":\"oauthPopup.missingBearer\",\"data\":{\"warning\":"
+    out.push(json_quote(kind))
+    out.push(",\"message\":\"OAuth popup hands the session token back via postMessage, but the bearer plugin is not registered, so an embedded (cross-site iframe) app cannot authenticate with it. Add bearer() to your auth plugins.\"}}}")
+    out
+}
+
+/// Render the popup completion page and emit the upstream missing-bearer
+/// warning once per host when a session token is returned and no bearer plugin
+/// is registered. The warning channel carries no token/cookie values.
+pub fn oauth_popup_completion_reply_configured(
+    config: Config,
+    popup_origin: str,
+    nonce: str,
+    token: Option<str>,
+    redirect_to: Option<str>,
+    error_code: Option<str>,
+    error_description: Option<str>,
+) -> Reply needs { OAuthContext } {
+    let has_token: bool = match token.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if has_token && !config.oauth_popup.bearer_plugin_enabled {
+        OAuthContext.warn("missing_bearer".clone())
+    }
+    oauth_popup_completion_reply(
+        popup_origin,
+        nonce,
+        token,
+        redirect_to,
+        error_code,
+        error_description,
+    )
+}
+
 priv fn popup_marker_raw_name(settings: CookieSettings) -> str {
     settings.popup_name.clone()
 }
@@ -350,7 +388,9 @@ priv fn popup_filtered_additional_data(raw: str) -> str {
             out.push("}")
             out
         },
-        // Match `Object.entries(parsed)` for strings: spread character indices.
+        // Match `Object.entries(parsed)` for strings: spread scalar indices.
+        // Blood's UTF-8 JSON model cannot carry lone UTF-16 surrogates, so
+        // non-BMP scalars stay one entry (documented divergence).
         .Some(.Str { value }) => {
             let out: str = "{"
             let first: bool = true
@@ -581,7 +621,10 @@ pub fn oauth_popup_handle(call: Call) -> Reply needs {
     } else {
         Option.None
     };
-    let generated: OAuthStateGenerated = match oauth_generate_state_public(
+    let (generated_result, generated_headers): (
+        Result<OAuthStateGenerated, AuthError>,
+        Vec<Header>,
+    ) = oauth_generate_state_public_with_headers(
         config.clone(),
         callback_url,
         code_verifier,
@@ -594,13 +637,14 @@ pub fn oauth_popup_handle(call: Call) -> Reply needs {
             Option.None
         },
         id_token_nonce.clone(),
-    ) {
+    );
+    let generated: OAuthStateGenerated = match generated_result {
         .Ok(value) => value,
         .Err(_) => {
             return popup_sign_in_failed_reply(
                 popup_origin.clone(),
                 popup_nonce.clone(),
-                Vec.new<Header>(),
+                generated_headers,
             )
         },
     };
@@ -786,7 +830,7 @@ pub fn oauth_popup_after_callback(
     config: Config,
     call: Call,
     move reply: Reply,
-) -> Reply {
+) -> Reply needs { OAuthContext } {
     if !config.features.oauth_popup || !config.oauth_popup.enabled {
         return reply
     }
@@ -843,7 +887,8 @@ pub fn oauth_popup_after_callback(
     let token: str = mut_token.clone() ?? "".clone()
     let mut_completion: Option<Reply> = Option.None
     if !token.is_empty() {
-        mut_completion = Option.Some(oauth_popup_completion_reply(
+        mut_completion = Option.Some(oauth_popup_completion_reply_configured(
+            config.clone(),
             popup_origin.clone(),
             popup_nonce.clone(),
             Option.Some(token.clone()),

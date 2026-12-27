@@ -15,6 +15,7 @@ import {
   SESSION_CACHE_PREVIOUS_SECRET,
   SESSION_CACHE_PREVIOUS_VERSION,
   sessionCacheAccountProfile,
+  sessionCacheAccountZeroMaxAgeProfile,
   sessionCacheChunkedProfile,
   sessionCacheCustomCookiesProfile,
   sessionCacheDeferredProfile,
@@ -1596,6 +1597,52 @@ it("interoperates account data cookies with the pinned reference salt and chunks
     expectHasExpiredCookie(revoked.cookies, "better-auth.account_data.1");
     expect(revoked.text).not.toContain(sessionToken);
   });
+});
+
+it("account_data cookie maxAge zero expires immediately with now JWT lifetime", { timeout: 240_000 }, async () => {
+  {
+    const profile = sessionCacheAccountZeroMaxAgeProfile;
+    await runPair(profile, async (s) => {
+      const account = {
+        id: "zero-account-id",
+        accountId: "zero-provider-account",
+        providerId: "github",
+        userId: "zero-user-id",
+        accessToken: "zero-access-token",
+        scope: "read:user",
+      };
+      const set = (await s.a.direct("accountCookie.set", {
+        data: account,
+      })) as { headers: string[] };
+      expect(set.headers.length).toBeGreaterThanOrEqual(1);
+      const cookie = cookieParts(set.headers[0]!);
+      expect(cookie.name).toBe("better-auth.account_data");
+      expect(cookie.hasValue).toBe(true);
+      expect(cookie.attributes).toContain("max-age=0");
+      expect(cookie.attributes).toContain("httponly");
+      const reference = await pinnedReference();
+      const keyConfig = referenceKeyConfig(s.profile.keys);
+      const decoded = (await reference.crypto.symmetricDecodeJWT(
+        cookie.value,
+        keyConfig,
+        "better-auth-account",
+      )) as { exp?: number; iat?: number; userId?: string } | null;
+      expect(decoded).not.toBeNull();
+      expect(decoded!.userId).toBe("zero-user-id");
+      const now = Math.floor(Date.now() / 1000);
+      expect(typeof decoded!.exp).toBe("number");
+      expect(decoded!.exp!).toBeGreaterThanOrEqual(now - 2);
+      expect(decoded!.exp!).toBeLessThanOrEqual(now + 2);
+      expect(decoded!.exp!).toBe(decoded!.iat);
+      // The reference decryptor accepts the token within its 15s clock
+      // tolerance just like upstream jwtDecrypt, while the browser cookie
+      // expires immediately via Max-Age=0.
+      const read = await s.b.direct("accountCookie.get", {
+        cookie: cookie.pair,
+      });
+      expect((read as { userId?: string } | null)?.userId).toBe("zero-user-id");
+    });
+  }
 });
 
 it("honors custom cookie names, prefixes, paths and cache lifetime", async () => {
