@@ -9,6 +9,8 @@ pub enum Projection {
     Input,
     Persistence,
     Output,
+    AdapterCreate,
+    AdapterUpdate,
 }
 
 @derive(Eq)
@@ -1001,8 +1003,8 @@ priv fn project_fields(
             continue
         }
         let out_key: str = match mode {
-            .Input => field.canonical.clone(),
-            .Persistence => field.column.clone(),
+            .Input | .AdapterCreate => field.canonical.clone(),
+            .Persistence | .AdapterUpdate => field.column.clone(),
             .Output => {
                 if !field.returned {
                     // Hidden fields are omitted from public output.
@@ -1024,91 +1026,145 @@ priv fn project_fields(
             }
             continue
         }
-        // Input and Persistence read canonical keys.
+        // Input, adapter and persistence modes read canonical keys.
         match object_index(keys.view_of(), field.canonical.clone()) {
             .Some(index) => {
                 used[index] = true
                 let raw: std.json.Value = values[index].clone()
                 if mode is Projection.Input && enforce_input_permissions && !field.input {
                     if field.has_default && !field.default_now && apply_defaults {
+                        // Route parseInputData returns the raw default; the
+                        // adapter transform runs later on persistence.
                         let default_value: std.json.Value = match parse_default_value(field.clone()) {
                             .Ok(value) => value,
                             .Err(err) => return Result.Err(err),
                         }
-                        let transformed_default: std.json.Value = apply_field_transform(
-                            field.transform.clone(),
+                        let typed_default: std.json.Value = match validate_value_for_field(
+                            field.clone(),
                             default_value,
-                        )
-                        first = push_json_field(mut out, first, out_key, transformed_default)
+                            allow_numeric_text,
+                        ) {
+                            .Ok(value) => value,
+                            .Err(err) => return Result.Err(err),
+                        }
+                        first = push_json_field(mut out, first, out_key, typed_default)
                     } else if json_truthy(raw) {
                         return Result.Err(field_not_allowed(field.canonical.clone()))
                     }
                     continue
                 }
-                // Adapter transforms run after input validation and are not
-                // validated again at persistence time; this also applies to
-                // transformed defaults and missing transformed values.
-                let validated: std.json.Value = if mode is Projection.Persistence
-                    && field.transform is Option.Some { .. }
-                {
-                    raw.clone()
-                } else {
-                    match apply_field_validator(
-                        field.clone(),
-                        raw,
-                    ) {
-                        .Ok(value) => value,
-                        .Err(err) => return Result.Err(err),
-                    }
+                let value: std.json.Value = raw.clone()
+                match mode {
+                    .Input => {
+                        if !field.core {
+                            if field.validator is Option.Some { .. } {
+                                // parseInputData validates and continues,
+                                // skipping transform; the adapter transform
+                                // runs once at persistence.
+                                value = match apply_field_validator(
+                                    field.clone(),
+                                    raw,
+                                ) {
+                                    .Ok(validated) => validated,
+                                    .Err(err) => return Result.Err(err),
+                                }
+                            } else if field.transform is Option.Some { .. } {
+                                value = apply_field_transform(
+                                    field.transform.clone(),
+                                    raw,
+                                )
+                            }
+                        }
+                    },
+                    .Persistence => {
+                        // Pure canonical-to-column mapping. Adapter
+                        // transforms already ran on create rows.
+                    },
+                    .AdapterCreate | .AdapterUpdate => {
+                        // Upstream adapter transformInput applies transform
+                        // exactly once on every persisted value and never
+                        // runs route input validators.
+                        if !field.core {
+                            if field.transform is Option.Some { .. } {
+                                value = apply_field_transform(
+                                    field.transform.clone(),
+                                    raw,
+                                )
+                            }
+                        }
+                    },
+                    .Output => (),
                 }
                 let typed: std.json.Value = match validate_value_for_field(
                     field.clone(),
-                    validated,
+                    value,
                     allow_numeric_text,
                 ) {
                     .Ok(value) => value,
                     .Err(err) => return Result.Err(err),
                 }
-                let transformed: std.json.Value = if mode is Projection.Input {
-                    apply_field_transform(field.transform.clone(), typed)
-                } else {
-                    typed
-                }
-                first = push_json_field(mut out, first, out_key, transformed)
+                first = push_json_field(mut out, first, out_key, typed)
             },
             .None => {
-                if mode is Projection.Input && apply_defaults {
-                    if field.has_default && !field.default_now {
-                        let default_value: std.json.Value = match parse_default_value(field.clone()) {
-                            .Ok(value) => value,
-                            .Err(err) => return Result.Err(err),
-                        };
-                        let transformed_default: std.json.Value = apply_field_transform(
-                            field.transform.clone(),
-                            default_value,
-                        );
-                        first = push_json_field(mut out, first, out_key, transformed_default)
-                    } else if field.required && !field.default_now {
-                        return Result.Err(missing_field(field.canonical.clone()))
-                    } else if !field.default_now {
-                        match apply_field_transform_missing(field.transform.clone()) {
-                            .Some(transformed_missing) => {
-                                first = push_json_field(
-                                    mut out,
-                                    first,
-                                    out_key,
-                                    transformed_missing,
+                match mode {
+                    .Input | .AdapterCreate => if apply_defaults {
+                        if field.has_default && !field.default_now {
+                            let default_value: std.json.Value = match parse_default_value(field.clone()) {
+                                .Ok(value) => value,
+                                .Err(err) => return Result.Err(err),
+                            };
+                            let rendered_default: std.json.Value = if mode is Projection.AdapterCreate && !field.core {
+                                apply_field_transform(
+                                    field.transform.clone(),
+                                    default_value,
                                 )
-                            },
-                            .None => (),
+                            } else {
+                                default_value
+                            };
+                            let typed_default: std.json.Value = match validate_value_for_field(
+                                field.clone(),
+                                rendered_default,
+                                allow_numeric_text,
+                            ) {
+                                .Ok(value) => value,
+                                .Err(err) => return Result.Err(err),
+                            };
+                            first = push_json_field(mut out, first, out_key, typed_default)
+                        } else if field.required && !field.default_now {
+                            return Result.Err(missing_field(field.canonical.clone()))
+                        } else if mode is Projection.AdapterCreate
+                            && !field.core
+                            && !field.default_now
+                        {
+                            match apply_field_transform_missing(field.transform.clone()) {
+                                .Some(transformed_missing) => {
+                                    let typed_missing: std.json.Value = match validate_value_for_field(
+                                        field.clone(),
+                                        transformed_missing,
+                                        allow_numeric_text,
+                                    ) {
+                                        .Ok(value) => value,
+                                        .Err(err) => return Result.Err(err),
+                                    };
+                                    first = push_json_field(
+                                        mut out,
+                                        first,
+                                        out_key,
+                                        typed_missing,
+                                    )
+                                },
+                                .None => (),
+                            }
                         }
-                    }
+                    },
+                    .Persistence | .AdapterUpdate => (),
+                    .Output => (),
                 }
             },
         }
     }
 
-    if mode is Projection.Persistence {
+    if mode is Projection.Persistence || mode is Projection.AdapterUpdate {
         // Preserve unknown application fields untouched.
         let i: u64 = 0u64
         while i < keys.len() {
@@ -1203,6 +1259,7 @@ pub fn project(row: str, model: str, mode: Projection) -> str fails { AuthError 
             .Ok(value) => value,
             .Err(err) => fail err,
         },
+        .AdapterCreate | .AdapterUpdate => fail field_projection_error(),
     }
 }
 
@@ -1226,6 +1283,7 @@ pub fn project_with_config(
             .Ok(value) => value,
             .Err(err) => fail err,
         },
+        .AdapterCreate | .AdapterUpdate => fail field_projection_error(),
     }
 }
 
@@ -1239,148 +1297,6 @@ pub fn project_update(
         .Ok(value) => value,
         .Err(err) => fail err,
     }
-}
-
-/// Remove transformed values generated for keys absent from the supplied
-/// input so a subsequent canonical create projection applies the adapter
-/// missing-value transform once without re-validating the sentinel string.
-pub fn strip_unsupplied_transformed_fields(
-    supplied_json: str,
-    projected_json: str,
-    model: str,
-    config: Config,
-) -> str {
-    let outcome: Result<str, AuthError> = try {
-        Result.Ok(strip_unsupplied_transformed_fields_inner(
-            supplied_json,
-            projected_json.clone(),
-            model,
-            config,
-        )?)
-    } catch {
-        err => Result.Err(err),
-    };
-    match outcome {
-        .Ok(value) => value,
-        .Err(_) => projected_json,
-    }
-}
-
-priv fn strip_unsupplied_transformed_fields_inner(
-    supplied_json: str,
-    projected_json: str,
-    model: str,
-    config: Config,
-) -> str fails { AuthError } {
-    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
-        .Some(value) => value,
-        .None => return projected_json.clone(),
-    };
-    let (supplied_keys, _supplied_values) = match parse_object(supplied_json) {
-        .Ok(pair) => pair,
-        .Err(err) => fail err,
-    };
-    let (keys, values) = match parse_object(projected_json) {
-        .Ok(pair) => pair,
-        .Err(err) => fail err,
-    };
-    let out: str = "{"
-    let first: bool = true
-    let i: u64 = 0u64
-    while i < keys.len() && i < values.len() {
-        let key: str = keys[i].clone()
-        let supplied: bool =
-            object_index(supplied_keys.view_of(), key.clone()) is Option.Some { .. }
-        let mut_skip: bool = false
-        if !supplied {
-            for field in resolved.fields.clone() {
-                if field.canonical == key
-                    && field.transform is Option.Some { .. }
-                {
-                    mut_skip = true
-                    break
-                }
-            }
-        }
-        if !mut_skip {
-            first = push_json_field(mut out, first, key, values[i].clone())
-        }
-        i += 1u64
-    }
-    out.push("}")
-    out
-}
-
-/// Re-apply declared input transforms to supplied additional-field keys.
-/// Upstream route `parseInputData` transforms supplied values once, then the
-/// adapter `transformInput` applies `transform.input` again on persistence;
-/// defaults and missing transformed values are only transformed by the
-/// adapter step. This route-layer helper mirrors that second adapter pass
-/// without changing low-level projection semantics.
-pub fn reapply_route_additional_transform(
-    supplied_json: str,
-    projected_json: str,
-    model: str,
-    config: Config,
-) -> str {
-    let outcome: Result<str, AuthError> = try {
-        Result.Ok(reapply_route_additional_transform_inner(
-            supplied_json,
-            projected_json.clone(),
-            model,
-            config,
-        )?)
-    } catch {
-        err => Result.Err(err),
-    };
-    match outcome {
-        .Ok(value) => value,
-        .Err(_) => projected_json,
-    }
-}
-
-priv fn reapply_route_additional_transform_inner(
-    supplied_json: str,
-    projected_json: str,
-    model: str,
-    config: Config,
-) -> str fails { AuthError } {
-    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
-        .Some(value) => value,
-        .None => return projected_json.clone(),
-    };
-    let (supplied_keys, _supplied_values) = match parse_object(supplied_json) {
-        .Ok(pair) => pair,
-        .Err(err) => fail err,
-    };
-    let (keys, values) = match parse_object(projected_json) {
-        .Ok(pair) => pair,
-        .Err(err) => fail err,
-    };
-    let out: str = "{"
-    let first: bool = true
-    let i: u64 = 0u64
-    while i < keys.len() && i < values.len() {
-        let key: str = keys[i].clone()
-        let mut_value: std.json.Value = values[i].clone()
-        if object_index(supplied_keys.view_of(), key.clone()) is Option.Some { .. } {
-            for field in resolved.fields.clone() {
-                if field.canonical == key && field.input {
-                    if field.transform is Option.Some { .. } {
-                        mut_value = apply_field_transform(
-                            field.transform.clone(),
-                            mut_value,
-                        )
-                    }
-                    break
-                }
-            }
-        }
-        first = push_json_field(mut out, first, key, mut_value)
-        i += 1u64
-    }
-    out.push("}")
-    out
 }
 
 /// Project additional fields from client input (create semantics).
@@ -1638,7 +1554,7 @@ pub fn project_create_row(
     model: str,
     config: Config,
 ) -> str fails { AuthError } {
-    match project_fields(row, config, model, .Input, true, false, true, false) {
+    match project_fields(row, config, model, .AdapterCreate, true, false, true, false) {
         .Ok(value) => value,
         .Err(err) => fail err,
     }
@@ -1651,6 +1567,19 @@ pub fn project_persistence(
     config: Config,
 ) -> str fails { AuthError } {
     match project_fields(row, config, model, .Persistence, true, false, true, false) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Apply adapter update semantics (one transform pass, no route validators)
+/// while mapping canonical keys to physical columns for UPDATE statements.
+pub fn project_persistence_update(
+    row: str,
+    model: str,
+    config: Config,
+) -> str fails { AuthError } {
+    match project_fields(row, config, model, .AdapterUpdate, false, false, true, false) {
         .Ok(value) => value,
         .Err(err) => fail err,
     }
@@ -1922,7 +1851,7 @@ pub fn build_update(
         .None => fail field_projection_error(),
     };
     let persistence_json: str =
-        project_persistence(canonical_json, model.clone(), config.clone())?
+        project_persistence_update(canonical_json, model.clone(), config.clone())?
     let (keys, values) = match parse_object(persistence_json) {
         .Ok(pair) => pair,
         .Err(err) => fail err,

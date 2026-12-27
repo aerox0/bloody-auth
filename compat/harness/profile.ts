@@ -3678,7 +3678,7 @@ export function parseCustomSessionConfig(
         name.length === 0 ||
         name === "user" ||
         name === "session" ||
-        /[\s\u0000-\u001f\u007f]/.test(name)
+        /[\s\u0000-\u001f\u007f"']/.test(name)
       ) {
         throw new TypeError(`${label}.name is invalid`);
       }
@@ -3693,7 +3693,10 @@ export function parseCustomSessionConfig(
         );
       }
       const target = source.slice(source.indexOf(".") + 1);
-      if (target.length === 0 || /[\s\u0000-\u001f\u007f]/.test(target)) {
+      if (
+        target.length === 0 ||
+        /[\s\u0000-\u001f\u007f"']/.test(target)
+      ) {
         throw new TypeError(`${label}.source is invalid`);
       }
       fields.push({ name, source });

@@ -476,6 +476,20 @@ test "sessions_additional_field_route_transform_helpers" {
                         validator: Option.Some(.Email),
                         transform: Option.Some(.Lowercase),
                     },
+                    AdditionalField {
+                        name: "validatedPrefix".clone(),
+                        column: "validated_prefix".clone(),
+                        field_type: .String,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                        validator: Option.Some(.Email),
+                        transform: Option.Some(.Prefix { prefix: "V-".clone() }),
+                    },
                 ],
                 ..entry.clone()
             })
@@ -485,25 +499,139 @@ test "sessions_additional_field_route_transform_helpers" {
     }
     let config: Config = Config { models: models, ..Config.default() }
     let projected: str = project_additional_input(
-        "{\"code\":\"abc\"}".clone(),
+        "{\"code\":\"abc\",\"contact\":\"Mixed@Example.TEST\",\"validatedPrefix\":\"ADA@Example.TEST\"}".clone(),
         "user".clone(),
         config.clone(),
     )?
     assert projected.contains("\"code\":\"X-abc\"")
-    assert projected.contains("\"contact\":\"undefined\"")
-    let stripped: str = strip_unsupplied_transformed_fields(
-        "{\"code\":\"abc\"}".clone(),
-        projected.clone(),
+    assert projected.contains("\"contact\":\"Mixed@Example.TEST\"")
+    assert projected.contains("\"validatedPrefix\":\"ADA@Example.TEST\"")
+    assert !projected.contains("undefined")
+    let core_row: str = "{\"id\":\"u1\",\"name\":\"Ada\",\"email\":\"ada@example.test\",\"emailVerified\":false,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}"
+    let create_row: str = project_create_row(
+        merge_json_objects(core_row.clone(), projected.clone())?,
         "user".clone(),
         config.clone(),
-    )
-    assert stripped.contains("\"code\":\"X-abc\"")
-    assert !stripped.contains("contact")
-    let reapplied: str = reapply_route_additional_transform(
-        "{\"code\":\"abc\"}".clone(),
-        projected,
+    )?
+    assert create_row.contains("\"code\":\"X-X-abc\"")
+    assert create_row.contains("\"contact\":\"mixed@example.test\"")
+    assert create_row.contains("\"validatedPrefix\":\"V-ADA@Example.TEST\"")
+    let missing_row: str = project_create_row(
+        core_row.clone(),
         "user".clone(),
-        config,
-    )
-    assert reapplied.contains("\"code\":\"X-X-abc\"")
+        config.clone(),
+    )?
+    assert missing_row.contains("\"code\":\"X-undefined\"")
+    assert missing_row.contains("\"contact\":\"undefined\"")
+    assert missing_row.contains("\"validatedPrefix\":\"V-undefined\"")
+    let parsed_update: str = project_additional_update(
+        "{\"code\":\"abc\",\"contact\":\"Mixed@Example.TEST\",\"validatedPrefix\":\"ADA@Example.TEST\"}".clone(),
+        "user".clone(),
+        config.clone(),
+    )?
+    assert parsed_update.contains("\"code\":\"X-abc\"")
+    assert parsed_update.contains("\"contact\":\"Mixed@Example.TEST\"")
+    assert parsed_update.contains("\"validatedPrefix\":\"ADA@Example.TEST\"")
+    let adapted_update: str = project_persistence_update(
+        parsed_update,
+        "user".clone(),
+        config.clone(),
+    )?
+    assert adapted_update.contains("\"code\":\"X-X-abc\"")
+    assert adapted_update.contains("\"contact\":\"mixed@example.test\"")
+    assert adapted_update.contains("\"validated_prefix\":\"V-ADA@Example.TEST\"")
+}
+
+
+test "sessions_additional_declaration_and_schema_metadata_match_tables" {
+    let models: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for entry in default_model_configs() {
+        if entry.model == "user" {
+            models.push(ModelConfig {
+                additional_fields: [
+                    AdditionalField {
+                        name: "num".clone(),
+                        column: "num".clone(),
+                        field_type: .Integer,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "bignum".clone(),
+                        column: "bignum".clone(),
+                        field_type: .BigInt,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                    AdditionalField {
+                        name: "tags".clone(),
+                        column: "tags".clone(),
+                        field_type: .StringArray,
+                        required: false,
+                        has_default: false,
+                        default_json: "".clone(),
+                        input: true,
+                        returned: true,
+                        unique: false,
+                        index: false,
+                    },
+                ],
+                ..entry.clone()
+            })
+        } else {
+            models.push(entry.clone())
+        }
+    }
+    let config: Config = Config {
+        features: Features {
+            additional_fields: true,
+            ..Config.default().features.clone()
+        },
+        models: models,
+        ..sessions_test_base_config()
+    }
+    let declarations: Vec<AdditionalFieldDeclaration> =
+        additional_fields_declarations(config.clone())
+    for declaration in declarations {
+        if declaration.name == "num" {
+            assert declaration.field_type == "number"
+            assert !declaration.bigint
+        }
+        if declaration.name == "bignum" {
+            assert declaration.field_type == "number"
+            assert declaration.bigint
+        }
+        if declaration.name == "tags" {
+            assert declaration.field_type == "string[]"
+        }
+    }
+    let feature: Feature = additional_fields_feature(config.clone())?
+    let mut_found: bool = false
+    for extension in feature.schema_extensions {
+        if extension.table == "user" {
+            for field in extension.fields {
+                if field.name == "num" {
+                    assert field.data_type == "integer"
+                    mut_found = true
+                }
+                if field.name == "bignum" {
+                    assert field.data_type == "bigint"
+                }
+                if field.name == "tags" {
+                    assert field.data_type == "jsonb"
+                }
+            }
+        }
+    }
+    assert mut_found
 }

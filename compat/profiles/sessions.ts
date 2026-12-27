@@ -152,7 +152,14 @@ function profileFor(input: {
   customSession?: ProfileCustomSessionConfig;
   magicLink?: boolean;
   emailOtp?: boolean;
-  githubOAuth?: boolean;
+  githubOAuth?:
+    | boolean
+    | {
+        overrideUserInfoOnSignIn?: boolean;
+        userFieldMappings?: Array<{ source: string; target: string }>;
+        accountFieldMappings?: Array<{ source: string; target: string }>;
+      };
+  accountLinking?: Record<string, unknown>;
   delivery?: ProfileDeliveryConfig;
   extra?: Partial<Profile>;
 }): Profile {
@@ -168,10 +175,43 @@ function profileFor(input: {
       : {};
   const defaults = baseOptions();
   const inputOptions = input.options ?? {};
+  const baseAccount =
+    typeof baseRecord.account === "object" && baseRecord.account !== null
+      ? (baseRecord.account as Record<string, unknown>)
+      : {};
+  const inputAccount =
+    typeof inputOptions.account === "object" && inputOptions.account !== null
+      ? (inputOptions.account as Record<string, unknown>)
+      : {};
+  const baseLinking =
+    typeof baseAccount.accountLinking === "object" &&
+    baseAccount.accountLinking !== null
+      ? (baseAccount.accountLinking as Record<string, unknown>)
+      : {};
+  const inputLinking =
+    typeof inputAccount.accountLinking === "object" &&
+    inputAccount.accountLinking !== null
+      ? (inputAccount.accountLinking as Record<string, unknown>)
+      : {};
   const options: Record<string, unknown> = {
     ...defaults,
     ...baseRecord,
     ...inputOptions,
+    ...(input.accountLinking !== undefined ||
+    inputOptions.account !== undefined ||
+    baseRecord.account !== undefined
+      ? {
+          account: {
+            ...baseAccount,
+            ...inputAccount,
+            accountLinking: {
+              ...baseLinking,
+              ...inputLinking,
+              ...(input.accountLinking ?? {}),
+            },
+          },
+        }
+      : {}),
     emailAndPassword: {
       ...((baseRecord.emailAndPassword as Record<string, unknown> | undefined) ??
         {}),
@@ -201,6 +241,7 @@ function profileFor(input: {
     advanced: {
       ...((baseRecord.advanced as Record<string, unknown> | undefined) ?? {}),
       ...(defaults.advanced as Record<string, unknown>),
+      ...((inputOptions.advanced as Record<string, unknown> | undefined) ?? {}),
     },
   };
   if (input.magicLink) {
@@ -253,31 +294,35 @@ function profileFor(input: {
       : {}),
     ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
     ...(input.githubOAuth
-      ? {
-          oauth: {
-            allowPrivateIps: true,
-            trustRootsEnv: GITHUB_ENV.trustRoots,
-            timeoutMs: 2000,
-            maxResponseBytes: 16384,
-            github: {
-              clientIdEnv: GITHUB_ENV.clientId,
-              clientSecretEnv: GITHUB_ENV.clientSecret,
-              authorizationEndpointEnv: GITHUB_ENV.authorizeUrl,
-              tokenEndpointEnv: GITHUB_ENV.tokenUrl,
-              userEndpointEnv: GITHUB_ENV.userUrl,
-              emailsEndpointEnv: GITHUB_ENV.emailsUrl,
-              disableDefaultScope: false,
-              scope: [],
-              disableImplicitSignUp: false,
-              disableSignUp: false,
-              requireEmailVerification: false,
-              overrideUserInfoOnSignIn: false,
-              requiresIdTokenNonce: false,
-              userFieldMappings: [],
-              accountFieldMappings: [],
+      ? (() => {
+          const github = input.githubOAuth === true ? {} : input.githubOAuth;
+          return {
+            oauth: {
+              allowPrivateIps: true,
+              trustRootsEnv: GITHUB_ENV.trustRoots,
+              timeoutMs: 2000,
+              maxResponseBytes: 16384,
+              github: {
+                clientIdEnv: GITHUB_ENV.clientId,
+                clientSecretEnv: GITHUB_ENV.clientSecret,
+                authorizationEndpointEnv: GITHUB_ENV.authorizeUrl,
+                tokenEndpointEnv: GITHUB_ENV.tokenUrl,
+                userEndpointEnv: GITHUB_ENV.userUrl,
+                emailsEndpointEnv: GITHUB_ENV.emailsUrl,
+                disableDefaultScope: false,
+                scope: [],
+                disableImplicitSignUp: false,
+                disableSignUp: false,
+                requireEmailVerification: false,
+                overrideUserInfoOnSignIn:
+                  github.overrideUserInfoOnSignIn ?? false,
+                requiresIdTokenNonce: false,
+                userFieldMappings: github.userFieldMappings ?? [],
+                accountFieldMappings: github.accountFieldMappings ?? [],
+              },
             },
-          },
-        }
+          };
+        })()
       : {}),
     ...(input.extra ?? {}),
     fixture: () => {
@@ -310,6 +355,21 @@ export const sessionsLimitProfile: Profile = profileFor({
   id: "sessions-limit",
   userFields: SESSION_USER_FIELDS,
   multiSession: defaultMultiSession({ maximumSessions: 2 }),
+});
+
+export const sessionsZeroLimitProfile: Profile = profileFor({
+  id: "sessions-zero-limit",
+  userFields: SESSION_USER_FIELDS,
+  multiSession: defaultMultiSession({ maximumSessions: 0 }),
+});
+
+export const sessionsOriginProfile: Profile = profileFor({
+  id: "sessions-origin",
+  userFields: SESSION_USER_FIELDS,
+  multiSession: defaultMultiSession(),
+  options: {
+    advanced: { disableOriginCheck: false, disableCSRFCheck: false },
+  },
 });
 
 export const sessionsLastLoginDbProfile: Profile = profileFor({
@@ -356,6 +416,7 @@ export const sessionsLastLoginAllowMethodsProfile: Profile = profileFor({
 export const sessionsLastLoginMethodsProfile: Profile = profileFor({
   id: "sessions-last-login-methods",
   lastLoginMethod: defaultLastLoginMethod({ storeInDatabase: true }),
+  multiSession: defaultMultiSession(),
   magicLink: true,
   emailOtp: true,
   githubOAuth: true,
@@ -369,6 +430,7 @@ export const sessionsLastLoginResolverProfile: Profile = profileFor({
     customResolveMethod: [
       { match: "exact", value: "/sign-in/username", method: "username" },
       { match: "prefix", value: "/sign-in/anonymous", method: "anonymous" },
+      { match: "exact", value: "/sign-in/email", method: "custom method/%é" },
     ],
   }),
   extra: {
@@ -437,6 +499,29 @@ const RICH_USER_FIELDS = {
     returned: true,
     transform: { kind: "prefix", prefix: "X-" },
   },
+  validatedOnly: {
+    type: "string",
+    required: false,
+    input: true,
+    returned: true,
+    validator: { kind: "email" },
+  },
+  validatedPrefix: {
+    type: "string",
+    required: false,
+    input: true,
+    returned: true,
+    validator: { kind: "email" },
+    transform: { kind: "prefix", prefix: "V-" },
+  },
+  handle: {
+    type: "string",
+    required: false,
+    input: true,
+    returned: true,
+    unique: true,
+    index: true,
+  },
   hiddenDefault: {
     type: "string",
     required: false,
@@ -491,6 +576,29 @@ export const sessionsAdditionalAdminProfile: Profile = profileFor({
   },
 });
 
+export const sessionsAdditionalOAuthProfile: Profile = profileFor({
+  id: "sessions-additional-oauth",
+  userFields: RICH_USER_FIELDS,
+  sessionFields: RICH_SESSION_FIELDS,
+  githubOAuth: {
+    overrideUserInfoOnSignIn: true,
+    userFieldMappings: [
+      { source: "company", target: "prefixCode" },
+      { source: "twitter_username", target: "contact" },
+      { source: "blog", target: "validatedPrefix" },
+      { source: "location", target: "validatedOnly" },
+      { source: "bio", target: "requiredNote" },
+    ],
+  },
+  accountLinking: {
+    requireLocalEmailVerified: false,
+    trustedProviders: ["github"],
+    allowDifferentEmails: true,
+    updateUserInfoOnLink: true,
+  },
+  delivery: sessionsDeliveryConfig(),
+});
+
 export const sessionsCustomMutateProfile: Profile = profileFor({
   id: "sessions-custom-mutate",
   userFields: SESSION_USER_FIELDS,
@@ -515,6 +623,24 @@ export const sessionsCustomCacheProfile: Profile = profileFor({
         version: "1",
         refreshCache: false,
       },
+    },
+  },
+});
+
+export const sessionsCustomFlagsProfile: Profile = profileFor({
+  id: "sessions-custom-flags",
+  userFields: SESSION_USER_FIELDS,
+  sessionFields: SESSION_SESSION_FIELDS,
+  customSession: defaultCustomSession({
+    includeUser: false,
+    includeSession: false,
+    fields: [{ name: "label", source: "user.nickname" }],
+  }),
+  options: {
+    session: {
+      updateAge: 0,
+      deferSessionRefresh: true,
+      cookieCache: { enabled: false },
     },
   },
 });

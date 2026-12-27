@@ -473,6 +473,9 @@ function referenceCustomSessionProject(
         ? container[key]
         : null;
   }
+  if (typeof source.needsRefresh === "boolean") {
+    out.needsRefresh = source.needsRefresh;
+  }
   return out;
 }
 
@@ -5529,6 +5532,7 @@ function referenceAdditionalFieldsDeclarations(
         hasDefault,
         unique: spec.unique === true,
         index: spec.index === true,
+        bigint: spec.bigint === true,
       };
       if (hasDefault) {
         entry.defaultJson = JSON.stringify(spec.defaultValue);

@@ -26,7 +26,9 @@ import {
   SESSIONS_MAGIC_LINK_TEMPLATE,
   sessionsAdditionalAdminProfile,
   sessionsAdditionalFieldsProfile,
+  sessionsAdditionalOAuthProfile,
   sessionsCustomCacheProfile,
+  sessionsCustomFlagsProfile,
   sessionsCustomMutateProfile,
   sessionsDisabledProfile,
   sessionsLastLoginAllowMethodsProfile,
@@ -38,8 +40,10 @@ import {
   sessionsLastLoginVetoProfile,
   sessionsLimitProfile,
   sessionsMappedProfile,
+  sessionsOriginProfile,
   sessionsProfile,
   sessionsSerialProfile,
+  sessionsZeroLimitProfile,
 } from "../profiles/sessions.js";
 
 const GITHUB_CLIENT_ID = "synthetic-sessions-github-client-id";
@@ -193,6 +197,26 @@ async function getWithCookie(
   });
 }
 
+async function githubCallbackFor(
+  side: Side,
+  startUrl: string,
+  startResponse: Response,
+): Promise<Response> {
+  const peer = githubPeer;
+  if (!peer) throw new Error("github peer unavailable");
+  const state = new URL(startUrl).searchParams.get("state") ?? "";
+  const startJar = applySetCookies("", startResponse);
+  const authorization = peer.authorizeFromUrl(startUrl);
+  return side.request(
+    `/callback/github?code=${encodeURIComponent(authorization.code)}&state=${encodeURIComponent(state)}`,
+    {
+      method: "GET",
+      credentials: "omit",
+      headers: { cookie: startJar },
+    },
+  );
+}
+
 async function directOp(side: Side, operation: string, input: object): Promise<unknown> {
   try {
     return await side.direct(operation, input);
@@ -262,6 +286,55 @@ async function sessionCountForUser(s: Pair, userId: string): Promise<number> {
     [userId],
   );
   return result.rows[0]!.n;
+}
+
+function multiSessionSetCookies(response: Response): string[] {
+  return response.headers
+    .getSetCookie()
+    .filter((entry) =>
+      cookiePair(entry).name.startsWith("better-auth.session_token_multi-"),
+    );
+}
+
+async function expectSchemaToolParity(s: Pair, label: string): Promise<void> {
+  const schemaTool = await ensureSchemaTool();
+  const configPath = join(
+    "/tmp/opencode",
+    `sessions-${label}-schema-${randomBytes(6).toString("hex")}.toml`,
+  );
+  await writeFile(configPath, renderBloodHostConfig(s.profile), "utf8");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    BETTER_AUTH_URL: s.profile.origin,
+    BETTER_AUTH_SECRET: s.profile.keys.secret,
+    DATABASE_URL: s.db.options.connectionString ?? "",
+  };
+  delete env.BETTER_AUTH_SECRETS;
+  try {
+    const check = spawnSync(schemaTool, ["check", configPath], {
+      cwd: join(process.cwd(), ".."),
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(check.status, check.stderr).toBe(0);
+    const preview = spawnSync(schemaTool, ["preview", configPath], {
+      cwd: join(process.cwd(), ".."),
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(preview.status, preview.stderr).toBe(0);
+    const apply = spawnSync(schemaTool, ["apply", configPath], {
+      cwd: join(process.cwd(), ".."),
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(apply.status, apply.stderr).toBe(0);
+  } finally {
+    await rm(configPath, { force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +807,79 @@ it("sessions multi-session same-user replacement and limit", { timeout: 600_000 
     expect(listBody[0]!.session.token).toBe(secondBody.token);
     expect(listBody[0]!.user.email).toBe(email);
   });
+
+  await runPair(sessionsZeroLimitProfile, async (s) => {
+    const origin = s.profile.origin;
+    const email = uniqueEmail("zero-limit");
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Zero Limit",
+      email,
+      password: syntheticPassword(),
+      nickname: "Zero",
+    });
+    expect(signup.status).toBe(200);
+    const body = (await signup.json()) as { token: string };
+    expect(
+      findSetCookie(
+        signup,
+        `better-auth.session_token_multi-${body.token.toLowerCase()}`,
+      ),
+    ).toBeUndefined();
+    expect(multiSessionSetCookies(signup)).toHaveLength(0);
+    const cookie = cookieHeaderFromResponse(signup);
+    const view = await getWithCookie(
+      s.a,
+      origin,
+      "/get-session?disableCookieCache=true",
+      cookie,
+    );
+    expect(view.status).toBe(200);
+    expect(((await view.json()) as { user: { email: string } }).user.email).toBe(
+      email,
+    );
+    const list = await getWithCookie(
+      s.a,
+      origin,
+      "/multi-session/list-device-sessions",
+      cookie,
+    );
+    expect(list.status).toBe(200);
+    expect(await list.text()).toBe("[]");
+  });
+
+  await runPair(sessionsOriginProfile, async (s) => {
+    const origin = s.profile.origin;
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Origin User",
+      email: uniqueEmail("origin"),
+      password: syntheticPassword(),
+      nickname: "Origin",
+    });
+    expect(signup.status).toBe(200);
+    const body = (await signup.json()) as { token: string };
+    const jar = cookieHeaderFromResponse(signup);
+    const evil = await s.a.request("/multi-session/set-active", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example.test",
+        cookie: jar,
+      },
+      body: JSON.stringify({ sessionToken: body.token }),
+    });
+    expect(evil.status).toBe(403);
+    expect(await evil.json()).toMatchObject({ code: "INVALID_ORIGIN" });
+    const trusted = await s.a.request("/multi-session/set-active", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin,
+        cookie: jar,
+      },
+      body: JSON.stringify({ sessionToken: body.token }),
+    });
+    expect(trusted.status).toBe(200);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -893,6 +1039,18 @@ it("sessions last login method cookie, database field and custom names", { timeo
     const anonBody = (await anon.json()) as { user: { id: string } };
     const anonRow = await s.db.query('SELECT * FROM "user" WHERE "id" = $1', [anonBody.user.id]);
     expect(anonRow.rows[0]!.lastLoginMethod).toBe("anonymous");
+
+    const encodedSignIn = await postJson(s.a, origin, "/sign-in/email", {
+      email,
+      password,
+    });
+    expect(encodedSignIn.status).toBe(200);
+    expect(
+      cookieValueFromResponse(encodedSignIn, "better-auth.last_used_login_method"),
+    ).toBe("custom%20method%2F%25%C3%A9");
+    expect((await userRowByEmail(s, email))!.lastLoginMethod).toBe(
+      "custom method/%é",
+    );
   });
 });
 
@@ -914,6 +1072,7 @@ it("sessions last login method all sign-in paths", { timeout: 600_000 }, async (
     expect(signup.status).toBe(200);
     expect(cookieValueFromResponse(signup, "better-auth.last_used_login_method")).toBe("email");
     expect((await userRowByEmail(s, email))!.lastLoginMethod).toBe("email");
+    expect(multiSessionSetCookies(signup)).toHaveLength(1);
     const signupJar = cookieHeaderFromResponse(signup);
     const signout = await postJson(s.a, origin, "/sign-out", {}, signupJar);
     expect(signout.status).toBe(200);
@@ -936,6 +1095,7 @@ it("sessions last login method all sign-in paths", { timeout: 600_000 }, async (
     expect(magicVerify.status).toBe(302);
     expect(cookieValueFromResponse(magicVerify, "better-auth.last_used_login_method")).toBe("magic-link");
     expect((await userRowByEmail(s, magicEmail))!.lastLoginMethod).toBe("magic-link");
+    expect(multiSessionSetCookies(magicVerify)).toHaveLength(1);
 
     // Email OTP sign-in.
     const otpEmail = uniqueEmail("methods-otp");
@@ -964,6 +1124,7 @@ it("sessions last login method all sign-in paths", { timeout: 600_000 }, async (
     expect(otpSignIn.status).toBe(200);
     expect(cookieValueFromResponse(otpSignIn, "better-auth.last_used_login_method")).toBe("email-otp");
     expect((await userRowByEmail(s, otpEmail))!.lastLoginMethod).toBe("email-otp");
+    expect(multiSessionSetCookies(otpSignIn)).toHaveLength(1);
 
     // OAuth callback (GitHub provider id).
     const oauthEmail = uniqueEmail("methods-oauth");
@@ -991,6 +1152,7 @@ it("sessions last login method all sign-in paths", { timeout: 600_000 }, async (
     expect(callback.status).toBe(302);
     expect(cookieValueFromResponse(callback, "better-auth.last_used_login_method")).toBe("github");
     expect((await userRowByEmail(s, oauthEmail))!.lastLoginMethod).toBe("github");
+    expect(multiSessionSetCookies(callback)).toHaveLength(1);
   });
 });
 
@@ -1158,6 +1320,30 @@ it("sessions custom session projection, cache and device lists", { timeout: 600_
     expect(cookiePair(expiredToken!).value).toBe("");
     expect(expiredToken).toMatch(/Max-Age=0/i);
   });
+
+  await runPair(sessionsCustomFlagsProfile, async (s) => {
+    const origin = s.profile.origin;
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Flags User",
+      email: uniqueEmail("custom-flags"),
+      password: syntheticPassword(),
+      nickname: "Flags",
+    });
+    expect(signup.status).toBe(200);
+    const cookie = cookieHeaderFromResponse(signup);
+    const view = await getWithCookie(s.a, origin, "/get-session", cookie);
+    expect(view.status).toBe(200);
+    const body = (await view.json()) as {
+      label: string;
+      needsRefresh?: boolean;
+      user?: unknown;
+      session?: unknown;
+    };
+    expect(body.label).toBe("Flags");
+    expect(body.needsRefresh).toBe(true);
+    expect(body).not.toHaveProperty("user");
+    expect(body).not.toHaveProperty("session");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1442,9 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       scores: [1, 2],
       contact: "ADA@Example.TEST",
       prefixCode: "code",
+      validatedOnly: "VALID@Example.TEST",
+      validatedPrefix: "ADA@Example.TEST",
+      handle: "rich-handle",
       unknownField: "ignored",
       sessionTheme: "dark",
     });
@@ -1276,6 +1465,9 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       scores: [1, 2],
       contact: "ada@example.test",
       prefixCode: "X-X-code",
+      validatedOnly: "VALID@Example.TEST",
+      validatedPrefix: "V-ADA@Example.TEST",
+      handle: "rich-handle",
       serverOnly: null,
     });
     expect(signupBody.user).not.toHaveProperty("hiddenDefault");
@@ -1300,7 +1492,23 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       scores: null,
       contact: "undefined",
       prefixCode: "X-undefined",
+      validatedOnly: null,
+      validatedPrefix: "V-undefined",
+      handle: null,
       serverOnly: null,
+    });
+
+    const duplicateHandle = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Duplicate Handle",
+      email: `duplicate-handle-${baseEmail}`,
+      password: syntheticPassword(),
+      requiredNote: "ok",
+      handle: "rich-handle",
+    });
+    expect(duplicateHandle.status).toBe(422);
+    expect(await duplicateHandle.json()).toEqual({
+      code: "FAILED_TO_CREATE_USER",
+      message: "Failed to create user",
     });
 
     const view = await getWithCookie(s.a, origin, "/get-session?disableCookieCache=true", cookie);
@@ -1315,6 +1523,9 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       level: 5,
       contact: "ada@example.test",
       prefixCode: "X-X-code",
+      validatedOnly: "VALID@Example.TEST",
+      validatedPrefix: "V-ADA@Example.TEST",
+      handle: "rich-handle",
       serverOnly: null,
     });
     expect(viewBody.user).not.toHaveProperty("hiddenDefault");
@@ -1351,7 +1562,15 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       s.a,
       origin,
       "/update-user",
-      { level: 9, tags: ["x"], contact: "NEW@Example.TEST", prefixCode: "new" },
+      {
+        level: 9,
+        tags: ["x"],
+        contact: "NEW@Example.TEST",
+        prefixCode: "new",
+        validatedOnly: "UPDATED@Example.TEST",
+        validatedPrefix: "UPDATED@Example.TEST",
+        handle: "rich-handle-2",
+      },
       cookie,
     );
     expect(validUpdate.status).toBe(200);
@@ -1359,6 +1578,33 @@ it("sessions additional fields policies, projections and admin paths", { timeout
     expect(afterUpdate!.level).toBe(9);
     expect(afterUpdate!.contact).toBe("new@example.test");
     expect(afterUpdate!.prefixCode).toBe("X-X-new");
+    expect(afterUpdate!.validatedOnly).toBe("UPDATED@Example.TEST");
+    expect(afterUpdate!.validatedPrefix).toBe("V-UPDATED@Example.TEST");
+    expect(afterUpdate!.handle).toBe("rich-handle-2");
+    const invalidValidatedOnly = await postJson(
+      s.a,
+      origin,
+      "/update-user",
+      { validatedOnly: "not-an-email" },
+      cookie,
+    );
+    expect(invalidValidatedOnly.status).toBe(400);
+    expect(await invalidValidatedOnly.json()).toEqual({
+      code: "VALIDATION_ERROR",
+      message: "Invalid email address",
+    });
+    const invalidValidatedPrefix = await postJson(
+      s.a,
+      origin,
+      "/update-user",
+      { validatedPrefix: "not-an-email" },
+      cookie,
+    );
+    expect(invalidValidatedPrefix.status).toBe(400);
+    expect(await invalidValidatedPrefix.json()).toEqual({
+      code: "VALIDATION_ERROR",
+      message: "Invalid email address",
+    });
 
     // update-session: coerces text, rejects forbidden/unknown, updates projection.
     const badSession = await postJson(s.a, origin, "/update-session", { sessionHidden: "hack" }, cookie);
@@ -1411,6 +1657,32 @@ it("sessions additional fields policies, projections and admin paths", { timeout
     })) as { ok: boolean; value?: { session: { sessionTheme: string } } };
     expect(directSession.ok).toBe(true);
     expect(directSession.value?.session.sessionTheme).toBe("direct-dark");
+
+    const declared = (await directOp(s.a, "additionalFields.declare", {})) as {
+      ok: boolean;
+      value: Array<Record<string, unknown>>;
+    };
+    expect(declared.ok).toBe(true);
+    const fieldMeta = (name: string) =>
+      declared.value.find(
+        (entry) => entry.model === "user" && entry.name === name,
+      );
+    expect(fieldMeta("level")).toMatchObject({ type: "number", bigint: false });
+    expect(fieldMeta("contact")).toMatchObject({
+      validator: "email",
+      transform: "lowercase",
+    });
+    expect(fieldMeta("prefixCode")).toMatchObject({ transform: "prefix" });
+    expect(fieldMeta("validatedOnly")).toMatchObject({ validator: "email" });
+    expect(fieldMeta("validatedOnly")).not.toHaveProperty("transform");
+    expect(fieldMeta("validatedPrefix")).toMatchObject({
+      validator: "email",
+      transform: "prefix",
+    });
+    expect(fieldMeta("handle")).toMatchObject({
+      unique: true,
+      index: true,
+    });
   });
 
   await runPair(sessionsAdditionalAdminProfile, async (s) => {
@@ -1442,6 +1714,10 @@ it("sessions additional fields policies, projections and admin paths", { timeout
           requiredNote: "admin-created-note",
           level: 4,
           serverOnly: "admin-secret",
+          prefixCode: "admin-create",
+          contact: "ADMIN@Example.TEST",
+          validatedOnly: "Not-An-Email",
+          validatedPrefix: "ADMIN@Example.TEST",
         },
       },
       adminCookie,
@@ -1453,6 +1729,10 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       level: 4,
       active: false,
       serverOnly: "admin-secret",
+      prefixCode: "X-admin-create",
+      contact: "admin@example.test",
+      validatedOnly: "Not-An-Email",
+      validatedPrefix: "V-ADMIN@Example.TEST",
     });
     expect(createdBody.user).not.toHaveProperty("hiddenDefault");
     const createdId = String(createdBody.user.id);
@@ -1492,6 +1772,10 @@ it("sessions additional fields policies, projections and admin paths", { timeout
           hiddenDefault: "admin-hidden-override",
           serverOnly: "admin-updated-secret",
           unknownField: "ignored",
+          prefixCode: "admin-update",
+          contact: "UPDATED@Example.TEST",
+          validatedOnly: "Still-Not-An-Email",
+          validatedPrefix: "UPDATED@Example.TEST",
         },
       },
       adminCookie,
@@ -1502,11 +1786,19 @@ it("sessions additional fields policies, projections and admin paths", { timeout
       requiredNote: "admin-updated-note",
       level: 6,
       serverOnly: "admin-updated-secret",
+      prefixCode: "X-admin-update",
+      contact: "updated@example.test",
+      validatedOnly: "Still-Not-An-Email",
+      validatedPrefix: "V-UPDATED@Example.TEST",
     });
     expect(adminUpdateBody).not.toHaveProperty("hiddenDefault");
     expect(adminUpdateBody).not.toHaveProperty("unknownField");
     const updatedRow = await userRowByEmail(s, createdEmail);
     expect(updatedRow!.hidden_default).toBe("admin-hidden-override");
+    expect(updatedRow!.prefixCode).toBe("X-admin-update");
+    expect(updatedRow!.contact).toBe("updated@example.test");
+    expect(updatedRow!.validatedOnly).toBe("Still-Not-An-Email");
+    expect(updatedRow!.validatedPrefix).toBe("V-UPDATED@Example.TEST");
     const badAdminUpdate = await postJson(
       s.a,
       origin,
@@ -1516,6 +1808,140 @@ it("sessions additional fields policies, projections and admin paths", { timeout
     );
     expect(badAdminUpdate.status).toBe(500);
     expect(await badAdminUpdate.text()).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Additional-field layering on OAuth create/override/link updates
+// ---------------------------------------------------------------------------
+
+it("sessions additional fields OAuth override and link transforms", { timeout: 600_000 }, async () => {
+  await runPair(sessionsAdditionalOAuthProfile, async (s) => {
+    const origin = s.profile.origin;
+    const peer = githubPeer;
+    if (!peer) throw new Error("github peer unavailable");
+
+    const oauthEmail = uniqueEmail("fields-oauth");
+    peer.reset();
+    peer.setBehavior({
+      profile: githubPeerProfile({
+        login: "fields-octo",
+        id: 990001,
+        name: "Fields Octo",
+        company: "Octo Corp",
+        blog: "VALID@Example.TEST",
+        bio: "oauth-note",
+        twitter_username: "OCTO@Example.TEST",
+        location: "KEEP@Example.TEST",
+        email: oauthEmail,
+      }),
+      emails: [{ email: oauthEmail, primary: true, verified: true }],
+    });
+    const start = await postJson(s.a, origin, "/sign-in/social", {
+      provider: "github",
+      callbackURL: "/done",
+    });
+    expect(start.status).toBe(200);
+    const startBody = (await start.json()) as { url: string };
+    const created = await githubCallbackFor(s.a, startBody.url, start);
+    expect(created.status).toBe(302);
+    expect(created.headers.get("location")).toBe("/done");
+    const createdRow = await userRowByEmail(s, oauthEmail);
+    expect(createdRow!.prefixCode).toBe("X-X-Octo Corp");
+    expect(createdRow!.contact).toBe("octo@example.test");
+    expect(createdRow!.validatedPrefix).toBe("V-VALID@Example.TEST");
+    expect(createdRow!.validatedOnly).toBe("KEEP@Example.TEST");
+
+    // overrideUserInfoOnSignIn update path: transform-only fields double
+    // transform, validator+transform validates the original and transforms
+    // once, validator-only fields are validated and stored unchanged.
+    peer.reset();
+    peer.setBehavior({
+      profile: githubPeerProfile({
+        login: "fields-octo",
+        id: 990001,
+        name: "Fields Octo Renamed",
+        company: "New Corp",
+        blog: "NEWVALID@Example.TEST",
+        bio: "oauth-note",
+        twitter_username: "NEW@Example.TEST",
+        location: "NEWKEEP@Example.TEST",
+        email: oauthEmail,
+      }),
+      emails: [{ email: oauthEmail, primary: true, verified: true }],
+    });
+    const overrideStart = await postJson(s.a, origin, "/sign-in/social", {
+      provider: "github",
+      callbackURL: "/done",
+    });
+    expect(overrideStart.status).toBe(200);
+    const overrideBody = (await overrideStart.json()) as { url: string };
+    const overridden = await githubCallbackFor(s.a, overrideBody.url, overrideStart);
+    expect(overridden.status).toBe(302);
+    expect(overridden.headers.get("location")).toBe("/done");
+    const overriddenRow = await userRowByEmail(s, oauthEmail);
+    expect(overriddenRow!.prefixCode).toBe("X-X-New Corp");
+    expect(overriddenRow!.contact).toBe("new@example.test");
+    expect(overriddenRow!.validatedPrefix).toBe("V-NEWVALID@Example.TEST");
+    expect(overriddenRow!.validatedOnly).toBe("NEWKEEP@Example.TEST");
+
+    // accountLinking.updateUserInfoOnLink explicit link update path.
+    const localEmail = uniqueEmail("fields-link-local");
+    const providerEmail = uniqueEmail("fields-link-provider");
+    const signup = await postJson(s.a, origin, "/sign-up/email", {
+      name: "Link Local",
+      email: localEmail,
+      password: syntheticPassword(),
+      requiredNote: "link-note",
+    });
+    expect(signup.status).toBe(200);
+    const localCookie = cookieHeaderFromResponse(signup);
+    peer.reset();
+    peer.setBehavior({
+      profile: githubPeerProfile({
+        login: "fields-link",
+        id: 990002,
+        name: "Linked Name",
+        company: "Linked Corp",
+        blog: "LINKED@Example.TEST",
+        bio: "oauth-note",
+        twitter_username: "LINKED@Example.TEST",
+        location: "LINKEDKEEP@Example.TEST",
+        email: providerEmail,
+      }),
+      emails: [{ email: providerEmail, primary: true, verified: true }],
+    });
+    const linkStart = await postJson(
+      s.a,
+      origin,
+      "/link-social",
+      { provider: "github", callbackURL: "/linked" },
+      localCookie,
+    );
+    expect(linkStart.status).toBe(200);
+    const linkBody = (await linkStart.json()) as { url: string };
+    const stateCookie =
+      findSetCookie(linkStart, "better-auth.state") ??
+      findSetCookie(linkStart, "better-auth.oauth_state");
+    expect(stateCookie).toBeDefined();
+    const linkAuthorization = peer.authorizeFromUrl(linkBody.url);
+    const linkState = new URL(linkBody.url).searchParams.get("state") ?? "";
+    const linked = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(linkAuthorization.code)}&state=${encodeURIComponent(linkState)}`,
+      {
+        method: "GET",
+        headers: {
+          cookie: `${localCookie}; ${cookiePair(stateCookie!).name}=${cookiePair(stateCookie!).value}`,
+        },
+      },
+    );
+    expect(linked.status).toBe(302);
+    expect(linked.headers.get("location")).toBe("/linked");
+    const linkedRow = await userRowByEmail(s, localEmail);
+    expect(linkedRow!.prefixCode).toBe("X-X-Linked Corp");
+    expect(linkedRow!.contact).toBe("linked@example.test");
+    expect(linkedRow!.validatedPrefix).toBe("V-LINKED@Example.TEST");
+    expect(linkedRow!.validatedOnly).toBe("LINKEDKEEP@Example.TEST");
   });
 });
 
@@ -1661,44 +2087,7 @@ it("sessions mapped and serial schema and CLI parity", { timeout: 600_000 }, asy
       ),
     ).toBeDefined();
 
-    const schemaTool = await ensureSchemaTool();
-    const configPath = join(
-      "/tmp/opencode",
-      `sessions-mapped-schema-${randomBytes(6).toString("hex")}.toml`,
-    );
-    await writeFile(configPath, renderBloodHostConfig(s.profile), "utf8");
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      BETTER_AUTH_URL: s.profile.origin,
-      BETTER_AUTH_SECRET: s.profile.keys.secret,
-      DATABASE_URL: s.db.options.connectionString ?? "",
-    };
-    delete env.BETTER_AUTH_SECRETS;
-    try {
-      const check = spawnSync(schemaTool, ["check", configPath], {
-        cwd: join(process.cwd(), ".."),
-        env,
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      expect(check.status, check.stderr).toBe(0);
-      const preview = spawnSync(schemaTool, ["preview", configPath], {
-        cwd: join(process.cwd(), ".."),
-        env,
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      expect(preview.status, preview.stderr).toBe(0);
-      const apply = spawnSync(schemaTool, ["apply", configPath], {
-        cwd: join(process.cwd(), ".."),
-        env,
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      expect(apply.status, apply.stderr).toBe(0);
-    } finally {
-      await rm(configPath, { force: true });
-    }
+    await expectSchemaToolParity(s, "mapped");
   });
 
   await runPair(sessionsSerialProfile, async (s) => {
@@ -1731,6 +2120,7 @@ it("sessions mapped and serial schema and CLI parity", { timeout: 600_000 }, asy
     const row = await userRowByEmail(s, email);
     expect(row!.lastLoginMethod).toBe("email");
     expect(row!.staffNote).toBe("staff-only-note");
+    await expectSchemaToolParity(s, "serial");
   });
 });
 
