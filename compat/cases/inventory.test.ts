@@ -537,7 +537,12 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
+    expect(matrix.claimBoundary.checks).toMatch(/176\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
+    expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
+      true,
+    );
     const allPairings = [
       "upstream/upstream",
       "blood/blood:embedded",

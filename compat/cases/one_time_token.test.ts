@@ -10,11 +10,13 @@ import { referenceProfile, type Profile } from "../harness/profile.js";
 import {
   bearerOnlyProfile,
   bearerRequireSignatureProfile,
+  oneTimeTokenCookieCacheProfile,
   oneTimeTokenCreateVetoProfile,
   oneTimeTokenCustomHashProfile,
   oneTimeTokenDisableClientProfile,
   oneTimeTokenDisableCookieProfile,
   oneTimeTokenDisabledProfile,
+  oneTimeTokenExpiryProfile,
   oneTimeTokenFixedProfile,
   oneTimeTokenHashedIdentifierProfile,
   oneTimeTokenHashedProfile,
@@ -102,6 +104,11 @@ function sessionTokenFromCookieHeader(cookieHeader: string): string {
 function unsignedSignedValue(value: string, secret: string): string {
   const signature = createHmac("sha256", secret).update(value).digest("base64");
   return `${value}.${signature}`;
+}
+
+function signedCookieValue(value: string, secret: string): string {
+  const signature = createHmac("sha256", secret).update(value).digest("base64");
+  return encodeURIComponent(`${value}.${signature}`);
 }
 
 async function rowsFor(
@@ -573,6 +580,88 @@ it("one_time_token lifecycle, errors, expiry, races and cookie suppression", { t
     expect(third.status).toBe(400);
   });
 
+  await runPair(oneTimeTokenCookieCacheProfile, async (s) => {
+    const origin = s.profile.origin;
+    const created = await signUp(s.a, origin, "ott-cache");
+    const login = await signIn(s.a, origin, created.email, created.password);
+    const cookie = sessionCookieFromResponse(login.response);
+    const generated = await generateWithCookie(s.a, cookie);
+    expect(generated.status).toBe(200);
+    const { token } = (await generated.json()) as { token: string };
+    const verified = await verifyToken(s.a, origin, token);
+    expect(verified.status).toBe(200);
+    const verifiedCookies = verified.headers.getSetCookie();
+    expect(
+      verifiedCookies.some((entry) =>
+        entry.startsWith("better-auth.session_token="),
+      ),
+    ).toBe(true);
+    expect(
+      verifiedCookies.some((entry) =>
+        entry.startsWith("better-auth.session_data="),
+      ),
+    ).toBe(true);
+    expect(
+      verifiedCookies.some((entry) =>
+        entry.startsWith("better-auth.dont_remember="),
+      ),
+    ).toBe(false);
+    const cookieJar = verifiedCookies
+      .map((entry) => entry.split(";")[0]!)
+      .join("; ");
+    const read = await getWithCookie(
+      s.a,
+      "/get-session?disableCookieCache=true",
+      cookieJar,
+    );
+    expect(
+      ((await read.json()) as { user: { id: string } }).user.id,
+    ).toBe(created.body.user.id);
+
+    // Signed dont_remember marker: no persistent Max-Age on session cookie,
+    // marker reissued, and cache cookie still issued.
+    const markedGen = await generateWithCookie(s.a, cookie);
+    const markedToken = ((await markedGen.json()) as { token: string }).token;
+    const marker = `better-auth.dont_remember=${signedCookieValue(
+      "true",
+      s.profile.keys.secret,
+    )}`;
+    const markedVerify = await verifyToken(
+      s.a,
+      origin,
+      markedToken,
+      { cookie: marker },
+    );
+    expect(markedVerify.status).toBe(200);
+    const markedCookies = markedVerify.headers.getSetCookie();
+    const sessionCookie = markedCookies.find((entry) =>
+      entry.startsWith("better-auth.session_token="),
+    );
+    expect(sessionCookie).toBeDefined();
+    expect(sessionCookie!.toLowerCase()).not.toContain("max-age");
+    expect(
+      markedCookies.some((entry) =>
+        entry.startsWith("better-auth.dont_remember="),
+      ),
+    ).toBe(true);
+    expect(
+      markedCookies.some((entry) =>
+        entry.startsWith("better-auth.session_data="),
+      ),
+    ).toBe(true);
+    const markedJar = markedCookies
+      .map((entry) => entry.split(";")[0]!)
+      .join("; ");
+    const markedRead = await getWithCookie(
+      s.a,
+      "/get-session?disableCookieCache=true",
+      markedJar,
+    );
+    expect(
+      ((await markedRead.json()) as { user: { id: string } }).user.id,
+    ).toBe(created.body.user.id);
+  });
+
   await runPair(oneTimeTokenDisableCookieProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "ott-nocookie");
@@ -732,6 +821,28 @@ it("one_time_token storage modes, generators and identifier processing", { timeo
     const generated = await generateWithCookie(s.a, cookie);
     const { token } = (await generated.json()) as { token: string };
     expect(token).toMatch(/^[A-Za-z0-9_-]{32}_ott$/);
+    const verified = await verifyToken(s.a, origin, token);
+    expect(verified.status).toBe(200);
+  });
+
+  await runPair(oneTimeTokenExpiryProfile, async (s) => {
+    const origin = s.profile.origin;
+    const created = await signUp(s.a, origin, "ott-expiry-option");
+    const login = await signIn(s.a, origin, created.email, created.password);
+    const cookie = sessionCookieFromResponse(login.response);
+    const generated = await generateWithCookie(s.a, cookie);
+    expect(generated.status).toBe(200);
+    const { token } = (await generated.json()) as { token: string };
+    expect(token).toBe("expiry-token");
+    const stored = await rowsFor(
+      s,
+      "verification",
+      `"identifier" = 'one-time-token:expiry-token'`,
+    );
+    expect(stored).toHaveLength(1);
+    const expiryMs = Date.parse(String(stored[0]!.expiresAt));
+    expect(expiryMs).toBeGreaterThan(Date.now() + 9 * 60 * 1000);
+    expect(expiryMs).toBeLessThan(Date.now() + 11 * 60 * 1000);
     const verified = await verifyToken(s.a, origin, token);
     expect(verified.status).toBe(200);
   });
@@ -1051,6 +1162,8 @@ it("one_time_token config, TOML rendering and startup validation", { timeout: 60
 
   const optionsRendered = renderBloodHostConfig(oneTimeTokenDisableClientProfile);
   expect(optionsRendered).toContain("disable_client_request = true");
+  const expiryRendered = renderBloodHostConfig(oneTimeTokenExpiryProfile);
+  expect(expiryRendered).toContain("expires_in_minutes = 10");
   const headerRendered = renderBloodHostConfig(oneTimeTokenOttHeaderProfile);
   expect(headerRendered).toContain("set_ott_header_on_new_session = true");
   const requireRendered = renderBloodHostConfig(bearerRequireSignatureProfile);
@@ -1362,10 +1475,63 @@ it("one_time_token and bearer typed facades and probe isolation", { timeout: 600
     )) as {
       ok: boolean;
       status?: number;
-      value?: { user?: { id?: string } };
+      value?: {
+        user?: { id?: string; email?: string };
+        session?: { token?: string; userId?: string };
+      };
     };
     expect(verifyFacade.ok).toBe(true);
+    expect(verifyFacade.status).toBe(200);
     expect(verifyFacade.value?.user?.id).toBe(created.body.user.id);
+    expect(verifyFacade.value?.user?.email).toBe(created.email);
+    expect(verifyFacade.value?.session?.userId).toBe(created.body.user.id);
+
+    const verifyFacadeError = (await directOp(
+      s.a,
+      "oneTimeToken.facade.verifyOneTimeToken",
+      { body: { token: "invalid-token" } },
+    )) as {
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    expect(verifyFacadeError.ok).toBe(false);
+    expect(verifyFacadeError.status).toBe(400);
+    expect(verifyFacadeError.code).toBe("");
+    expect(verifyFacadeError.message).toBe("Invalid token");
+
+    const verifyFacadeValidation = (await directOp(
+      s.a,
+      "oneTimeToken.facade.verifyOneTimeToken",
+      { body: { token: 1 } },
+    )) as {
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    expect(verifyFacadeValidation.ok).toBe(false);
+    expect(verifyFacadeValidation.status).toBe(400);
+    expect(verifyFacadeValidation.code).toBe("VALIDATION_ERROR");
+    expect(verifyFacadeValidation.message).toBe(
+      "[body.token] Invalid input: expected string, received number",
+    );
+
+    const generateFacadeUnauthorized = (await directOp(
+      s.a,
+      "oneTimeToken.facade.generateOneTimeToken",
+      {},
+    )) as {
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    expect(generateFacadeUnauthorized.ok).toBe(false);
+    expect(generateFacadeUnauthorized.status).toBe(401);
+    expect(generateFacadeUnauthorized.code).toBe("UNAUTHORIZED");
+    expect(generateFacadeUnauthorized.message).toBe("Unauthorized");
 
     const verifyError = (await directOp(
       s.a,

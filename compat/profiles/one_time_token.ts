@@ -231,6 +231,23 @@ export const oneTimeTokenDisableClientProfile: Profile = oneTimeTokenProfileFor(
   oneTimeToken: { disableClientRequest: true },
 });
 
+export const oneTimeTokenCookieCacheProfile: Profile = oneTimeTokenProfileFor({
+  id: "one_time_token-cookie-cache",
+  bearer: {},
+  oneTimeToken: {},
+  options: {
+    session: {
+      cookieCache: {
+        enabled: true,
+        strategy: "compact",
+        maxAge: 300,
+        version: "1",
+        refreshCache: false,
+      },
+    },
+  },
+});
+
 export const oneTimeTokenDisableCookieProfile: Profile = oneTimeTokenProfileFor({
   id: "one_time_token-disable-cookie",
   bearer: {},
