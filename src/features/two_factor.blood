@@ -1047,22 +1047,24 @@ priv fn tf_replace_session(
     if call.emulated_session is Option.Some { .. } {
         return Result.Ok((old_session.clone(), Vec.new<Header>()))
     }
-    let created_result: Result<Session, AuthError> = try {
-        let created: Session = sql.tx(|mut tx: sql.Tx| -> Session {
-            provide { sql.InTx(tx.id()) } {
-                let inserted: Session = insert_session_with_created_at_in_tx(
-                    updated_user.id.clone(),
-                    call.clone(),
-                    true,
-                    Option.Some(old_session.clone()),
-                )?
-                oauth_token_delete_session_by_token_with_logout(
-                    config.clone(),
-                    old_session.token.clone(),
-                )?
-                inserted
-            }
-        })?
+    let created_result: Result<(Session, Vec<OAuthLogoutPlan>), AuthError> = try {
+        let created: (Session, Vec<OAuthLogoutPlan>) =
+            sql.tx(|mut tx: sql.Tx| -> (Session, Vec<OAuthLogoutPlan>) {
+                provide { sql.InTx(tx.id()) } {
+                    let inserted: Session = insert_session_with_created_at_in_tx(
+                        updated_user.id.clone(),
+                        call.clone(),
+                        true,
+                        Option.Some(old_session.clone()),
+                    )?
+                    let logout_plans: Vec<OAuthLogoutPlan> =
+                        delete_session_by_token_with_config(
+                            config.clone(),
+                            old_session.token.clone(),
+                        )?
+                    (inserted, logout_plans)
+                }
+            })?
         Result.Ok(created)
     } catch {
         AuthError { cause, status, code, message } => Result.Err(AuthError {
@@ -1077,10 +1079,11 @@ priv fn tf_replace_session(
             "Internal Server Error".clone(),
         )),
     };
-    let new_session: Session = match created_result {
+    let (new_session, logout_plans): (Session, Vec<OAuthLogoutPlan>) = match created_result {
         .Ok(value) => value,
         .Err(err) => return Result.Err(tf_copy_error(err)),
     };
+    oauth_token_deliver_logout_plans(config.clone(), logout_plans);
     match lifecycle_session_cookie_headers(
         call,
         config,

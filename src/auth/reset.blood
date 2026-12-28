@@ -592,9 +592,9 @@ pub fn reset_password(call: Call) -> Reply needs {
             .None => return Reply.empty(500u16),
         },
     };
-    let tx_attempt: Result<(Option<Verification>, bool), AuthError> = try {
-        let claimed: (Option<Verification>, bool) =
-            sql.tx(|mut tx: sql.Tx| -> (Option<Verification>, bool) {
+    let tx_attempt: Result<(Option<Verification>, bool, Vec<OAuthLogoutPlan>), AuthError> = try {
+        let claimed: (Option<Verification>, bool, Vec<OAuthLogoutPlan>) =
+            sql.tx(|mut tx: sql.Tx| -> (Option<Verification>, bool, Vec<OAuthLogoutPlan>) {
                 provide { sql.InTx(tx.id()) } {
                     let claim: VerificationClaim =
                         claim_verification_with_config_result(
@@ -602,22 +602,20 @@ pub fn reset_password(call: Call) -> Reply needs {
                             identifier.clone(),
                         )?
                     match claim.row {
-                        .None => (Option.None, false),
+                        .None => (Option.None, false, Vec.new<OAuthLogoutPlan>()),
                         .Some(claimed_row) => {
                             if claim.expired {
-                                // The row was claimed (deleted) but fails the
-                                // strict expiry gate. Commit the deletion so the
-                                // post-commit delete.after hook fires, matching
-                                // upstream consumeOneWithHooks ordering, and do
-                                // not mutate credentials or sessions.
-                                (Option.Some(claimed_row), true)
+                                (Option.Some(claimed_row), true, Vec.new<OAuthLogoutPlan>())
                             } else {
-                                if config.email_password.revoke_sessions_on_password_reset {
-                                    oauth_token_delete_sessions_by_user_with_logout(
-                                        config.clone(),
-                                        user.id.clone(),
-                                    )?
-                                }
+                                let logout_plans: Vec<OAuthLogoutPlan> =
+                                    if config.email_password.revoke_sessions_on_password_reset {
+                                        delete_sessions_by_user_with_config(
+                                            config.clone(),
+                                            user.id.clone(),
+                                        )?
+                                    } else {
+                                        Vec.new<OAuthLogoutPlan>()
+                                    };
                                 let account_opt: Option<Account> =
                                     find_credential_account_with_config(
                                         config.clone(),
@@ -645,7 +643,7 @@ pub fn reset_password(call: Call) -> Reply needs {
                                             )?
                                     },
                                 }
-                                (Option.Some(claimed_row), false)
+                                (Option.Some(claimed_row), false, logout_plans)
                             }
                         },
                     }
@@ -661,7 +659,7 @@ pub fn reset_password(call: Call) -> Reply needs {
         }),
         _ => Result.Err(reset_storage_error()),
     };
-    let (claimed_opt, claim_expired): (Option<Verification>, bool) = match tx_attempt {
+    let (claimed_opt, claim_expired, logout_plans): (Option<Verification>, bool, Vec<OAuthLogoutPlan>) = match tx_attempt {
         .Ok(value) => value,
         .Err(_) => return Reply.empty(500u16),
     };
@@ -672,6 +670,7 @@ pub fn reset_password(call: Call) -> Reply needs {
     // Effects and hooks run only after the transaction commits, including for
     // an expired row that was claimed and deleted by this transaction.
     emit_verification_delete_after(claimed)
+    oauth_token_deliver_logout_plans(config.clone(), logout_plans);
     if claim_expired {
         return reset_invalid_token()
     }

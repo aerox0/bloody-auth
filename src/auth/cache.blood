@@ -22,11 +22,19 @@ pub struct VerifiedCache {
 pub service CacheSigner {
     fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError };
     fn verify(call: Call, token: str) -> Option<VerifiedCache>;
+    /// Queue an OAuth back-channel logout plan committed by the current
+    /// operation; drained only after the operation's transactions commit.
+    fn queue_logout(plan: OAuthLogoutPlan) -> ();
+    /// Atomically drain queued logout plans for after-commit delivery.
+    fn drain_logouts() -> Vec<OAuthLogoutPlan>;
 }
 
 /// Default JWT cookie-cache signer matching upstream `signSecretJWT` /
 /// `verifySecretJWT` with the current secret.
 pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
+    let logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>> =
+        std.sync.Shared.new_mutex<Vec<OAuthLogoutPlan>>(Vec.new<OAuthLogoutPlan>())
+
     fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
         match cache_default_jwt_sign(call, data, ttl_seconds) {
             .Ok(value) => value,
@@ -36,6 +44,24 @@ pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
 
     fn verify(call: Call, token: str) -> Option<VerifiedCache> {
         cache_default_jwt_verify(call, token)
+    }
+
+    fn queue_logout(plan: OAuthLogoutPlan) -> () {
+        std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, ()>(
+            logout_queue,
+            |mut xs: Vec<OAuthLogoutPlan>| -> () { xs.push(plan.clone()) },
+        )
+    }
+
+    fn drain_logouts() -> Vec<OAuthLogoutPlan> {
+        std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, Vec<OAuthLogoutPlan>>(
+            logout_queue,
+            |mut xs: Vec<OAuthLogoutPlan>| -> Vec<OAuthLogoutPlan> {
+                let out: Vec<OAuthLogoutPlan> = xs.clone()
+                xs.clear()
+                out
+            },
+        )
     }
 }
 

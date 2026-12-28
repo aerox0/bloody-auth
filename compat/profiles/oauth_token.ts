@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type {
   Profile,
+  ProfileAdminConfig,
+  ProfileAnonymousConfig,
   ProfileDeviceAuthorizationConfig,
   ProfileJwtConfig,
   ProfileOAuthConfig,
@@ -47,6 +49,8 @@ function oauthTokenProfileFor(input: {
   jwt?: ProfileJwtConfig;
   deviceAuthorization?: ProfileDeviceAuthorizationConfig;
   oauth?: ProfileOAuthConfig;
+  admin?: ProfileAdminConfig;
+  anonymous?: ProfileAnonymousConfig;
   base?: Profile;
   options?: Record<string, unknown>;
 }): Profile {
@@ -116,6 +120,8 @@ function oauthTokenProfileFor(input: {
       ? { deviceAuthorization: input.deviceAuthorization }
       : {}),
     ...(input.oauth !== undefined ? { oauth: input.oauth } : {}),
+    ...(input.admin !== undefined ? { admin: input.admin } : {}),
+    ...(input.anonymous !== undefined ? { anonymous: input.anonymous } : {}),
     fixture: () => {
       const suffix = randomBytes(8).toString("hex");
       return {
@@ -366,6 +372,8 @@ export const oauthTokenBackchannelProfile: Profile = oauthTokenProfileFor({
       disableCSRFCheck: false,
     },
   },
+  admin: { defaultRole: "user" },
+  anonymous: {},
   jwt: defaultJwt,
 });
 

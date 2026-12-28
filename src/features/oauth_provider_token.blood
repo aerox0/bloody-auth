@@ -2027,10 +2027,10 @@ priv fn oauth_token_deliver_logout_token(
     }
 }
 
-pub fn oauth_token_apply_session_logout(
+pub fn oauth_token_revoke_session_tokens(
     config: Config,
     plan: OAuthLogoutPlan,
-) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } {
+) -> () needs { sql.Db, std.sys.Clock } {
     let revoked_at: str = oauthp_iso_from_ms(oauthp_now_ms())
     for id in plan.access_token_ids.clone() {
         oauth_token_set_revoked_column(
@@ -2048,6 +2048,12 @@ pub fn oauth_token_apply_session_logout(
             revoked_at.clone(),
         )
     }
+}
+
+pub fn oauth_token_deliver_logout_plan(
+    config: Config,
+    plan: OAuthLogoutPlan,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } {
     if plan.targets.len() == 0u64 {
         return
     }
@@ -2073,36 +2079,87 @@ pub fn oauth_token_apply_session_logout(
     }
 }
 
-/// Shared session-deletion helper used by every session-revocation path so
-/// session-bound OAuth tokens are revoked and back-channel logout plans are
-/// applied regardless of which route removed the session row.
-pub fn oauth_token_delete_session_record_with_logout(
+pub fn oauth_token_deliver_logout_plans(
     config: Config,
-    session: Session,
-) -> () needs {
-    sql.Db,
-    std.sys.Clock,
-    std.sys.Random,
-    http.Client,
-} fails { AuthError } {
-    let plan: Option<OAuthLogoutPlan> = if config.features.oauth_provider
-        && config.oauth_provider.enabled
-    {
-        oauth_token_prepare_session_logout(
-            config.clone(),
-            session.id.clone(),
-            session.user_id.clone(),
-        )
-    } else {
-        Option.None
-    };
-    delete_session_by_token_with_config(config.clone(), session.token.clone())?;
-    match plan {
-        .Some(value) => oauth_token_apply_session_logout(config.clone(), value),
-        .None => (),
+    plans: Vec<OAuthLogoutPlan>,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } {
+    for plan in plans {
+        oauth_token_deliver_logout_plan(config.clone(), plan)
     }
 }
 
+pub fn oauth_token_enqueue_logout_plans(
+    plans: Vec<OAuthLogoutPlan>,
+) -> () needs { CacheSigner } {
+    for plan in plans {
+        CacheSigner.queue_logout(plan)
+    }
+}
+
+/// Capture logout plans and revoke session-bound OAuth tokens inside the
+/// caller's transaction, without any HTTP delivery.
+pub fn oauth_token_capture_revoke_session_rows(
+    config: Config,
+    sessions: Vec<Session>,
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } {
+    let plans: Vec<OAuthLogoutPlan> = Vec.new<OAuthLogoutPlan>()
+    if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+        return plans
+    }
+    for session in sessions {
+        match oauth_token_prepare_session_logout(
+            config.clone(),
+            session.id.clone(),
+            session.user_id.clone(),
+        ) {
+            .Some(plan) => {
+                oauth_token_revoke_session_tokens(config.clone(), plan.clone())
+                plans.push(plan)
+            },
+            .None => (),
+        }
+    }
+    plans
+}
+
+pub fn oauth_token_capture_revoke_session_by_token_in_tx(
+    config: Config,
+    token: str,
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+        return Vec.new<OAuthLogoutPlan>()
+    }
+    let session_opt: Option<Session> =
+        find_session_by_token_with_config(config.clone(), token)?
+    match session_opt {
+        .Some(session) => {
+            let sessions: Vec<Session> = Vec.new<Session>()
+            sessions.push(session)
+            oauth_token_capture_revoke_session_rows(config.clone(), sessions)
+        },
+        .None => Vec.new<OAuthLogoutPlan>(),
+    }
+}
+
+pub fn oauth_token_capture_revoke_sessions_by_user_in_tx(
+    config: Config,
+    user_id: str,
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+        return Vec.new<OAuthLogoutPlan>()
+    }
+    let now_text: str = oauthp_iso_from_ms(oauthp_now_ms())
+    let sessions: Vec<Session> = list_sessions_by_user_with_config(
+        config.clone(),
+        user_id,
+        false,
+        now_text,
+    )?
+    oauth_token_capture_revoke_session_rows(config.clone(), sessions)
+}
+
+/// Non-transactional convenience wrappers: storage deletion commits its own
+/// transaction first, then back-channel HTTP delivery runs after commit.
 pub fn oauth_token_delete_session_by_token_with_logout(
     config: Config,
     token: str,
@@ -2112,30 +2169,9 @@ pub fn oauth_token_delete_session_by_token_with_logout(
     std.sys.Random,
     http.Client,
 } fails { AuthError } {
-    let mut_plan: Option<OAuthLogoutPlan> = Option.None
-    if config.features.oauth_provider && config.oauth_provider.enabled {
-        let found: Result<Option<Session>, AuthError> = try {
-            Result.Ok(find_session_by_token_with_config(config.clone(), token.clone())?)
-        } catch {
-            err => Result.Err(err),
-        };
-        match found {
-            .Ok(.Some(session)) => {
-                mut_plan = oauth_token_prepare_session_logout(
-                    config.clone(),
-                    session.id.clone(),
-                    session.user_id.clone(),
-                )
-            },
-            .Ok(.None) => (),
-            .Err(err) => fail err,
-        }
-    }
-    delete_session_by_token_with_config(config.clone(), token)?;
-    match mut_plan {
-        .Some(plan) => oauth_token_apply_session_logout(config.clone(), plan),
-        .None => (),
-    }
+    let plans: Vec<OAuthLogoutPlan> =
+        delete_session_by_token_with_config(config.clone(), token)?
+    oauth_token_deliver_logout_plans(config, plans)
 }
 
 pub fn oauth_token_delete_sessions_by_user_with_logout(
@@ -2147,30 +2183,9 @@ pub fn oauth_token_delete_sessions_by_user_with_logout(
     std.sys.Random,
     http.Client,
 } fails { AuthError } {
-    let mut_plans: Vec<OAuthLogoutPlan> = Vec.new<OAuthLogoutPlan>()
-    if config.features.oauth_provider && config.oauth_provider.enabled {
-        let now_text: str = oauthp_iso_from_ms(oauthp_now_ms())
-        let sessions: Vec<Session> = list_sessions_by_user_with_config(
-            config.clone(),
-            user_id.clone(),
-            false,
-            now_text,
-        )?
-        for session in sessions {
-            match oauth_token_prepare_session_logout(
-                config.clone(),
-                session.id.clone(),
-                session.user_id.clone(),
-            ) {
-                .Some(plan) => mut_plans.push(plan),
-                .None => (),
-            }
-        }
-    }
-    delete_sessions_by_user_with_config(config.clone(), user_id)?;
-    for plan in mut_plans {
-        oauth_token_apply_session_logout(config.clone(), plan)
-    }
+    let plans: Vec<OAuthLogoutPlan> =
+        delete_sessions_by_user_with_config(config.clone(), user_id)?
+    oauth_token_deliver_logout_plans(config, plans)
 }
 
 // ---------------------------------------------------------------------------
@@ -2963,28 +2978,25 @@ pub fn oauth_token_delete_logout_session(
             "Unable to complete logout".clone(),
         ))
     }
-    let plan: Option<OAuthLogoutPlan> = oauth_token_prepare_session_logout(
-        config.clone(),
-        session.id.clone(),
-        session.user_id.clone(),
-    );
-    let deleted: Result<(), AuthError> = try {
-        Result.Ok(delete_session_by_token_with_config(config.clone(), session.token.clone())?)
+    let deleted: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        Result.Ok(delete_session_by_token_with_config(
+            config.clone(),
+            session.token.clone(),
+        )?)
     } catch {
         err => Result.Err(err),
     };
-    match deleted {
-        .Ok(()) => (),
-        .Err(_) => return Result.Err(oauth_token_error_reply(
-            500u16,
-            "server_error".clone(),
-            "Unable to complete logout".clone(),
-        )),
-    }
-    match plan {
-        .Some(value) => oauth_token_apply_session_logout(config.clone(), value),
-        .None => (),
-    }
+    let plans: Vec<OAuthLogoutPlan> = match deleted {
+        .Ok(value) => value,
+        .Err(_) => {
+            return Result.Err(oauth_token_error_reply(
+                500u16,
+                "server_error".clone(),
+                "Unable to complete logout".clone(),
+            ))
+        },
+    };
+    oauth_token_deliver_logout_plans(config.clone(), plans);
     Result.Ok(())
 }
 

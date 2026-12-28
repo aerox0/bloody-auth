@@ -587,9 +587,9 @@ priv fn magic_link_promote_unverified_user(
     std.sys.Random,
     http.Client,
 } fails { AuthError } {
-    let attempt: Result<Option<User>, AuthError> = try {
-        let outcome: Option<User> =
-            sql.tx(|mut tx: sql.Tx| -> Option<User> {
+    let attempt: Result<(Option<User>, Vec<OAuthLogoutPlan>), AuthError> = try {
+        let outcome: (Option<User>, Vec<OAuthLogoutPlan>) =
+            sql.tx(|mut tx: sql.Tx| -> (Option<User>, Vec<OAuthLogoutPlan>) {
                 provide { sql.InTx(tx.id()) } {
                     let current: Option<User> = find_user_by_id_with_config(
                         config.clone(),
@@ -597,10 +597,10 @@ priv fn magic_link_promote_unverified_user(
                     )?
                     let row: User = match current {
                         .Some(found) => found,
-                        .None => return Option.None,
+                        .None => return (Option.None, Vec.new<OAuthLogoutPlan>()),
                     };
                     if row.email_verified {
-                        return Option.Some(row)
+                        return (Option.Some(row), Vec.new<OAuthLogoutPlan>())
                     }
                     let accounts: Vec<Account> = find_accounts_by_user_with_config(
                         config.clone(),
@@ -613,17 +613,20 @@ priv fn magic_link_promote_unverified_user(
                             account.id.clone(),
                         )?
                     }
-                    oauth_token_delete_sessions_by_user_with_logout(
-                        config.clone(),
-                        row.id.clone(),
-                    )?
-                    update_user_with_config_context(
-                        config.clone(),
-                        row.id.clone(),
-                        "{\"emailVerified\":true}".clone(),
-                        "/magic-link/verify".clone(),
-                        Option.None,
-                    )?
+                    let logout_plans: Vec<OAuthLogoutPlan> =
+                        delete_sessions_by_user_with_config(
+                            config.clone(),
+                            row.id.clone(),
+                        )?
+                    let updated: Option<User> =
+                        update_user_with_config_context(
+                            config.clone(),
+                            row.id.clone(),
+                            "{\"emailVerified\":true}".clone(),
+                            "/magic-link/verify".clone(),
+                            Option.None,
+                        )?
+                    (updated, logout_plans)
                 }
             })?
         Result.Ok(outcome)
@@ -641,7 +644,11 @@ priv fn magic_link_promote_unverified_user(
         )),
     };
     match attempt {
-        .Ok(value) => value,
+        .Ok(value) => {
+            let (user, logout_plans): (Option<User>, Vec<OAuthLogoutPlan>) = value;
+            oauth_token_deliver_logout_plans(config.clone(), logout_plans);
+            user
+        },
         .Err(err) => fail err,
     }
 }

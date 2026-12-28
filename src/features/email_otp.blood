@@ -1918,9 +1918,9 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
             } else {
                 // Adopt the account: strip unproven links/sessions and mark
                 // the email verified inside one transaction.
-                let promoted: Result<Option<User>, AuthError> = try {
-                    let outcome: Option<User> =
-                        sql.tx(|mut tx: sql.Tx| -> Option<User> {
+                let promoted: Result<(Option<User>, Vec<OAuthLogoutPlan>), AuthError> = try {
+                    let outcome: (Option<User>, Vec<OAuthLogoutPlan>) =
+                        sql.tx(|mut tx: sql.Tx| -> (Option<User>, Vec<OAuthLogoutPlan>) {
                             provide { sql.InTx(tx.id()) } {
                                 let current: Option<User> =
                                     find_user_by_id_with_config(
@@ -1935,7 +1935,7 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                                     ),
                                 };
                                 if row.email_verified {
-                                    Option.Some(row)
+                                    (Option.Some(row), Vec.new<OAuthLogoutPlan>())
                                 } else {
                                     let accounts: Vec<Account> =
                                         find_accounts_by_user_with_config(
@@ -1949,17 +1949,20 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                                             account.id.clone(),
                                         )?
                                     }
-                                    oauth_token_delete_sessions_by_user_with_logout(
-                                        config.clone(),
-                                        row.id.clone(),
-                                    )?
-                                    update_user_with_config_context(
-                                        config.clone(),
-                                        row.id.clone(),
-                                        "{\"emailVerified\":true}".clone(),
-                                        "/sign-in/email-otp".clone(),
-                                        Option.None,
-                                    )?
+                                    let logout_plans: Vec<OAuthLogoutPlan> =
+                                        delete_sessions_by_user_with_config(
+                                            config.clone(),
+                                            row.id.clone(),
+                                        )?
+                                    let updated: Option<User> =
+                                        update_user_with_config_context(
+                                            config.clone(),
+                                            row.id.clone(),
+                                            "{\"emailVerified\":true}".clone(),
+                                            "/sign-in/email-otp".clone(),
+                                            Option.None,
+                                        )?
+                                    (updated, logout_plans)
                                 }
                             }
                         })?
@@ -1976,20 +1979,25 @@ pub fn email_otp_sign_in(call: Call) -> Reply needs {
                         "Internal Server Error".clone(),
                     )),
                 };
-                match promoted {
-                    .Ok(.Some(row)) => row,
-                    .Ok(.None) => {
+                let (promoted_row, logout_plans): (Option<User>, Vec<OAuthLogoutPlan>) =
+                    match promoted {
+                        .Ok(value) => value,
+                        .Err(err) => {
+                            if err.status >= 500u16 {
+                                return Reply.empty(500u16)
+                            }
+                            return error_reply(err)
+                        },
+                    };
+                oauth_token_deliver_logout_plans(config.clone(), logout_plans);
+                match promoted_row {
+                    .Some(row) => row,
+                    .None => {
                         return credential_error(
                             400u16,
                             "INVALID_OTP".clone(),
                             "Invalid OTP".clone(),
                         )
-                    },
-                    .Err(err) => {
-                        if err.status >= 500u16 {
-                            return Reply.empty(500u16)
-                        }
-                        return error_reply(err)
                     },
                 }
             }
@@ -2245,40 +2253,44 @@ pub fn email_otp_reset_password(call: Call) -> Reply needs {
             .None => return Reply.empty(500u16),
         },
     };
-    let tx_attempt: Result<(), AuthError> = try {
-        let _ = sql.tx(|mut tx: sql.Tx| -> () {
-            provide { sql.InTx(tx.id()) } {
-                let consume_outcome: Result<(), EmailOtpFailure> =
-                    email_otp_atomic_verify(
-                        config.clone(),
-                        identifier.clone(),
-                        otp.clone(),
-                        "consume".clone(),
-                    );
-                match consume_outcome {
-                    .Ok(()) => (),
-                    .Err(failure) => {
-                        match failure {
-                            .Coded { status, code, message } => {
-                                let cause: ErrorCause = if status >= 500u16 {
-                                    .Internal
-                                } else {
-                                    .InvalidInput
-                                };
-                                fail AuthError.new(cause, status, code, message)
-                            },
-                            .MessageOnly { status, message } => {
-                                fail AuthError.new(.Internal, status, "__email_otp_message_only".clone(), message)
-                            },
-                        }
-                    },
-                }
-                if config.email_password.revoke_sessions_on_password_reset {
-                    oauth_token_delete_sessions_by_user_with_logout(
-                        config.clone(),
-                        user.id.clone(),
-                    )?
-                }
+    let tx_attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        let plans: Vec<OAuthLogoutPlan> =
+            sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                provide { sql.InTx(tx.id()) } {
+                    let consume_outcome: Result<(), EmailOtpFailure> =
+                        email_otp_atomic_verify(
+                            config.clone(),
+                            identifier.clone(),
+                            otp.clone(),
+                            "consume".clone(),
+                        );
+                    match consume_outcome {
+                        .Ok(()) => (),
+                        .Err(failure) => {
+                            match failure {
+                                .Coded { status, code, message } => {
+                                    let cause: ErrorCause = if status >= 500u16 {
+                                        .Internal
+                                    } else {
+                                        .InvalidInput
+                                    };
+                                    fail AuthError.new(cause, status, code, message)
+                                },
+                                .MessageOnly { status, message } => {
+                                    fail AuthError.new(.Internal, status, "__email_otp_message_only".clone(), message)
+                                },
+                            }
+                        },
+                    }
+                    let logout_plans: Vec<OAuthLogoutPlan> =
+                        if config.email_password.revoke_sessions_on_password_reset {
+                            delete_sessions_by_user_with_config(
+                                config.clone(),
+                                user.id.clone(),
+                            )?
+                        } else {
+                            Vec.new<OAuthLogoutPlan>()
+                        };
                 let account_opt: Option<Account> =
                     find_credential_account_with_config(
                         config.clone(),
@@ -2308,9 +2320,10 @@ pub fn email_otp_reset_password(call: Call) -> Reply needs {
                         )?
                     },
                 }
+                logout_plans
             }
         })?
-        Result.Ok(())
+        Result.Ok(plans)
     } catch {
         AuthError { cause, status, code, message } => Result.Err(AuthError {
             cause: cause,
@@ -2321,7 +2334,7 @@ pub fn email_otp_reset_password(call: Call) -> Reply needs {
         _ => Result.Err(email_otp_auth_error(500u16, "Internal Server Error".clone())),
     };
     match tx_attempt {
-        .Ok(()) => (),
+        .Ok(plans) => oauth_token_deliver_logout_plans(config.clone(), plans),
         .Err(err) => {
             if err.code == "INVALID_OTP"
                 || err.code == "OTP_EXPIRED"

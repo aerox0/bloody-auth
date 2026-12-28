@@ -565,30 +565,71 @@ pub fn update_session_by_token(
 }
 
 /// Delete one session row by its raw token using the default configuration.
-pub fn delete_session_by_token(token: str) -> () needs { sql.Db } fails { AuthError } {
+pub fn delete_session_by_token(token: str) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     delete_session_by_token_with_config(Config.default(), token)?
 }
 
-/// Delete one session row by its raw token. Repeated deletion is safe and
-/// affects zero rows; database failures map through the shared error ladder.
+/// Delete one session row by its raw token. Captures OAuth logout plans and
+/// revokes session-bound tokens inside the same transaction as the delete;
+/// returns plans for after-commit back-channel delivery. Repeated deletion is
+/// safe and affects zero rows; database failures map through the shared error
+/// ladder.
 pub fn delete_session_by_token_with_config(
     config: Config,
     token: str,
-) -> () needs { sql.Db } fails { AuthError } {
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let table: str = qualified_table(config.clone(), "session".clone())
     let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
         .Some(value) => value,
         .None => "token".clone(),
     }
     let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(token_col)} = ?"
-    let result: Result<i64, sql.Error> = try {
-        Result.Ok(sql.exec(statement, [sql.text(token.clone())])?)
-    } catch {
-        err => Result.Err(err),
+    if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+        let result: Result<i64, sql.Error> = try {
+            Result.Ok(sql.exec(statement, [sql.text(token.clone())])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match result {
+            .Ok(_) => (),
+            .Err(err) => fail storage_error_for(err, .Session),
+        }
+        return Vec.new<OAuthLogoutPlan>()
     }
-    match result {
-        .Ok(_) => (),
-        .Err(err) => fail storage_error_for(err, .Session),
+    let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        let plans: Vec<OAuthLogoutPlan> =
+            sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                provide { sql.InTx(tx.id()) } {
+                    let captured: Vec<OAuthLogoutPlan> =
+                        oauth_token_capture_revoke_session_by_token_in_tx(
+                            config.clone(),
+                            token.clone(),
+                        )?
+                    let result: Result<i64, sql.Error> = try {
+                        Result.Ok(sql.exec(statement, [sql.text(token.clone())])?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match result {
+                        .Ok(_) => (),
+                        .Err(err) => fail storage_error_for(err, .Session),
+                    }
+                    captured
+                }
+            })?
+        Result.Ok(plans)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(storage_error()),
+    };
+    match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
     }
 }
 
@@ -641,10 +682,12 @@ pub fn list_sessions_by_user_with_config(
 }
 
 /// Delete every session row owned by one user (upstream `deleteUserSessions`).
+/// Captures/revokes OAuth logout plans atomically with the delete and returns
+/// them for after-commit back-channel delivery.
 pub fn delete_sessions_by_user_with_config(
     config: Config,
     user_id: str,
-) -> () needs { sql.Db } fails { AuthError } {
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     let table: str = qualified_table(config.clone(), "session".clone())
     let user_col: str = match model_column(config.clone(), "session".clone(), "userId".clone()) {
         .Some(value) => value,
@@ -657,13 +700,51 @@ pub fn delete_sessions_by_user_with_config(
         user_id.clone(),
     )?
     let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(user_col)} = ?"
-    let result: Result<i64, sql.Error> = try {
-        Result.Ok(sql.exec(statement, [user_bind])?)
-    } catch {
-        err => Result.Err(err),
+    if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+        let result: Result<i64, sql.Error> = try {
+            Result.Ok(sql.exec(statement, [user_bind])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match result {
+            .Ok(_) => (),
+            .Err(err) => fail storage_error_for(err, .Session),
+        }
+        return Vec.new<OAuthLogoutPlan>()
     }
-    match result {
-        .Ok(_) => (),
-        .Err(err) => fail storage_error_for(err, .Session),
+    let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        let plans: Vec<OAuthLogoutPlan> =
+            sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                provide { sql.InTx(tx.id()) } {
+                    let captured: Vec<OAuthLogoutPlan> =
+                        oauth_token_capture_revoke_sessions_by_user_in_tx(
+                            config.clone(),
+                            user_id.clone(),
+                        )?
+                    let result: Result<i64, sql.Error> = try {
+                        Result.Ok(sql.exec(statement, [user_bind])?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match result {
+                        .Ok(_) => (),
+                        .Err(err) => fail storage_error_for(err, .Session),
+                    }
+                    captured
+                }
+            })?
+        Result.Ok(plans)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(storage_error()),
+    };
+    match attempt {
+        .Ok(value) => value,
+        .Err(err) => fail err,
     }
 }

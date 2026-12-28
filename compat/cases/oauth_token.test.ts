@@ -3574,6 +3574,221 @@ it(
           otherDropSid!,
           user.id,
         );
+
+        // Transaction rollback after session deletion/revocation must not
+        // deliver logout tokens and must leave session/tokens consistent.
+        const rollbackSession = await signIn(
+          s.a,
+          origin,
+          user.email,
+          user.password,
+        );
+        const rollbackSid = await currentSessionId(
+          s.b,
+          rollbackSession.cookie,
+        );
+        const rollbackTokens = await issueNarrowed(rollbackSession.cookie);
+        const bloodSide =
+          s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+        if (bloodSide !== null) {
+          const beforeRollback = records.filter(
+            (entry) =>
+              entry.aud === client.client_id && entry.sid === rollbackSid,
+          ).length;
+          const rollbackResult = (await bloodSide.direct(
+            "oauthProvider.direct.rollbackSessionDeletion",
+            { token: await rawSessionToken(rollbackSid!) },
+          )) as { ok: boolean; status: number; value?: { rolledBack: boolean } };
+          expect(rollbackResult, JSON.stringify(rollbackResult)).toMatchObject({
+            ok: true,
+            status: 200,
+            value: { rolledBack: true },
+          });
+          await waitMs(100);
+          expect(
+            records.filter(
+              (entry) =>
+                entry.aud === client.client_id && entry.sid === rollbackSid,
+            ),
+          ).toHaveLength(beforeRollback);
+          expect(await currentSessionId(s.a, rollbackSession.cookie)).toBe(
+            rollbackSid,
+          );
+          expect(
+            (await introspectToken(s.a, client, rollbackTokens.initial.access_token))
+              .body,
+          ).toMatchObject({ active: true });
+          expect(
+            (await introspectToken(s.b, client, rollbackTokens.narrowed.access_token))
+              .body,
+          ).toMatchObject({ active: true });
+        }
+
+        // Expired session cleanup through get-session revokes tokens and
+        // delivers backchannel logout after commit.
+        const expiredSession = await signIn(
+          s.a,
+          origin,
+          user.email,
+          user.password,
+        );
+        const expiredSid = await currentSessionId(s.b, expiredSession.cookie);
+        const expiredTokens = await issueNarrowed(expiredSession.cookie);
+        await s.db.query(
+          'UPDATE "session" SET "expiresAt" = $1 WHERE "id" = $2',
+          [new Date(Date.now() - 60_000).toISOString(), expiredSid],
+        );
+        const expiredGet = await s.a.request("/get-session", {
+          method: "GET",
+          credentials: "omit",
+          headers: { cookie: expiredSession.cookie },
+        });
+        expect(expiredGet.status).toBe(200);
+        expect(await expiredGet.json()).toBeNull();
+        expect(await currentSessionId(s.b, expiredSession.cookie)).toBeUndefined();
+        await assertSessionTokensEnded(
+          expiredTokens.initial,
+          expiredTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(expiredSid!),
+          expiredSid!,
+          user.id,
+        );
+
+        // Blocked/banned session cleanup through get-session (Blood enforces
+        // blocked-session deletion in get-session; pinned upstream keeps it).
+        if (bloodSide !== null) {
+          const blockedUser = await signUp(bloodSide, origin, "blocked-session");
+          const blockedTokens = await issueNarrowed(blockedUser.cookie);
+          const blockedSid = await currentSessionId(s.b, blockedUser.cookie);
+          await s.db.query(
+            'UPDATE "user" SET "banned" = $1 WHERE "id" = $2',
+            [true, blockedUser.id],
+          );
+          const blockedGet = await bloodSide.request("/get-session", {
+            method: "GET",
+            credentials: "omit",
+            headers: { cookie: blockedUser.cookie },
+          });
+          expect(blockedGet.status).toBe(200);
+          expect(await blockedGet.json()).toBeNull();
+          expect(await currentSessionId(s.b, blockedUser.cookie)).toBeUndefined();
+          await assertSessionTokensEnded(
+            blockedTokens.initial,
+            blockedTokens.narrowed.refresh_token,
+          );
+          await assertLogoutToken(
+            await waitForSingleLogout(blockedSid!),
+            blockedSid!,
+            blockedUser.id,
+          );
+        }
+
+        // Admin remove-user deletes the user/session atomically with token
+        // revocation and delivers backchannel logout after commit.
+        await s.db.query('UPDATE "user" SET "role" = $1 WHERE "id" = $2', [
+          "admin",
+          user.id,
+        ]);
+        const adminSession = await signIn(s.a, origin, user.email, user.password);
+        const removeTarget = await signUp(s.b, origin, "remove-target");
+        const removeTokens = await issueNarrowed(removeTarget.cookie);
+        const removeSid = await currentSessionId(s.a, removeTarget.cookie);
+        const removeResponse = await postJson(
+          s.a,
+          origin,
+          "/admin/remove-user",
+          { userId: removeTarget.id },
+          { cookie: adminSession.cookie },
+        );
+        expect(removeResponse.status, await removeResponse.clone().text()).toBe(200);
+        expect(await removeResponse.json()).toMatchObject({ success: true });
+        expect(await currentSessionId(s.b, removeTarget.cookie)).toBeUndefined();
+        await assertSessionTokensEnded(
+          removeTokens.initial,
+          removeTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(removeSid!),
+          removeSid!,
+          removeTarget.id,
+        );
+
+        // Anonymous user link deletion (delete_user_with_config path) revokes
+        // tokens and delivers backchannel logout.
+        const anonymousSignIn = await postJson(
+          s.a,
+          origin,
+          "/sign-in/anonymous",
+          {},
+        );
+        expect(
+          anonymousSignIn.status,
+          await anonymousSignIn.clone().text(),
+        ).toBe(200);
+        const anonymousBody = (await anonymousSignIn.json()) as {
+          user: { id: string };
+        };
+        const anonymousCookie = cookiesFromResponse(anonymousSignIn);
+        const anonymousTokens = await issueNarrowed(anonymousCookie);
+        const anonymousSid = await currentSessionId(s.b, anonymousCookie);
+        const linkedSignup = await postJson(
+          s.b,
+          origin,
+          "/sign-up/email",
+          {
+            name: "Linked User",
+            email: uniqueEmail("anonymous-linked"),
+            password: syntheticPassword(),
+          },
+          { cookie: anonymousCookie },
+        );
+        expect(linkedSignup.status, await linkedSignup.clone().text()).toBe(200);
+        expect(await currentSessionId(s.a, anonymousCookie)).toBeUndefined();
+        await assertSessionTokensEnded(
+          anonymousTokens.initial,
+          anonymousTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(anonymousSid!),
+          anonymousSid!,
+          anonymousBody.user.id,
+        );
+
+        // Transactional change-password session deletion delivers backchannel
+        // logout only after the outer transaction commits.
+        const changeSession = await signIn(
+          s.a,
+          origin,
+          user.email,
+          user.password,
+        );
+        const changeTokens = await issueNarrowed(changeSession.cookie);
+        const changeSid = await currentSessionId(s.b, changeSession.cookie);
+        const newPassword = syntheticPassword();
+        const changeResponse = await postJson(
+          s.a,
+          origin,
+          "/change-password",
+          {
+            currentPassword: user.password,
+            newPassword,
+            revokeOtherSessions: true,
+          },
+          { cookie: changeSession.cookie },
+        );
+        expect(changeResponse.status, await changeResponse.clone().text()).toBe(200);
+        expect(await currentSessionId(s.b, changeSession.cookie)).toBeUndefined();
+        await assertSessionTokensEnded(
+          changeTokens.initial,
+          changeTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(changeSid!),
+          changeSid!,
+          user.id,
+        );
       });
     } finally {
       if (previousTrustRoots === undefined) {
@@ -4250,6 +4465,7 @@ it(
         const winners = results.filter((entry) => entry.status === 200);
         const failures = results.filter((entry) => entry.status === 400);
         expect(winners.length).toBeLessThanOrEqual(1);
+        expect(winners.length + failures.length).toBe(2);
         for (const failure of failures) {
           expect(failure.body).toMatchObject({ error: "invalid_grant" });
         }
@@ -4582,6 +4798,51 @@ it(
         },
       );
       expect(freshProof.status, await freshProof.clone().text()).toBe(200);
+
+      const bloodSide =
+        s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+      if (bloodSide !== null) {
+        const raceFirst = await issue("serial-dpop-race-1");
+        const raceSecond = await issue("serial-dpop-race-2");
+        const raceJti = randomBytes(12).toString("hex");
+        const raceProof = await makeDpopProof({
+          privateKey: keyPair.privateKey,
+          publicJwk,
+          htm: "POST",
+          htu: tokenEndpoint,
+          jti: raceJti,
+        });
+        const raceForm = (input: { code: string; verifier: string }) => ({
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code: input.code,
+          redirect_uri: redirectUri,
+          code_verifier: input.verifier,
+        });
+        const raceResults = await Promise.all([
+          exchangeCode(bloodSide, raceForm(raceFirst), {
+            DPoP: raceProof,
+          }).then(async (response) => ({
+            status: response.status,
+            body: await response.json(),
+          })),
+          exchangeCode(bloodSide, raceForm(raceSecond), {
+            DPoP: raceProof,
+          }).then(async (response) => ({
+            status: response.status,
+            body: await response.json(),
+          })),
+        ]);
+        const raceWinners = raceResults.filter((entry) => entry.status === 200);
+        const raceLosers = raceResults.filter((entry) => entry.status === 400);
+        expect(raceWinners).toHaveLength(1);
+        expect(raceLosers).toHaveLength(1);
+        expect(raceLosers[0]!.body).toMatchObject({
+          error: "invalid_dpop_proof",
+          error_description: "DPoP proof jti has already been used",
+        });
+      }
     });
   },
 );

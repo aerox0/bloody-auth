@@ -1144,23 +1144,27 @@ priv fn phone_reset_credential_password(
     VerificationCleanup,
     http.Client,
 } {
-    let attempt: Result<(), AuthError> = try {
-        let _ = sql.tx(|mut tx: sql.Tx| -> () {
-            provide { sql.InTx(tx.id()) } {
-                if consume_built_in {
-                    phone_number_verify_otp(
-                        config.clone(),
-                        reset_identifier.clone(),
-                        otp.clone(),
-                        "consume".clone(),
-                    )?
-                }
-                if config.email_password.revoke_sessions_on_password_reset {
-                    oauth_token_delete_sessions_by_user_with_logout(
-                        config.clone(),
-                        user.id.clone(),
-                    )?
-                }
+    let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        let plans: Vec<OAuthLogoutPlan> =
+            sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                provide { sql.InTx(tx.id()) } {
+                    if consume_built_in {
+                        phone_number_verify_otp(
+                            config.clone(),
+                            reset_identifier.clone(),
+                            otp.clone(),
+                            "consume".clone(),
+                        )?
+                    }
+                    let logout_plans: Vec<OAuthLogoutPlan> =
+                        if config.email_password.revoke_sessions_on_password_reset {
+                            delete_sessions_by_user_with_config(
+                                config.clone(),
+                                user.id.clone(),
+                            )?
+                        } else {
+                            Vec.new<OAuthLogoutPlan>()
+                        };
                 let account_opt: Option<Account> =
                     find_credential_account_with_config(
                         config.clone(),
@@ -1191,9 +1195,10 @@ priv fn phone_reset_credential_password(
                         )?
                     },
                 }
+                logout_plans
             }
         })?
-        Result.Ok(())
+        Result.Ok(plans)
     } catch {
         AuthError { cause, status, code, message } => Result.Err(AuthError {
             cause: cause,
@@ -1207,7 +1212,13 @@ priv fn phone_reset_credential_password(
             "Internal Server Error".clone(),
         )),
     };
-    attempt
+    match attempt {
+        .Ok(plans) => {
+            oauth_token_deliver_logout_plans(config.clone(), plans);
+            Result.Ok(())
+        },
+        .Err(err) => Result.Err(err),
+    }
 }
 
 priv fn phone_on_password_reset_hooks(
