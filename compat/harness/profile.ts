@@ -411,6 +411,7 @@ export type ProfileDeviceAuthorizationConfig = {
   clients?: string[];
   verificationUri?: string;
   onDeviceAuthRequest?: string;
+  oauthProviderDeviceGrant?: boolean;
   schema?: ProfileDeviceAuthorizationSchemaConfig;
 };
 
@@ -424,6 +425,14 @@ export type ProfileOAuthProviderSchemaConfig = {
     fields?: Record<string, string>;
   };
   oauthClientAssertion?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  oauthRefreshToken?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  oauthAccessToken?: {
     modelName?: string;
     fields?: Record<string, string>;
   };
@@ -489,6 +498,15 @@ export type ProfileOAuthProviderConfig = {
   assertionMaxLifetime?: number;
   assertionClockTolerance?: number;
   codeExpiresIn?: number;
+  accessTokenExpiresIn?: number;
+  m2mAccessTokenExpiresIn?: number;
+  idTokenExpiresIn?: number;
+  refreshTokenExpiresIn?: number;
+  refreshTokenReuseInterval?: number;
+  prefixOpaqueAccessToken?: string;
+  prefixRefreshToken?: string;
+  dpopProofMaxAgeSeconds?: number;
+  dpopSigningAlgorithms?: string[];
   signup?: ProfileOAuthProviderSignupConfig;
   selectAccount?: ProfileOAuthProviderSelectAccountConfig;
   postLogin?: ProfileOAuthProviderPostLoginConfig;
@@ -4230,6 +4248,7 @@ export function parseDeviceAuthorizationConfig(
       "clients",
       "verificationUri",
       "onDeviceAuthRequest",
+      "oauthProviderDeviceGrant",
       "schema",
     ]),
     "deviceAuthorization",
@@ -4321,6 +4340,14 @@ export function parseDeviceAuthorizationConfig(
       value.onDeviceAuthRequest,
       "deviceAuthorization.onDeviceAuthRequest",
     );
+  }
+  if (value.oauthProviderDeviceGrant !== undefined) {
+    if (typeof value.oauthProviderDeviceGrant !== "boolean") {
+      throw new TypeError(
+        "deviceAuthorization.oauthProviderDeviceGrant must be a boolean",
+      );
+    }
+    config.oauthProviderDeviceGrant = value.oauthProviderDeviceGrant;
   }
   if (value.schema !== undefined) {
     config.schema = parseDeviceAuthorizationSchemaConfig(value.schema);
@@ -4417,7 +4444,13 @@ function parseOAuthProviderSchemaConfig(
   }
   assertKnownKeys(
     value,
-    new Set(["oauthClient", "oauthConsent", "oauthClientAssertion"]),
+    new Set([
+      "oauthClient",
+      "oauthConsent",
+      "oauthClientAssertion",
+      "oauthRefreshToken",
+      "oauthAccessToken",
+    ]),
     "oauthProvider.schema",
   );
   const schema: ProfileOAuthProviderSchemaConfig = {};
@@ -4528,6 +4561,53 @@ function parseOAuthProviderSchemaConfig(
       ["expiresAt"],
     );
   }
+  if (value.oauthRefreshToken !== undefined) {
+    schema.oauthRefreshToken = parseModel(
+      value.oauthRefreshToken,
+      "oauthProvider.schema.oauthRefreshToken",
+      [
+        "token",
+        "clientId",
+        "sessionId",
+        "userId",
+        "referenceId",
+        "authorizationCodeId",
+        "resources",
+        "requestedUserInfoClaims",
+        "expiresAt",
+        "createdAt",
+        "revoked",
+        "rotatedAt",
+        "rotationReplayResponse",
+        "rotationReplayExpiresAt",
+        "authTime",
+        "confirmation",
+        "scopes",
+      ],
+    );
+  }
+  if (value.oauthAccessToken !== undefined) {
+    schema.oauthAccessToken = parseModel(
+      value.oauthAccessToken,
+      "oauthProvider.schema.oauthAccessToken",
+      [
+        "token",
+        "clientId",
+        "sessionId",
+        "userId",
+        "referenceId",
+        "authorizationCodeId",
+        "resources",
+        "requestedUserInfoClaims",
+        "refreshId",
+        "expiresAt",
+        "createdAt",
+        "revoked",
+        "confirmation",
+        "scopes",
+      ],
+    );
+  }
   return schema;
 }
 
@@ -4570,6 +4650,15 @@ export function parseOAuthProviderConfig(
       "assertionMaxLifetime",
       "assertionClockTolerance",
       "codeExpiresIn",
+      "accessTokenExpiresIn",
+      "m2mAccessTokenExpiresIn",
+      "idTokenExpiresIn",
+      "refreshTokenExpiresIn",
+      "refreshTokenReuseInterval",
+      "prefixOpaqueAccessToken",
+      "prefixRefreshToken",
+      "dpopProofMaxAgeSeconds",
+      "dpopSigningAlgorithms",
       "signup",
       "selectAccount",
       "postLogin",
@@ -4901,6 +4990,88 @@ export function parseOAuthProviderConfig(
       1,
       315_576_000,
     );
+  }
+  for (const key of [
+    "accessTokenExpiresIn",
+    "m2mAccessTokenExpiresIn",
+    "idTokenExpiresIn",
+    "refreshTokenExpiresIn",
+  ] as const) {
+    if (value[key] !== undefined) {
+      config[key] = apiKeyInteger(
+        value[key],
+        `oauthProvider.${key}`,
+        1,
+        315_576_000,
+      );
+    }
+  }
+  if (value.refreshTokenReuseInterval !== undefined) {
+    config.refreshTokenReuseInterval = apiKeyInteger(
+      value.refreshTokenReuseInterval,
+      "oauthProvider.refreshTokenReuseInterval",
+      0,
+      315_576_000,
+    );
+  }
+  const refreshExpires =
+    config.refreshTokenExpiresIn ?? 2_592_000;
+  if (
+    config.refreshTokenReuseInterval !== undefined &&
+    config.refreshTokenReuseInterval > refreshExpires
+  ) {
+    throw new TypeError(
+      "oauthProvider.refreshTokenReuseInterval must not exceed refreshTokenExpiresIn",
+    );
+  }
+  for (const key of [
+    "prefixOpaqueAccessToken",
+    "prefixRefreshToken",
+  ] as const) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (
+      typeof raw !== "string" ||
+      raw.length === 0 ||
+      raw.length > 64 ||
+      !/^[\x21-\x7e]+$/.test(raw)
+    ) {
+      throw new TypeError(
+        `oauthProvider.${key} must be a printable non-whitespace prefix`,
+      );
+    }
+    config[key] = raw;
+  }
+  if (value.dpopProofMaxAgeSeconds !== undefined) {
+    config.dpopProofMaxAgeSeconds = apiKeyInteger(
+      value.dpopProofMaxAgeSeconds,
+      "oauthProvider.dpopProofMaxAgeSeconds",
+      1,
+      86400,
+    );
+  }
+  if (value.dpopSigningAlgorithms !== undefined) {
+    const algs = oauthProviderStringList(
+      value.dpopSigningAlgorithms,
+      "oauthProvider.dpopSigningAlgorithms",
+      5,
+      32,
+      { unique: true },
+    );
+    for (const [index, alg] of algs.entries()) {
+      if (
+        alg !== "EdDSA" &&
+        alg !== "ES256" &&
+        alg !== "ES512" &&
+        alg !== "PS256" &&
+        alg !== "RS256"
+      ) {
+        throw new TypeError(
+          `oauthProvider.dpopSigningAlgorithms[${index}] is not a supported DPoP signing algorithm`,
+        );
+      }
+    }
+    config.dpopSigningAlgorithms = algs;
   }
   if (value.signup !== undefined) {
     if (!isPlainRecord(value.signup)) {

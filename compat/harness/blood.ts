@@ -785,6 +785,8 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "pollingInterval",
     "clientId",
     "scope",
+    "oauthClientId",
+    "resources",
   ],
   oauthClient: [
     "clientId",
@@ -834,6 +836,41 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   oauthClientAssertion: ["expiresAt"],
+  oauthRefreshToken: [
+    "token",
+    "clientId",
+    "sessionId",
+    "userId",
+    "referenceId",
+    "authorizationCodeId",
+    "resources",
+    "requestedUserInfoClaims",
+    "expiresAt",
+    "createdAt",
+    "revoked",
+    "rotatedAt",
+    "rotationReplayResponse",
+    "rotationReplayExpiresAt",
+    "authTime",
+    "confirmation",
+    "scopes",
+  ],
+  oauthAccessToken: [
+    "token",
+    "clientId",
+    "sessionId",
+    "userId",
+    "referenceId",
+    "authorizationCodeId",
+    "resources",
+    "requestedUserInfoClaims",
+    "refreshId",
+    "expiresAt",
+    "createdAt",
+    "revoked",
+    "confirmation",
+    "scopes",
+  ],
   apikey: [
     "configId",
     "name",
@@ -1580,6 +1617,8 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     "oauthClient",
     "oauthConsent",
     "oauthClientAssertion",
+    "oauthRefreshToken",
+    "oauthAccessToken",
   ] as const) {
     const modelSchema = profile.oauthProvider?.schema?.[model];
     if (!modelSchema) continue;
@@ -4220,6 +4259,9 @@ function hostConfigToml(
                 : [],
             )}`,
           );
+          if (deviceAuthorizationConfig.oauthProviderDeviceGrant) {
+            lines.push("oauth_provider_device_grant = true");
+          }
           return lines;
         })()
       : []),
@@ -4336,6 +4378,42 @@ function hostConfigToml(
             oauthProviderConfig.assertionClockTolerance,
           );
           pushNum("code_expires_in", oauthProviderConfig.codeExpiresIn);
+          pushNum(
+            "access_token_expires_in",
+            oauthProviderConfig.accessTokenExpiresIn,
+          );
+          pushNum(
+            "m2m_access_token_expires_in",
+            oauthProviderConfig.m2mAccessTokenExpiresIn,
+          );
+          pushNum(
+            "id_token_expires_in",
+            oauthProviderConfig.idTokenExpiresIn,
+          );
+          pushNum(
+            "refresh_token_expires_in",
+            oauthProviderConfig.refreshTokenExpiresIn,
+          );
+          pushNum(
+            "refresh_token_reuse_interval",
+            oauthProviderConfig.refreshTokenReuseInterval,
+          );
+          pushStr(
+            "prefix_opaque_access_token",
+            oauthProviderConfig.prefixOpaqueAccessToken,
+          );
+          pushStr(
+            "prefix_refresh_token",
+            oauthProviderConfig.prefixRefreshToken,
+          );
+          pushNum(
+            "dpop_proof_max_age",
+            oauthProviderConfig.dpopProofMaxAgeSeconds,
+          );
+          pushArray(
+            "dpop_signing_algorithms",
+            oauthProviderConfig.dpopSigningAlgorithms,
+          );
           if (oauthProviderConfig.signup !== undefined) {
             pushStr("signup_page", oauthProviderConfig.signup.page);
             pushBool(

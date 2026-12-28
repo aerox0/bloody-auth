@@ -295,6 +295,41 @@ function filterHeaders(
   return forwarded;
 }
 
+function applyBrowserNavigation(
+  headers: readonly string[],
+): string[] {
+  let requested = false;
+  const filtered: string[] = [];
+  for (let index = 0; index < headers.length; index += 2) {
+    const name = headers[index];
+    const value = headers[index + 1];
+    if (name === undefined || value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (lower === "x-bloody-browser-navigation") {
+      requested = value === "1" || value.toLowerCase() === "navigate";
+      continue;
+    }
+    if (
+      requested &&
+      (lower === "sec-fetch-mode" ||
+        lower === "sec-fetch-dest" ||
+        lower === "sec-fetch-site")
+    ) {
+      continue;
+    }
+    filtered.push(name, value);
+  }
+  if (!requested) return filtered;
+  const out = [...filtered];
+  out.push("sec-fetch-mode", "navigate", "sec-fetch-dest", "document");
+  const hasSite = out.some(
+    (entry, index) =>
+      index % 2 === 0 && entry.toLowerCase() === "sec-fetch-site",
+  );
+  if (!hasSite) out.push("sec-fetch-site", "same-origin");
+  return out;
+}
+
 function writeError(
   response: ServerResponse,
   status: number,
@@ -374,7 +409,9 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       writeError(response, 502, "Bad Gateway");
       return;
     }
-    const forwardedHeaders = filterHeaders(request.rawHeaders);
+    const forwardedHeaders = applyBrowserNavigation(
+      filterHeaders(request.rawHeaders),
+    );
     let hasHost = false;
     for (let index = 0; index < forwardedHeaders.length; index += 2) {
       if (forwardedHeaders[index]?.toLowerCase() === "host") {

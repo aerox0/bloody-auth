@@ -1365,6 +1365,7 @@ pub struct DeviceAuthorizationSettings {
     pub clients: Option<Vec<str>>,
     pub verification_uri: Option<str>,
     pub on_request_effects: Vec<str>,
+    pub oauth_provider_device_grant: bool,
 }
 
 pub fn DeviceAuthorizationSettings.default() -> DeviceAuthorizationSettings {
@@ -1383,6 +1384,7 @@ pub fn DeviceAuthorizationSettings.default() -> DeviceAuthorizationSettings {
         clients: Option.None,
         verification_uri: Option.None,
         on_request_effects: Vec.new<str>(),
+        oauth_provider_device_grant: false,
     }
 }
 
@@ -1453,6 +1455,15 @@ pub struct OAuthProviderSettings {
     pub assertion_max_lifetime_seconds: u64,
     pub assertion_clock_tolerance_seconds: u64,
     pub code_expires_in_seconds: u64,
+    pub access_token_expires_in_seconds: u64,
+    pub m2m_access_token_expires_in_seconds: u64,
+    pub id_token_expires_in_seconds: u64,
+    pub refresh_token_expires_in_seconds: u64,
+    pub refresh_token_reuse_interval_seconds: u64,
+    pub prefix_opaque_access_token: Option<str>,
+    pub prefix_refresh_token: Option<str>,
+    pub dpop_proof_max_age_seconds: u64,
+    pub dpop_signing_algorithms: Vec<str>,
     pub signup_page: Option<str>,
     pub signup_should_redirect: bool,
     pub signup_redirect_page: Option<str>,
@@ -1510,6 +1521,23 @@ pub fn OAuthProviderSettings.default() -> OAuthProviderSettings {
         assertion_max_lifetime_seconds: 300u64,
         assertion_clock_tolerance_seconds: 0u64,
         code_expires_in_seconds: 600u64,
+        access_token_expires_in_seconds: 3600u64,
+        m2m_access_token_expires_in_seconds: 3600u64,
+        id_token_expires_in_seconds: 36000u64,
+        refresh_token_expires_in_seconds: 2592000u64,
+        refresh_token_reuse_interval_seconds: 0u64,
+        prefix_opaque_access_token: Option.None,
+        prefix_refresh_token: Option.None,
+        dpop_proof_max_age_seconds: 300u64,
+        dpop_signing_algorithms: {
+            let algs: Vec<str> = Vec.new<str>()
+            algs.push("EdDSA".clone())
+            algs.push("ES256".clone())
+            algs.push("ES512".clone())
+            algs.push("PS256".clone())
+            algs.push("RS256".clone())
+            algs
+        },
         signup_page: Option.None,
         signup_should_redirect: false,
         signup_redirect_page: Option.None,
@@ -3825,6 +3853,8 @@ pub fn apply_oauth_provider_model_entries(
     let mut_have_client: bool = false
     let mut_have_consent: bool = false
     let mut_have_assertion: bool = false
+    let mut_have_refresh: bool = false
+    let mut_have_access: bool = false
     for entry in models {
         if entry.model == "oauthClient" {
             mut_have_client = true
@@ -3832,6 +3862,10 @@ pub fn apply_oauth_provider_model_entries(
             mut_have_consent = true
         } else if entry.model == "oauthClientAssertion" {
             mut_have_assertion = true
+        } else if entry.model == "oauthRefreshToken" {
+            mut_have_refresh = true
+        } else if entry.model == "oauthAccessToken" {
+            mut_have_access = true
         }
         out.push(entry.clone())
     }
@@ -3851,6 +3885,18 @@ pub fn apply_oauth_provider_model_entries(
         out.push(oauth_provider_model_config(
             "oauthClientAssertion".clone(),
             "oauthClientAssertion".clone(),
+        ))
+    }
+    if !mut_have_refresh {
+        out.push(oauth_provider_model_config(
+            "oauthRefreshToken".clone(),
+            "oauthRefreshToken".clone(),
+        ))
+    }
+    if !mut_have_access {
+        out.push(oauth_provider_model_config(
+            "oauthAccessToken".clone(),
+            "oauthAccessToken".clone(),
         ))
     }
     out
@@ -8573,6 +8619,11 @@ priv fn validate_device_authorization(config: Config) -> () fails { AuthError } 
     if mut_model is Option.None {
         fail invalid_config()
     }
+    if settings.oauth_provider_device_grant
+        && !(config.features.oauth_provider && config.oauth_provider.enabled)
+    {
+        fail invalid_config()
+    }
     if settings.expires_in_ms < 1i64
         || settings.expires_in_ms > DEVICE_AUTHORIZATION_MAX_DURATION_MS
     {
@@ -8633,6 +8684,18 @@ priv fn validate_device_authorization(config: Config) -> () fails { AuthError } 
     }
 }
 
+priv fn prefix_ascii_printable(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
     let settings: OAuthProviderSettings = config.oauth_provider
     if config.features.oauth_provider != settings.enabled {
@@ -8641,6 +8704,8 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
     let mut_client: bool = false
     let mut_consent: bool = false
     let mut_assertion: bool = false
+    let mut_refresh: bool = false
+    let mut_access: bool = false
     for entry in config.models {
         if entry.model == "oauthClient" {
             mut_client = true
@@ -8648,17 +8713,21 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
             mut_consent = true
         } else if entry.model == "oauthClientAssertion" {
             mut_assertion = true
+        } else if entry.model == "oauthRefreshToken" {
+            mut_refresh = true
+        } else if entry.model == "oauthAccessToken" {
+            mut_access = true
         }
     }
     if !settings.enabled {
-        if mut_client || mut_consent || mut_assertion
+        if mut_client || mut_consent || mut_assertion || mut_refresh || mut_access
             || settings != OAuthProviderSettings.default()
         {
             fail invalid_config()
         }
         return
     }
-    if !mut_client || !mut_consent || !mut_assertion {
+    if !mut_client || !mut_consent || !mut_assertion || !mut_refresh || !mut_access {
         fail invalid_config()
     }
     if !settings.disable_jwt_plugin {
@@ -8864,8 +8933,59 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
         || settings.assertion_max_lifetime_seconds > 86400u64
         || settings.code_expires_in_seconds == 0u64
         || settings.code_expires_in_seconds > 315_576_000u64
+        || settings.access_token_expires_in_seconds == 0u64
+        || settings.access_token_expires_in_seconds > 315_576_000u64
+        || settings.m2m_access_token_expires_in_seconds == 0u64
+        || settings.m2m_access_token_expires_in_seconds > 315_576_000u64
+        || settings.id_token_expires_in_seconds == 0u64
+        || settings.id_token_expires_in_seconds > 315_576_000u64
+        || settings.refresh_token_expires_in_seconds == 0u64
+        || settings.refresh_token_expires_in_seconds > 315_576_000u64
+        || settings.refresh_token_reuse_interval_seconds > settings.refresh_token_expires_in_seconds
+        || settings.dpop_proof_max_age_seconds == 0u64
+        || settings.dpop_proof_max_age_seconds > 86400u64
     {
         fail invalid_config()
+    }
+    if settings.dpop_signing_algorithms.len() == 0u64 {
+        fail invalid_config()
+    }
+    let mut_dpop_algs: Vec<str> = Vec.new<str>()
+    for alg in settings.dpop_signing_algorithms.clone() {
+        if alg != "EdDSA"
+            && alg != "ES256"
+            && alg != "ES512"
+            && alg != "PS256"
+            && alg != "RS256"
+        {
+            fail invalid_config()
+        }
+        if mut_dpop_algs.contains(alg.clone()) {
+            fail invalid_config()
+        }
+        mut_dpop_algs.push(alg.clone())
+    }
+    match settings.prefix_opaque_access_token.clone() {
+        .Some(prefix) => {
+            if prefix.is_empty()
+                || prefix.len > 64u64
+                || !prefix_ascii_printable(prefix.clone())
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
+    }
+    match settings.prefix_refresh_token.clone() {
+        .Some(prefix) => {
+            if prefix.is_empty()
+                || prefix.len > 64u64
+                || !prefix_ascii_printable(prefix.clone())
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
     }
     if settings.post_login_page.clone() is Option.None
         && (settings.post_login_should_redirect != OAuthProviderRedirectMode.Never

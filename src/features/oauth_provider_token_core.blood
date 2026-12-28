@@ -1,0 +1,3645 @@
+namespace bloody_auth
+
+// Shared pure-Blood helpers for the OAuth 2.1 token lifecycle and OpenID
+// Connect feature (Task 5.8): request parsing, client authentication,
+// authorization-code/refresh/device/client-credentials grants, JWT/opaque
+// access tokens, DPoP sender constraints, refresh-token families and retry
+// windows, ID tokens, UserInfo, introspection, revocation, end-session,
+// backchannel logout and key-aware verification.
+
+pub const OAUTH_TOKEN_GRANT_AUTH_CODE: str = "authorization_code"
+pub const OAUTH_TOKEN_GRANT_CLIENT_CREDENTIALS: str = "client_credentials"
+pub const OAUTH_TOKEN_GRANT_REFRESH: str = "refresh_token"
+pub const OAUTH_TOKEN_GRANT_DEVICE: str = "urn:ietf:params:oauth:grant-type:device_code"
+pub const OAUTH_TOKEN_ASSERTION_TYPE: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+pub const OAUTH_TOKEN_BASIC_CHALLENGE: str = "Basic realm=\"oauth\""
+pub const OAUTH_TOKEN_BACKCHANNEL_EVENT: str = "http://schemas.openid.net/event/backchannel-logout"
+pub const OAUTH_TOKEN_LOGOUT_TYP: str = "logout+jwt"
+pub const OAUTH_TOKEN_LOGOUT_LIFETIME_SECONDS: i64 = 120i64
+pub const OAUTH_TOKEN_BACKCHANNEL_TIMEOUT_MS: u64 = 5_000u64
+pub const OAUTH_TOKEN_MAX_JTI_LENGTH: u64 = 512u64
+pub const OAUTH_TOKEN_CONFIRMATION_TTL_SECONDS: i64 = 300i64
+pub const OAUTH_TOKEN_INSECURE_REDIRECT_MESSAGE: str =
+    "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
+
+pub fn oauth_token_error(status: u16, code: str, description: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else if status == 401u16 || status == 403u16 {
+        .Unsupported
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, description)
+}
+
+pub fn oauth_token_error_reply(status: u16, code: str, description: str) -> Reply {
+    oauthp_json_reply(
+        status,
+        "{\"error\":${json_quote(code)},\"error_description\":${json_quote(description)}}",
+    )
+}
+
+pub fn oauth_token_challenge_reply(
+    status: u16,
+    code: str,
+    description: str,
+    challenge: str,
+) -> Reply {
+    oauthp_with_challenge(
+        oauth_token_error_reply(status, code, description),
+        challenge,
+    )
+}
+
+pub fn oauth_token_nostore(move reply: Reply) -> Reply {
+    oauthp_with_nostore(reply)
+}
+
+pub fn oauth_token_from_auth_error(err: AuthError) -> Reply {
+    oauth_token_error_reply(err.status, err.code.clone(), err.message.clone())
+}
+
+pub fn oauth_token_internal_error() -> Reply {
+    oauth_token_error_reply(
+        500u16,
+        "server_error".clone(),
+        "Internal Server Error".clone(),
+    )
+}
+
+pub fn oauth_token_invalid_grant(description: str) -> Reply {
+    oauth_token_error_reply(400u16, "invalid_grant".clone(), description)
+}
+
+pub fn oauth_token_invalid_request(description: str) -> Reply {
+    oauth_token_error_reply(400u16, "invalid_request".clone(), description)
+}
+
+pub fn oauth_token_invalid_client(
+    description: str,
+    basic: bool,
+) -> Reply {
+    if basic {
+        return oauth_token_challenge_reply(
+            401u16,
+            "invalid_client".clone(),
+            description,
+            OAUTH_TOKEN_BASIC_CHALLENGE.clone(),
+        )
+    }
+    oauth_token_error_reply(400u16, "invalid_client".clone(), description)
+}
+
+pub fn oauth_token_invalid_dpop(description: str) -> Reply {
+    oauth_token_error_reply(
+        400u16,
+        "invalid_dpop_proof".clone(),
+        description,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Request body parsing (form-urlencoded and programmatic JSON)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct OAuthTokenBody {
+    pub is_form: bool,
+    pub params: Vec<OAuthParam>,
+    pub root: Option<std.json.Value>,
+}
+
+pub fn oauth_token_parse_body(call: Call) -> Result<OAuthTokenBody, Reply> {
+    let raw_type: str = call.content_type ?? ""
+    let media: str = media_type(raw_type.clone())
+    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
+    if !has_body {
+        return Result.Ok(OAuthTokenBody {
+            is_form: media == "application/x-www-form-urlencoded",
+            params: Vec.new<OAuthParam>(),
+            root: Option.Some(std.json.Value.Object {
+                keys: std.buf.new<str>(),
+                values: std.buf.new<std.json.Value>(),
+            }),
+        })
+    }
+    if media == "application/x-www-form-urlencoded" {
+        return Result.Ok(OAuthTokenBody {
+            is_form: true,
+            params: oauthp_params_from_query(call.input.clone()),
+            root: Option.None,
+        })
+    }
+    if media == "application/json" {
+        match oauthp_json_parse(call.input.clone()) {
+            .Some(value) if value is .Object { .. } => Result.Ok(OAuthTokenBody {
+                is_form: false,
+                params: Vec.new<OAuthParam>(),
+                root: Option.Some(value),
+            }),
+            .Some(_) => Result.Err(oauth_token_invalid_request(
+                "Invalid input: expected object".clone(),
+            )),
+            .None => Result.Err(oauth_token_invalid_request(
+                "Invalid JSON in request body".clone(),
+            )),
+        }
+    } else {
+        Result.Err(oauthp_json_reply(
+            415u16,
+            "{\"error\":\"invalid_request\",\"error_description\":\"Content-Type is required. Allowed types: application/x-www-form-urlencoded, application/json\"}".clone(),
+        ))
+    }
+}
+
+pub fn oauth_token_body_optional_str(
+    body: OAuthTokenBody,
+    field: str,
+) -> Result<Option<str>, Reply> {
+    if body.is_form {
+        let values: Vec<str> = oauthp_params_get_all(body.params.clone(), field.clone())
+        if values.len() == 0u64 {
+            return Result.Ok(Option.None)
+        }
+        if values.len() > 1u64 {
+            return Result.Err(oauth_token_invalid_request(
+                "${field} must not appear more than once".clone(),
+            ))
+        }
+        return Result.Ok(Option.Some(values[0u64].clone()))
+    }
+    let root: std.json.Value = match body.root.clone() {
+        .Some(value) => value,
+        .None => return Result.Ok(Option.None),
+    };
+    match oauthp_json_field(root, field.clone()) {
+        .Some(.Str { value }) => Result.Ok(Option.Some(value)),
+        .Some(.Null) | .None => Result.Ok(Option.None),
+        .Some(_) => Result.Err(oauth_token_invalid_request(
+            "${field} must be a string".clone(),
+        )),
+    }
+}
+
+pub fn oauth_token_body_required_str(
+    body: OAuthTokenBody,
+    field: str,
+) -> Result<str, Reply> {
+    match oauth_token_body_optional_str(body, field.clone()) {
+        .Ok(.Some(value)) => Result.Ok(value),
+        .Ok(.None) => Result.Err(oauth_token_invalid_request(
+            "${field} is required".clone(),
+        )),
+        .Err(reply) => Result.Err(reply),
+    }
+}
+
+pub fn oauth_token_body_present(body: OAuthTokenBody, field: str) -> bool {
+    if body.is_form {
+        return oauthp_params_get_all(body.params.clone(), field.clone()).len() > 0u64
+    }
+    match body.root.clone() {
+        .Some(root) => oauthp_json_field(root, field.clone()) is Option.Some { .. },
+        .None => false,
+    }
+}
+
+pub fn oauth_token_resource_uri_valid(value: str) -> Option<str> {
+    if value.is_empty() || value.len > 8192u64 {
+        return Option.Some("resource must be an absolute URI".clone())
+    }
+    let parsed: Option<OAuthUrlParts> = oauthp_url_parse(value.clone())
+    let parts: OAuthUrlParts = match parsed {
+        .Some(found) => found,
+        .None => return Option.Some("resource must be an absolute URI".clone()),
+    };
+    if parts.scheme.is_empty() || parts.host.is_empty() && parts.scheme != "urn" {
+        // URL parsing already rejected malformed absolute references.
+    }
+    if value.contains("#".clone()) {
+        return Option.Some("resource must not contain a fragment".clone())
+    }
+    if parts.scheme == "javascript"
+        || parts.scheme == "data"
+        || parts.scheme == "vbscript"
+    {
+        return Option.Some(
+            "resource cannot use javascript:, data:, or vbscript: scheme".clone(),
+        )
+    }
+    Option.None
+}
+
+pub fn oauth_token_body_resource(
+    body: OAuthTokenBody,
+) -> Result<Vec<str>, Reply> {
+    let out: Vec<str> = Vec.new<str>()
+    if body.is_form {
+        for value in oauthp_params_get_all(body.params.clone(), "resource".clone()) {
+            if value.is_empty() {
+                continue
+            }
+            match oauth_token_resource_uri_valid(value.clone()) {
+                .Some(message) => return Result.Err(oauth_token_error_reply(
+                    400u16,
+                    "invalid_target".clone(),
+                    message,
+                )),
+                .None => out.push(value.clone()),
+            }
+        }
+        return Result.Ok(out)
+    }
+    let root: std.json.Value = match body.root.clone() {
+        .Some(value) => value,
+        .None => return Result.Ok(out),
+    };
+    match oauthp_json_field(root, "resource".clone()) {
+        .None | .Some(.Null) => Result.Ok(out),
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                return Result.Ok(out)
+            }
+            match oauth_token_resource_uri_valid(value.clone()) {
+                .Some(message) => Result.Err(oauth_token_error_reply(
+                    400u16,
+                    "invalid_target".clone(),
+                    message,
+                )),
+                .None => {
+                    out.push(value)
+                    Result.Ok(out)
+                },
+            }
+        },
+        .Some(.List { items }) => {
+            if items.len() == 0u64 {
+                return Result.Err(oauth_token_error_reply(
+                    400u16,
+                    "invalid_target".clone(),
+                    "Invalid input: expected non-empty resource array".clone(),
+                ))
+            }
+            let mut_i: u64 = 0u64
+            while mut_i < items.len() {
+                let item: std.json.Value = items[mut_i].clone()
+                mut_i += 1u64
+                match item {
+                    .Str { value } => match oauth_token_resource_uri_valid(value.clone()) {
+                        .Some(message) => return Result.Err(oauth_token_error_reply(
+                            400u16,
+                            "invalid_target".clone(),
+                            message,
+                        )),
+                        .None => out.push(value.clone()),
+                    },
+                    _ => return Result.Err(oauth_token_error_reply(
+                        400u16,
+                        "invalid_target".clone(),
+                        "resource must be a string".clone(),
+                    )),
+                }
+            }
+            Result.Ok(out)
+        },
+        .Some(_) => Result.Err(oauth_token_error_reply(
+            400u16,
+            "invalid_target".clone(),
+            "resource must be a string or array of strings".clone(),
+        )),
+    }
+}
+
+pub fn oauth_token_body_query_value(
+    call: Call,
+    field: str,
+) -> Result<Option<str>, Reply> {
+    if call.query.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    let params: Vec<OAuthParam> = oauthp_params_from_query(call.query.clone())
+    let values: Vec<str> = oauthp_params_get_all(params, field.clone())
+    if values.len() == 0u64 {
+        return Result.Ok(Option.None)
+    }
+    if values.len() > 1u64 {
+        return Result.Err(oauth_token_invalid_request(
+            "${field} must not appear more than once".clone(),
+        ))
+    }
+    Result.Ok(Option.Some(values[0u64].clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Client authentication
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum OAuthCredentialKind {
+    ClientSecret,
+    PreVerified,
+    Public,
+}
+
+@derive(Eq)
+pub struct OAuthTokenCredentials {
+    pub kind: OAuthCredentialKind,
+    pub method: str,
+    pub client_id: str,
+    pub client_secret: Option<str>,
+}
+
+pub fn oauth_token_basic_decode(
+    authorization: str,
+) -> Option<(str, str)> {
+    let trimmed: str = authorization.trim().clone()
+    let lower: str = credential_ascii_lower(trimmed.clone())
+    if !lower.starts_with("basic ".clone()) {
+        return Option.None
+    }
+    let mut_i: u64 = 6u64
+    while mut_i < trimmed.len && trimmed.byte(mut_i) == 32u8 {
+        mut_i += 1u64
+    }
+    let encoded: str = trimmed[mut_i..trimmed.len].trim().clone()
+    if encoded.is_empty() {
+        return Option.None
+    }
+    let padded: str = if encoded.len % 4u64 == 2u64 {
+        "${encoded}=="
+    } else if encoded.len % 4u64 == 3u64 {
+        "${encoded}="
+    } else {
+        encoded.clone()
+    };
+    let raw: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(padded, std.enc.Base64.Standard)?)
+    } catch {
+        _ => Option.None,
+    };
+    let bytes: Vec<u8> = match raw {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let decoded: Option<str> = try {
+        Option.Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        _ => Option.None,
+    };
+    let text: str = match decoded {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let sep: Option<u64> = try {
+        Option.Some(text.find(":")?)
+    } catch {
+        _ => Option.None,
+    };
+    let at: u64 = match sep {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if at == 0u64 || at + 1u64 >= text.len {
+        return Option.None
+    }
+    let raw_id: str = text[0u64..at].clone()
+    let raw_secret: str = text[at + 1u64..text.len].clone()
+    let id: str = oauth_token_form_decode(raw_id)
+    let secret: str = oauth_token_form_decode(raw_secret)
+    if id.is_empty() || secret.is_empty() {
+        return Option.None
+    }
+    Option.Some((id, secret))
+}
+
+pub fn oauth_token_form_decode(value: str) -> str {
+    let spaced: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 43u8 {
+            spaced.push(" ")
+        } else {
+            std.text.push_byte(mut spaced, b)
+        }
+        i += 1u64
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(spaced.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.percent_decode_bytes(bytes.view_of())?)
+    } catch {
+        _ => Option.None,
+    };
+    match decoded {
+        .Some(raw) => {
+            let text_opt: Option<str> = try {
+                Option.Some(std.bytes.to_str(raw.view_of())?)
+            } catch {
+                _ => Option.None,
+            };
+            match text_opt {
+                .Some(text) => text,
+                .None => spaced,
+            }
+        },
+        .None => spaced,
+    }
+}
+
+pub fn oauth_token_extract_credentials(
+    call: Call,
+    body: OAuthTokenBody,
+    config: Config,
+    expected_audience: str,
+) -> Result<Option<OAuthTokenCredentials>, Reply> needs { sql.Db, std.sys.Clock } {
+    let client_id: Option<str> = Option.None
+    let client_secret: Option<str> = Option.None
+    let client_assertion: Option<str> = Option.None
+    let client_assertion_type: Option<str> = Option.None
+    let mut_cid: Option<str> = Option.None
+    let mut_secret: Option<str> = Option.None
+    let mut_assertion: Option<str> = Option.None
+    let mut_assertion_type: Option<str> = Option.None
+    if body.is_form {
+        let ids: Vec<str> = oauthp_params_get_all(body.params.clone(), "client_id".clone())
+        let mut_nonempty: Vec<str> = Vec.new<str>()
+        for value in ids.clone() {
+            if !value.is_empty() {
+                mut_nonempty.push(value.clone())
+            }
+        }
+        if mut_nonempty.len() > 1u64 {
+            return Result.Err(oauth_token_invalid_request(
+                "client_id must not be repeated".clone(),
+            ))
+        }
+        if mut_nonempty.len() == 1u64 {
+            mut_cid = Option.Some(mut_nonempty[0u64].clone())
+        }
+        for field in [
+            "client_secret".clone(),
+            "client_assertion".clone(),
+            "client_assertion_type".clone(),
+        ] {
+            let values: Vec<str> = oauthp_params_get_all(body.params.clone(), field.clone())
+            let mut_nonempty_field: Vec<str> = Vec.new<str>()
+            for value in values.clone() {
+                if !value.is_empty() {
+                    mut_nonempty_field.push(value.clone())
+                }
+            }
+            if mut_nonempty_field.len() > 1u64 {
+                return Result.Err(oauth_token_invalid_request(
+                    "${field} must not be repeated".clone(),
+                ))
+            }
+            if mut_nonempty_field.len() == 1u64 {
+                if field == "client_secret" {
+                    mut_secret = Option.Some(mut_nonempty_field[0u64].clone())
+                } else if field == "client_assertion" {
+                    mut_assertion = Option.Some(mut_nonempty_field[0u64].clone())
+                } else {
+                    mut_assertion_type = Option.Some(mut_nonempty_field[0u64].clone())
+                }
+            }
+        }
+    } else {
+        match oauthp_json_field(
+            match body.root.clone() {
+                .Some(root) => root,
+                .None => std.json.Value.Null,
+            },
+            "client_id".clone(),
+        ) {
+            .Some(.Str { value }) => if !value.is_empty() {
+                mut_cid = Option.Some(value)
+            },
+            .Some(.Null) | .None => (),
+            .Some(_) => return Result.Err(oauth_token_invalid_request(
+                "client_id must be a string".clone(),
+            )),
+        }
+        let root: std.json.Value = match body.root.clone() {
+            .Some(value) => value,
+            .None => std.json.Value.Null,
+        };
+        for field in [
+            "client_secret".clone(),
+            "client_assertion".clone(),
+            "client_assertion_type".clone(),
+        ] {
+            match oauthp_json_field(root.clone(), field.clone()) {
+                .Some(.Str { value }) => if !value.is_empty() {
+                    if field == "client_secret" {
+                        mut_secret = Option.Some(value)
+                    } else if field == "client_assertion" {
+                        mut_assertion = Option.Some(value)
+                    } else {
+                        mut_assertion_type = Option.Some(value)
+                    }
+                },
+                .Some(.Null) | .None => (),
+                .Some(_) => return Result.Err(oauth_token_invalid_request(
+                    "${field} must be a string".clone(),
+                )),
+            }
+        }
+    }
+    let _ = client_id
+    let _ = client_secret
+    let _ = client_assertion
+    let _ = client_assertion_type
+    let authorization: Option<str> = oauthp_header_value(call.clone(), "authorization".clone())
+    let has_authorization: bool = match authorization.clone() {
+        .Some(value) => !value.trim().is_empty(),
+        .None => false,
+    };
+    let has_secret: bool = mut_secret.clone() is Option.Some { .. }
+    let has_assertion: bool = mut_assertion.clone() is Option.Some { .. }
+        || mut_assertion_type.clone() is Option.Some { .. }
+    if (has_authorization && (has_secret || has_assertion))
+        || (has_secret && has_assertion)
+    {
+        return Result.Err(oauth_token_invalid_request(
+            "A request must use only one client authentication method".clone(),
+        ))
+    }
+    if mut_assertion.clone() is Option.Some { .. }
+        || mut_assertion_type.clone() is Option.Some { .. }
+    {
+        let assertion: str = match mut_assertion.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        let assertion_type: str = match mut_assertion_type.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        if assertion.is_empty() || assertion_type.is_empty() {
+            return Result.Err(oauth_token_error_reply(
+                400u16,
+                "invalid_client".clone(),
+                "client_assertion and client_assertion_type must both be provided".clone(),
+            ))
+        }
+        let verified: Result<OAuthClientRow, OAuthAssertionError> =
+            oauthp_verify_client_assertion(
+                config.clone(),
+                assertion,
+                assertion_type,
+                mut_cid.clone(),
+                expected_audience,
+                false,
+                false,
+            );
+        let client: OAuthClientRow = match verified {
+            .Ok(value) => value,
+            .Err(err) => {
+                if err.challenge {
+                    return Result.Err(oauth_token_challenge_reply(
+                        err.status,
+                        err.code.clone(),
+                        err.description.clone(),
+                        OAUTH_TOKEN_BASIC_CHALLENGE.clone(),
+                    ))
+                }
+                return Result.Err(oauth_token_error_reply(
+                    err.status,
+                    err.code.clone(),
+                    err.description.clone(),
+                ))
+            },
+        };
+        return Result.Ok(Option.Some(OAuthTokenCredentials {
+            kind: OAuthCredentialKind.PreVerified,
+            method: "private_key_jwt".clone(),
+            client_id: client.client_id.clone(),
+            client_secret: Option.None,
+        }))
+    }
+    if authorization.clone() is Option.Some { .. } && has_authorization {
+        let header: str = authorization.unwrap_or("".clone())
+        let trimmed: str = header.trim().clone()
+        let lower: str = credential_ascii_lower(trimmed.clone())
+        if !lower.starts_with("basic ".clone()) {
+            // Parse the presented scheme token.
+            let space: Option<u64> = try {
+                Option.Some(trimmed.find(" ")?)
+            } catch {
+                _ => Option.None,
+            };
+            match space {
+                .Some(at) => {
+                    let scheme: str = trimmed[0u64..at].clone()
+                    return Result.Err(oauth_token_challenge_reply(
+                        401u16,
+                        "invalid_client".clone(),
+                        "unsupported authorization scheme".clone(),
+                        scheme,
+                    ))
+                },
+                .None => {
+                    if trimmed.is_empty() {
+                        return Result.Err(oauth_token_invalid_request(
+                            "Invalid authorization header format".clone(),
+                        ))
+                    }
+                    return Result.Err(oauth_token_challenge_reply(
+                        401u16,
+                        "invalid_client".clone(),
+                        "unsupported authorization scheme".clone(),
+                        trimmed,
+                    ))
+                },
+            }
+        }
+        match oauth_token_basic_decode(trimmed.clone()) {
+            .Some(pair) => return Result.Ok(Option.Some(OAuthTokenCredentials {
+                kind: OAuthCredentialKind.ClientSecret,
+                method: "client_secret_basic".clone(),
+                client_id: pair.0,
+                client_secret: Option.Some(pair.1),
+            })),
+            .None => return Result.Err(oauth_token_challenge_reply(
+                401u16,
+                "invalid_client".clone(),
+                "invalid authorization header format".clone(),
+                OAUTH_TOKEN_BASIC_CHALLENGE.clone(),
+            )),
+        }
+    }
+    if mut_cid.clone() is Option.Some { .. } && mut_secret.clone() is Option.Some { .. } {
+        return Result.Ok(Option.Some(OAuthTokenCredentials {
+            kind: OAuthCredentialKind.ClientSecret,
+            method: "client_secret_post".clone(),
+            client_id: mut_cid.clone().unwrap_or("".clone()),
+            client_secret: mut_secret.clone(),
+        }))
+    }
+    if mut_cid.clone() is Option.Some { .. } {
+        return Result.Ok(Option.Some(OAuthTokenCredentials {
+            kind: OAuthCredentialKind.Public,
+            method: "none".clone(),
+            client_id: mut_cid.clone().unwrap_or("".clone()),
+            client_secret: Option.None,
+        }))
+    }
+    Result.Ok(Option.None)
+}
+
+pub fn oauth_token_client_allows_grant(client: OAuthClientRow, grant_type: str) -> bool {
+    let allowed: Vec<str> = oauthp_parse_string_array(client.grant_types.clone())
+    let effective: Vec<str> = if allowed.len() == 0u64 {
+        let defaults: Vec<str> = Vec.new<str>()
+        defaults.push("authorization_code".clone())
+        defaults
+    } else {
+        allowed
+    };
+    if grant_type == "refresh_token" && effective.contains("authorization_code".clone()) {
+        return true
+    }
+    effective.contains(grant_type)
+}
+
+pub fn oauth_token_validate_client_credentials(
+    config: Config,
+    client_id: str,
+    client_secret: Option<str>,
+    pre_verified: bool,
+    grant_type: Option<str>,
+    auth_method: Option<str>,
+) -> Result<OAuthClientRow, Reply> needs { sql.Db } {
+    let basic: bool = auth_method.clone() == Option.Some("client_secret_basic".clone())
+    let found: Result<Option<OAuthClientRow>, AuthError> = try {
+        Result.Ok(oauthp_find_client(config.clone(), client_id.clone())?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let client: OAuthClientRow = match found {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return Result.Err(oauth_token_invalid_client("client not found".clone(), basic))
+        },
+        .Err(_) => return Result.Err(oauth_token_internal_error()),
+    };
+    if client.disabled == Option.Some(true) {
+        return Result.Err(oauth_token_invalid_client("client is disabled".clone(), basic))
+    }
+    let registered: str = client
+        .token_endpoint_auth_method
+        .clone()
+        .unwrap_or("client_secret_basic".clone())
+    match auth_method.clone() {
+        .Some(method) => if method != registered {
+            return Result.Err(oauth_token_invalid_client(
+                "client registered for ${registered} cannot use ${method}".clone(),
+                basic,
+            ))
+        },
+        .None => (),
+    }
+    if registered == "private_key_jwt" && !pre_verified {
+        return Result.Err(oauth_token_error_reply(
+            400u16,
+            "invalid_client".clone(),
+            "client registered for private_key_jwt must use client_assertion".clone(),
+        ))
+    }
+    if !pre_verified {
+        if registered != "none" && client_secret.clone() is Option.None {
+            return Result.Err(oauth_token_invalid_client(
+                "client secret must be provided".clone(),
+                basic,
+            ))
+        }
+        if client_secret.clone() is Option.Some { .. } && client.client_secret.clone() is Option.None {
+            return Result.Err(oauth_token_invalid_client(
+                "public client, client secret should not be received".clone(),
+                basic,
+            ))
+        }
+        match client_secret.clone() {
+            .Some(provided) => {
+                let stored: str = client.client_secret.clone().unwrap_or("".clone())
+                if !oauthp_verify_client_secret(config.clone(), stored, provided) {
+                    return Result.Err(oauth_token_invalid_client(
+                        "invalid client_secret".clone(),
+                        basic,
+                    ))
+                }
+            },
+            .None => (),
+        }
+    }
+    match grant_type {
+        .Some(grant) => if !oauth_token_client_allows_grant(client.clone(), grant.clone()) {
+            return Result.Err(oauth_token_error_reply(
+                400u16,
+                "unauthorized_client".clone(),
+                "client is not authorized to use grant type ${grant}".clone(),
+            ))
+        },
+        .None => (),
+    }
+    Result.Ok(client)
+}
+
+pub fn oauth_token_validate_client_scopes(
+    client: OAuthClientRow,
+    scopes: Vec<str>,
+) -> Result<(), Reply> {
+    match client.scopes.clone() {
+        .Some(raw) => {
+            let allowed: Vec<str> = oauthp_parse_string_array(Option.Some(raw))
+            for scope in scopes {
+                if !allowed.contains(scope.clone()) {
+                    return Result.Err(oauth_token_error_reply(
+                        400u16,
+                        "invalid_scope".clone(),
+                        "client does not allow scope ${scope}".clone(),
+                    ))
+                }
+            }
+            Result.Ok(())
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+pub fn oauth_token_authenticate_client(
+    call: Call,
+    body: OAuthTokenBody,
+    config: Config,
+    expected_audience: str,
+    grant_type: Option<str>,
+    require_credentials: bool,
+) -> Result<(OAuthClientRow, Option<str>, Option<str>), Reply> needs { sql.Db, std.sys.Clock } {
+    let extracted: Option<OAuthTokenCredentials> =
+        oauth_token_extract_credentials(call, body, config.clone(), expected_audience)?
+    let creds: OAuthTokenCredentials = match extracted {
+        .Some(value) => value,
+        .None => {
+            return Result.Err(oauth_token_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                "Missing required client_id".clone(),
+            ))
+        },
+    };
+    if creds.client_id.is_empty() {
+        return Result.Err(oauth_token_error_reply(
+            400u16,
+            "invalid_request".clone(),
+            "Missing required client_id".clone(),
+        ))
+    }
+    if require_credentials
+        && creds.kind is OAuthCredentialKind.Public
+    {
+        return Result.Err(oauth_token_error_reply(
+            400u16,
+            "invalid_client".clone(),
+            "Missing required client credentials".clone(),
+        ))
+    }
+    let pre_verified: bool = creds.kind is OAuthCredentialKind.PreVerified
+    let client: OAuthClientRow = oauth_token_validate_client_credentials(
+        config,
+        creds.client_id.clone(),
+        creds.client_secret.clone(),
+        pre_verified,
+        grant_type,
+        Option.Some(creds.method.clone()),
+    )?;
+    Result.Ok((client, Option.Some(creds.method.clone()), Option.None))
+}
+
+// ---------------------------------------------------------------------------
+// Token rows and storage helpers
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row, Eq)
+pub struct OAuthRefreshTokenRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "token") pub token: str,
+    @sql.Row(column: "clientId") pub client_id: str,
+    @sql.Row(column: "sessionId") pub session_id: Option<str>,
+    @sql.Row(column: "userId") pub user_id: str,
+    @sql.Row(column: "referenceId") pub reference_id: Option<str>,
+    @sql.Row(column: "authorizationCodeId") pub authorization_code_id: Option<str>,
+    @sql.Row(column: "resources") pub resources: Option<str>,
+    @sql.Row(column: "requestedUserInfoClaims") pub requested_user_info_claims: Option<str>,
+    @sql.Row(column: "expiresAt") pub expires_at: str,
+    @sql.Row(column: "createdAt") pub created_at: str,
+    @sql.Row(column: "revoked") pub revoked: Option<str>,
+    @sql.Row(column: "rotatedAt") pub rotated_at: Option<str>,
+    @sql.Row(column: "rotationReplayResponse") pub rotation_replay_response: Option<str>,
+    @sql.Row(column: "rotationReplayExpiresAt") pub rotation_replay_expires_at: Option<str>,
+    @sql.Row(column: "authTime") pub auth_time: Option<str>,
+    @sql.Row(column: "confirmation") pub confirmation: Option<str>,
+    @sql.Row(column: "scopes") pub scopes: Option<str>,
+}
+
+@derive(sql.Row, Eq)
+pub struct OAuthAccessTokenRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "token") pub token: str,
+    @sql.Row(column: "clientId") pub client_id: str,
+    @sql.Row(column: "sessionId") pub session_id: Option<str>,
+    @sql.Row(column: "userId") pub user_id: Option<str>,
+    @sql.Row(column: "referenceId") pub reference_id: Option<str>,
+    @sql.Row(column: "authorizationCodeId") pub authorization_code_id: Option<str>,
+    @sql.Row(column: "resources") pub resources: Option<str>,
+    @sql.Row(column: "requestedUserInfoClaims") pub requested_user_info_claims: Option<str>,
+    @sql.Row(column: "refreshId") pub refresh_id: Option<str>,
+    @sql.Row(column: "expiresAt") pub expires_at: str,
+    @sql.Row(column: "createdAt") pub created_at: str,
+    @sql.Row(column: "revoked") pub revoked: Option<str>,
+    @sql.Row(column: "confirmation") pub confirmation: Option<str>,
+    @sql.Row(column: "scopes") pub scopes: Option<str>,
+}
+
+@derive(sql.Row, Eq)
+pub struct OAuthDeviceCodeRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "deviceCode") pub device_code: str,
+    @sql.Row(column: "userCode") pub user_code: str,
+    @sql.Row(column: "userId") pub user_id: Option<str>,
+    @sql.Row(column: "expiresAt") pub expires_at: str,
+    @sql.Row(column: "status") pub status: str,
+    @sql.Row(column: "lastPolledAt") pub last_polled_at: Option<str>,
+    @sql.Row(column: "pollingInterval") pub polling_interval: Option<i64>,
+    @sql.Row(column: "clientId") pub client_id: Option<str>,
+    @sql.Row(column: "scope") pub scope: Option<str>,
+    @sql.Row(column: "oauthClientId") pub oauth_client_id: Option<str>,
+    @sql.Row(column: "resources") pub resources: Option<str>,
+}
+
+pub fn oauth_token_field_json(
+    config: Config,
+    model: str,
+    canonical: str,
+    value: str,
+) -> str {
+    match model_field(config, model.clone(), canonical.clone()) {
+        .Some(field) => match field.field_type {
+            .Integer | .BigInt => {
+                let parsed: Option<i64> = try {
+                    Option.Some(std.num.parse_i64(value.clone())?)
+                } catch {
+                    _ => Option.None,
+                };
+                match parsed {
+                    .Some(number) => std.text.show(number),
+                    .None => json_quote(value),
+                }
+            },
+            _ => json_quote(value),
+        },
+        .None => json_quote(value),
+    }
+}
+
+pub fn oauth_token_select(config: Config, model: str) -> str {
+    oauthp_model_select(config, model)
+}
+
+pub fn oauth_token_find_refresh_by_token(
+    config: Config,
+    stored_token: str,
+) -> Option<OAuthRefreshTokenRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "token".clone(), "token".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "token".clone(), stored_token)?
+    let statement: str = "SELECT ${oauth_token_select(config.clone(), "oauthRefreshToken".clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthRefreshTokenRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthRefreshTokenRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_find_refresh_by_id(
+    config: Config,
+    row_id: str,
+) -> Option<OAuthRefreshTokenRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "id".clone(), row_id)?
+    let statement: str = "SELECT ${oauth_token_select(config.clone(), "oauthRefreshToken".clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthRefreshTokenRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthRefreshTokenRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_find_access_by_token(
+    config: Config,
+    stored_token: str,
+) -> Option<OAuthAccessTokenRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "token".clone(), "token".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthAccessToken".clone(), "token".clone(), stored_token)?
+    let statement: str = "SELECT ${oauth_token_select(config.clone(), "oauthAccessToken".clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthAccessTokenRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthAccessTokenRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_find_access_by_id(
+    config: Config,
+    row_id: str,
+) -> Option<OAuthAccessTokenRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthAccessToken".clone(), "id".clone(), row_id)?
+    let statement: str = "SELECT ${oauth_token_select(config.clone(), "oauthAccessToken".clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthAccessTokenRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthAccessTokenRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+@derive(Eq)
+pub struct OAuthRefreshTokenWrite {
+    pub token: str,
+    pub client_id: str,
+    pub session_id: Option<str>,
+    pub user_id: str,
+    pub reference_id: Option<str>,
+    pub authorization_code_id: Option<str>,
+    pub resources: Vec<str>,
+    pub requested_user_info_claims: Vec<str>,
+    pub expires_at: str,
+    pub created_at: str,
+    pub auth_time: Option<str>,
+    pub confirmation: Option<str>,
+    pub scopes: Vec<str>,
+}
+
+pub fn oauth_token_insert_refresh(
+    config: Config,
+    write: OAuthRefreshTokenWrite,
+) -> OAuthRefreshTokenRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "oauthRefreshToken".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), oauth_token_field_json(config.clone(), "oauthRefreshToken".clone(), "id".clone(), id_text.clone()))
+    }
+    mut_first = json_object_entry(mut out, mut_first, "token".clone(), json_quote(write.token.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "clientId".clone(), json_quote(write.client_id.clone()))
+    match write.session_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "sessionId".clone(), oauth_token_field_json(config.clone(), "oauthRefreshToken".clone(), "sessionId".clone(), value)),
+        .None => mut_first = json_object_entry(mut out, mut_first, "sessionId".clone(), "null".clone()),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "userId".clone(), oauth_token_field_json(config.clone(), "oauthRefreshToken".clone(), "userId".clone(), write.user_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "referenceId".clone(), oauthp_json_opt_str(write.reference_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "authorizationCodeId".clone(), oauthp_json_opt_str(write.authorization_code_id.clone()))
+    let resources_json: str = if write.resources.len() > 0u64 {
+        oauthp_encode_string_array(write.resources.clone())
+    } else {
+        "null".clone()
+    };
+    mut_first = json_object_entry(mut out, mut_first, "resources".clone(), resources_json)
+    let claims_json: str = if write.requested_user_info_claims.len() > 0u64 {
+        oauthp_encode_string_array(write.requested_user_info_claims.clone())
+    } else {
+        "null".clone()
+    };
+    mut_first = json_object_entry(mut out, mut_first, "requestedUserInfoClaims".clone(), claims_json)
+    mut_first = json_object_entry(mut out, mut_first, "expiresAt".clone(), json_quote(write.expires_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(write.created_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "revoked".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "rotatedAt".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "rotationReplayResponse".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "rotationReplayExpiresAt".clone(), "null".clone())
+    match write.auth_time.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "authTime".clone(), json_quote(value)),
+        .None => mut_first = json_object_entry(mut out, mut_first, "authTime".clone(), "null".clone()),
+    }
+    match write.confirmation.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "confirmation".clone(), value),
+        .None => mut_first = json_object_entry(mut out, mut_first, "confirmation".clone(), "null".clone()),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), oauthp_encode_string_array(write.scopes.clone()))
+    out.push("}")
+    let _ = mut_first
+    let create_json: str = project_create_row(out, "oauthRefreshToken".clone(), config.clone())?
+    let (statement, params) = build_insert(config.clone(), "oauthRefreshToken".clone(), create_json, include_id)?
+    let id_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "id".clone(), "id".clone())
+    let returning: str = "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+    let result: Result<Option<OAuthIdRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<OAuthIdRow>(returning, params.view_of())?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    let inserted_id: str = match result {
+        .Ok(.Some(row)) => row.id,
+        .Ok(.None) => fail oauthp_storage_error(),
+        .Err(_) => fail oauthp_storage_error(),
+    };
+    match oauth_token_find_refresh_by_id(config.clone(), inserted_id)? {
+        .Some(row) => row,
+        .None => fail oauthp_storage_error(),
+    }
+}
+
+@derive(Eq)
+pub struct OAuthAccessTokenWrite {
+    pub token: str,
+    pub client_id: str,
+    pub session_id: Option<str>,
+    pub user_id: Option<str>,
+    pub reference_id: Option<str>,
+    pub authorization_code_id: Option<str>,
+    pub resources: Vec<str>,
+    pub requested_user_info_claims: Vec<str>,
+    pub refresh_id: Option<str>,
+    pub expires_at: str,
+    pub created_at: str,
+    pub confirmation: Option<str>,
+    pub scopes: Vec<str>,
+}
+
+pub fn oauth_token_insert_access(
+    config: Config,
+    write: OAuthAccessTokenWrite,
+) -> OAuthAccessTokenRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "oauthAccessToken".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), oauth_token_field_json(config.clone(), "oauthAccessToken".clone(), "id".clone(), id_text.clone()))
+    }
+    mut_first = json_object_entry(mut out, mut_first, "token".clone(), json_quote(write.token.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "clientId".clone(), json_quote(write.client_id.clone()))
+    match write.session_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "sessionId".clone(), oauth_token_field_json(config.clone(), "oauthAccessToken".clone(), "sessionId".clone(), value)),
+        .None => mut_first = json_object_entry(mut out, mut_first, "sessionId".clone(), "null".clone()),
+    }
+    match write.user_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "userId".clone(), oauth_token_field_json(config.clone(), "oauthAccessToken".clone(), "userId".clone(), value)),
+        .None => mut_first = json_object_entry(mut out, mut_first, "userId".clone(), "null".clone()),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "referenceId".clone(), oauthp_json_opt_str(write.reference_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "authorizationCodeId".clone(), oauthp_json_opt_str(write.authorization_code_id.clone()))
+    let resources_json: str = if write.resources.len() > 0u64 {
+        oauthp_encode_string_array(write.resources.clone())
+    } else {
+        "null".clone()
+    };
+    mut_first = json_object_entry(mut out, mut_first, "resources".clone(), resources_json)
+    let claims_json: str = if write.requested_user_info_claims.len() > 0u64 {
+        oauthp_encode_string_array(write.requested_user_info_claims.clone())
+    } else {
+        "null".clone()
+    };
+    mut_first = json_object_entry(mut out, mut_first, "requestedUserInfoClaims".clone(), claims_json)
+    match write.refresh_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "refreshId".clone(), oauth_token_field_json(config.clone(), "oauthAccessToken".clone(), "refreshId".clone(), value)),
+        .None => mut_first = json_object_entry(mut out, mut_first, "refreshId".clone(), "null".clone()),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "expiresAt".clone(), json_quote(write.expires_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(write.created_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "revoked".clone(), "null".clone())
+    match write.confirmation.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "confirmation".clone(), value),
+        .None => mut_first = json_object_entry(mut out, mut_first, "confirmation".clone(), "null".clone()),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), oauthp_encode_string_array(write.scopes.clone()))
+    out.push("}")
+    let _ = mut_first
+    let create_json: str = project_create_row(out, "oauthAccessToken".clone(), config.clone())?
+    let (statement, params) = build_insert(config.clone(), "oauthAccessToken".clone(), create_json, include_id)?
+    let id_col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "id".clone(), "id".clone())
+    let returning: str = "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+    let result: Result<Option<OAuthIdRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<OAuthIdRow>(returning, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let inserted_id: str = match result {
+        .Ok(.Some(row)) => row.id,
+        .Ok(.None) => fail oauthp_storage_error(),
+        .Err(sql.Error.ForeignKeyViolation) => {
+            if write.refresh_id.clone() is Option.Some { .. } {
+                fail oauth_token_error(
+                    400u16,
+                    "invalid_grant".clone(),
+                    "grant revoked during token issuance".clone(),
+                )
+            }
+            fail oauthp_storage_error()
+        },
+        .Err(_) => fail oauthp_storage_error(),
+    };
+    match oauth_token_find_access_by_id(config.clone(), inserted_id.clone())? {
+        .Some(row) => row,
+        .None => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_refresh_exists(config: Config, refresh_id: str) -> bool needs { sql.Db } {
+    let found: Result<Option<OAuthRefreshTokenRow>, AuthError> = try {
+        Result.Ok(oauth_token_find_refresh_by_id(config.clone(), refresh_id.clone())?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    match found {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn oauth_token_delete_access_by_id(config: Config, id: str) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthAccessToken".clone(), "id".clone(), id)?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_delete_access_by_token(config: Config, stored_token: str) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "token".clone(), "token".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthAccessToken".clone(), "token".clone(), stored_token)?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_delete_access_by_refresh_id(
+    config: Config,
+    refresh_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "refreshId".clone(), "refreshId".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "oauthAccessToken".clone(), "refreshId".clone(), refresh_id)?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_delete_tokens_for_code(
+    config: Config,
+    authorization_code_id: str,
+) -> () needs { sql.Db } {
+    let access_table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let access_col: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "authorizationCodeId".clone(), "authorizationCodeId".clone())
+    let refresh_table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let refresh_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "authorizationCodeId".clone(), "authorizationCodeId".clone())
+    let access_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthAccessToken".clone(), "authorizationCodeId".clone(), authorization_code_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let refresh_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthRefreshToken".clone(), "authorizationCodeId".clone(), authorization_code_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match access_bind.clone() {
+        .Ok(bind) => {
+            let _ = try { sql.exec("DELETE FROM ${access_table} WHERE ${quote_ident(access_col)} = ?", [bind.clone()])? } catch { _ => 0i64 }
+        },
+        .Err(_) => (),
+    }
+    match refresh_bind {
+        .Ok(bind) => {
+            let _ = try { sql.exec("DELETE FROM ${refresh_table} WHERE ${quote_ident(refresh_col)} = ?", [bind])? } catch { _ => 0i64 }
+        },
+        .Err(_) => (),
+    }
+    match access_bind {
+        .Ok(bind) => {
+            let _ = try { sql.exec("DELETE FROM ${access_table} WHERE ${quote_ident(access_col)} = ?", [bind])? } catch { _ => 0i64 }
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn oauth_token_delete_family_access(
+    config: Config,
+    client_id: str,
+    user_id: str,
+) -> () needs { sql.Db } {
+    let access_table: str = oauthp_table(config.clone(), "oauthAccessToken".clone())
+    let access_client: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "clientId".clone(), "clientId".clone())
+    let access_user: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "userId".clone(), "userId".clone())
+    let access_refresh: str = oauthp_column(config.clone(), "oauthAccessToken".clone(), "refreshId".clone(), "refreshId".clone())
+    let client_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthAccessToken".clone(), "clientId".clone(), client_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthAccessToken".clone(), "userId".clone(), user_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match client_bind {
+        .Ok(cb) => match user_bind {
+            .Ok(ub) => {
+                let statement: str = "DELETE FROM ${access_table} WHERE ${quote_ident(access_client)} = ? AND ${quote_ident(access_user)} = ? AND ${quote_ident(access_refresh)} IS NOT NULL"
+                let _ = try { sql.exec(statement, [cb, ub])? } catch { _ => 0i64 }
+            },
+            .Err(_) => (),
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn oauth_token_invalidate_family(
+    config: Config,
+    client_id: str,
+    user_id: str,
+) -> () needs { sql.Db } {
+    oauth_token_delete_family_access(config.clone(), client_id.clone(), user_id.clone())
+    let refresh_table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let refresh_client: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "clientId".clone(), "clientId".clone())
+    let refresh_user: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "userId".clone(), "userId".clone())
+    let client_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthRefreshToken".clone(), "clientId".clone(), client_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthRefreshToken".clone(), "userId".clone(), user_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match client_bind {
+        .Ok(cb) => match user_bind {
+            .Ok(ub) => {
+                let statement: str = "DELETE FROM ${refresh_table} WHERE ${quote_ident(refresh_client)} = ? AND ${quote_ident(refresh_user)} = ?"
+                let _ = try { sql.exec(statement, [cb, ub])? } catch { _ => 0i64 }
+            },
+            .Err(_) => (),
+        },
+        .Err(_) => (),
+    }
+    oauth_token_delete_family_access(config, client_id, user_id)
+}
+
+pub fn oauth_token_mark_refresh_rotated(
+    config: Config,
+    id: str,
+    revoked_at: str,
+    rotated_at: str,
+    replay_expires_at: Option<str>,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let id_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "id".clone(), "id".clone())
+    let revoked_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "revoked".clone(), "revoked".clone())
+    let rotated_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "rotatedAt".clone(), "rotatedAt".clone())
+    let replay_exp_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "rotationReplayExpiresAt".clone(), "rotationReplayExpiresAt".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "id".clone(), id)?
+    let revoked_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "revoked".clone(), revoked_at)?
+    let rotated_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "rotatedAt".clone(), rotated_at)?
+    let statement: str = match replay_expires_at {
+        .Some(value) => {
+            let replay_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "rotationReplayExpiresAt".clone(), value)?
+            let sql_text: str = "UPDATE ${table} SET ${quote_ident(revoked_col)} = ?, ${quote_ident(rotated_col)} = ?, ${quote_ident(replay_exp_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(revoked_col)} IS NULL"
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(sql_text, [revoked_bind, rotated_bind, replay_bind, id_bind])?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            return match result {
+                .Ok(changes) => changes > 0i64,
+                .Err(_) => fail oauthp_storage_error(),
+            }
+        },
+        .None => "UPDATE ${table} SET ${quote_ident(revoked_col)} = ?, ${quote_ident(rotated_col)} = ?, ${quote_ident(replay_exp_col)} = NULL WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(revoked_col)} IS NULL".clone(),
+    };
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [revoked_bind, rotated_bind, id_bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(changes) => changes > 0i64,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_revoke_refresh_cas(
+    config: Config,
+    id: str,
+    revoked_at: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let id_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "id".clone(), "id".clone())
+    let revoked_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "revoked".clone(), "revoked".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "id".clone(), id)?
+    let revoked_bind: sql.Val = bind_field_text(config.clone(), "oauthRefreshToken".clone(), "revoked".clone(), revoked_at)?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(revoked_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(revoked_col)} IS NULL"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [revoked_bind, id_bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(changes) => changes > 0i64,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_token_store_rotation_replay(
+    config: Config,
+    id: str,
+    encrypted_response: str,
+) -> () needs { sql.Db } {
+    let table: str = oauthp_table(config.clone(), "oauthRefreshToken".clone())
+    let id_col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "id".clone(), "id".clone())
+    let col: str = oauthp_column(config.clone(), "oauthRefreshToken".clone(), "rotationReplayResponse".clone(), "rotationReplayResponse".clone())
+    let id_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "oauthRefreshToken".clone(), "id".clone(), id)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match id_bind {
+        .Ok(bind) => {
+            let statement: str = "UPDATE ${table} SET ${quote_ident(col)} = ? WHERE ${quote_ident(id_col)} = ?"
+            let _ = try { sql.exec(statement, [sql.text(encrypted_response), bind])? } catch { _ => 0i64 }
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn oauth_token_find_device_oauth(
+    config: Config,
+    device_code: str,
+) -> Option<OAuthDeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "deviceCode".clone())
+    let col: str = oauthp_column(config.clone(), "deviceCode".clone(), "deviceCode".clone(), "deviceCode".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "deviceCode".clone(), "deviceCode".clone(), device_code)?
+    let statement: str = "SELECT ${oauth_token_select(config.clone(), "deviceCode".clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthDeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthDeviceCodeRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DPoP proof validation and replay protection
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct OAuthDpopProof {
+    pub jkt: str,
+    pub replay_key: str,
+    pub expires_at_ms: i64,
+}
+
+pub fn oauth_token_ascii_upper(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            std.text.push_byte(mut out, b - 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn oauth_token_dpop_signing_algorithms(config: Config) -> Vec<str> {
+    let configured: Vec<str> = config.oauth_provider.dpop_signing_algorithms.clone()
+    if configured.len() > 0u64 {
+        return configured
+    }
+    let defaults: Vec<str> = Vec.new<str>()
+    defaults.push("EdDSA".clone())
+    defaults.push("ES256".clone())
+    defaults.push("ES512".clone())
+    defaults.push("PS256".clone())
+    defaults.push("RS256".clone())
+    defaults
+}
+
+pub fn oauth_token_dpop_signing_alg_supported(alg: str) -> bool {
+    alg == "EdDSA"
+        || alg == "ES256"
+        || alg == "ES512"
+        || alg == "PS256"
+        || alg == "RS256"
+}
+
+pub fn oauth_token_dpop_thumbprint(jwk: std.json.Value) -> Option<str> {
+    let kty: str = oauthp_json_str(jwk.clone(), "kty".clone()) ?? "".clone()
+    let canonical: str = if kty == "EC" {
+        let crv: str = oauthp_json_str(jwk.clone(), "crv".clone()) ?? "".clone()
+        let x: str = oauthp_json_str(jwk.clone(), "x".clone()) ?? "".clone()
+        let y: str = oauthp_json_str(jwk.clone(), "y".clone()) ?? "".clone()
+        if crv.is_empty() || x.is_empty() || y.is_empty() {
+            return Option.None
+        }
+        "{\"crv\":${json_quote(crv)},\"kty\":\"EC\",\"x\":${json_quote(x)},\"y\":${json_quote(y)}}"
+    } else if kty == "OKP" {
+        let crv: str = oauthp_json_str(jwk.clone(), "crv".clone()) ?? "".clone()
+        let x: str = oauthp_json_str(jwk.clone(), "x".clone()) ?? "".clone()
+        if crv.is_empty() || x.is_empty() {
+            return Option.None
+        }
+        "{\"crv\":${json_quote(crv)},\"kty\":\"OKP\",\"x\":${json_quote(x)}}"
+    } else if kty == "RSA" {
+        let e: str = oauthp_json_str(jwk.clone(), "e".clone()) ?? "".clone()
+        let n: str = oauthp_json_str(jwk.clone(), "n".clone()) ?? "".clone()
+        if e.is_empty() || n.is_empty() {
+            return Option.None
+        }
+        "{\"e\":${json_quote(e)},\"kty\":\"RSA\",\"n\":${json_quote(n)}}"
+    } else {
+        return Option.None
+    };
+    Option.Some(oauthp_sha256_b64url(canonical))
+}
+
+pub fn oauth_token_dpop_jwk_has_private(jwk: std.json.Value) -> bool {
+    for field in [
+        "d".clone(),
+        "p".clone(),
+        "q".clone(),
+        "dp".clone(),
+        "dq".clone(),
+        "qi".clone(),
+        "oth".clone(),
+        "k".clone(),
+        "priv".clone(),
+    ] {
+        if oauthp_json_field(jwk.clone(), field.clone()) is Option.Some { .. } {
+            return true
+        }
+    }
+    false
+}
+
+pub fn oauth_token_normalize_dpop_htu(url: str) -> Result<str, str> {
+    let parts: OAuthUrlParts = match oauthp_url_parse(url.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err("DPoP proof htu is invalid".clone()),
+    };
+    match parts.fragment.clone() {
+        .Some(fragment) => if !fragment.is_empty() {
+            return Result.Err("DPoP proof htu must not contain a fragment".clone())
+        },
+        .None => (),
+    }
+    let path: str = if parts.path.is_empty() {
+        "/".clone()
+    } else {
+        parts.path.clone()
+    };
+    Result.Ok("${parts.origin}${path}")
+}
+
+pub fn oauth_token_reserve_dpop_replay(
+    config: Config,
+    proof: OAuthDpopProof,
+) -> Result<(), str> needs { sql.Db, std.sys.Clock } {
+    if config.id_generation is IdGeneration.Serial {
+        // Matches upstream: database-generated serial ids cannot enforce a
+        // derived primary-key reservation (warned, not single use).
+        return Result.Ok(())
+    }
+    let identifier: str = "dpop-proof:${proof.replay_key}"
+    let stored_identifier: str = process_verification_identifier(config.clone(), identifier.clone())
+    let namespaced: str = "reserve:${identifier}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(namespaced.clone()).view_of())
+    let id: str = if config.id_generation is IdGeneration.Uuid {
+        let raw: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            raw[i] = digest[i]
+            i += 1u64
+        }
+        raw[6u64] = (raw[6u64] & 0x0fu8) | 0x50u8
+        raw[8u64] = (raw[8u64] & 0x3fu8) | 0x80u8
+        let hex: str = std.enc.hex_str(raw)
+        "${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}"
+    } else {
+        let slice: [u8; 24] = [0u8; 24]
+        let i: u64 = 0u64
+        while i < 24u64 {
+            slice[i] = digest[i]
+            i += 1u64
+        }
+        std.enc.base64_str(slice, std.enc.Base64.UrlNoPad)
+    };
+    let now_ms: i64 = oauthp_now_ms()
+    let now_iso: str = oauthp_iso_from_ms(now_ms)
+    let expires_iso: str = oauthp_iso_from_ms(proof.expires_at_ms)
+    let table: str = oauthp_table(config.clone(), "verification".clone())
+    let id_col: str = oauthp_column(config.clone(), "verification".clone(), "id".clone(), "id".clone())
+    let identifier_col: str = oauthp_column(config.clone(), "verification".clone(), "identifier".clone(), "identifier".clone())
+    let value_col: str = oauthp_column(config.clone(), "verification".clone(), "value".clone(), "value".clone())
+    let expires_col: str = oauthp_column(config.clone(), "verification".clone(), "expiresAt".clone(), "expiresAt".clone())
+    let created_col: str = oauthp_column(config.clone(), "verification".clone(), "createdAt".clone(), "createdAt".clone())
+    let updated_col: str = oauthp_column(config.clone(), "verification".clone(), "updatedAt".clone(), "updatedAt".clone())
+    let id_bind: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(config.clone(), "verification".clone(), "id".clone(), id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match id_bind {
+        .Ok(bind) => {
+            let statement: str = "INSERT INTO ${table} (${quote_ident(id_col)}, ${quote_ident(identifier_col)}, ${quote_ident(value_col)}, ${quote_ident(expires_col)}, ${quote_ident(created_col)}, ${quote_ident(updated_col)}) VALUES (?, ?, ?, ?, ?, ?)"
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, [bind, sql.text(stored_identifier), sql.text(proof.replay_key), sql.text(expires_iso), sql.text(now_iso.clone()), sql.text(now_iso)])?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match result {
+                .Ok(_) => Result.Ok(()),
+                .Err(sql.Error.UniqueViolation) => Result.Err(
+                    "DPoP proof jti has already been used".clone(),
+                ),
+                .Err(_) => Result.Err("DPoP proof replay store unavailable".clone()),
+            }
+        },
+        .Err(_) => Result.Err("DPoP proof replay store unavailable".clone()),
+    }
+}
+
+pub fn oauth_token_verify_dpop(
+    config: Config,
+    proof_jwt: str,
+    method: str,
+    url: str,
+    access_token: Option<str>,
+    expected_jkt: Option<str>,
+    require_ath: bool,
+    reserve_replay: bool,
+) -> Result<OAuthDpopProof, str> needs { sql.Db, std.sys.Clock } {
+    if proof_jwt.is_empty() || proof_jwt.split(".").len() != 3u64 {
+        return Result.Err("DPoP proof must be a compact JWT".clone())
+    }
+    let parts: Vec<str> = proof_jwt.split(".")
+    let header_value: Option<std.json.Value> = oauthp_decode_jwt_part(parts[0u64].clone())
+    let header: std.json.Value = match header_value {
+        .Some(value) if value is .Object { .. } => value,
+        .Some(_) => return Result.Err("DPoP proof header is invalid".clone()),
+        .None => return Result.Err("DPoP proof header is invalid".clone()),
+    };
+    let typ: str = oauthp_json_str(header.clone(), "typ".clone()) ?? "".clone()
+    if typ != "dpop+jwt" {
+        return Result.Err("DPoP proof typ must be \"dpop+jwt\"".clone())
+    }
+    let alg: str = oauthp_json_str(header.clone(), "alg".clone()) ?? "".clone()
+    if alg.is_empty() || alg == "none" || alg.starts_with("HS".clone()) {
+        return Result.Err("DPoP proof must use an asymmetric JWS algorithm".clone())
+    }
+    let supported: Vec<str> = oauth_token_dpop_signing_algorithms(config.clone())
+    if !supported.contains(alg.clone()) || !oauth_token_dpop_signing_alg_supported(alg.clone()) {
+        return Result.Err("DPoP proof uses an unsupported JWS algorithm".clone())
+    }
+    let jwk_value: Option<std.json.Value> = oauthp_json_field(header.clone(), "jwk".clone())
+    let jwk: std.json.Value = match jwk_value {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err("DPoP proof header must include a public jwk".clone()),
+    };
+    let kty: str = oauthp_json_str(jwk.clone(), "kty".clone()) ?? "".clone()
+    if kty == "oct" || kty.is_empty() {
+        return Result.Err("DPoP proof jwk must be asymmetric".clone())
+    }
+    if oauth_token_dpop_jwk_has_private(jwk.clone()) {
+        return Result.Err("DPoP proof jwk must not contain private key material".clone())
+    }
+    let verified: Result<str, AuthError> = jose_verify_with_public_jwk(
+        proof_jwt.clone(),
+        alg.clone(),
+        jwk.encode(),
+    );
+    match verified {
+        .Ok(_) => (),
+        .Err(_) => return Result.Err("DPoP proof signature is invalid".clone()),
+    }
+    let payload_value: Option<std.json.Value> = oauthp_decode_jwt_part(parts[1u64].clone())
+    let payload: std.json.Value = match payload_value {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err("DPoP proof signature is invalid".clone()),
+    };
+    let htm: str = oauthp_json_str(payload.clone(), "htm".clone()) ?? "".clone()
+    let htu: str = oauthp_json_str(payload.clone(), "htu".clone()) ?? "".clone()
+    let jti: str = oauthp_json_str(payload.clone(), "jti".clone()) ?? "".clone()
+    let iat_opt: Option<i64> = oauthp_json_i64(payload.clone(), "iat".clone())
+    if htm.is_empty() || htu.is_empty() || jti.is_empty() || iat_opt.clone() is Option.None {
+        return Result.Err("DPoP proof must include htm, htu, jti, and iat claims".clone())
+    }
+    let iat: i64 = iat_opt.unwrap_or(0i64)
+    if jti.len > OAUTH_TOKEN_MAX_JTI_LENGTH {
+        return Result.Err("DPoP proof jti is too large".clone())
+    }
+    if oauth_token_ascii_upper(htm.clone()) != oauth_token_ascii_upper(method.clone()) {
+        return Result.Err("DPoP proof htm does not match the request method".clone())
+    }
+    let normalized_htu: str = match oauth_token_normalize_dpop_htu(url.clone()) {
+        .Ok(value) => value,
+        .Err(message) => return Result.Err(message),
+    };
+    let proof_htu: str = match oauth_token_normalize_dpop_htu(htu.clone()) {
+        .Ok(value) => value,
+        .Err(message) => return Result.Err(message),
+    };
+    if proof_htu != normalized_htu {
+        return Result.Err("DPoP proof htu does not match the request URL".clone())
+    }
+    let now: i64 = oauthp_now_seconds()
+    let max_age: i64 = config.oauth_provider.dpop_proof_max_age_seconds.to_i64()
+    if iat > now + 5i64 || now - iat > max_age {
+        return Result.Err("DPoP proof iat is outside the accepted window".clone())
+    }
+    let ath: Option<str> = match oauthp_json_field(payload.clone(), "ath".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        _ => Option.None,
+    };
+    if require_ath && ath.clone() is Option.None {
+        return Result.Err("DPoP proof must include an ath claim".clone())
+    }
+    match access_token.clone() {
+        .Some(token) => {
+            let expected_ath: str = oauthp_sha256_b64url(token)
+            match ath.clone() {
+                .Some(found) => if found != expected_ath {
+                    return Result.Err("DPoP proof ath does not match the access token".clone())
+                },
+                .None => return Result.Err("DPoP proof ath does not match the access token".clone()),
+            }
+        },
+        .None => (),
+    }
+    let jkt: str = match oauth_token_dpop_thumbprint(jwk.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err("DPoP proof header must include a public jwk".clone()),
+    };
+    match expected_jkt.clone() {
+        .Some(expected) => if expected != jkt {
+            return Result.Err("DPoP proof key does not match the bound token".clone())
+        },
+        .None => (),
+    }
+    let replay_input: str = "${jkt}\n${oauth_token_ascii_upper(htm.clone())}\n${normalized_htu}\n${jti}"
+    let replay_key: str = oauthp_sha256_b64url(replay_input)
+    let proof: OAuthDpopProof = OAuthDpopProof {
+        jkt: jkt,
+        replay_key: replay_key,
+        expires_at_ms: (iat + max_age + 1i64) * 1000i64,
+    };
+    if reserve_replay {
+        match oauth_token_reserve_dpop_replay(config, proof.clone()) {
+            .Ok(()) => (),
+            .Err(message) => return Result.Err(message),
+        }
+    }
+    Result.Ok(proof)
+}
+
+pub fn oauth_token_quote_auth_param(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 92u8 || b == 34u8 {
+            out.push("\\")
+        }
+        std.text.push_byte(mut out, b)
+        i += 1u64
+    }
+    out
+}
+
+pub fn oauth_token_format_challenge_description(value: str) -> str {
+    let out: str = ""
+    let mut_space: bool = false
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let allowed: bool = (b >= 32u8 && b <= 33u8)
+            || (b >= 35u8 && b <= 91u8)
+            || (b >= 93u8 && b <= 126u8)
+        if allowed {
+            if mut_space && out.len > 0u64 {
+                out.push(" ")
+            }
+            mut_space = false
+            if b == 34u8 {
+                std.text.push_byte(mut out, 39u8)
+            } else {
+                std.text.push_byte(mut out, b)
+            }
+        } else {
+            mut_space = true
+        }
+        i += 1u64
+    }
+    out.trim().clone()
+}
+
+pub fn oauth_token_build_dpop_challenge(
+    config: Config,
+    error_code: str,
+    description: str,
+) -> str {
+    let algs: Vec<str> = oauth_token_dpop_signing_algorithms(config)
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < algs.len() {
+        if i > 0u64 {
+            joined.push(" ")
+        }
+        joined.push(algs[i].clone())
+        i += 1u64
+    }
+    let desc: str = oauth_token_format_challenge_description(description)
+    if desc.is_empty() {
+        "DPoP error=\"${oauth_token_quote_auth_param(error_code)}\", algs=\"${oauth_token_quote_auth_param(joined)}\""
+    } else {
+        "DPoP error=\"${oauth_token_quote_auth_param(error_code)}\", error_description=\"${desc}\", algs=\"${oauth_token_quote_auth_param(joined)}\""
+    }
+}
+
+pub fn oauth_token_unauthorized_dpop(
+    config: Config,
+    error_code: str,
+    description: str,
+) -> Reply {
+    oauth_token_challenge_reply(
+        401u16,
+        error_code,
+        description.clone(),
+        oauth_token_build_dpop_challenge(config, error_code, description),
+    )
+}
+
+pub fn oauth_token_confirmation_jkt(confirmation: Option<str>) -> Option<str> {
+    match confirmation {
+        .Some(raw) => match oauthp_json_parse(raw) {
+            .Some(value) => match oauthp_json_str(value, "jkt".clone()) {
+                .Some(jkt) => if jkt.is_empty() { Option.None } else { Option.Some(jkt) },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn oauth_token_token_type(confirmation: Option<str>) -> str {
+    match oauth_token_confirmation_jkt(confirmation) {
+        .Some(_) => "DPoP".clone(),
+        .None => "Bearer".clone(),
+    }
+}
+
+pub fn oauth_token_confirmation_json(jkt: str) -> str {
+    "{\"jkt\":${json_quote(jkt)}}"
+}
+
+pub fn oauth_token_client_requires_dpop(client: OAuthClientRow) -> bool {
+    if client.dpop_bound_access_tokens == Option.Some(true) {
+        return true
+    }
+    match client.metadata.clone() {
+        .Some(raw) => match oauthp_json_parse(raw) {
+            .Some(value) => oauthp_json_bool(value, "dpop_bound_access_tokens".clone()) == Option.Some(true),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JWT / OIDC helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum OAuthJwtVerify {
+    Valid { claims_json: str },
+    InvalidClaims,
+    InvalidSignature,
+}
+
+pub fn oauth_token_alg_name(config: Config) -> str {
+    if config.oauth_provider.disable_jwt_plugin {
+        return "HS256".clone()
+    }
+    jwt_algorithm_name(config.jwt.key_pair_config.alg)
+}
+
+pub fn oauth_token_decrypt_client_secret(
+    config: Config,
+    stored: str,
+) -> Option<str> {
+    match oauthp_store_client_secret_method(config.oauth_provider.clone()) {
+        .Encrypted => {
+            let opened: Option<str> = try {
+                Option.Some(open_sealed(stored, config.keys.clone())?)
+            } catch {
+                _ => Option.None,
+            };
+            opened
+        },
+        .Hashed => Option.None,
+    }
+}
+
+pub fn oauth_token_oidc_hash(token: str, alg: str) -> str {
+    let input: Vec<u8> = std.bytes.of_str(token)
+    let hash_alg: str = if alg == "EdDSA" || alg.ends_with("512".clone()) {
+        "sha512".clone()
+    } else if alg.ends_with("384".clone()) {
+        "sha384".clone()
+    } else {
+        "sha256".clone()
+    };
+    match jose_hash_bytes(hash_alg, input) {
+        .Some(digest) => {
+            let half: u64 = digest.len() / 2u64
+            let slice: Vec<u8> = Vec.with_capacity<u8>(half)
+            let i: u64 = 0u64
+            while i < half {
+                slice.push(digest[i].clone())
+                i += 1u64
+            }
+            std.enc.base64_str(slice.view_of(), std.enc.Base64.UrlNoPad)
+        },
+        .None => oauthp_sha256_b64url(token),
+    }
+}
+
+pub fn oauth_token_hs256_sign(
+    secret: str,
+    header_json: str,
+    payload_json: str,
+) -> str needs { std.sys.Random } {
+    let header_bytes: Vec<u8> = std.bytes.of_str(header_json)
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload_json)
+    let header_b64: str = std.enc.base64_str(header_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let payload_b64: str = std.enc.base64_str(payload_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    let message: Vec<u8> = std.bytes.of_str(signing_input.clone())
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    let sig_b64: str = std.enc.base64_str(mac, std.enc.Base64.UrlNoPad)
+    "${signing_input}.${sig_b64}"
+}
+
+pub fn oauth_token_hs256_verify(secret: str, token: str) -> Option<str> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let header_value: Option<std.json.Value> = oauthp_decode_jwt_part(parts[0u64].clone())
+    let header: std.json.Value = match header_value {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    if oauthp_json_str(header, "alg".clone()) != Option.Some("HS256".clone()) {
+        return Option.None
+    }
+    let signing_input: str = "${parts[0u64]}.${parts[1u64]}"
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    let message: Vec<u8> = std.bytes.of_str(signing_input)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    let expected: str = std.enc.base64_str(mac, std.enc.Base64.UrlNoPad)
+    if !oauthp_constant_time_equal(expected, parts[2u64].clone()) {
+        return Option.None
+    }
+    let payload: Option<std.json.Value> = oauthp_decode_jwt_part(parts[1u64].clone())
+    match payload {
+        .Some(value) if value is .Object { .. } => Option.Some(value.encode()),
+        _ => Option.None,
+    }
+}
+
+pub fn oauth_token_subject_identifier(
+    config: Config,
+    user_id: str,
+    client: OAuthClientRow,
+) -> str {
+    let settings: OAuthProviderSettings = config.oauth_provider
+    if client.subject_type.clone() != Option.Some("pairwise".clone()) {
+        return user_id.clone()
+    }
+    let secret: str = match settings.pairwise_secret.clone() {
+        .Some(value) => value,
+        .None => return user_id.clone(),
+    };
+    let uris: Vec<str> = oauthp_parse_string_array(client.redirect_uris.clone())
+    if uris.len() == 0u64 {
+        return user_id.clone()
+    }
+    let sector: str = match oauthp_url_parse(uris[0u64].clone()) {
+        .Some(parts) => parts.host,
+        .None => return user_id.clone(),
+    };
+    oauthp_make_signature("${sector}.${user_id}", secret)
+}
+
+pub fn oauth_token_push_opt_str(
+    mut out: str,
+    mut first: bool,
+    key: str,
+    value: Option<str>,
+) -> bool {
+    match value {
+        .Some(text) => json_object_entry(mut out, first, key, json_quote(text)),
+        .None => first,
+    }
+}
+
+pub fn oauth_token_split_display_name(name: str) -> Option<(str, str)> {
+    if name.is_empty() {
+        return Option.None
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    for part in name.split(" ") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() <= 1u64 {
+        return Option.None
+    }
+    let given: str = ""
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        if i > 0u64 {
+            given.push(" ")
+        }
+        given.push(parts[i].clone())
+        i += 1u64
+    }
+    Option.Some((given, parts[parts.len() - 1u64].clone()))
+}
+
+pub fn oauth_token_standard_claims_json(
+    user: User,
+    scopes: Vec<str>,
+    requested: Vec<str>,
+) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(user.id.clone()))
+    let includes_profile: bool = scopes.contains("profile".clone())
+    let includes_email: bool = scopes.contains("email".clone())
+    if includes_profile || requested.contains("name".clone()) {
+        mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(user.name.clone()))
+    }
+    if includes_profile || requested.contains("picture".clone()) {
+        match user.image.clone() {
+            .Some(image) => mut_first = json_object_entry(mut out, mut_first, "picture".clone(), json_quote(image)),
+            .None => (),
+        }
+    }
+    let split: Option<(str, str)> = oauth_token_split_display_name(user.name.clone())
+    if includes_profile || requested.contains("given_name".clone()) {
+        match split.clone() {
+            .Some(pair) => mut_first = json_object_entry(mut out, mut_first, "given_name".clone(), json_quote(pair.0)),
+            .None => (),
+        }
+    }
+    if includes_profile || requested.contains("family_name".clone()) {
+        match split {
+            .Some(pair) => mut_first = json_object_entry(mut out, mut_first, "family_name".clone(), json_quote(pair.1)),
+            .None => (),
+        }
+    }
+    if includes_email || requested.contains("email".clone()) {
+        mut_first = json_object_entry(mut out, mut_first, "email".clone(), json_quote(user.email.clone()))
+    }
+    if includes_email || requested.contains("email_verified".clone()) {
+        mut_first = json_object_entry(mut out, mut_first, "email_verified".clone(), if user.email_verified { "true".clone() } else { "false".clone() })
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_token_audience_identifiers(
+    config: Config,
+    resources: Vec<str>,
+    scopes: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for resource in resources.clone() {
+        if !out.contains(resource.clone()) {
+            out.push(resource.clone())
+        }
+    }
+    if scopes.contains("openid".clone()) {
+        let userinfo: str = oauthp_endpoint_url(config, "/oauth2/userinfo".clone())
+        if !out.contains(userinfo.clone()) {
+            out.push(userinfo)
+        }
+    }
+    out
+}
+
+pub fn oauth_token_audience_json(identifiers: Vec<str>) -> str {
+    if identifiers.len() == 1u64 {
+        return json_quote(identifiers[0u64].clone())
+    }
+    oauthp_encode_string_array(identifiers)
+}
+
+pub fn oauth_token_validate_resources(
+    config: Config,
+    resources: Vec<str>,
+) -> Result<(), AuthError> {
+    let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
+    for resource in resources {
+        if resource == userinfo {
+            continue
+        }
+        return Result.Err(oauth_token_error(
+            400u16,
+            "invalid_target".clone(),
+            "requested resource ${resource} is not configured".clone(),
+        ))
+    }
+    Result.Ok(())
+}
+
+pub fn oauth_token_audience_allowed(config: Config, aud: Option<std.json.Value>) -> bool {
+    let userinfo: str = oauthp_endpoint_url(config, "/oauth2/userinfo".clone())
+    match aud {
+        .None => false,
+        .Some(.Str { value }) => value == userinfo,
+        .Some(.List { items }) => {
+            if items.len() == 0u64 {
+                return false
+            }
+            let mut_i: u64 = 0u64
+            while mut_i < items.len() {
+                match items[mut_i].clone() {
+                    .Str { value } => if value != userinfo {
+                        return false
+                    },
+                    _ => return false,
+                }
+                mut_i += 1u64
+            }
+            true
+        },
+        .Some(_) => false,
+    }
+}
+
+pub fn oauth_token_sign_id_token(
+    config: Config,
+    user: User,
+    client: OAuthClientRow,
+    scopes: Vec<str>,
+    nonce: Option<str>,
+    session_id: Option<str>,
+    auth_time_ms: Option<i64>,
+    access_token: Option<str>,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if config.oauth_provider.disable_jwt_plugin && client.client_secret.clone() is Option.None {
+        return Result.Ok(Option.None)
+    }
+    let iat: i64 = oauthp_now_seconds()
+    let exp: i64 = iat + config.oauth_provider.id_token_expires_in_seconds.to_i64()
+    let sub: str = oauth_token_subject_identifier(config.clone(), user.id.clone(), client.clone())
+    let alg: str = oauth_token_alg_name(config.clone())
+    let at_hash: Option<str> = match access_token.clone() {
+        .Some(token) => Option.Some(oauth_token_oidc_hash(token, alg.clone())),
+        .None => Option.None,
+    };
+    let emit_sid: bool = client.enable_end_session == Option.Some(true)
+        || match client.backchannel_logout_uri.clone() {
+            .Some(uri) => !uri.is_empty(),
+            .None => false,
+        };
+    let out: str = "{"
+    let mut_first: bool = true
+    match auth_time_ms.clone() {
+        .Some(ms) => {
+            let secs: i64 = ms / 1000i64
+            mut_first = json_object_entry(mut out, mut_first, "auth_time".clone(), std.text.show(secs))
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "acr".clone(), "\"0\"".clone())
+    match at_hash.clone() {
+        .Some(hash) => mut_first = json_object_entry(mut out, mut_first, "at_hash".clone(), json_quote(hash)),
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "iss".clone(), json_quote(oauthp_issuer(config.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(sub))
+    mut_first = json_object_entry(mut out, mut_first, "aud".clone(), json_quote(client.client_id.clone()))
+    match nonce.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "nonce".clone(), json_quote(value)),
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "iat".clone(), std.text.show(iat))
+    mut_first = json_object_entry(mut out, mut_first, "exp".clone(), std.text.show(exp))
+    if emit_sid {
+        match session_id.clone() {
+            .Some(value) => mut_first = json_object_entry(mut out, mut_first, "sid".clone(), json_quote(value)),
+            .None => (),
+        }
+    }
+    out.push("}")
+    let _ = mut_first
+    if config.oauth_provider.disable_jwt_plugin {
+        let stored: str = client.client_secret.clone().unwrap_or("".clone())
+        let secret: str = match oauth_token_decrypt_client_secret(config.clone(), stored) {
+            .Some(value) => value,
+            .None => return Result.Err(oauth_token_error(
+                500u16,
+                "server_error".clone(),
+                "Failed to decrypt client secret".clone(),
+            )),
+        };
+        let header: str = "{\"alg\":\"HS256\"}"
+        return Result.Ok(Option.Some(oauth_token_hs256_sign(secret, header, out)))
+    }
+    let signed: Result<str, AuthError> = try {
+        Result.Ok(jwt_sign_payload(
+            config.clone(),
+            config.jwt.clone(),
+            out,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match signed {
+        .Ok(token) => Result.Ok(Option.Some(token)),
+        .Err(err) => Result.Err(err),
+    }
+}
+
+pub fn oauth_token_sign_access_jwt(
+    config: Config,
+    user: Option<User>,
+    client: OAuthClientRow,
+    audience_json: str,
+    scopes: Vec<str>,
+    iat: i64,
+    exp: i64,
+    session_id: Option<str>,
+    confirmation: Option<str>,
+) -> Result<str, AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let sub: str = match user.clone() {
+        .Some(value) => value.id.clone(),
+        .None => client.client_id.clone(),
+    };
+    let scope_text: str = ""
+    let i: u64 = 0u64
+    while i < scopes.len() {
+        if i > 0u64 {
+            scope_text.push(" ")
+        }
+        scope_text.push(scopes[i].clone())
+        i += 1u64
+    }
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(sub))
+    mut_first = json_object_entry(mut out, mut_first, "aud".clone(), audience_json)
+    mut_first = json_object_entry(mut out, mut_first, "client_id".clone(), json_quote(client.client_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "azp".clone(), json_quote(client.client_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "scope".clone(), json_quote(scope_text))
+    match session_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "sid".clone(), json_quote(value)),
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "iss".clone(), json_quote(oauthp_issuer(config.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "iat".clone(), std.text.show(iat))
+    mut_first = json_object_entry(mut out, mut_first, "exp".clone(), std.text.show(exp))
+    let jti_res: Result<str, AuthError> = try {
+        Result.Ok(new_random_alphanumeric(32u64)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let jti: str = match jti_res {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    mut_first = json_object_entry(mut out, mut_first, "jti".clone(), json_quote(jti))
+    match confirmation.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "cnf".clone(), value),
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    let signed: Result<str, AuthError> = try {
+        Result.Ok(jwt_sign_payload(
+            config.clone(),
+            config.jwt.clone(),
+            out,
+            Option.Some("at+jwt".clone()),
+            Option.None,
+            Option.None,
+            Option.None,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    signed
+}
+
+pub fn oauth_token_sign_logout_token(
+    config: Config,
+    client_id: str,
+    sub: str,
+    sid: str,
+    iat: i64,
+    exp: i64,
+) -> Result<str, AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let jti_res: Result<str, AuthError> = try {
+        Result.Ok(new_random_alphanumeric(32u64)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let jti: str = match jti_res {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "iss".clone(), json_quote(oauthp_issuer(config.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "aud".clone(), json_quote(client_id))
+    mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(sub))
+    mut_first = json_object_entry(mut out, mut_first, "sid".clone(), json_quote(sid))
+    mut_first = json_object_entry(mut out, mut_first, "iat".clone(), std.text.show(iat))
+    mut_first = json_object_entry(mut out, mut_first, "exp".clone(), std.text.show(exp))
+    mut_first = json_object_entry(mut out, mut_first, "jti".clone(), json_quote(jti))
+    mut_first = json_object_entry(mut out, mut_first, "events".clone(), "{\"${OAUTH_TOKEN_BACKCHANNEL_EVENT}\":{}}".clone())
+    out.push("}")
+    let _ = mut_first
+    let signed: Result<str, AuthError> = try {
+        Result.Ok(jwt_sign_payload(
+            config.clone(),
+            config.jwt.clone(),
+            out,
+            Option.Some(OAUTH_TOKEN_LOGOUT_TYP.clone()),
+            Option.None,
+            Option.None,
+            Option.None,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    signed
+}
+
+pub fn oauth_token_verify_jwt(
+    config: Config,
+    token: str,
+) -> OAuthJwtVerify needs { sql.Db, std.sys.Clock } {
+    if config.oauth_provider.disable_jwt_plugin {
+        return OAuthJwtVerify.InvalidSignature
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return OAuthJwtVerify.InvalidSignature
+    }
+    let header_value: Option<std.json.Value> = oauthp_decode_jwt_part(parts[0u64].clone())
+    let header: std.json.Value = match header_value {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return OAuthJwtVerify.InvalidSignature,
+    };
+    let kid: str = oauthp_json_str(header.clone(), "kid".clone()) ?? "".clone()
+    if kid.is_empty() {
+        return OAuthJwtVerify.InvalidSignature
+    }
+    let found: Result<Option<JwkRow>, AuthError> = try {
+        Result.Ok(jwt_find_key_by_kid(config.clone(), kid.clone())?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let row: JwkRow = match found {
+        .Ok(.Some(value)) => value,
+        _ => return OAuthJwtVerify.InvalidSignature,
+    };
+    let alg: str = jwt_key_alg(config.clone(), config.jwt.clone(), row.clone())
+    let verified: Result<str, AuthError> = jose_verify_with_public_jwk(
+        token.clone(),
+        alg.clone(),
+        row.public_key.clone(),
+    );
+    let claims_text: str = match verified {
+        .Ok(value) => value,
+        .Err(_) => return OAuthJwtVerify.InvalidSignature,
+    };
+    let claims: std.json.Value = match oauthp_json_parse(claims_text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return OAuthJwtVerify.InvalidSignature,
+    };
+    let expected_issuer: str = oauthp_issuer(config.clone())
+    match oauthp_json_str(claims.clone(), "iss".clone()) {
+        .Some(issuer) => if issuer != expected_issuer {
+            return OAuthJwtVerify.InvalidSignature
+        },
+        .None => return OAuthJwtVerify.InvalidSignature,
+    }
+    let now: i64 = oauthp_now_seconds()
+    match oauthp_json_field(claims.clone(), "exp".clone()) {
+        .Some(.Number { .. }) => match oauthp_json_i64(claims.clone(), "exp".clone()) {
+            .Some(exp) => if exp <= now {
+                return OAuthJwtVerify.InvalidClaims
+            },
+            .None => return OAuthJwtVerify.InvalidClaims,
+        },
+        .Some(.Null) | .None => (),
+        .Some(_) => return OAuthJwtVerify.InvalidClaims,
+    }
+    match oauthp_json_field(claims.clone(), "nbf".clone()) {
+        .Some(.Number { .. }) => match oauthp_json_i64(claims.clone(), "nbf".clone()) {
+            .Some(nbf) => if nbf > now {
+                return OAuthJwtVerify.InvalidClaims
+            },
+            .None => return OAuthJwtVerify.InvalidClaims,
+        },
+        .Some(.Null) | .None => (),
+        .Some(_) => return OAuthJwtVerify.InvalidClaims,
+    }
+    match oauthp_json_field(claims.clone(), "iat".clone()) {
+        .Some(.Number { .. }) => if oauthp_json_i64(claims.clone(), "iat".clone()) is Option.None {
+            return OAuthJwtVerify.InvalidClaims
+        },
+        .Some(.Null) | .None => (),
+        .Some(_) => return OAuthJwtVerify.InvalidClaims,
+    }
+    OAuthJwtVerify.Valid { claims_json: claims_text }
+}
+
+pub fn oauth_token_active_session_id(
+    config: Config,
+    session_id: Option<str>,
+) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    let id: str = match session_id {
+        .Some(value) => if value.is_empty() { return Option.None } else { value.clone() },
+        .None => return Option.None,
+    };
+    let found: Option<Session> = try {
+        find_session_by_id_with_config(config.clone(), id.clone())?
+    } catch {
+        _ => Option.None,
+    };
+    match found {
+        .Some(session) => {
+            let now_ms: i64 = oauthp_now_ms()
+            match session_timestamp_ms(session.expires_at.clone()) {
+                .Some(expires_ms) => if expires_ms >= now_ms {
+                    Option.Some(id)
+                } else {
+                    Option.None
+                },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn oauth_token_jwt_active_payload(
+    claims_json: str,
+    client_id: str,
+    token_type: str,
+) -> Option<str> {
+    let claims: std.json.Value = match oauthp_json_parse(claims_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    match claims {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "client_id"
+                    && key != "active"
+                    && key != "token_type"
+                {
+                    mut_first = json_object_entry(
+                        mut out,
+                        mut_first,
+                        key,
+                        values[i].clone().encode(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "client_id".clone(), json_quote(client_id))
+    mut_first = json_object_entry(mut out, mut_first, "active".clone(), "true".clone())
+    mut_first = json_object_entry(mut out, mut_first, "token_type".clone(), json_quote(token_type))
+    out.push("}")
+    let _ = mut_first
+    Option.Some(out)
+}
+
+pub fn oauth_token_parse_claims_value(
+    value: Option<str>,
+) -> Option<std.json.Value> {
+    match value {
+        .Some(raw) => oauthp_json_parse(raw),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh-token helpers, issuance and token validation
+// ---------------------------------------------------------------------------
+
+pub fn oauth_token_strip_opaque_prefix(config: Config, token: str) -> Option<str> {
+    match config.oauth_provider.prefix_opaque_access_token.clone() {
+        .Some(prefix) => if token.starts_with(prefix.clone()) && token.len >= prefix.len {
+            Option.Some(token[prefix.len..token.len].clone())
+        } else {
+            Option.None
+        },
+        .None => Option.Some(token.clone()),
+    }
+}
+
+pub fn oauth_token_strip_refresh_prefix(config: Config, token: str) -> Option<str> {
+    match config.oauth_provider.prefix_refresh_token.clone() {
+        .Some(prefix) => if token.starts_with(prefix.clone()) && token.len >= prefix.len {
+            Option.Some(token[prefix.len..token.len].clone())
+        } else {
+            Option.None
+        },
+        .None => Option.Some(token.clone()),
+    }
+}
+
+pub fn oauth_token_prefix_opaque(config: Config, raw: str) -> str {
+    match config.oauth_provider.prefix_opaque_access_token.clone() {
+        .Some(prefix) => "${prefix}${raw}",
+        .None => raw.clone(),
+    }
+}
+
+pub fn oauth_token_prefix_refresh(config: Config, raw: str) -> str {
+    match config.oauth_provider.prefix_refresh_token.clone() {
+        .Some(prefix) => "${prefix}${raw}",
+        .None => raw.clone(),
+    }
+}
+
+pub fn oauth_token_is_session_bound_refresh(
+    refresh: OAuthRefreshTokenRow,
+    scopes: Vec<str>,
+) -> bool {
+    if scopes.contains("offline_access".clone()) {
+        return false
+    }
+    let has_session: bool = match refresh.session_id.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    let has_code: bool = match refresh.authorization_code_id.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    has_session || has_code
+}
+
+pub fn oauth_token_refresh_resources(refresh: OAuthRefreshTokenRow) -> Vec<str> {
+    oauthp_parse_string_array(refresh.resources.clone())
+}
+
+pub fn oauth_token_refresh_claims(refresh: OAuthRefreshTokenRow) -> Vec<str> {
+    oauthp_parse_string_array(refresh.requested_user_info_claims.clone())
+}
+
+pub fn oauth_token_resolve_refresh_session(
+    config: Config,
+    refresh: OAuthRefreshTokenRow,
+) -> (Option<str>, bool) needs { sql.Db, std.sys.Clock } {
+    let active: Option<str> = oauth_token_active_session_id(config, refresh.session_id.clone())
+    let scopes: Vec<str> = oauthp_parse_string_array(refresh.scopes.clone())
+    let ended: bool = active.clone() is Option.None
+        && oauth_token_is_session_bound_refresh(refresh, scopes)
+    (active, ended)
+}
+
+pub fn oauth_token_normalize_values(values: Vec<str>) -> Vec<str> {
+    let unique: Vec<str> = Vec.new<str>()
+    for value in values {
+        if !unique.contains(value.clone()) {
+            unique.push(value.clone())
+        }
+    }
+    let out: Vec<str> = unique.clone()
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if oauthp_str_less(out[j].clone(), out[i].clone()) {
+                let temp: str = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = temp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn oauth_token_opt_resources(resources: Vec<str>) -> Option<Vec<str>> {
+    if resources.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(resources.clone())
+    }
+}
+
+pub fn oauth_token_replay_request_json(
+    scopes: Vec<str>,
+    resources: Option<Vec<str>>,
+    confirmation: Option<str>,
+) -> str {
+    let normalized_scopes: Vec<str> = oauth_token_normalize_values(scopes)
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "effectiveScopes".clone(), oauthp_encode_string_array(normalized_scopes))
+    match resources {
+        .Some(values) => {
+            let normalized: Vec<str> = oauth_token_normalize_values(values)
+            mut_first = json_object_entry(mut out, mut_first, "requestedResources".clone(), oauthp_encode_string_array(normalized))
+        },
+        .None => (),
+    }
+    match oauth_token_confirmation_jkt(confirmation) {
+        .Some(jkt) => {
+            mut_first = json_object_entry(mut out, mut_first, "confirmation".clone(), "{\"jkt\":${json_quote(jkt)}}".clone())
+        },
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_token_issue_refresh(
+    config: Config,
+    write: OAuthRefreshTokenWrite,
+    existing: Option<OAuthRefreshTokenRow>,
+    iat: i64,
+) -> (OAuthRefreshTokenRow, str) needs {
+    sql.Db,
+    std.sys.Random,
+    std.sys.Clock,
+} fails { AuthError } {
+    let raw: str = new_random_alphanumeric(32u64)?
+    let stored: str = oauthp_sha256_b64url(raw.clone())
+    let created_at: str = oauthp_iso_from_ms(iat * 1000i64)
+    let row_write: OAuthRefreshTokenWrite = OAuthRefreshTokenWrite {
+        token: stored,
+        created_at: created_at,
+        ..write.clone()
+    };
+    match existing.clone() {
+        .Some(parent) => {
+            let revoked_at: str = oauthp_iso_from_ms(iat * 1000i64)
+            let replay_expires: Option<str> = if config.oauth_provider.refresh_token_reuse_interval_seconds > 0u64 {
+                let secs: i64 = iat + config.oauth_provider.refresh_token_reuse_interval_seconds.to_i64()
+                Option.Some(oauthp_iso_from_ms(secs * 1000i64))
+            } else {
+                Option.None
+            };
+            let won: bool = oauth_token_mark_refresh_rotated(
+                config.clone(),
+                parent.id.clone(),
+                revoked_at.clone(),
+                revoked_at,
+                replay_expires,
+            )?;
+            if !won {
+                fail oauth_token_error(
+                    400u16,
+                    "invalid_grant".clone(),
+                    "invalid refresh token".clone(),
+                )
+            }
+        },
+        .None => (),
+    }
+    let inserted: OAuthRefreshTokenRow = oauth_token_insert_refresh(config.clone(), row_write)?
+    (inserted, oauth_token_prefix_refresh(config, raw))
+}
+
+pub fn oauth_token_rotation_replay_expired(
+    refresh: OAuthRefreshTokenRow,
+    now_ms: i64,
+) -> bool {
+    match refresh.rotation_replay_expires_at.clone() {
+        .Some(text) => match session_timestamp_ms(text) {
+            .Some(expires_ms) => expires_ms >= now_ms,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn oauth_token_replay_response_with_expiry(
+    response_json: str,
+    now_seconds: i64,
+) -> Option<str> {
+    let value: std.json.Value = match oauthp_json_parse(response_json.clone()) {
+        .Some(parsed) if parsed is .Object { .. } => parsed,
+        _ => return Option.None,
+    };
+    let expires_at: i64 = oauthp_json_i64(value.clone(), "expires_at".clone()) ?? now_seconds
+    let expires_in: i64 = if expires_at > now_seconds { expires_at - now_seconds } else { 0i64 }
+    let out: str = "{"
+    let mut_first: bool = true
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key != "expires_in" {
+                    mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "expires_in".clone(), std.text.show(expires_in))
+    out.push("}")
+    let _ = mut_first
+    Option.Some(out)
+}
+
+pub fn oauth_token_get_rotation_replay(
+    config: Config,
+    parent: OAuthRefreshTokenRow,
+    request_json: str,
+    now_seconds: i64,
+) -> Option<str> {
+    let now_ms: i64 = now_seconds * 1000i64
+    if !oauth_token_rotation_replay_expired(parent.clone(), now_ms) {
+        return Option.None
+    }
+    let encrypted: str = match parent.rotation_replay_response.clone() {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let decrypted: Option<str> = try {
+        Option.Some(open_sealed(encrypted, config.keys.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let raw: str = match decrypted {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let replay: std.json.Value = match oauthp_json_parse(raw) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    let stored_request: std.json.Value = match oauthp_json_field(replay.clone(), "request".clone()) {
+        .Some(value) => value,
+        _ => return Option.None,
+    };
+    if stored_request.encode() != request_json {
+        return Option.None
+    }
+    let response_json: str = match oauthp_json_field(replay, "response".clone()) {
+        .Some(value) => value.encode(),
+        .None => return Option.None,
+    };
+    oauth_token_replay_response_with_expiry(response_json, now_seconds)
+}
+
+@derive(Eq)
+pub struct OAuthTokenResponse {
+    pub access_token: str,
+    pub expires_in: i64,
+    pub expires_at: i64,
+    pub token_type: str,
+    pub refresh_token: Option<str>,
+    pub scope: str,
+    pub id_token: Option<str>,
+}
+
+pub fn oauth_token_response_json(response: OAuthTokenResponse) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "access_token".clone(), json_quote(response.access_token.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "expires_in".clone(), std.text.show(response.expires_in))
+    mut_first = json_object_entry(mut out, mut_first, "expires_at".clone(), std.text.show(response.expires_at))
+    mut_first = json_object_entry(mut out, mut_first, "token_type".clone(), json_quote(response.token_type.clone()))
+    match response.refresh_token.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "refresh_token".clone(), json_quote(value)),
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "scope".clone(), json_quote(response.scope.clone()))
+    match response.id_token.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "id_token".clone(), json_quote(value)),
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+@derive(Eq)
+pub struct OAuthTokenIssueParams {
+    pub client: OAuthClientRow,
+    pub scopes: Vec<str>,
+    pub user: Option<User>,
+    pub grant_type: str,
+    pub reference_id: Option<str>,
+    pub session_id: Option<str>,
+    pub nonce: Option<str>,
+    pub auth_time_ms: Option<i64>,
+    pub resources: Vec<str>,
+    pub original_resources: Vec<str>,
+    pub authorization_code_id: Option<str>,
+    pub existing_refresh: Option<OAuthRefreshTokenRow>,
+    pub requested_user_info_claims: Vec<str>,
+    pub confirmation: Option<str>,
+}
+
+pub fn oauth_token_require_resources(
+    config: Config,
+    resources: Vec<str>,
+) -> () fails { AuthError } {
+    match oauth_token_validate_resources(config, resources) {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn oauth_token_scope_text(scopes: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < scopes.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(scopes[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn oauth_token_create_opaque_access(
+    config: Config,
+    write: OAuthAccessTokenWrite,
+) -> str needs {
+    sql.Db,
+    std.sys.Random,
+} fails { AuthError } {
+    let raw: str = new_random_alphanumeric(32u64)?
+    let stored: str = oauthp_sha256_b64url(raw.clone())
+    let row_write: OAuthAccessTokenWrite = OAuthAccessTokenWrite {
+        token: stored,
+        ..write.clone()
+    };
+    let row: OAuthAccessTokenRow = oauth_token_insert_access(config.clone(), row_write)?
+    match write.refresh_id.clone() {
+        .Some(refresh_id) => if !oauth_token_refresh_exists(config.clone(), refresh_id) {
+            let _ = try { oauth_token_delete_access_by_id(config.clone(), row.id.clone())? } catch { _ => () }
+            fail oauth_token_error(
+                400u16,
+                "invalid_grant".clone(),
+                "grant revoked during token issuance".clone(),
+            )
+        },
+        .None => (),
+    }
+    oauth_token_prefix_opaque(config, raw)
+}
+
+pub fn oauth_token_create_user_tokens(
+    config: Config,
+    params: OAuthTokenIssueParams,
+) -> OAuthTokenResponse needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    oauth_token_require_resources(config.clone(), params.resources.clone())?
+    let iat: i64 = oauthp_now_seconds()
+    let base_expiry: i64 = if params.user.clone() is Option.Some { .. } {
+        config.oauth_provider.access_token_expires_in_seconds.to_i64()
+    } else {
+        config.oauth_provider.m2m_access_token_expires_in_seconds.to_i64()
+    };
+    let exp: i64 = iat + base_expiry
+    let refresh_exp: i64 = iat + config.oauth_provider.refresh_token_expires_in_seconds.to_i64()
+    let client: OAuthClientRow = params.client.clone()
+    let effective_scopes: Vec<str> = params.scopes.clone()
+    let audience_ids: Vec<str> = if params.resources.len() > 0u64 {
+        oauth_token_audience_identifiers(
+            config.clone(),
+            params.resources.clone(),
+            effective_scopes.clone(),
+        )
+    } else {
+        Vec.new<str>()
+    };
+    let is_jwt_access: bool = audience_ids.len() > 0u64
+        && !config.oauth_provider.disable_jwt_plugin
+    let existing_scopes: Vec<str> = match params.existing_refresh.clone() {
+        .Some(row) => oauthp_parse_string_array(row.scopes.clone()),
+        .None => Vec.new<str>(),
+    };
+    let is_refresh_token: bool = params.user.clone() is Option.Some { .. }
+        && oauth_token_client_allows_grant(client.clone(), "refresh_token".clone())
+        && (existing_scopes.contains("offline_access".clone())
+            || effective_scopes.contains("offline_access".clone()))
+    if is_refresh_token
+        && params.existing_refresh.clone() is Option.Some { .. }
+        && params.session_id.clone() is Option.None
+    {
+        match params.existing_refresh.clone() {
+            .Some(row) => if oauth_token_is_session_bound_refresh(row, effective_scopes.clone()) {
+                fail oauth_token_error(
+                    400u16,
+                    "invalid_grant".clone(),
+                    "invalid refresh token".clone(),
+                )
+            },
+            .None => (),
+        }
+    }
+    let is_id_token: bool = params.user.clone() is Option.Some { .. }
+        && effective_scopes.contains("openid".clone())
+    let confirmation: Option<str> = params.confirmation.clone()
+    let mut_refresh_row: Option<OAuthRefreshTokenRow> = Option.None
+    let mut_refresh_token: Option<str> = Option.None
+    let refresh_resources: Vec<str> = match params.existing_refresh.clone() {
+        .Some(row) => match row.resources.clone() {
+            .Some(_) => oauth_token_refresh_resources(row),
+            .None => if params.original_resources.len() > 0u64 {
+                params.original_resources.clone()
+            } else {
+                params.resources.clone()
+            },
+        },
+        .None => if params.original_resources.len() > 0u64 {
+            params.original_resources.clone()
+        } else {
+            params.resources.clone()
+        },
+    };
+    let refresh_claims: Vec<str> = match params.existing_refresh.clone() {
+        .Some(row) => oauth_token_refresh_claims(row),
+        .None => params.requested_user_info_claims.clone(),
+    };
+    let refresh_session_id: Option<str> = match params.existing_refresh.clone() {
+        .Some(row) => match row.session_id.clone() {
+            .Some(value) => Option.Some(value),
+            .None => params.session_id.clone(),
+        },
+        .None => params.session_id.clone(),
+    };
+    let auth_time_iso: Option<str> = match params.auth_time_ms.clone() {
+        .Some(ms) => Option.Some(oauthp_iso_from_ms(ms)),
+        .None => Option.None,
+    };
+    let early_refresh: bool = is_refresh_token
+        && params.user.clone() is Option.Some { .. }
+        && !is_jwt_access
+    if early_refresh {
+        let user: User = params.user.clone().unwrap_or(User {
+            id: "".clone(),
+            name: "".clone(),
+            email: "".clone(),
+            email_verified: false,
+            image: Option.None,
+            created_at: "".clone(),
+            updated_at: "".clone(),
+        })
+        let write: OAuthRefreshTokenWrite = OAuthRefreshTokenWrite {
+            token: "".clone(),
+            client_id: client.client_id.clone(),
+            session_id: refresh_session_id.clone(),
+            user_id: user.id.clone(),
+            reference_id: params.reference_id.clone(),
+            authorization_code_id: params.authorization_code_id.clone(),
+            resources: refresh_resources.clone(),
+            requested_user_info_claims: refresh_claims.clone(),
+            expires_at: oauthp_iso_from_ms(refresh_exp * 1000i64),
+            created_at: oauthp_iso_from_ms(iat * 1000i64),
+            auth_time: auth_time_iso.clone(),
+            confirmation: confirmation.clone(),
+            scopes: effective_scopes.clone(),
+        };
+        let issued: (OAuthRefreshTokenRow, str) = oauth_token_issue_refresh(
+            config.clone(),
+            write,
+            params.existing_refresh.clone(),
+            iat,
+        )?
+        mut_refresh_row = Option.Some(issued.0)
+        mut_refresh_token = Option.Some(issued.1)
+    }
+    let access_token: str = if is_jwt_access {
+        let audience_json: str = oauth_token_audience_json(audience_ids.clone())
+        let signed: Result<str, AuthError> = oauth_token_sign_access_jwt(
+            config.clone(),
+            params.user.clone(),
+            client.clone(),
+            audience_json,
+            effective_scopes.clone(),
+            iat,
+            exp,
+            params.session_id.clone(),
+            confirmation.clone(),
+        );
+        match signed {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    } else {
+        let early_id: Option<str> = match mut_refresh_row.clone() {
+            .Some(row) => Option.Some(row.id.clone()),
+            .None => Option.None,
+        };
+        let user_id: Option<str> = match params.user.clone() {
+            .Some(value) => Option.Some(value.id.clone()),
+            .None => Option.None,
+        };
+        let write: OAuthAccessTokenWrite = OAuthAccessTokenWrite {
+            token: "".clone(),
+            client_id: client.client_id.clone(),
+            session_id: params.session_id.clone(),
+            user_id: user_id,
+            reference_id: params.reference_id.clone(),
+            authorization_code_id: params.authorization_code_id.clone(),
+            resources: params.resources.clone(),
+            requested_user_info_claims: params.requested_user_info_claims.clone(),
+            refresh_id: early_id,
+            expires_at: oauthp_iso_from_ms(exp * 1000i64),
+            created_at: oauthp_iso_from_ms(iat * 1000i64),
+            confirmation: confirmation.clone(),
+            scopes: effective_scopes.clone(),
+        };
+        oauth_token_create_opaque_access(config.clone(), write)?
+    };
+    if !early_refresh && is_refresh_token && params.user.clone() is Option.Some { .. } {
+        let user: User = params.user.clone().unwrap_or(User {
+            id: "".clone(),
+            name: "".clone(),
+            email: "".clone(),
+            email_verified: false,
+            image: Option.None,
+            created_at: "".clone(),
+            updated_at: "".clone(),
+        })
+        let write: OAuthRefreshTokenWrite = OAuthRefreshTokenWrite {
+            token: "".clone(),
+            client_id: client.client_id.clone(),
+            session_id: refresh_session_id.clone(),
+            user_id: user.id.clone(),
+            reference_id: params.reference_id.clone(),
+            authorization_code_id: params.authorization_code_id.clone(),
+            resources: refresh_resources.clone(),
+            requested_user_info_claims: refresh_claims.clone(),
+            expires_at: oauthp_iso_from_ms(refresh_exp * 1000i64),
+            created_at: oauthp_iso_from_ms(iat * 1000i64),
+            auth_time: auth_time_iso.clone(),
+            confirmation: confirmation.clone(),
+            scopes: effective_scopes.clone(),
+        };
+        let issued: (OAuthRefreshTokenRow, str) = oauth_token_issue_refresh(
+            config.clone(),
+            write,
+            params.existing_refresh.clone(),
+            iat,
+        )?
+        mut_refresh_row = Option.Some(issued.0)
+        mut_refresh_token = Option.Some(issued.1)
+    }
+    let id_token: Option<str> = if is_id_token {
+        let user: User = match params.user.clone() {
+            .Some(value) => value,
+            .None => fail oauth_token_error(
+                500u16,
+                "server_error".clone(),
+                "missing user".clone(),
+            ),
+        };
+        let signed: Result<Option<str>, AuthError> = oauth_token_sign_id_token(
+            config.clone(),
+            user,
+            client.clone(),
+            effective_scopes.clone(),
+            params.nonce.clone(),
+            params.session_id.clone(),
+            params.auth_time_ms.clone(),
+            Option.Some(access_token.clone()),
+        );
+        match signed {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    } else {
+        Option.None
+    };
+    let response: OAuthTokenResponse = OAuthTokenResponse {
+        access_token: access_token.clone(),
+        expires_in: exp - iat,
+        expires_at: exp,
+        token_type: oauth_token_token_type(confirmation.clone()),
+        refresh_token: mut_refresh_token.clone(),
+        scope: oauth_token_scope_text(effective_scopes.clone()),
+        id_token: id_token,
+    };
+    if params.existing_refresh.clone() is Option.Some { .. }
+        && mut_refresh_row.clone() is Option.Some { .. }
+        && config.oauth_provider.refresh_token_reuse_interval_seconds > 0u64
+    {
+        match params.existing_refresh.clone() {
+            .Some(parent) => {
+                let request_json: str = oauth_token_replay_request_json(
+                    effective_scopes.clone(),
+                    oauth_token_opt_resources(params.resources.clone()),
+                    confirmation.clone(),
+                );
+                let response_json: str = oauth_token_response_json(response.clone())
+                let replay_json: str = "{\"request\":${request_json},\"response\":${response_json}}"
+                let sealed: Option<str> = try {
+                    Option.Some(seal(replay_json, config.keys.clone())?)
+                } catch {
+                    _ => Option.None,
+                };
+                match sealed {
+                    .Some(encrypted) => oauth_token_store_rotation_replay(
+                        config.clone(),
+                        parent.id.clone(),
+                        encrypted,
+                    ),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    response
+}
+
+@derive(Eq)
+pub struct OAuthAccessValidation {
+    pub active: bool,
+    pub payload_json: str,
+    pub requested_user_info_claims: Vec<str>,
+}
+
+pub fn oauth_token_inactive_validation() -> OAuthAccessValidation {
+    OAuthAccessValidation {
+        active: false,
+        payload_json: "{\"active\":false}".clone(),
+        requested_user_info_claims: Vec.new<str>(),
+    }
+}
+
+pub fn oauth_token_active_validation(
+    payload_json: str,
+    claims: Vec<str>,
+) -> OAuthAccessValidation {
+    OAuthAccessValidation {
+        active: true,
+        payload_json: payload_json.clone(),
+        requested_user_info_claims: claims.clone(),
+    }
+}
+
+pub fn oauth_token_replace_json_field(
+    value_json: str,
+    field: str,
+    replacement_json: str,
+) -> Option<str> {
+    let value: std.json.Value = match oauthp_json_parse(value_json.clone()) {
+        .Some(parsed) if parsed is .Object { .. } => parsed,
+        _ => return Option.None,
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    let mut_replaced: bool = false
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == field {
+                    mut_first = json_object_entry(mut out, mut_first, field.clone(), replacement_json.clone())
+                    mut_replaced = true
+                } else {
+                    mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    if !mut_replaced {
+        mut_first = json_object_entry(mut out, mut_first, field, replacement_json)
+    }
+    out.push("}")
+    let _ = mut_first
+    Option.Some(out)
+}
+
+pub fn oauth_token_validate_access_token(
+    config: Config,
+    token: str,
+    introspecting_client_id: Option<str>,
+) -> OAuthAccessValidation needs { sql.Db, std.sys.Clock } {
+    if !config.oauth_provider.disable_jwt_plugin {
+        match oauth_token_verify_jwt(config.clone(), token.clone()) {
+            OAuthJwtVerify.Valid { claims_json } => {
+                let claims: std.json.Value = match oauthp_json_parse(claims_json.clone()) {
+                    .Some(value) if value is .Object { .. } => value,
+                    _ => return oauth_token_inactive_validation(),
+                };
+                if !oauth_token_audience_allowed(
+                    config.clone(),
+                    oauthp_json_field(claims.clone(), "aud".clone()),
+                ) {
+                    return oauth_token_inactive_validation()
+                }
+                let azp: str = oauthp_json_str(claims.clone(), "azp".clone()) ?? "".clone()
+                if azp.is_empty() {
+                    return oauth_token_inactive_validation()
+                }
+                let client_found: Result<Option<OAuthClientRow>, AuthError> = try {
+                    Result.Ok(oauthp_find_client(config.clone(), azp.clone())?)
+                } catch {
+                    _ => Result.Err(oauthp_storage_error()),
+                };
+                let client: OAuthClientRow = match client_found {
+                    .Ok(.Some(value)) => value,
+                    _ => return oauth_token_inactive_validation(),
+                };
+                if client.disabled == Option.Some(true) {
+                    return oauth_token_inactive_validation()
+                }
+                match introspecting_client_id.clone() {
+                    .Some(caller) => if caller != azp {
+                        return oauth_token_inactive_validation()
+                    },
+                    .None => (),
+                }
+                match oauthp_json_str(claims.clone(), "sid".clone()) {
+                    .Some(sid) => if !sid.is_empty()
+                        && oauth_token_active_session_id(config.clone(), Option.Some(sid)) is Option.None
+                    {
+                        return oauth_token_inactive_validation()
+                    },
+                    .None => (),
+                }
+                let confirmation: Option<str> = match oauthp_json_field(claims.clone(), "cnf".clone()) {
+                    .Some(value) => Option.Some(value.encode()),
+                    .None => Option.None,
+                };
+                let token_type: str = oauth_token_token_type(confirmation)
+                let payload: Option<str> = oauth_token_jwt_active_payload(
+                    claims_json,
+                    azp,
+                    token_type,
+                );
+                match payload {
+                    .Some(value) => return oauth_token_active_validation(value, Vec.new<str>()),
+                    .None => return oauth_token_inactive_validation(),
+                }
+            },
+            OAuthJwtVerify.InvalidClaims => return oauth_token_inactive_validation(),
+            OAuthJwtVerify.InvalidSignature => (),
+        }
+    }
+    let raw: str = match oauth_token_strip_opaque_prefix(config.clone(), token.clone()) {
+        .Some(value) => value,
+        .None => return oauth_token_inactive_validation(),
+    };
+    let stored: str = oauthp_sha256_b64url(raw)
+    let found: Result<Option<OAuthAccessTokenRow>, AuthError> = try {
+        Result.Ok(oauth_token_find_access_by_token(config.clone(), stored)?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let row: OAuthAccessTokenRow = match found {
+        .Ok(.Some(value)) => value,
+        _ => return oauth_token_inactive_validation(),
+    };
+    let now_ms: i64 = oauthp_now_ms()
+    match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(expires_ms) => if expires_ms < now_ms {
+            return oauth_token_inactive_validation()
+        },
+        .None => return oauth_token_inactive_validation(),
+    }
+    if row.revoked.clone() is Option.Some { .. } {
+        return oauth_token_inactive_validation()
+    }
+    let resources: Vec<str> = oauthp_parse_string_array(row.resources.clone())
+    if row.client_id.is_empty() {
+        return oauth_token_inactive_validation()
+    }
+    let client_found: Result<Option<OAuthClientRow>, AuthError> = try {
+        Result.Ok(oauthp_find_client(config.clone(), row.client_id.clone())?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let client: OAuthClientRow = match client_found {
+        .Ok(.Some(value)) => value,
+        _ => return oauth_token_inactive_validation(),
+    };
+    if client.disabled == Option.Some(true) {
+        return oauth_token_inactive_validation()
+    }
+    match introspecting_client_id.clone() {
+        .Some(caller) => if caller != row.client_id {
+            return oauth_token_inactive_validation()
+        },
+        .None => (),
+    }
+    let active_session: Option<str> = match row.session_id.clone() {
+        .Some(session_id) => if session_id.is_empty() {
+            Option.None
+        } else {
+            let found_active: Option<str> = oauth_token_active_session_id(
+                config.clone(),
+                Option.Some(session_id),
+            );
+            if found_active is Option.None {
+                return oauth_token_inactive_validation()
+            }
+            found_active
+        },
+        .None => Option.None,
+    };
+    let user_opt: Option<User> = match row.user_id.clone() {
+        .Some(user_id) => if user_id.is_empty() {
+            Option.None
+        } else {
+            let user_found: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_id_with_config(config.clone(), user_id.clone())?)
+            } catch {
+                _ => Result.Err(oauthp_storage_error()),
+            };
+            match user_found {
+                .Ok(value) => value,
+                .Err(_) => return oauth_token_inactive_validation(),
+            }
+        },
+        .None => Option.None,
+    };
+    let scopes: Vec<str> = oauthp_parse_string_array(row.scopes.clone())
+    let mut_audience: Vec<str> = Vec.new<str>()
+    if resources.len() > 0u64 {
+        let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
+        for resource in resources.clone() {
+            if resource != userinfo {
+                return oauth_token_inactive_validation()
+            }
+            if !mut_audience.contains(resource.clone()) {
+                mut_audience.push(resource.clone())
+            }
+        }
+        if scopes.contains("openid".clone()) && !mut_audience.contains(userinfo.clone()) {
+            mut_audience.push(userinfo)
+        }
+    }
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "active".clone(), "true".clone())
+    mut_first = json_object_entry(mut out, mut_first, "iss".clone(), json_quote(oauthp_issuer(config.clone())))
+    if mut_audience.len() > 0u64 {
+        let aud_json: str = if mut_audience.len() == 1u64 {
+            json_quote(mut_audience[0u64].clone())
+        } else {
+            oauthp_encode_string_array(mut_audience.clone())
+        };
+        mut_first = json_object_entry(mut out, mut_first, "aud".clone(), aud_json)
+    }
+    mut_first = json_object_entry(mut out, mut_first, "client_id".clone(), json_quote(row.client_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "azp".clone(), json_quote(row.client_id.clone()))
+    match user_opt.clone() {
+        .Some(user) => mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(user.id.clone())),
+        .None => (),
+    }
+    match active_session.clone() {
+        .Some(session_id) => mut_first = json_object_entry(mut out, mut_first, "sid".clone(), json_quote(session_id)),
+        .None => (),
+    }
+    let exp_seconds: i64 = match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(ms) => ms / 1000i64,
+        .None => 0i64,
+    };
+    let iat_seconds: i64 = match session_timestamp_ms(row.created_at.clone()) {
+        .Some(ms) => ms / 1000i64,
+        .None => 0i64,
+    };
+    mut_first = json_object_entry(mut out, mut_first, "exp".clone(), std.text.show(exp_seconds))
+    mut_first = json_object_entry(mut out, mut_first, "iat".clone(), std.text.show(iat_seconds))
+    mut_first = json_object_entry(mut out, mut_first, "scope".clone(), json_quote(oauth_token_scope_text(scopes)))
+    mut_first = json_object_entry(mut out, mut_first, "token_type".clone(), json_quote(oauth_token_token_type(row.confirmation.clone())))
+    match row.confirmation.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "cnf".clone(), value),
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    oauth_token_active_validation(
+        out,
+        oauthp_parse_string_array(row.requested_user_info_claims.clone()),
+    )
+}
+
+pub fn oauth_token_validate_refresh_token(
+    config: Config,
+    token: str,
+    client_id: str,
+) -> OAuthAccessValidation needs { sql.Db, std.sys.Clock } {
+    let raw: str = match oauth_token_strip_refresh_prefix(config.clone(), token.clone()) {
+        .Some(value) => value,
+        .None => return oauth_token_inactive_validation(),
+    };
+    let stored: str = oauthp_sha256_b64url(raw)
+    let found: Result<Option<OAuthRefreshTokenRow>, AuthError> = try {
+        Result.Ok(oauth_token_find_refresh_by_token(config.clone(), stored)?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let row: OAuthRefreshTokenRow = match found {
+        .Ok(.Some(value)) => value,
+        _ => return oauth_token_inactive_validation(),
+    };
+    if row.client_id != client_id {
+        return oauth_token_inactive_validation()
+    }
+    let now_ms: i64 = oauthp_now_ms()
+    match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(expires_ms) => if expires_ms < now_ms {
+            return oauth_token_inactive_validation()
+        },
+        .None => return oauth_token_inactive_validation(),
+    }
+    if row.revoked.clone() is Option.Some { .. } {
+        return oauth_token_inactive_validation()
+    }
+    let resolved: (Option<str>, bool) = oauth_token_resolve_refresh_session(config.clone(), row.clone())
+    if resolved.1 {
+        return oauth_token_inactive_validation()
+    }
+    let user_found: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(config.clone(), row.user_id.clone())?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let user_opt: Option<User> = match user_found {
+        .Ok(value) => value,
+        .Err(_) => return oauth_token_inactive_validation(),
+    };
+    let scopes: Vec<str> = oauthp_parse_string_array(row.scopes.clone())
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "active".clone(), "true".clone())
+    mut_first = json_object_entry(mut out, mut_first, "client_id".clone(), json_quote(client_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "iss".clone(), json_quote(oauthp_issuer(config.clone())))
+    match user_opt {
+        .Some(user) => mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(user.id.clone())),
+        .None => (),
+    }
+    match resolved.0.clone() {
+        .Some(session_id) => mut_first = json_object_entry(mut out, mut_first, "sid".clone(), json_quote(session_id)),
+        .None => (),
+    }
+    let exp_seconds: i64 = match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(ms) => ms / 1000i64,
+        .None => 0i64,
+    };
+    let iat_seconds: i64 = match session_timestamp_ms(row.created_at.clone()) {
+        .Some(ms) => ms / 1000i64,
+        .None => 0i64,
+    };
+    mut_first = json_object_entry(mut out, mut_first, "exp".clone(), std.text.show(exp_seconds))
+    mut_first = json_object_entry(mut out, mut_first, "iat".clone(), std.text.show(iat_seconds))
+    mut_first = json_object_entry(mut out, mut_first, "scope".clone(), json_quote(oauth_token_scope_text(scopes)))
+    mut_first = json_object_entry(mut out, mut_first, "token_type".clone(), json_quote(oauth_token_token_type(row.confirmation.clone())))
+    match row.confirmation.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "cnf".clone(), value),
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    oauth_token_active_validation(out, Vec.new<str>())
+}
+
+pub fn oauth_token_resolve_introspection_subject(
+    config: Config,
+    payload_json: str,
+    introspecting_client: OAuthClientRow,
+) -> str needs { sql.Db } {
+    let payload: std.json.Value = match oauthp_json_parse(payload_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return payload_json.clone(),
+    };
+    if oauthp_json_bool(payload.clone(), "active".clone()) != Option.Some(true) {
+        return payload_json.clone()
+    }
+    let sub: str = match oauthp_json_str(payload.clone(), "sub".clone()) {
+        .Some(value) => if value.is_empty() {
+            return payload_json.clone()
+        } else {
+            value
+        },
+        .None => return payload_json.clone(),
+    };
+    let issuer_client_id: str = match oauthp_json_str(payload.clone(), "client_id".clone()) {
+        .Some(value) => if value.is_empty() {
+            oauthp_json_str(payload.clone(), "azp".clone()) ?? "".clone()
+        } else {
+            value
+        },
+        .None => oauthp_json_str(payload.clone(), "azp".clone()) ?? "".clone(),
+    };
+    if issuer_client_id.is_empty() || sub == issuer_client_id {
+        return payload_json.clone()
+    }
+    let issuing: Option<OAuthClientRow> = if issuer_client_id == introspecting_client.client_id {
+        Option.Some(introspecting_client.clone())
+    } else {
+        let found: Result<Option<OAuthClientRow>, AuthError> = try {
+            Result.Ok(oauthp_find_client(config.clone(), issuer_client_id.clone())?)
+        } catch {
+            _ => Result.Err(oauthp_storage_error()),
+        };
+        match found {
+            .Ok(value) => value,
+            .Err(_) => Option.None,
+        }
+    };
+    let client: OAuthClientRow = match issuing {
+        .Some(value) => value,
+        .None => return payload_json.clone(),
+    };
+    let resolved: str = oauth_token_subject_identifier(config, sub, client)
+    match oauth_token_replace_json_field(payload_json, "sub".clone(), json_quote(resolved)) {
+        .Some(value) => value,
+        .None => payload_json.clone(),
+    }
+}
+
+pub fn oauth_token_verify_jwt_signature_only(
+    config: Config,
+    token: str,
+) -> Option<str> needs { sql.Db } {
+    if config.oauth_provider.disable_jwt_plugin {
+        return Option.None
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let header_value: Option<std.json.Value> = oauthp_decode_jwt_part(parts[0u64].clone())
+    let header: std.json.Value = match header_value {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    let kid: str = oauthp_json_str(header, "kid".clone()) ?? "".clone()
+    if kid.is_empty() {
+        return Option.None
+    }
+    let found: Result<Option<JwkRow>, AuthError> = try {
+        Result.Ok(jwt_find_key_by_kid(config.clone(), kid)?)
+    } catch {
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    let row: JwkRow = match found {
+        .Ok(.Some(value)) => value,
+        _ => return Option.None,
+    };
+    let alg: str = jwt_key_alg(config.clone(), config.jwt.clone(), row.clone())
+    match jose_verify_with_public_jwk(token, alg, row.public_key.clone()) {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}

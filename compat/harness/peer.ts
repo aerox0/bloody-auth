@@ -920,6 +920,22 @@ async function loadReferenceOAuthProviderFactory(
   return factory;
 }
 
+async function loadReferenceOAuthDeviceAuthorizationFactory(
+  _cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceDeviceAuthorizationFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/oauth-provider/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    oauthDeviceAuthorization?: ReferenceDeviceAuthorizationFactory;
+    default?: unknown;
+  };
+  const factory = loaded.oauthDeviceAuthorization;
+  if (typeof factory !== "function") {
+    throw new Error("Reference oauthDeviceAuthorization plugin is unavailable");
+  }
+  return factory;
+}
+
 function referenceOAuthProviderSchemaOption(
   config: ProfileOAuthProviderConfig,
 ): Record<string, unknown> | undefined {
@@ -929,6 +945,8 @@ function referenceOAuthProviderSchemaOption(
     "oauthClient",
     "oauthConsent",
     "oauthClientAssertion",
+    "oauthRefreshToken",
+    "oauthAccessToken",
   ] as const) {
     const schema = config.schema[model];
     if (!schema) continue;
@@ -1012,6 +1030,20 @@ function referenceOAuthProviderPluginOptions(
   if (config.prefixClientSecret !== undefined) {
     options.prefix = { clientSecret: config.prefixClientSecret };
   }
+  if (
+    config.prefixOpaqueAccessToken !== undefined ||
+    config.prefixRefreshToken !== undefined
+  ) {
+    options.prefix = {
+      ...(isRecord(options.prefix) ? options.prefix : {}),
+      ...(config.prefixOpaqueAccessToken !== undefined
+        ? { opaqueAccessToken: config.prefixOpaqueAccessToken }
+        : {}),
+      ...(config.prefixRefreshToken !== undefined
+        ? { refreshToken: config.prefixRefreshToken }
+        : {}),
+    };
+  }
   if (config.storeClientSecret !== undefined) {
     options.storeClientSecret = config.storeClientSecret;
   }
@@ -1077,6 +1109,34 @@ function referenceOAuthProviderPluginOptions(
     options.assertionClockTolerance = config.assertionClockTolerance;
   }
   if (config.codeExpiresIn !== undefined) options.codeExpiresIn = config.codeExpiresIn;
+  if (config.accessTokenExpiresIn !== undefined) {
+    options.accessTokenExpiresIn = config.accessTokenExpiresIn;
+  }
+  if (config.m2mAccessTokenExpiresIn !== undefined) {
+    options.m2mAccessTokenExpiresIn = config.m2mAccessTokenExpiresIn;
+  }
+  if (config.idTokenExpiresIn !== undefined) {
+    options.idTokenExpiresIn = config.idTokenExpiresIn;
+  }
+  if (config.refreshTokenExpiresIn !== undefined) {
+    options.refreshTokenExpiresIn = config.refreshTokenExpiresIn;
+  }
+  if (config.refreshTokenReuseInterval !== undefined) {
+    options.refreshTokenReuseInterval = config.refreshTokenReuseInterval;
+  }
+  if (
+    config.dpopProofMaxAgeSeconds !== undefined ||
+    config.dpopSigningAlgorithms !== undefined
+  ) {
+    options.dpop = {
+      ...(config.dpopProofMaxAgeSeconds !== undefined
+        ? { proofMaxAgeSeconds: config.dpopProofMaxAgeSeconds }
+        : {}),
+      ...(config.dpopSigningAlgorithms !== undefined
+        ? { signingAlgorithms: [...config.dpopSigningAlgorithms] }
+        : {}),
+    };
+  }
   if (config.signup !== undefined) {
     const signup = config.signup;
     options.signup = {
@@ -2692,9 +2752,9 @@ export async function migrateReference(
         ];
       }
       if (config.deviceAuthorization !== undefined) {
-        const factory = await loadReferenceDeviceAuthorizationFactory(
-          cloneRequire,
-        );
+        const factory = config.deviceAuthorization.oauthProviderDeviceGrant
+          ? await loadReferenceOAuthDeviceAuthorizationFactory(cloneRequire)
+          : await loadReferenceDeviceAuthorizationFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
           ? [...options.plugins]
           : [];
@@ -7340,6 +7400,12 @@ async function runReferenceOAuthProviderDirect(
     oauth2Authorize: "oauth2Authorize",
     oauth2Consent: "oauth2Consent",
     oauth2Continue: "oauth2Continue",
+    oauth2Token: "oauth2Token",
+    oauth2UserInfo: "oauth2UserInfo",
+    oauth2Introspect: "oauth2Introspect",
+    oauth2Revoke: "oauth2Revoke",
+    oauth2EndSession: "oauth2EndSession",
+    oauth2EndSessionConfirmation: "oauth2EndSessionConfirmation",
     registerOAuthClient: "registerOAuthClient",
     rotateClientKeys: "rotateClientKeys",
     rotateClientSecret: "rotateClientSecret",
@@ -7374,6 +7440,11 @@ async function runReferenceOAuthProviderDirect(
     "getOAuthClientPublicPrelogin",
     "oauth2Consent",
     "oauth2Continue",
+    "oauth2Token",
+    "oauth2UserInfo",
+    "oauth2Introspect",
+    "oauth2Revoke",
+    "oauth2EndSessionConfirmation",
     "registerOAuthClient",
     "rotateClientKeys",
     "rotateClientSecret",
@@ -7388,8 +7459,10 @@ async function runReferenceOAuthProviderDirect(
         : {};
     args.query = { ...query };
   } else if (bodyMethods.has(methodName)) {
-    args.body = isRecord(input.body) ? { ...input.body } : {};
-  } else if (methodName === "oauth2Authorize") {
+    if (isRecord(input.body) || methodName !== "oauth2UserInfo") {
+      args.body = isRecord(input.body) ? { ...input.body } : {};
+    }
+  } else if (methodName === "oauth2Authorize" || methodName === "oauth2EndSession") {
     if (isRecord(input.body)) args.body = { ...input.body };
     if (isRecord(input.query)) args.query = { ...input.query };
   }
@@ -9260,7 +9333,9 @@ async function runReferenceWorker(): Promise<void> {
             workerConfig.profile.deviceAuthorization;
           if (deviceAuthorizationConfig) {
             const deviceAuthorizationFactory =
-              await loadReferenceDeviceAuthorizationFactory(cloneRequire);
+              deviceAuthorizationConfig.oauthProviderDeviceGrant
+                ? await loadReferenceOAuthDeviceAuthorizationFactory(cloneRequire)
+                : await loadReferenceDeviceAuthorizationFactory(cloneRequire);
             const existingPlugins = Array.isArray(options.plugins)
               ? [...options.plugins]
               : [];

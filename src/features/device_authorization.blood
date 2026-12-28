@@ -226,6 +226,7 @@ priv fn device_body_object_error(parsed: ParsedBody) -> Reply {
 
 priv fn device_validate_code_body(
     parsed: ParsedBody,
+    allow_missing_client_id: bool,
 ) -> Result<DeviceCodeRequest, Reply> {
     if !parsed.is_object {
         return Result.Err(device_body_object_error(parsed))
@@ -234,6 +235,11 @@ priv fn device_validate_code_body(
     let mut_client: Option<str> = Option.None
     match parsed.field("client_id".clone()) {
         .Text { value } => mut_client = Option.Some(value),
+        .Missing => if !allow_missing_client_id {
+            errors.push(
+                "[body.client_id] Invalid input: expected string, received undefined".clone(),
+            )
+        },
         other => errors.push(
             "[body.client_id] Invalid input: expected string, received ${field_kind(other)}".clone(),
         ),
@@ -1166,6 +1172,8 @@ priv fn device_insert_row(
     polling_interval: i64,
     client_id: str,
     scope: Option<str>,
+    oauth_client_id: Option<str>,
+    oauth_resources: Vec<str>,
 ) -> bool needs { sql.Db, std.sys.Random } fails { AuthError } {
     let explicit_id: Option<str> =
         explicit_insert_id(config.clone(), "deviceCode".clone())?
@@ -1239,6 +1247,25 @@ priv fn device_insert_row(
         "scope".clone(),
         device_opt_json(scope.clone()),
     )
+    if config.features.oauth_provider && oauth_client_id.clone() is Option.Some { .. } {
+        mut_first = json_object_entry(
+            mut out,
+            mut_first,
+            "oauthClientId".clone(),
+            device_opt_json(oauth_client_id.clone()),
+        )
+        let resources_json: str = if oauth_resources.len() > 0u64 {
+            oauthp_encode_string_array(oauth_resources.clone())
+        } else {
+            "null".clone()
+        };
+        mut_first = json_object_entry(
+            mut out,
+            mut_first,
+            "resources".clone(),
+            resources_json,
+        )
+    }
     out.push("}")
     let _ = mut_first
     let create_json: str =
@@ -1357,11 +1384,14 @@ pub fn device_authorization_code(call: Call) -> Reply needs {
     std.sys.Random,
 } {
     let config: Config = call.config.clone()
+    let oauth_enabled: bool = config.features.oauth_provider
+        && config.oauth_provider.enabled
+        && config.device_authorization.oauth_provider_device_grant
     let parsed: ParsedBody = match device_parse_body(call.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let request: DeviceCodeRequest = match device_validate_code_body(parsed) {
+    let request: DeviceCodeRequest = match device_validate_code_body(parsed, oauth_enabled) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
@@ -1370,7 +1400,117 @@ pub fn device_authorization_code(call: Call) -> Reply needs {
             .Ok(value) => value,
             .Err(reply) => return reply,
         };
-    let client_id: str = match normalized.client_id.clone() {
+    let body_client_id: Option<str> = match normalized.client_id.clone() {
+        .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) },
+        .None => Option.None,
+    };
+    let mut_client_id: Option<str> = body_client_id.clone()
+    let mut_oauth_client: Option<str> = Option.None
+    let mut_oauth_resources: Vec<str> = Vec.new<str>()
+    if oauth_enabled {
+        let oauth_body: OAuthTokenBody = match oauth_token_parse_body(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+        let expected_audience: str = oauthp_endpoint_url(config.clone(), "/oauth2/token".clone())
+        let extracted: Option<OAuthTokenCredentials> = match oauth_token_extract_credentials(
+            call.clone(),
+            oauth_body.clone(),
+            config.clone(),
+            expected_audience,
+        ) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+        let has_auth: bool = match extracted.clone() {
+            .Some(value) => value.kind is OAuthCredentialKind.ClientSecret
+                || value.kind is OAuthCredentialKind.PreVerified,
+            .None => false,
+        };
+        if mut_client_id.clone() is Option.None && has_auth {
+            match extracted.clone() {
+                .Some(value) => mut_client_id = Option.Some(value.client_id.clone()),
+                .None => (),
+            }
+        }
+        if mut_client_id.clone() is Option.None {
+            return device_oauth_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                "client_id is required".clone(),
+            )
+        }
+        let client_lookup_id: str = mut_client_id.clone().unwrap_or("".clone())
+        let registered: Result<Option<OAuthClientRow>, AuthError> = try {
+            Result.Ok(oauthp_find_client(config.clone(), client_lookup_id.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let registered_client: Option<OAuthClientRow> = match registered {
+            .Ok(value) => value,
+            .Err(_) => return device_oauth_error_reply(
+                500u16,
+                "server_error".clone(),
+                "Internal Server Error".clone(),
+            ),
+        };
+        if has_auth || registered_client.clone() is Option.Some { .. } {
+            let creds: OAuthTokenCredentials = match extracted {
+                .Some(value) => value,
+                .None => return device_oauth_error_reply(
+                    400u16,
+                    "invalid_request".clone(),
+                    "client_id is required".clone(),
+                ),
+            };
+            let pre_verified: bool = creds.kind is OAuthCredentialKind.PreVerified
+            let client: OAuthClientRow = match oauth_token_validate_client_credentials(
+                config.clone(),
+                creds.client_id.clone(),
+                creds.client_secret.clone(),
+                pre_verified,
+                Option.Some(OAUTH_TOKEN_GRANT_DEVICE.clone()),
+                Option.Some(creds.method.clone()),
+            ) {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            match body_client_id.clone() {
+                .Some(value) => if value != creds.client_id {
+                    return device_oauth_error_reply(
+                        400u16,
+                        "invalid_client".clone(),
+                        "Client ID mismatch".clone(),
+                    )
+                },
+                .None => (),
+            }
+            let scope_text: str = normalized.scope.clone().unwrap_or("".clone()).trim().clone()
+            let scopes: Vec<str> = oauth_token_split_scopes(scope_text)
+            match oauth_token_validate_client_scopes(client.clone(), scopes) {
+                .Ok(()) => (),
+                .Err(reply) => return reply,
+            }
+            let resources: Vec<str> = match oauth_token_body_resource(oauth_body.clone()) {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            match oauth_token_validate_resources(config.clone(), resources.clone()) {
+                .Ok(()) => (),
+                .Err(err) => return device_auth_error_reply(err),
+            }
+            mut_client_id = Option.Some(client.client_id.clone())
+            mut_oauth_client = Option.Some(client.client_id.clone())
+            mut_oauth_resources = resources
+        } else {
+            return device_oauth_error_reply(
+                400u16,
+                "invalid_client".clone(),
+                "Invalid client ID".clone(),
+            )
+        }
+    }
+    let client_id: str = match mut_client_id.clone() {
         .Some(value) => value,
         .None => {
             return device_oauth_error_reply(
@@ -1452,6 +1592,8 @@ pub fn device_authorization_code(call: Call) -> Reply needs {
                 config.device_authorization.interval_ms,
                 client_id.clone(),
                 normalized.scope.clone(),
+                mut_oauth_client.clone(),
+                mut_oauth_resources.clone(),
             )?)
         } catch {
             err => Result.Err(err),
@@ -1524,6 +1666,34 @@ pub fn device_authorization_token(call: Call) -> Reply needs {
             "invalid_client".clone(),
             "Invalid client ID".clone(),
         )
+    }
+    if config.features.oauth_provider
+        && config.oauth_provider.enabled
+        && config.device_authorization.oauth_provider_device_grant
+    {
+        let found_oauth: Result<Option<OAuthDeviceCodeRow>, AuthError> = try {
+            Result.Ok(oauth_token_find_device_oauth(config.clone(), request.device_code.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match found_oauth {
+            .Ok(.Some(row)) => match row.oauth_client_id.clone() {
+                .Some(value) => if !value.is_empty() {
+                    return device_oauth_error_reply(
+                        400u16,
+                        "invalid_grant".clone(),
+                        "This device code must be exchanged at the OAuth token endpoint (/oauth2/token).".clone(),
+                    )
+                },
+                .None => (),
+            },
+            .Ok(.None) => (),
+            .Err(_) => return device_oauth_error_reply(
+                500u16,
+                "server_error".clone(),
+                "Internal Server Error".clone(),
+            ),
+        }
     }
     let redeemed: Result<(DeviceCodeRow, User), AuthError> =
         device_authorization_redeem_poll(
@@ -2096,7 +2266,7 @@ pub fn device_authorization_feature(config: Config) -> Feature fails { AuthError
         device_error_spec(
             "invalid_grant".clone(),
             400u16,
-            DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
+            "Invalid grant".clone(),
         ),
         device_error_spec(
             "server_error".clone(),
