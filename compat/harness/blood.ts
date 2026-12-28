@@ -3739,18 +3739,19 @@ function hostConfigToml(
           "",
           "[auth.api_key]",
           "enabled = true",
-          ...(apiKeyConfig.configurations !== undefined &&
-          apiKeyConfig.configurations.length > 0
-            ? apiKeyConfig.configurations.flatMap((configuration) => [
-                "",
-                "[[auth.api_key.configs]]",
-                ...apiKeyConfigTomlLines(configuration),
-              ])
-            : apiKeyConfigTomlLines(
-                apiKeyConfig.configurations !== undefined
-                  ? {}
-                  : apiKeyConfig,
-              )),
+          ...(apiKeyConfig.configurations !== undefined
+            ? apiKeyConfig.configurations.length === 0
+              ? (() => {
+                  throw new TypeError(
+                    "apiKey.configurations must be a non-empty array",
+                  );
+                })()
+              : apiKeyConfig.configurations.flatMap((configuration) => [
+                  "",
+                  "[[auth.api_key.configs]]",
+                  ...apiKeyConfigTomlLines(configuration),
+                ])
+            : apiKeyConfigTomlLines(apiKeyConfig)),
         ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined

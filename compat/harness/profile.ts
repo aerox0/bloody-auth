@@ -2965,6 +2965,9 @@ export function parseApiKeyConfig(value: unknown): ProfileApiKeyConfig {
     if (!Array.isArray(value.configurations)) {
       throw new TypeError("apiKey.configurations must be an array");
     }
+    if (value.configurations.length === 0) {
+      throw new TypeError("apiKey.configurations must be a non-empty array");
+    }
     const configurations = value.configurations.map((entry, index) =>
       parseApiKeyConfiguration(
         entry,

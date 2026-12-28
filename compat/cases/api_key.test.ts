@@ -201,6 +201,8 @@ async function verifyDirect(
 scenario("api_key", async (s) => {
   const origin = s.profile.origin;
   const created = await signUp(s.a, origin, "last-allowance");
+  const login = await signIn(s.a, origin, created.email, created.password);
+  const cookie = login.cookie;
 
   const keyResult = await createKeyDirect(s.a, {
     userId: created.userId,
@@ -248,7 +250,7 @@ scenario("api_key", async (s) => {
   expect(loser.error.code).toBe("USAGE_EXCEEDED");
   expect(loser.error.message).toBe("API Key has reached its usage limit");
 
-  const finalRows = await rowsFor(
+  let finalRows = await rowsFor(
     s,
     "apikey",
     `"id" = '${String(apiKey.id).replaceAll("'", "''")}'`,
@@ -257,9 +259,42 @@ scenario("api_key", async (s) => {
     expect(Number(finalRows[0]!.remaining)).toBe(0);
     expect(finalRows[0]!.lastRequest).not.toBeNull();
     expect(Number(finalRows[0]!.requestCount)).toBe(1);
-  } else {
-    expect(finalRows).toHaveLength(0);
+    const exhausted = await verifyDirect(s.b, { key: apiKey.key });
+    expect(exhausted.ok).toBe(true);
+    expect(exhausted.value!.valid).toBe(false);
+    expect(exhausted.value!.error.code).toBe("USAGE_EXCEEDED");
+    finalRows = await rowsFor(
+      s,
+      "apikey",
+      `"id" = '${String(apiKey.id).replaceAll("'", "''")}'`,
+    );
   }
+  expect(finalRows).toHaveLength(0);
+  const exhaustedGet = await getJson(
+    s.a,
+    origin,
+    `/api-key/get?id=${encodeURIComponent(String(apiKey.id))}`,
+    { cookie },
+  );
+  expect(exhaustedGet.status).toBe(404);
+  const exhaustedList = await getJson(s.a, origin, "/api-key/list", { cookie });
+  expect(exhaustedList.status).toBe(200);
+  expect(
+    ((await exhaustedList.json()) as { apiKeys: Array<{ id: string }> }).apiKeys.some(
+      (entry) => entry.id === apiKey.id,
+    ),
+  ).toBe(false);
+  const exhaustedUpdate = await postJson(
+    s.a,
+    origin,
+    "/api-key/update",
+    { keyId: apiKey.id, name: "resurrect" },
+    { cookie },
+  );
+  expect(exhaustedUpdate.status).toBe(404);
+  expect(((await exhaustedUpdate.json()) as { code?: string }).code).toBe(
+    "KEY_NOT_FOUND",
+  );
 
   // Verification is server-only: no HTTP route is mounted on either host.
   for (const side of [s.a, s.b]) {
@@ -995,6 +1030,76 @@ it("api_key options metadata permissions key formats hashing and expiry", { time
       ((await invalidUpdatedMetadata.json()) as { code?: string }).code,
     ).toBe("INVALID_METADATA_TYPE");
 
+    // Legacy double-stringified metadata is parsed and persisted as JSON across
+    // get, list, update and verify.
+    const legacyResponse = await postJson(
+      s.a,
+      origin,
+      "/api-key/create",
+      { name: "legacy metadata", metadata: { initial: true } },
+      { cookie },
+    );
+    expect(legacyResponse.status).toBe(200);
+    const legacyKey = (await legacyResponse.json()) as Record<string, any>;
+    const legacyMetadata = { legacy: true, nested: { count: 2 } };
+    const legacyStored = JSON.stringify(JSON.stringify(legacyMetadata));
+    const seedLegacy = async (): Promise<void> => {
+      await s.db.query(`UPDATE "apikey" SET "metadata" = $1 WHERE "id" = $2`, [
+        legacyStored,
+        legacyKey.id,
+      ]);
+    };
+    const persistedLegacy = async (): Promise<unknown> => {
+      const rows = await rowsFor(
+        s,
+        "apikey",
+        `"id" = '${String(legacyKey.id).replaceAll("'", "''")}'`,
+      );
+      return JSON.parse(String(rows[0]!.metadata));
+    };
+    await seedLegacy();
+    const legacyGet = await getJson(
+      s.a,
+      origin,
+      `/api-key/get?id=${encodeURIComponent(String(legacyKey.id))}`,
+      { cookie },
+    );
+    expect(legacyGet.status).toBe(200);
+    expect(
+      ((await legacyGet.json()) as { metadata?: unknown }).metadata,
+    ).toEqual(legacyMetadata);
+    expect(await persistedLegacy()).toEqual(legacyMetadata);
+    await seedLegacy();
+    const legacyList = await getJson(s.a, origin, "/api-key/list?limit=100", {
+      cookie,
+    });
+    expect(legacyList.status).toBe(200);
+    const legacyListEntry = (
+      (await legacyList.json()) as {
+        apiKeys: Array<{ id: string; metadata?: unknown }>;
+      }
+    ).apiKeys.find((entry) => entry.id === legacyKey.id);
+    expect(legacyListEntry?.metadata).toEqual(legacyMetadata);
+    expect(await persistedLegacy()).toEqual(legacyMetadata);
+    await seedLegacy();
+    const legacyUpdate = await postJson(
+      s.a,
+      origin,
+      "/api-key/update",
+      { keyId: legacyKey.id, name: "legacy renamed" },
+      { cookie },
+    );
+    expect(legacyUpdate.status).toBe(200);
+    expect(
+      ((await legacyUpdate.json()) as { metadata?: unknown }).metadata,
+    ).toEqual(legacyMetadata);
+    expect(await persistedLegacy()).toEqual(legacyMetadata);
+    await seedLegacy();
+    const legacyVerify = await verifyDirect(s.a, { key: legacyKey.key });
+    expect(legacyVerify.value!.valid).toBe(true);
+    expect(legacyVerify.value!.key.metadata).toEqual(legacyMetadata);
+    expect(await persistedLegacy()).toEqual(legacyMetadata);
+
     // Permissions/scopes checks.
     const scoped = (await createKeyDirect(s.a, {
       userId: owner.userId,
@@ -1358,9 +1463,7 @@ it("api_key rate limits refill and concurrent accounting", { timeout: 600_000 },
       "apikey",
       `"id" = '${String(exhaustedKey.id).replaceAll("'", "''")}'`,
     );
-    if (exhaustedRows.length > 0) {
-      expect(Number(exhaustedRows[0]!.remaining)).toBe(0);
-    }
+    expect(exhaustedRows).toHaveLength(0);
 
     // Concurrent rate-limit burst: only one slot remains.
     const burst = (await createKeyDirect(s.a, {
@@ -1385,6 +1488,56 @@ it("api_key rate limits refill and concurrent accounting", { timeout: 600_000 },
       `"id" = '${String(burst.id).replaceAll("'", "''")}'`,
     );
     expect(Number(burstRows[0]!.requestCount)).toBe(2);
+
+    // Window rollover resets requestCount to 1 and allows a fresh window.
+    const resetKey = (await createKeyDirect(s.a, {
+      userId: owner.userId,
+      rateLimitEnabled: true,
+      rateLimitMax: 2,
+      rateLimitTimeWindow: 1000,
+    })).value!;
+    expect((await verifyDirect(s.a, { key: resetKey.key })).value!.valid).toBe(
+      true,
+    );
+    await s.db.query(
+      `UPDATE "apikey" SET "lastRequest" = $1 WHERE "id" = $2`,
+      [new Date(Date.now() - 10_000).toISOString(), resetKey.id],
+    );
+    const afterReset = await verifyDirect(s.a, { key: resetKey.key });
+    expect(afterReset.value!.valid).toBe(true);
+    expect(afterReset.value!.key.requestCount).toBe(1);
+    const afterResetSecond = await verifyDirect(s.a, { key: resetKey.key });
+    expect(afterResetSecond.value!.valid).toBe(true);
+    expect(afterResetSecond.value!.key.requestCount).toBe(2);
+    const afterResetDenied = await verifyDirect(s.a, { key: resetKey.key });
+    expect(afterResetDenied.value!.valid).toBe(false);
+    expect(afterResetDenied.value!.error.code).toBe("RATE_LIMITED");
+
+    // Concurrent verifications at a refill boundary refill exactly once.
+    const refillRace = (await createKeyDirect(s.a, {
+      userId: owner.userId,
+      remaining: 0,
+      refillAmount: 2,
+      refillInterval: 1000,
+      rateLimitEnabled: false,
+    })).value!;
+    await s.db.query(
+      `UPDATE "apikey" SET "createdAt" = $1, "lastRefillAt" = NULL WHERE "id" = $2`,
+      [new Date(Date.now() - 10_000).toISOString(), refillRace.id],
+    );
+    const [refillA, refillB] = await Promise.all([
+      verifyDirect(s.a, { key: refillRace.key }),
+      verifyDirect(s.b, { key: refillRace.key }),
+    ]);
+    expect(refillA.value!.valid).toBe(true);
+    expect(refillB.value!.valid).toBe(true);
+    const refillRaceRows = await rowsFor(
+      s,
+      "apikey",
+      `"id" = '${String(refillRace.id).replaceAll("'", "''")}'`,
+    );
+    expect(Number(refillRaceRows[0]!.remaining)).toBe(0);
+    expect(refillRaceRows[0]!.lastRefillAt).not.toBeNull();
   });
 
   await runPair(apiKeyNoDefaultProfile, async (s) => {
@@ -1459,6 +1612,43 @@ it("api_key configuration IDs and organization permissions", { timeout: 600_000 
     const userOnlyBody = (await userOnly.json()) as { apiKeys: Array<{ configId: string }> };
     expect(userOnlyBody.apiKeys.length).toBeGreaterThanOrEqual(1);
     expect(userOnlyBody.apiKeys.every((key) => key.configId === "user-keys")).toBe(true);
+    const unknownConfigList = await getJson(
+      s.a,
+      origin,
+      "/api-key/list?configId=unknown",
+      { cookie },
+    );
+    expect(unknownConfigList.status).toBe(200);
+    expect(await unknownConfigList.json()).toEqual({ apiKeys: [], total: 0 });
+    const emptyConfigList = await getJson(
+      s.a,
+      origin,
+      "/api-key/list?configId=",
+      { cookie },
+    );
+    expect(emptyConfigList.status).toBe(200);
+    const emptyConfigBody = (await emptyConfigList.json()) as {
+      apiKeys: Array<{ id: string; configId: string }>;
+      total: number;
+    };
+    expect(emptyConfigBody.total).toBeGreaterThanOrEqual(2);
+    expect(emptyConfigBody.apiKeys.some((key) => key.id === userKey.value!.id)).toBe(true);
+    expect(emptyConfigBody.apiKeys.some((key) => key.id === defaultKey.value!.id)).toBe(true);
+    const createNullConfig = await postJson(
+      s.a,
+      origin,
+      "/api-key/create",
+      { configId: null },
+      { cookie },
+    );
+    expect(createNullConfig.status).toBe(400);
+    const createNullConfigBody = (await createNullConfig.json()) as {
+      code?: string;
+      message?: string;
+    };
+    expect(createNullConfigBody.code).toBe("VALIDATION_ERROR");
+    expect(createNullConfigBody.message).toContain("expected string");
+    expect(createNullConfigBody.message).toContain("received null");
 
     const getDefaultWithoutConfig = await getJson(
       s.a,
@@ -1818,6 +2008,139 @@ it("api_key configuration IDs and organization permissions", { timeout: 600_000 
     );
     expect(adminDelete.status).toBe(200);
 
+    // Trusted direct sessionless organization calls with body userId exercise
+    // the organization_handle -> dynamic permission fallback without cookies.
+    const directOwnerCreate = (await directOp(s.a, "apiKey.direct.createApiKey", {
+      body: {
+        configId: "org-keys",
+        organizationId: org.id,
+        userId: owner.userId,
+        name: "direct owner org key",
+      },
+    })) as { ok: boolean; value?: Record<string, any> };
+    expect(directOwnerCreate.ok).toBe(true);
+    expect(directOwnerCreate.value!.referenceId).toBe(org.id);
+    const directOwnerUpdate = (await directOp(s.a, "apiKey.direct.updateApiKey", {
+      body: {
+        keyId: directOwnerCreate.value!.id,
+        configId: "org-keys",
+        userId: owner.userId,
+        name: "direct owner updated",
+      },
+    })) as { ok: boolean; value?: Record<string, any> };
+    expect(directOwnerUpdate.ok).toBe(true);
+    expect(directOwnerUpdate.value!.name).toBe("direct owner updated");
+    const directAdminCreate = (await directOp(s.a, "apiKey.direct.createApiKey", {
+      body: {
+        configId: "org-keys",
+        organizationId: org.id,
+        userId: admin.userId,
+        name: "direct admin org key",
+      },
+    })) as { ok: boolean; value?: Record<string, any> };
+    expect(directAdminCreate.ok).toBe(true);
+    const directAdminUpdate = (await directOp(s.a, "apiKey.direct.updateApiKey", {
+      body: {
+        keyId: directAdminCreate.value!.id,
+        configId: "org-keys",
+        userId: admin.userId,
+        name: "direct admin updated",
+      },
+    })) as { ok: boolean; value?: Record<string, any> };
+    expect(directAdminUpdate.ok).toBe(true);
+    const directVerify = await verifyDirect(s.a, {
+      configId: "org-keys",
+      key: directAdminCreate.value!.key,
+    });
+    expect(directVerify.value!.valid).toBe(true);
+    expect(directVerify.value!.key.referenceId).toBe(org.id);
+    for (const [roleLabel, roleUserId, expectedStatus, expectedCode] of [
+      ["member", member.userId, 403, "INSUFFICIENT_API_KEY_PERMISSIONS"],
+      ["restricted", restricted.userId, 403, "INSUFFICIENT_API_KEY_PERMISSIONS"],
+      ["outsider", outsider.userId, 403, "USER_NOT_MEMBER_OF_ORGANIZATION"],
+    ] as const) {
+      const directCreate = (await directOp(s.a, "apiKey.direct.createApiKey", {
+        body: {
+          configId: "org-keys",
+          organizationId: org.id,
+          userId: roleUserId,
+          name: `direct ${roleLabel}`,
+        },
+      })) as { ok: boolean; status?: number; code?: string };
+      expect(directCreate.ok, roleLabel).toBe(false);
+      expect(directCreate.status, roleLabel).toBe(expectedStatus);
+      expect(directCreate.code, roleLabel).toBe(expectedCode);
+      const directUpdate = (await directOp(s.a, "apiKey.direct.updateApiKey", {
+        body: {
+          keyId: directAdminCreate.value!.id,
+          configId: "org-keys",
+          userId: roleUserId,
+          name: `direct ${roleLabel} update`,
+        },
+      })) as { ok: boolean; status?: number; code?: string };
+      expect(directUpdate.ok, roleLabel).toBe(false);
+      expect(directUpdate.status, roleLabel).toBe(expectedStatus);
+      expect(directUpdate.code, roleLabel).toBe(expectedCode);
+    }
+    for (const [roleLabel, cookieValue, expectAllowed] of [
+      ["owner", ownerCookie, true],
+      ["admin", adminLogin.cookie, true],
+      ["member", memberLogin.cookie, true],
+      ["restricted", restrictedLogin.cookie, false],
+    ] as const) {
+      const directGet = (await directOp(s.a, "apiKey.direct.getApiKey", {
+        cookie: cookieValue,
+        query: { id: directAdminCreate.value!.id, configId: "org-keys" },
+      })) as { ok: boolean; status?: number; value?: Record<string, any>; code?: string };
+      if (expectAllowed) {
+        expect(directGet.ok, roleLabel).toBe(true);
+        expect(directGet.value!.id).toBe(directAdminCreate.value!.id);
+      } else {
+        expect(directGet.ok, roleLabel).toBe(false);
+        expect(directGet.status, roleLabel).toBe(403);
+        expect(directGet.code, roleLabel).toBe("INSUFFICIENT_API_KEY_PERMISSIONS");
+      }
+      const directList = (await directOp(s.a, "apiKey.direct.listApiKeys", {
+        cookie: cookieValue,
+        query: { organizationId: org.id, configId: "org-keys" },
+      })) as {
+        ok: boolean;
+        status?: number;
+        value?: { apiKeys: Array<{ id: string }> };
+        code?: string;
+      };
+      if (expectAllowed) {
+        expect(directList.ok, roleLabel).toBe(true);
+        expect(
+          directList.value!.apiKeys.some(
+            (key) => key.id === directAdminCreate.value!.id,
+          ),
+          roleLabel,
+        ).toBe(true);
+      } else {
+        expect(directList.ok, roleLabel).toBe(false);
+        expect(directList.status, roleLabel).toBe(403);
+        expect(directList.code, roleLabel).toBe("INSUFFICIENT_API_KEY_PERMISSIONS");
+      }
+      if (!expectAllowed || roleLabel === "member") {
+        const directDelete = (await directOp(s.a, "apiKey.direct.deleteApiKey", {
+          cookie: cookieValue,
+          body: { keyId: directOwnerCreate.value!.id, configId: "org-keys" },
+        })) as { ok: boolean; status?: number; code?: string };
+        expect(directDelete.ok, roleLabel).toBe(false);
+        expect(directDelete.status, roleLabel).toBe(403);
+        expect(directDelete.code, roleLabel).toBe(
+          "INSUFFICIENT_API_KEY_PERMISSIONS",
+        );
+      }
+    }
+    const directDeleteAllowed = (await directOp(s.a, "apiKey.direct.deleteApiKey", {
+      cookie: ownerCookie,
+      body: { keyId: directAdminCreate.value!.id, configId: "org-keys" },
+    })) as { ok: boolean; value?: Record<string, any> };
+    expect(directDeleteAllowed.ok).toBe(true);
+    expect(directDeleteAllowed.value).toEqual({ success: true });
+
     // Cross-organization denial: a member of org1 cannot access org2 keys.
     const org2Response = await postJson(
       s.a,
@@ -1938,6 +2261,19 @@ it("api_key session emulation and custom headers", { timeout: 600_000 }, async (
     expect(listSessions.status).toBe(200);
     const sessionsBody = (await listSessions.json()) as Array<{ userId: string }>;
     expect(sessionsBody.some((entry) => entry.userId === owner.userId)).toBe(true);
+    const duplicateApiKey = await s.a.request("/get-session", {
+      method: "GET",
+      credentials: "omit",
+      headers: [
+        ["origin", origin],
+        ["x-api-key", apiKey.key],
+        ["x-api-key", apiKey.key],
+      ] as unknown as NonNullable<RequestInit["headers"]>,
+    });
+    expect(duplicateApiKey.status).toBe(401);
+    expect(((await duplicateApiKey.json()) as { code?: string }).code).toBe(
+      "INVALID_API_KEY",
+    );
 
     // Invalid keys fail the session hook with the pinned errors.
     const shortKey = await getJson(s.a, origin, "/get-session", {
@@ -2015,9 +2351,12 @@ it("api_key session emulation and custom headers", { timeout: 600_000 }, async (
       "x-api-key": apiKey.key,
     });
     expect(limited.status).toBe(429);
-    expect(((await limited.json()) as { code?: string }).code).toBe(
-      "RATE_LIMITED",
-    );
+    const limitedBody = (await limited.json()) as {
+      code?: string;
+      details?: { tryAgainIn?: number };
+    };
+    expect(limitedBody.code).toBe("RATE_LIMITED");
+    expect(limitedBody.details?.tryAgainIn).toBeGreaterThan(0);
   });
 
   await runPair(apiKeyCustomHeaderProfile, async (s) => {
@@ -2044,6 +2383,19 @@ it("api_key session emulation and custom headers", { timeout: 600_000 }, async (
       "x-api-key": apiKey.key,
     });
     expect(firstHeader.status).toBe(200);
+    const duplicateHeader = await s.a.request("/get-session", {
+      method: "GET",
+      credentials: "omit",
+      headers: [
+        ["origin", origin],
+        ["x-alt-api-key", apiKey.key],
+        ["x-alt-api-key", apiKey.key],
+      ] as unknown as NonNullable<RequestInit["headers"]>,
+    });
+    expect(duplicateHeader.status).toBe(401);
+    expect(((await duplicateHeader.json()) as { code?: string }).code).toBe(
+      "INVALID_API_KEY",
+    );
   });
 });
 
@@ -2316,6 +2668,10 @@ it("api_key disabled sibling config TOML validation and startup rejection", { ti
     },
     {
       ...apiKeyProfile,
+      apiKey: { configurations: [] },
+    },
+    {
+      ...apiKeyProfile,
       apiKey: { customKeyGenerator: () => "key" },
     },
     {
@@ -2549,6 +2905,17 @@ it("api_key disabled sibling config TOML validation and startup rejection", { ti
         "[[auth.models]]",
         'model = "apikey"',
         'table = "apikey"',
+      ]),
+      code: "invalid_config",
+    },
+    {
+      label: "empty configurations array",
+      text: startupToml([
+        "api_key = true",
+        "",
+        "[auth.api_key]",
+        "enabled = true",
+        "configs = []",
       ]),
       code: "invalid_config",
     },
