@@ -436,6 +436,14 @@ export type ProfileOAuthProviderSchemaConfig = {
     modelName?: string;
     fields?: Record<string, string>;
   };
+  oauthResource?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  oauthClientResource?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
 };
 
 export type ProfileOAuthProviderPrivilegesConfig = {
@@ -465,6 +473,27 @@ export type ProfileOAuthProviderPostLoginConfig = {
 export type ProfileOAuthProviderInitialAccessToken = {
   token: string;
   referenceId?: string;
+};
+
+export type ProfileOAuthProviderResourceConfig = {
+  identifier: string;
+  name?: string;
+  accessTokenTtl?: number;
+  refreshTokenTtl?: number;
+  signingAlgorithm?: "EdDSA" | "ES256" | "ES512" | "PS256" | "RS256";
+  signingKeyId?: string;
+  allowedScopes?: string[];
+  customClaims?: Record<string, unknown>;
+  dpopBoundAccessTokensRequired?: boolean;
+  disabled?: boolean;
+  metadata?: Record<string, unknown>;
+};
+
+export type ProfileOAuthProviderResourcePrivilegesConfig = {
+  enabled: boolean;
+  allowedEmails?: string[];
+  allowedRoles?: string[];
+  actions?: string[];
 };
 
 export type ProfileOAuthProviderConfig = {
@@ -511,6 +540,15 @@ export type ProfileOAuthProviderConfig = {
   selectAccount?: ProfileOAuthProviderSelectAccountConfig;
   postLogin?: ProfileOAuthProviderPostLoginConfig;
   initialAccessTokens?: ProfileOAuthProviderInitialAccessToken[];
+  resources?: Array<string | ProfileOAuthProviderResourceConfig>;
+  resourceSeedMode?: "insertOnly" | "merge" | "overwrite";
+  resourceSeedScope?: "adapter" | "process";
+  enforcePerClientResources?: boolean;
+  clientRegistrationDefaultResources?: string[];
+  clientRegistrationAllowedResources?: string[];
+  identifierValidatorAllowedPrefixes?: string[];
+  identifierValidatorDeniedPrefixes?: string[];
+  resourcePrivileges?: ProfileOAuthProviderResourcePrivilegesConfig;
   schema?: ProfileOAuthProviderSchemaConfig;
 };
 
@@ -4450,6 +4488,8 @@ function parseOAuthProviderSchemaConfig(
       "oauthClientAssertion",
       "oauthRefreshToken",
       "oauthAccessToken",
+      "oauthResource",
+      "oauthClientResource",
     ]),
     "oauthProvider.schema",
   );
@@ -4608,7 +4648,179 @@ function parseOAuthProviderSchemaConfig(
       ],
     );
   }
+  if (value.oauthResource !== undefined) {
+    schema.oauthResource = parseModel(
+      value.oauthResource,
+      "oauthProvider.schema.oauthResource",
+      [
+        "identifier",
+        "name",
+        "accessTokenTtl",
+        "refreshTokenTtl",
+        "signingAlgorithm",
+        "signingKeyId",
+        "allowedScopes",
+        "customClaims",
+        "dpopBoundAccessTokensRequired",
+        "disabled",
+        "createdAt",
+        "updatedAt",
+        "policyVersion",
+        "metadata",
+      ],
+    );
+  }
+  if (value.oauthClientResource !== undefined) {
+    schema.oauthClientResource = parseModel(
+      value.oauthClientResource,
+      "oauthProvider.schema.oauthClientResource",
+      ["clientId", "resourceId", "metadata", "createdAt"],
+    );
+  }
   return schema;
+}
+
+function oauthProviderResourceUri(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 8192) {
+    throw new TypeError(`${label} must be a bounded absolute URI`);
+  }
+  if (hasControlCharacter(value) || value.includes("#")) {
+    throw new TypeError(`${label} must not contain a fragment or control characters`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new TypeError(`${label} must be an absolute URI`);
+  }
+  if (
+    parsed.protocol === "javascript:" ||
+    parsed.protocol === "data:" ||
+    parsed.protocol === "vbscript:"
+  ) {
+    throw new TypeError(`${label} uses a disallowed URI scheme`);
+  }
+  return value;
+}
+
+function parseOAuthProviderResources(
+  value: unknown,
+): Array<string | ProfileOAuthProviderResourceConfig> {
+  if (!Array.isArray(value) || value.length > 64) {
+    throw new TypeError("oauthProvider.resources must be an array of at most 64 entries");
+  }
+  const out: Array<string | ProfileOAuthProviderResourceConfig> = [];
+  const seen = new Set<string>();
+  for (const [index, raw] of value.entries()) {
+    const label = `oauthProvider.resources[${index}]`;
+    if (typeof raw === "string") {
+      const identifier = oauthProviderResourceUri(raw, label);
+      if (seen.has(identifier)) {
+        throw new TypeError(`${label} must not be repeated`);
+      }
+      seen.add(identifier);
+      out.push(identifier);
+      continue;
+    }
+    if (!isPlainRecord(raw)) {
+      throw new TypeError(`${label} must be a string or plain object`);
+    }
+    assertKnownKeys(
+      raw,
+      new Set([
+        "identifier",
+        "name",
+        "accessTokenTtl",
+        "refreshTokenTtl",
+        "signingAlgorithm",
+        "signingKeyId",
+        "allowedScopes",
+        "customClaims",
+        "dpopBoundAccessTokensRequired",
+        "disabled",
+        "metadata",
+      ]),
+      label,
+    );
+    rejectCallbackValue(raw, label);
+    const identifier = oauthProviderResourceUri(raw.identifier, `${label}.identifier`);
+    if (seen.has(identifier)) {
+      throw new TypeError(`${label}.identifier must not be repeated`);
+    }
+    seen.add(identifier);
+    const entry: ProfileOAuthProviderResourceConfig = { identifier };
+    if (raw.name !== undefined) {
+      if (typeof raw.name !== "string" || raw.name.length === 0 || raw.name.length > 512) {
+        throw new TypeError(`${label}.name must be a bounded non-empty string`);
+      }
+      entry.name = raw.name;
+    }
+    for (const key of ["accessTokenTtl", "refreshTokenTtl"] as const) {
+      if (raw[key] !== undefined) {
+        const ttl = raw[key];
+        if (
+          typeof ttl !== "number" ||
+          !Number.isInteger(ttl) ||
+          ttl <= 0 ||
+          ttl > 315_576_000
+        ) {
+          throw new TypeError(`${label}.${key} must be a positive integer`);
+        }
+        entry[key] = ttl;
+      }
+    }
+    if (raw.signingAlgorithm !== undefined) {
+      if (
+        typeof raw.signingAlgorithm !== "string" ||
+        !["EdDSA", "ES256", "ES512", "PS256", "RS256"].includes(raw.signingAlgorithm)
+      ) {
+        throw new TypeError(`${label}.signingAlgorithm is not supported`);
+      }
+      entry.signingAlgorithm = raw.signingAlgorithm as NonNullable<
+        ProfileOAuthProviderResourceConfig["signingAlgorithm"]
+      >;
+    }
+    if (raw.signingKeyId !== undefined) {
+      if (
+        typeof raw.signingKeyId !== "string" ||
+        raw.signingKeyId.length === 0 ||
+        raw.signingKeyId.length > 512
+      ) {
+        throw new TypeError(`${label}.signingKeyId must be a bounded non-empty string`);
+      }
+      entry.signingKeyId = raw.signingKeyId;
+    }
+    if (raw.allowedScopes !== undefined) {
+      if (!Array.isArray(raw.allowedScopes)) {
+        throw new TypeError(`${label}.allowedScopes must be an array`);
+      }
+      entry.allowedScopes = oauthProviderStringList(
+        raw.allowedScopes,
+        `${label}.allowedScopes`,
+        64,
+        256,
+        { allowEmpty: true, unique: true, pattern: OAUTH_PROVIDER_SCOPE_TOKEN },
+      );
+    }
+    for (const key of ["customClaims", "metadata"] as const) {
+      if (raw[key] !== undefined) {
+        if (!isPlainRecord(raw[key])) {
+          throw new TypeError(`${label}.${key} must be a plain object`);
+        }
+        entry[key] = raw[key] as Record<string, unknown>;
+      }
+    }
+    for (const key of ["dpopBoundAccessTokensRequired", "disabled"] as const) {
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== "boolean") {
+          throw new TypeError(`${label}.${key} must be a boolean`);
+        }
+        entry[key] = raw[key] as boolean;
+      }
+    }
+    out.push(entry);
+  }
+  return out;
 }
 
 export function parseOAuthProviderConfig(
@@ -4663,6 +4875,15 @@ export function parseOAuthProviderConfig(
       "selectAccount",
       "postLogin",
       "initialAccessTokens",
+      "resources",
+      "resourceSeedMode",
+      "resourceSeedScope",
+      "enforcePerClientResources",
+      "clientRegistrationDefaultResources",
+      "clientRegistrationAllowedResources",
+      "identifierValidatorAllowedPrefixes",
+      "identifierValidatorDeniedPrefixes",
+      "resourcePrivileges",
       "schema",
     ]),
     "oauthProvider",
@@ -5223,6 +5444,156 @@ export function parseOAuthProviderConfig(
       tokens.push(entry);
     }
     config.initialAccessTokens = tokens;
+  }
+  if (value.resources !== undefined) {
+    config.resources = parseOAuthProviderResources(value.resources);
+  }
+  if (value.resourceSeedMode !== undefined) {
+    if (
+      value.resourceSeedMode !== "insertOnly" &&
+      value.resourceSeedMode !== "merge" &&
+      value.resourceSeedMode !== "overwrite"
+    ) {
+      throw new TypeError(
+        "oauthProvider.resourceSeedMode must be insertOnly, merge or overwrite",
+      );
+    }
+    config.resourceSeedMode = value.resourceSeedMode;
+  }
+  if (value.resourceSeedScope !== undefined) {
+    if (
+      value.resourceSeedScope !== "adapter" &&
+      value.resourceSeedScope !== "process"
+    ) {
+      throw new TypeError(
+        "oauthProvider.resourceSeedScope must be adapter or process",
+      );
+    }
+    config.resourceSeedScope = value.resourceSeedScope;
+  }
+  boolKey("enforcePerClientResources", "enforcePerClientResources");
+  for (const key of [
+    "clientRegistrationDefaultResources",
+    "clientRegistrationAllowedResources",
+  ] as const) {
+    if (value[key] !== undefined) {
+      const list = oauthProviderStringList(
+        value[key],
+        `oauthProvider.${key}`,
+        64,
+        8192,
+        { allowEmpty: true, unique: true },
+      );
+      for (const [index, entry] of list.entries()) {
+        oauthProviderResourceUri(entry, `oauthProvider.${key}[${index}]`);
+      }
+      config[key] = list;
+    }
+  }
+  for (const key of [
+    "identifierValidatorAllowedPrefixes",
+    "identifierValidatorDeniedPrefixes",
+  ] as const) {
+    if (value[key] !== undefined) {
+      config[key] = oauthProviderStringList(
+        value[key],
+        `oauthProvider.${key}`,
+        64,
+        2048,
+        { allowEmpty: true, unique: true },
+      );
+    }
+  }
+  if (value.resourcePrivileges !== undefined) {
+    if (!isPlainRecord(value.resourcePrivileges)) {
+      throw new TypeError(
+        "oauthProvider.resourcePrivileges must be a plain object",
+      );
+    }
+    assertKnownKeys(
+      value.resourcePrivileges,
+      new Set(["enabled", "allowedEmails", "allowedRoles", "actions"]),
+      "oauthProvider.resourcePrivileges",
+    );
+    rejectCallbackValue(value.resourcePrivileges, "oauthProvider.resourcePrivileges");
+    if (typeof value.resourcePrivileges.enabled !== "boolean") {
+      throw new TypeError(
+        "oauthProvider.resourcePrivileges.enabled must be a boolean",
+      );
+    }
+    const privileges: ProfileOAuthProviderResourcePrivilegesConfig = {
+      enabled: value.resourcePrivileges.enabled,
+    };
+    if (value.resourcePrivileges.allowedEmails !== undefined) {
+      privileges.allowedEmails = oauthProviderStringList(
+        value.resourcePrivileges.allowedEmails,
+        "oauthProvider.resourcePrivileges.allowedEmails",
+        64,
+        320,
+        { allowEmpty: true, unique: true },
+      );
+    }
+    if (value.resourcePrivileges.allowedRoles !== undefined) {
+      privileges.allowedRoles = oauthProviderStringList(
+        value.resourcePrivileges.allowedRoles,
+        "oauthProvider.resourcePrivileges.allowedRoles",
+        64,
+        256,
+        { allowEmpty: true, unique: true },
+      );
+    }
+    if (value.resourcePrivileges.actions !== undefined) {
+      const actions = oauthProviderStringList(
+        value.resourcePrivileges.actions,
+        "oauthProvider.resourcePrivileges.actions",
+        7,
+        64,
+        { allowEmpty: true, unique: true },
+      );
+      for (const action of actions) {
+        if (
+          !["create", "read", "update", "delete", "list", "link", "unlink"].includes(
+            action,
+          )
+        ) {
+          throw new TypeError(
+            "oauthProvider.resourcePrivileges.actions contains an unsupported action",
+          );
+        }
+      }
+      privileges.actions = actions;
+    }
+    config.resourcePrivileges = privileges;
+  }
+  if (config.resources !== undefined) {
+    const identifiers = new Set(
+      config.resources.map((entry) =>
+        typeof entry === "string" ? entry : entry.identifier,
+      ),
+    );
+    for (const key of [
+      "clientRegistrationDefaultResources",
+      "clientRegistrationAllowedResources",
+    ] as const) {
+      for (const identifier of config[key] ?? []) {
+        if (!identifiers.has(identifier)) {
+          throw new TypeError(
+            `oauthProvider.${key} resource ${identifier} not found in resources`,
+          );
+        }
+      }
+    }
+  } else {
+    for (const key of [
+      "clientRegistrationDefaultResources",
+      "clientRegistrationAllowedResources",
+    ] as const) {
+      if ((config[key] ?? []).length > 0) {
+        throw new TypeError(
+          `oauthProvider.${key} requires configured resources`,
+        );
+      }
+    }
   }
   if (value.schema !== undefined) {
     config.schema = parseOAuthProviderSchemaConfig(value.schema);
@@ -10201,6 +10572,25 @@ export function withOrigin(profile: Profile, origin: string): Profile {
         typeof entry === "string" ? resolve(entry) : entry,
       ),
     };
+  }
+  if (profile.oauthProvider !== undefined) {
+    const oauthProvider = { ...profile.oauthProvider };
+    if (oauthProvider.resources !== undefined) {
+      oauthProvider.resources = oauthProvider.resources.map((entry) =>
+        typeof entry === "string"
+          ? resolve(entry)
+          : { ...entry, identifier: resolve(entry.identifier) },
+      );
+    }
+    if (oauthProvider.clientRegistrationDefaultResources !== undefined) {
+      oauthProvider.clientRegistrationDefaultResources =
+        oauthProvider.clientRegistrationDefaultResources.map(resolve);
+    }
+    if (oauthProvider.clientRegistrationAllowedResources !== undefined) {
+      oauthProvider.clientRegistrationAllowedResources =
+        oauthProvider.clientRegistrationAllowedResources.map(resolve);
+    }
+    next.oauthProvider = oauthProvider;
   }
   return next;
 }

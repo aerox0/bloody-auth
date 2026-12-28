@@ -1705,6 +1705,111 @@ priv fn oauthp_prefixed_secret(config: Config, raw: Option<str>) -> Option<str> 
     }
 }
 
+priv fn oauthp_client_append_resources_json(body: str, resources: Vec<str>) -> str {
+    if resources.len() == 0u64 {
+        return body.clone()
+    }
+    if body.len == 0u64 || body.byte(body.len - 1u64) != 125u8 {
+        return body.clone()
+    }
+    let trimmed: str = body[0u64..body.len - 1u64].clone()
+    "${trimmed},\"resources\":${oauthp_encode_string_array(resources)}}"
+}
+
+priv fn oauthp_resolve_client_resource_links(
+    config: Config,
+    mode: OAuthClientInputMode,
+    input: OAuthClientInput,
+    session_opt: Option<SessionContext>,
+) -> Result<Vec<str>, Reply> needs { sql.Db } {
+    let settings: OAuthProviderSettings = config.oauth_provider
+    let requested: Vec<str> = if mode is OAuthClientInputMode.Register
+        || mode is OAuthClientInputMode.AdminCreate
+    {
+        oauth_resource_unique(input.resources.clone())
+    } else {
+        Vec.new<str>()
+    };
+    let defaults: Vec<str> = if mode is OAuthClientInputMode.Register
+        || mode is OAuthClientInputMode.AdminCreate
+    {
+        oauth_resource_unique(settings.client_registration_default_resources.clone())
+    } else {
+        Vec.new<str>()
+    };
+    if mode is OAuthClientInputMode.Register {
+        let allowed: Vec<str> = oauth_resource_unique({
+            let mut_all: Vec<str> = Vec.new<str>()
+            for value in settings.client_registration_default_resources.clone() {
+                mut_all.push(value.clone())
+            }
+            for value in settings.client_registration_allowed_resources.clone() {
+                mut_all.push(value.clone())
+            }
+            mut_all
+        })
+        for identifier in requested.clone() {
+            if !allowed.contains(identifier.clone()) {
+                return Result.Err(oauthp_error_json(
+                    400u16,
+                    "invalid_target".clone(),
+                    "requested resource ${identifier} is not allowed for client registration".clone(),
+                ))
+            }
+        }
+    }
+    if mode is OAuthClientInputMode.AdminCreate {
+        for identifier in requested.clone() {
+            match oauth_resource_check_privileges(
+                config.clone(),
+                session_opt.clone(),
+                "link".clone(),
+                Option.Some(identifier.clone()),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => return Result.Err(oauthp_oauth_api_error(err)),
+            }
+        }
+    }
+    let mut_final: Vec<str> = Vec.new<str>()
+    for value in defaults.clone() {
+        if !mut_final.contains(value.clone()) {
+            mut_final.push(value.clone())
+        }
+    }
+    for value in requested.clone() {
+        if !mut_final.contains(value.clone()) {
+            mut_final.push(value.clone())
+        }
+    }
+    for identifier in mut_final.clone() {
+        let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let row: Option<OAuthResourceRow> = match found {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(oauthp_oauth_api_error(err)),
+        };
+        match row {
+            .None => return Result.Err(oauthp_error_json(
+                400u16,
+                "invalid_target".clone(),
+                "requested resource ${identifier} does not exist".clone(),
+            )),
+            .Some(resource) => if resource.disabled == Option.Some(true) {
+                return Result.Err(oauthp_error_json(
+                    400u16,
+                    "invalid_target".clone(),
+                    "requested resource ${identifier} is disabled".clone(),
+                ))
+            },
+        }
+    }
+    Result.Ok(mut_final)
+}
+
 priv fn oauthp_create_client_from_input(
     config: Config,
     input: OAuthClientInput,
@@ -1740,19 +1845,48 @@ priv fn oauthp_create_client_from_input(
         .Ok(value) => value,
         .Err(err) => return Result.Err(err),
     };
-    let insert_result: Result<OAuthClientRow, AuthError> = try {
-        Result.Ok(oauthp_insert_client(config.clone(), write)?)
-    } catch {
-        err => Result.Err(err),
-    };
-    let inserted: OAuthClientRow = match insert_result {
+    let links: Result<Vec<str>, Reply> = oauthp_resolve_client_resource_links(
+        config.clone(),
+        mode,
+        input.clone(),
+        session_opt.clone(),
+    )
+    let link_resources: Vec<str> = match links {
         .Ok(value) => value,
-        .Err(err) => return Result.Ok(oauthp_oauth_api_error(err)),
+        .Err(reply) => return Result.Ok(reply),
     };
-    let wire_secret: Option<str> = oauthp_prefixed_secret(config, raw_secret);
-    let body: str = oauthp_client_wire_json(inserted, wire_secret, admin)
-    let reply: Reply = oauthp_json_reply(201u16, body)
-    Result.Ok(oauthp_nostore_reply(reply))
+    let wire_secret: Option<str> = oauthp_prefixed_secret(config.clone(), raw_secret);
+    let tx_outcome: Result<Reply, AuthError> = try {
+        let created_reply: Reply = sql.tx(|mut tx: sql.Tx| -> Reply {
+            provide { sql.InTx(tx.id()) } {
+                let inserted: OAuthClientRow = oauthp_insert_client(config.clone(), write.clone())?
+                for identifier in link_resources.clone() {
+                    let _already: bool = oauth_resource_insert_link(
+                        config.clone(),
+                        inserted.client_id.clone(),
+                        identifier.clone(),
+                    )?
+                }
+                let body: str = oauthp_client_wire_json(inserted, wire_secret.clone(), admin)
+                let body_with_resources: str = oauthp_client_append_resources_json(body, link_resources.clone())
+                let reply: Reply = oauthp_json_reply(201u16, body_with_resources)
+                oauthp_nostore_reply(reply)
+            }
+        })?;
+        Result.Ok(created_reply)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(oauthp_storage_error()),
+    };
+    match tx_outcome {
+        .Ok(reply) => Result.Ok(reply),
+        .Err(err) => Result.Ok(oauthp_oauth_api_error(err)),
+    }
 }
 
 priv fn oauthp_parse_client_id_body(
@@ -1959,14 +2093,6 @@ pub fn oauth_provider_register(call: Call) -> Reply needs {
             "client_credentials grant requires authenticated registration".clone(),
         ))
     }
-    if mut_input.resources.len() > 0u64 {
-        let identifier: str = mut_input.resources[0u64].clone()
-        return oauthp_nostore_reply(oauthp_error_json(
-            400u16,
-            "invalid_target".clone(),
-            "requested resource ${identifier} is not allowed for client registration".clone(),
-        ))
-    }
     match session_opt.clone() {
         .Some(session_ctx) => match oauthp_check_client_privileges(
             config.clone(),
@@ -2063,14 +2189,6 @@ pub fn oauth_provider_admin_create_client(call: Call) -> Reply needs {
             .Ok(()) => (),
             .Err(err) => return oauthp_nostore_reply(oauthp_oauth_api_error(err)),
         }
-    }
-    if input.resources.len() > 0u64 {
-        let identifier: str = input.resources[0u64].clone()
-        return oauthp_nostore_reply(oauthp_error_json(
-            400u16,
-            "invalid_target".clone(),
-            "requested resource ${identifier} does not exist".clone(),
-        ))
     }
     let outcome: Result<Reply, AuthError> = try {
         Result.Ok(oauthp_create_client_from_input(
@@ -4349,8 +4467,15 @@ priv fn oauthp_authorize_core(
         supported_claims,
     );
     if mut_query.resource.len() > 0u64 {
-        match oauthp_validate_authorize_resources(config.clone(), mut_query.resource.clone()) {
-            .Ok(()) => (),
+        let policy_result: Result<OAuthResourcePolicy, AuthError> =
+            oauth_resource_resolve_policy(
+                config.clone(),
+                client.client_id.clone(),
+                mut_query.resource.clone(),
+                requested_scopes.clone(),
+            )
+        match policy_result {
+            .Ok(_) => (),
             .Err(err) => {
                 let state_value: Option<str> = oauthp_params_get(mut_params.clone(), "state".clone())
                 let redirect_raw: str = mut_query.redirect_uri.clone().unwrap_or("".clone())
@@ -4364,12 +4489,12 @@ priv fn oauthp_authorize_core(
                     .Some(uri) => oauthp_format_error_url(
                         uri,
                         err.code.clone(),
-                        err.description.clone(),
+                        err.message.clone(),
                         state_value,
                         Option.Some(oauthp_issuer(config.clone())),
                         "query".clone(),
                     ),
-                    .None => oauthp_error_url(config.clone(), err.code.clone(), err.description.clone()),
+                    .None => oauthp_error_url(config.clone(), err.code.clone(), err.message.clone()),
                 };
                 return oauthp_handle_redirect_forced(call, url, force_json)
             },
@@ -5269,6 +5394,7 @@ priv fn oauthp_feature_error_specs() -> Vec<ErrorSpec> {
         ErrorSpec { code: "unsupported_token_type".clone(), status: 400u16, message: "Unsupported token type".clone() },
         ErrorSpec { code: "unsupported_grant_type".clone(), status: 400u16, message: "Unsupported grant type".clone() },
         ErrorSpec { code: "invalid_user".clone(), status: 400u16, message: "Invalid user".clone() },
+        ErrorSpec { code: "insufficient_scope".clone(), status: 403u16, message: "Insufficient scope".clone() },
     ] {
         out.push(spec.clone())
     }
@@ -5542,6 +5668,50 @@ pub fn oauth_provider_feature(config: Config) -> Feature fails { AuthError } {
         fields: [
             PublicField { name: "action".clone(), type_name: "str".clone(), optional: false },
         ],
+    })
+    types.push(PublicType {
+        name: "OAuthProviderResourceInput".clone(),
+        fields: [
+            PublicField { name: "identifier".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "accessTokenTtl".clone(), type_name: "number".clone(), optional: true },
+            PublicField { name: "refreshTokenTtl".clone(), type_name: "number".clone(), optional: true },
+            PublicField { name: "signingAlgorithm".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "signingKeyId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "allowedScopes".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "customClaims".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "dpopBoundAccessTokensRequired".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "disabled".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "OAuthProviderResourceIdInput".clone(),
+        fields: [
+            PublicField { name: "identifier".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OAuthProviderResourceLinkInput".clone(),
+        fields: [
+            PublicField { name: "identifier".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "client_id".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OAuthProviderResourceOutput".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "identifier".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "disabled".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "OAuthProviderResourceListOutput".clone(),
+        fields: Vec.new<PublicField>(),
+        array: true,
+        item_type: Option.Some("OAuthProviderResourceOutput".clone()),
     })
     let errors: Vec<ErrorSpec> = oauthp_feature_error_specs()
     let mut_ops: Vec<Operation> = Vec.new<Operation>()
@@ -5933,6 +6103,97 @@ pub fn oauth_provider_feature(config: Config) -> Feature fails { AuthError } {
         ..Operation.default("oauth2EndSessionConfirmation", .Post, "/oauth2/end-session/confirm")
     }
     mut_ops.push(end_session_confirm)
+    let admin_create_resource: Operation = Operation {
+        id: "adminCreateOAuthResource".clone(),
+        method: .Post,
+        path: "/admin/oauth2/resources".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceInput".clone(),
+        output_type: "OAuthProviderResourceOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminCreateOAuthResource", .Post, "/admin/oauth2/resources")
+    }
+    mut_ops.push(admin_create_resource)
+    let admin_list_resources: Operation = Operation {
+        id: "adminListOAuthResources".clone(),
+        method: .Get,
+        path: "/admin/oauth2/resources".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderEmptyOutput".clone(),
+        output_type: "OAuthProviderResourceListOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminListOAuthResources", .Get, "/admin/oauth2/resources")
+    }
+    mut_ops.push(admin_list_resources)
+    let admin_get_resource: Operation = Operation {
+        id: "adminGetOAuthResource".clone(),
+        method: .Get,
+        path: "/admin/oauth2/resources/:identifier".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceIdInput".clone(),
+        output_type: "OAuthProviderResourceOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminGetOAuthResource", .Get, "/admin/oauth2/resources/:identifier")
+    }
+    mut_ops.push(admin_get_resource)
+    let admin_update_resource: Operation = Operation {
+        id: "adminUpdateOAuthResource".clone(),
+        method: .Patch,
+        path: "/admin/oauth2/resources/:identifier".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceInput".clone(),
+        output_type: "OAuthProviderResourceOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminUpdateOAuthResource", .Patch, "/admin/oauth2/resources/:identifier")
+    }
+    mut_ops.push(admin_update_resource)
+    let admin_delete_resource: Operation = Operation {
+        id: "adminDeleteOAuthResource".clone(),
+        method: .Delete,
+        path: "/admin/oauth2/resources/:identifier".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceIdInput".clone(),
+        output_type: "OAuthProviderEmptyOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminDeleteOAuthResource", .Delete, "/admin/oauth2/resources/:identifier")
+    }
+    mut_ops.push(admin_delete_resource)
+    let admin_link_resource: Operation = Operation {
+        id: "adminLinkClientResource".clone(),
+        method: .Post,
+        path: "/admin/oauth2/resources/:identifier/clients/:client_id".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceLinkInput".clone(),
+        output_type: "OAuthProviderEmptyOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminLinkClientResource", .Post, "/admin/oauth2/resources/:identifier/clients/:client_id")
+    }
+    mut_ops.push(admin_link_resource)
+    let admin_unlink_resource: Operation = Operation {
+        id: "adminUnlinkClientResource".clone(),
+        method: .Delete,
+        path: "/admin/oauth2/resources/:identifier/clients/:client_id".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "OAuthProviderResourceLinkInput".clone(),
+        output_type: "OAuthProviderEmptyOutput".clone(),
+        handler: .Builtin,
+        errors: errors.clone(),
+        ..Operation.default("adminUnlinkClientResource", .Delete, "/admin/oauth2/resources/:identifier/clients/:client_id")
+    }
+    mut_ops.push(admin_unlink_resource)
     let schema_exts: Vec<SchemaExtension> = Vec.new<SchemaExtension>()
     for model_name in [
         "oauthClient".clone(),
@@ -5940,6 +6201,8 @@ pub fn oauth_provider_feature(config: Config) -> Feature fails { AuthError } {
         "oauthClientAssertion".clone(),
         "oauthRefreshToken".clone(),
         "oauthAccessToken".clone(),
+        "oauthResource".clone(),
+        "oauthClientResource".clone(),
     ] {
         let resolved: ResolvedModel = match resolved_model(config.clone(), model_name.clone()) {
             .Some(value) => value,
@@ -6004,6 +6267,13 @@ pub fn oauth_provider_operation(op_id: str) -> bool {
         || op_id == "rotateClientSecret"
         || op_id == "updateOAuthClient"
         || op_id == "updateOAuthConsent"
+        || op_id == "adminCreateOAuthResource"
+        || op_id == "adminListOAuthResources"
+        || op_id == "adminGetOAuthResource"
+        || op_id == "adminUpdateOAuthResource"
+        || op_id == "adminDeleteOAuthResource"
+        || op_id == "adminLinkClientResource"
+        || op_id == "adminUnlinkClientResource"
 }
 
 pub fn oauth_provider_handle_op(op_id: str, call: Call) -> Reply needs {
@@ -6069,6 +6339,20 @@ pub fn oauth_provider_handle_op(op_id: str, call: Call) -> Reply needs {
         oauth_provider_update_client(call)
     } else if op_id == "updateOAuthConsent" {
         oauth_provider_update_consent(call)
+    } else if op_id == "adminCreateOAuthResource" {
+        oauth_provider_admin_create_resource(call)
+    } else if op_id == "adminListOAuthResources" {
+        oauth_provider_admin_list_resources(call)
+    } else if op_id == "adminGetOAuthResource" {
+        oauth_provider_admin_get_resource(call)
+    } else if op_id == "adminUpdateOAuthResource" {
+        oauth_provider_admin_update_resource(call)
+    } else if op_id == "adminDeleteOAuthResource" {
+        oauth_provider_admin_delete_resource(call)
+    } else if op_id == "adminLinkClientResource" {
+        oauth_provider_admin_link_client_resource(call)
+    } else if op_id == "adminUnlinkClientResource" {
+        oauth_provider_admin_unlink_client_resource(call)
     } else {
         Reply.empty(404u16)
     }

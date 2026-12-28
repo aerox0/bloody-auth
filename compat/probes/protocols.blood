@@ -20,6 +20,7 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("deviceAuthorization.direct.")
         || operation.starts_with("oauthProvider.facade.")
         || operation.starts_with("oauthProvider.direct.")
+        || operation.starts_with("oauthResource.")
 }
 
 priv fn protocols_input_error(
@@ -411,6 +412,9 @@ pub fn protocols_probe_execute(
             ctx.clone(),
             body_json.clone(),
         )
+    }
+    if operation.starts_with("oauthResource.".clone()) {
+        return protocols_oauth_resource_probe(auth, operation, input.clone())
     }
     let suffix: str =
         if operation.starts_with("oneTimeToken.facade.".clone()) {
@@ -2125,6 +2129,219 @@ priv fn protocols_oauth_probe_facade_fallback(
     }
 }
 
+priv fn protocols_http_response_json(
+    reply: bloody_auth.Reply,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? "".clone()
+    let text: str = "{\"status\":${reply.status},\"body\":${bloody_auth.json_quote(body_text)},\"headers\":${protocols_headers_json(reply.headers.clone())}}"
+    protocols_parse_json(text)
+}
+
+priv fn protocols_resource_headers(
+    input: std.json.Value,
+) -> Vec<bloody_auth.Header> {
+    let headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+    let mut_headers: Vec<bloody_auth.Header> = headers
+    match protocols_field(input.clone(), "headers".clone()) {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                match values[i].clone() {
+                    .Str { value } => mut_headers.push(bloody_auth.Header {
+                        name: keys[i].clone(),
+                        value: value,
+                    }),
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    mut_headers
+}
+
+priv fn protocols_resource_method(text: str) -> http.Method {
+    let lower: str = bloody_auth.credential_ascii_lower(text.trim().clone())
+    if lower == "post".clone() {
+        http.Method.Post
+    } else if lower == "put".clone() {
+        http.Method.Put
+    } else if lower == "delete".clone() {
+        http.Method.Delete
+    } else if lower == "patch".clone() {
+        http.Method.Patch
+    } else if lower == "head".clone() {
+        http.Method.Head
+    } else if lower == "options".clone() {
+        http.Method.Options
+    } else {
+        http.Method.Get
+    }
+}
+
+pub fn protocols_oauth_resource_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    std.sys.Clock,
+} {
+    if operation == "oauthResource.handler".clone() {
+        let resource: str = match protocols_field(input.clone(), "resource".clone()) {
+            .Some(.Str { value }) => value,
+            _ => return Result.Err(protocols_input_error(
+                "oauthResource.handler requires resource",
+            )),
+        };
+        let mut_scopes: Vec<str> = Vec.new<str>()
+        match protocols_field(input.clone(), "scopes".clone()) {
+            .Some(.List { items }) => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match items[i].clone() {
+                        .Str { value } => mut_scopes.push(value),
+                        _ => (),
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+        let method_text: str = match protocols_field(input.clone(), "method".clone()) {
+            .Some(.Str { value }) => value,
+            _ => "GET".clone(),
+        };
+        let url: str = match protocols_field(input.clone(), "url".clone()) {
+            .Some(.Str { value }) => value,
+            _ => return Result.Err(protocols_input_error(
+                "oauthResource.handler requires url",
+            )),
+        };
+        let parts: bloody_auth.OAuthUrlParts = match bloody_auth.oauthp_url_parse(url.clone()) {
+            .Some(value) => value,
+            .None => return Result.Err(protocols_input_error(
+                "oauthResource.handler url is invalid",
+            )),
+        };
+        let headers: Vec<bloody_auth.Header> = protocols_resource_headers(input.clone())
+        let config: bloody_auth.Config = auth.config.clone()
+        let path: str = if parts.path.is_empty() { "/".clone() } else { parts.path.clone() };
+        let query: str = match parts.query.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        let request_policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+            config.clone(),
+            Vec.new<str>(),
+            Option.None,
+            Option.None,
+            Option.None,
+        )
+        let call: bloody_auth.Call = bloody_auth.Call {
+            input: "".clone(),
+            principal: Option.None,
+            policy: .Public,
+            context: bloody_auth.TrustedContext.untrusted(),
+            origin: Option.None,
+            method: protocols_resource_method(method_text.clone()),
+            path: path,
+            base_path: config.base_path.clone(),
+            query: query,
+            host: parts.authority.clone(),
+            remote_addr: "".clone(),
+            forwarded_for: Option.None,
+            referer: Option.None,
+            sec_fetch_site: Option.None,
+            sec_fetch_mode: Option.None,
+            sec_fetch_dest: Option.None,
+            forwarded_proto: Option.Some(parts.scheme.clone()),
+            body_len: 0u64,
+            has_body_stream: false,
+            cookie: Option.None,
+            user_agent: Option.None,
+            content_type: Option.None,
+            ip_header_values: Vec.new<Option<str>>(),
+            request_policy: request_policy,
+            pending_headers: Vec.new<bloody_auth.Header>(),
+            config: config.clone(),
+            route_params: Vec.new<bloody_auth.RouteParam>(),
+            headers: headers,
+            emulated_session: Option.None,
+        }
+        let outcome: Result<str, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.require_resource(
+                call.clone(),
+                resource.clone(),
+                mut_scopes.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(claims_json) => {
+                let reply: bloody_auth.Reply = bloody_auth.oauthp_json_reply(200u16, claims_json)
+                protocols_http_response_json(reply)
+            },
+            .Err(err) => {
+                let reply: bloody_auth.Reply = bloody_auth.oauth_resource_challenge_reply(
+                    call,
+                    resource,
+                    err,
+                )
+                protocols_http_response_json(reply)
+            },
+        }
+    }
+    if operation == "oauthResource.metadata".clone() {
+        let resource: str = match protocols_field(input.clone(), "resource".clone()) {
+            .Some(.Str { value }) => value,
+            _ => return Result.Err(protocols_input_error(
+                "oauthResource.metadata requires resource",
+            )),
+        };
+        let config: bloody_auth.Config = auth.config.clone()
+        let found: Result<Option<bloody_auth.OAuthResourceRow>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.oauth_resource_find(config.clone(), resource.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let row_opt: Option<bloody_auth.OAuthResourceRow> = match found {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(protocols_input_error(err.message.clone())),
+        };
+        match row_opt {
+            .Some(row) => {
+                if row.disabled == Option.Some(true) {
+                    return protocols_parse_json(
+                        "{\"status\":404,\"body\":\"\",\"headers\":[]}".clone(),
+                    )
+                }
+                let body: str = bloody_auth.oauth_resource_metadata_json(config.clone(), row)
+                let headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+                let mut_headers: Vec<bloody_auth.Header> = headers
+                mut_headers.push(bloody_auth.Header {
+                    name: "content-type".clone(),
+                    value: "application/json".clone(),
+                })
+                mut_headers.push(bloody_auth.Header {
+                    name: "cache-control".clone(),
+                    value: "public, max-age=15, stale-while-revalidate=15, stale-if-error=86400".clone(),
+                })
+                let text: str = "{\"status\":200,\"body\":${bloody_auth.json_quote(body)},\"headers\":${protocols_headers_json(mut_headers)}}"
+                return protocols_parse_json(text)
+            },
+            .None => {
+                return protocols_parse_json(
+                    "{\"status\":404,\"body\":\"\",\"headers\":[]}".clone(),
+                )
+            },
+        }
+    }
+    Result.Err(protocols_input_error("unknown oauth-resource direct operation"))
+}
+
 pub fn protocols_oauth_provider_probe(
     auth: bloody_auth.Auth,
     operation: str,
@@ -2197,7 +2414,14 @@ pub fn protocols_oauth_provider_probe(
         || mut_op_id == "rotateClientKeys"
         || mut_op_id == "rotateClientSecret"
         || mut_op_id == "updateOAuthClient"
-        || mut_op_id == "updateOAuthConsent";
+        || mut_op_id == "updateOAuthConsent"
+        || mut_op_id == "adminCreateOAuthResource"
+        || mut_op_id == "adminListOAuthResources"
+        || mut_op_id == "adminGetOAuthResource"
+        || mut_op_id == "adminUpdateOAuthResource"
+        || mut_op_id == "adminDeleteOAuthResource"
+        || mut_op_id == "adminLinkClientResource"
+        || mut_op_id == "adminUnlinkClientResource";
     if !known {
         return Result.Err(protocols_input_error(
             "unknown oauth-provider direct operation",
@@ -2246,7 +2470,37 @@ pub fn protocols_oauth_provider_probe(
         );
     }
     if !is_facade {
-        let payload: str = if mut_op_id == "getOAuthClient"
+        let payload: str = if mut_op_id == "adminGetOAuthResource"
+            || mut_op_id == "adminUpdateOAuthResource"
+            || mut_op_id == "adminDeleteOAuthResource"
+            || mut_op_id == "adminLinkClientResource"
+            || mut_op_id == "adminUnlinkClientResource"
+        {
+            match protocols_field(input.clone(), "params".clone()) {
+                .Some(.Object { .. }) => {
+                    let params_value: std.json.Value = match protocols_field(input.clone(), "params".clone()) {
+                        .Some(value) => value,
+                        .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+                    };
+                    if mut_op_id == "adminUpdateOAuthResource" && protocols_oauth_has_body(input.clone()) {
+                        let mut_merged: str = body_json[0u64..body_json.len - 1u64].clone()
+                        match protocols_field(params_value, "identifier".clone()) {
+                            .Some(.Str { value }) => {
+                                if body_json.len > 2u64 {
+                                    mut_merged.push(",")
+                                }
+                                mut_merged.push("\"identifier\":${bloody_auth.json_quote(value)}}")
+                            },
+                            _ => mut_merged.push("}"),
+                        }
+                        mut_merged
+                    } else {
+                        params_value.encode()
+                    }
+                },
+                _ => body_json.clone(),
+            }
+        } else if mut_op_id == "getOAuthClient"
             || mut_op_id == "getOAuthClientPublic"
             || mut_op_id == "getOAuthConsent"
             || mut_op_id == "oauth2Authorize"
@@ -2257,6 +2511,7 @@ pub fn protocols_oauth_provider_probe(
             || mut_op_id == "getOAuthConsents"
             || mut_op_id == "getOAuthServerConfig"
             || mut_op_id == "getOpenIdConfig"
+            || mut_op_id == "adminListOAuthResources"
         {
             "{}".clone()
         } else {
@@ -2614,6 +2869,135 @@ pub fn protocols_oauth_provider_probe(
                 }
             },
             .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "adminCreateOAuthResource" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderResourceCreateInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_admin_create_resource(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "adminListOAuthResources" {
+        let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+            let empty: bloody_auth.OAuthProviderEmptyInput = bloody_auth.OAuthProviderEmptyInput {}
+            Result.Ok(bloody_auth.api_oauth_provider_admin_list_resources(auth, ctx, empty)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => protocols_api_key_facade_value(value),
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    if mut_op_id == "adminGetOAuthResource" || mut_op_id == "adminDeleteOAuthResource" {
+        let source: str = match protocols_field(input.clone(), "params".clone()) {
+            .Some(.Object { .. }) => {
+                let params_value: std.json.Value = match protocols_field(input.clone(), "params".clone()) {
+                    .Some(value) => value,
+                    .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+                };
+                params_value.encode()
+            },
+            _ => query_payload.clone(),
+        };
+        match protocols_oauth_decode<bloody_auth.OAuthProviderResourceIdInput>(source) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "adminGetOAuthResource" {
+                        bloody_auth.api_oauth_provider_admin_get_resource(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_admin_delete_resource(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, query_payload),
+        }
+    }
+    if mut_op_id == "adminUpdateOAuthResource" {
+        let mut_source: str = body_json.clone()
+        if !bloody_auth.json_object_contains_key(body_json.clone(), "identifier".clone()) {
+            match protocols_field(input.clone(), "params".clone()) {
+                .Some(.Object { .. }) => {
+                    let params_value: std.json.Value = match protocols_field(input.clone(), "params".clone()) {
+                        .Some(value) => value,
+                        .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+                    };
+                    match protocols_field(params_value, "identifier".clone()) {
+                        .Some(.Str { value }) => {
+                            let trimmed: str = mut_source[0u64..mut_source.len - 1u64].clone()
+                            if mut_source.len > 2u64 {
+                                mut_source = "${trimmed},\"identifier\":${bloody_auth.json_quote(value)}}".clone()
+                            } else {
+                                mut_source = "{\"identifier\":${bloody_auth.json_quote(value)}}".clone()
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                _ => (),
+            }
+        }
+        match protocols_oauth_decode<bloody_auth.OAuthProviderResourceUpdateInput>(mut_source.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_admin_update_resource(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, mut_source),
+        }
+    }
+    if mut_op_id == "adminLinkClientResource" || mut_op_id == "adminUnlinkClientResource" {
+        let source: str = match protocols_field(input.clone(), "params".clone()) {
+            .Some(.Object { .. }) => {
+                let params_value: std.json.Value = match protocols_field(input.clone(), "params".clone()) {
+                    .Some(value) => value,
+                    .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+                };
+                params_value.encode()
+            },
+            _ => body_json.clone(),
+        };
+        match protocols_oauth_decode<bloody_auth.OAuthProviderResourceLinkInput>(source.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "adminLinkClientResource" {
+                        bloody_auth.api_oauth_provider_admin_link_client_resource(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_admin_unlink_client_resource(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, source),
         }
     }
     Result.Err(protocols_input_error("unknown oauth-provider direct operation"))

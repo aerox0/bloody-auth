@@ -871,6 +871,28 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "confirmation",
     "scopes",
   ],
+  oauthResource: [
+    "identifier",
+    "name",
+    "accessTokenTtl",
+    "refreshTokenTtl",
+    "signingAlgorithm",
+    "signingKeyId",
+    "allowedScopes",
+    "customClaims",
+    "dpopBoundAccessTokensRequired",
+    "disabled",
+    "createdAt",
+    "updatedAt",
+    "policyVersion",
+    "metadata",
+  ],
+  oauthClientResource: [
+    "clientId",
+    "resourceId",
+    "metadata",
+    "createdAt",
+  ],
   apikey: [
     "configId",
     "name",
@@ -1619,6 +1641,8 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
     "oauthClientAssertion",
     "oauthRefreshToken",
     "oauthAccessToken",
+    "oauthResource",
+    "oauthClientResource",
   ] as const) {
     const modelSchema = profile.oauthProvider?.schema?.[model];
     if (!modelSchema) continue;
@@ -4456,6 +4480,38 @@ function hostConfigToml(
           if (oauthProviderConfig.initialAccessTokens !== undefined) {
             lines.push(
               `initial_access_tokens_json = ${tomlString(JSON.stringify(oauthProviderConfig.initialAccessTokens))}`,
+            );
+          }
+          if (oauthProviderConfig.resources !== undefined) {
+            lines.push(
+              `resources_json = ${tomlString(JSON.stringify(oauthProviderConfig.resources))}`,
+            );
+          }
+          pushStr("resource_seed_mode", oauthProviderConfig.resourceSeedMode);
+          pushStr("resource_seed_scope", oauthProviderConfig.resourceSeedScope);
+          pushBool(
+            "enforce_per_client_resources",
+            oauthProviderConfig.enforcePerClientResources,
+          );
+          pushArray(
+            "client_registration_default_resources",
+            oauthProviderConfig.clientRegistrationDefaultResources,
+          );
+          pushArray(
+            "client_registration_allowed_resources",
+            oauthProviderConfig.clientRegistrationAllowedResources,
+          );
+          pushArray(
+            "identifier_validator_allowed_prefixes",
+            oauthProviderConfig.identifierValidatorAllowedPrefixes,
+          );
+          pushArray(
+            "identifier_validator_denied_prefixes",
+            oauthProviderConfig.identifierValidatorDeniedPrefixes,
+          );
+          if (oauthProviderConfig.resourcePrivileges !== undefined) {
+            lines.push(
+              `resource_privileges_json = ${tomlString(JSON.stringify(oauthProviderConfig.resourcePrivileges))}`,
             );
           }
           return lines;

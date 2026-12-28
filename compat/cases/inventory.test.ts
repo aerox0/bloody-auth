@@ -150,6 +150,16 @@ const oauthTokenCoveredOperations = new Set([
   "oauth2EndSessionConfirmation",
 ]);
 
+const oauthResourceCoveredOperations = new Set([
+  "adminCreateOAuthResource",
+  "adminListOAuthResources",
+  "adminGetOAuthResource",
+  "adminUpdateOAuthResource",
+  "adminDeleteOAuthResource",
+  "adminLinkClientResource",
+  "adminUnlinkClientResource",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -297,7 +307,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(199);
+    expect(coveredNonCore).toHaveLength(206);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -370,7 +380,8 @@ describe("versioned contract inventory", () => {
           (row.feature === "oauth-provider" &&
             (row.mode === "http" || row.mode === "library") &&
             (oauthProviderCoveredOperations.has(row.operation) ||
-              oauthTokenCoveredOperations.has(row.operation))) ||
+              oauthTokenCoveredOperations.has(row.operation) ||
+              oauthResourceCoveredOperations.has(row.operation))) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -465,7 +476,8 @@ describe("versioned contract inventory", () => {
               row.feature === "oauth-provider" &&
               (row.mode === "http" || row.mode === "library") &&
               (oauthProviderCoveredOperations.has(row.operation) ||
-                oauthTokenCoveredOperations.has(row.operation))
+                oauthTokenCoveredOperations.has(row.operation) ||
+                oauthResourceCoveredOperations.has(row.operation))
             ) &&
             !(
               row.feature === "multi-session" &&
@@ -519,6 +531,7 @@ describe("versioned contract inventory", () => {
         siwe?: string;
         deviceAuthorization?: string;
         oauthProvider?: string;
+        oauthResource?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -633,7 +646,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/232\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/239\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.9 OAuth protected resource/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
     expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/getJwks\/getToken/i);
@@ -722,6 +736,21 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.oauthProvider).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/22 Plan 05 Task 5\.7 OAuth provider/i);
     expect(matrix.claimBoundary.scope).toMatch(/8 Plan 05 Task 5\.8 OAuth token lifecycle/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/Plan 05 Task 5\.9/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/7 oauth-provider protected-resource/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/one-audience/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/200.*401.*403|insufficient_scope/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/RFC 8707/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/RFC 9728/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/require_resource/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/DPoP/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/mapped\/UUID\/serial\/configured|schema CLI/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/typed fa[çc]ades|typed facades/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.oauthResource).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.oauthResource).not.toMatch(/later Plan|later protocol|deferred to later/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/OAuth provider discloses/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/oauth_provider_device_grant/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/unaudited/i);
@@ -795,8 +824,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/232\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/224\/844|202\/844|197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/239\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/232\/844|224\/844|202\/844|197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -814,8 +843,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(232);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 232);
+    expect(matrix.summary.coveredRows).toBe(239);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 239);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -1384,17 +1413,28 @@ describe("versioned contract inventory", () => {
         oauthProviderCoveredOperations.has(row.operation);
       const tokenCovered =
         row.mode === "http" && oauthTokenCoveredOperations.has(row.operation);
-      if (legacyCovered || tokenCovered) {
+      const resourceCovered =
+        row.mode === "library" &&
+        oauthResourceCoveredOperations.has(row.operation);
+      if (legacyCovered || tokenCovered || resourceCovered) {
         oauthProviderCoveredCount += 1;
         expect(row.status, row.operation).toBe("covered");
         expect(row.planGate, row.operation).toBe("05");
-        expect(row.configs, row.operation).toContain("oauth_provider");
+        if (resourceCovered) {
+          expect(row.configs, row.operation).toContain("oauth_resource");
+          expect(row.cases, row.operation).toContain(
+            "compat/cases/oauth_resource.test.ts",
+          );
+          expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.9/);
+        } else {
+          expect(row.configs, row.operation).toContain("oauth_provider");
+        }
         if (tokenCovered) {
           expect(row.cases, row.operation).toContain(
             "compat/cases/oauth_token.test.ts",
           );
           expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.8/);
-        } else {
+        } else if (!resourceCovered) {
           expect(row.cases, row.operation).toContain(
             "compat/cases/oauth_provider.test.ts",
           );
@@ -1415,7 +1455,7 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/uncovered/i);
       }
     }
-    expect(oauthProviderCoveredCount).toBe(30);
+    expect(oauthProviderCoveredCount).toBe(37);
     const accessRows = matrix.rows.filter((row) => row.feature === "access");
     expect(accessRows).toHaveLength(2);
     expect(accessRows.every((row) => row.status === "uncovered")).toBe(true);

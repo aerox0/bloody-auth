@@ -2043,43 +2043,51 @@ pub fn oauth_token_audience_json(identifiers: Vec<str>) -> str {
 pub fn oauth_token_validate_resources(
     config: Config,
     resources: Vec<str>,
-) -> Result<(), AuthError> {
+) -> Result<(), AuthError> needs { sql.Db } {
     let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
     for resource in resources {
         if resource == userinfo {
             continue
         }
-        return Result.Err(oauth_token_error(
-            400u16,
-            "invalid_target".clone(),
-            "requested resource ${resource} is not configured".clone(),
-        ))
+        let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_find(config.clone(), resource.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match found {
+            .Ok(.Some(row)) => if row.disabled == Option.Some(true) {
+                return Result.Err(oauth_token_error(
+                    400u16,
+                    "invalid_target".clone(),
+                    "requested resource ${resource} is disabled".clone(),
+                ))
+            },
+            .Ok(.None) => return Result.Err(oauth_token_error(
+                400u16,
+                "invalid_target".clone(),
+                "requested resource ${resource} is not configured".clone(),
+            )),
+            .Err(err) => return Result.Err(err),
+        }
     }
     Result.Ok(())
 }
 
-pub fn oauth_token_audience_allowed(config: Config, aud: Option<std.json.Value>) -> bool {
-    let userinfo: str = oauthp_endpoint_url(config, "/oauth2/userinfo".clone())
+pub fn oauth_token_audience_allowed(config: Config, aud: Option<std.json.Value>) -> bool needs { sql.Db } {
+    let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
     match aud {
         .None => false,
-        .Some(.Str { value }) => value == userinfo,
-        .Some(.List { items }) => {
-            if items.len() == 0u64 {
+        .Some(_) => {
+            let values: Vec<str> = oauth_resource_audience_values(aud.clone())
+            if values.len() == 0u64 || values.len() > 64u64 {
                 return false
             }
-            let mut_i: u64 = 0u64
-            while mut_i < items.len() {
-                match items[mut_i].clone() {
-                    .Str { value } => if value != userinfo {
-                        return false
-                    },
-                    _ => return false,
-                }
-                mut_i += 1u64
-            }
-            true
+            oauth_resource_is_audience_allowed(
+                config.clone(),
+                aud,
+                [userinfo].clone(),
+            )
         },
-        .Some(_) => false,
     }
 }
 
@@ -2186,6 +2194,9 @@ pub fn oauth_token_sign_access_jwt(
     exp: i64,
     session_id: Option<str>,
     confirmation: Option<str>,
+    extra_claims_json: str,
+    signing_algorithm: Option<str>,
+    signing_key_id: Option<str>,
 ) -> Result<str, AuthError> needs {
     sql.Db,
     std.sys.Clock,
@@ -2206,6 +2217,38 @@ pub fn oauth_token_sign_access_jwt(
     }
     let out: str = "{"
     let mut_first: bool = true
+    match oauthp_json_parse(extra_claims_json.clone()) {
+        .Some(.Object { keys, values }) => {
+            let extra_i: u64 = 0u64
+            while extra_i < keys.len() && extra_i < values.len() {
+                let extra_key: str = keys[extra_i].clone()
+                let reserved: bool = extra_key == "iss"
+                    || extra_key == "sub"
+                    || extra_key == "aud"
+                    || extra_key == "exp"
+                    || extra_key == "iat"
+                    || extra_key == "jti"
+                    || extra_key == "client_id"
+                    || extra_key == "azp"
+                    || extra_key == "scope"
+                    || extra_key == "auth_time"
+                    || extra_key == "acr"
+                    || extra_key == "amr"
+                    || extra_key == "cnf"
+                    || extra_key == "sid"
+                if !reserved {
+                    mut_first = json_object_entry(
+                        mut out,
+                        mut_first,
+                        extra_key,
+                        values[extra_i].clone().encode(),
+                    )
+                }
+                extra_i += 1u64
+            }
+        },
+        _ => (),
+    }
     mut_first = json_object_entry(mut out, mut_first, "sub".clone(), json_quote(sub))
     mut_first = json_object_entry(mut out, mut_first, "aud".clone(), audience_json)
     mut_first = json_object_entry(mut out, mut_first, "client_id".clone(), json_quote(client.client_id.clone()))
@@ -2241,8 +2284,8 @@ pub fn oauth_token_sign_access_jwt(
             out,
             Option.Some("at+jwt".clone()),
             Option.None,
-            Option.None,
-            Option.None,
+            signing_key_id,
+            signing_algorithm,
         )?)
     } catch {
         err => Result.Err(err),
@@ -2772,7 +2815,7 @@ pub struct OAuthTokenIssueParams {
 pub fn oauth_token_require_resources(
     config: Config,
     resources: Vec<str>,
-) -> () fails { AuthError } {
+) -> () needs { sql.Db } fails { AuthError } {
     match oauth_token_validate_resources(config, resources) {
         .Ok(()) => (),
         .Err(err) => fail err,
@@ -2828,23 +2871,41 @@ pub fn oauth_token_create_user_tokens(
     std.sys.Clock,
     std.sys.Random,
 } fails { AuthError } {
-    oauth_token_require_resources(config.clone(), params.resources.clone())?
+    let resource_policy: OAuthResourcePolicy = match oauth_resource_resolve_policy(
+        config.clone(),
+        params.client.client_id.clone(),
+        params.resources.clone(),
+        params.scopes.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
     let iat: i64 = oauthp_now_seconds()
     let base_expiry: i64 = if params.user.clone() is Option.Some { .. } {
         config.oauth_provider.access_token_expires_in_seconds.to_i64()
     } else {
         config.oauth_provider.m2m_access_token_expires_in_seconds.to_i64()
     };
-    let exp: i64 = iat + base_expiry
-    let refresh_exp: i64 = iat + config.oauth_provider.refresh_token_expires_in_seconds.to_i64()
+    let mut_effective_expiry: i64 = base_expiry
+    match resource_policy.access_token_ttl.clone() {
+        .Some(value) => if value < mut_effective_expiry {
+            mut_effective_expiry = value
+        },
+        .None => (),
+    }
+    let exp: i64 = iat + mut_effective_expiry
+    let mut_refresh_ttl: i64 = config.oauth_provider.refresh_token_expires_in_seconds.to_i64()
+    match resource_policy.refresh_token_ttl.clone() {
+        .Some(value) => if value < mut_refresh_ttl {
+            mut_refresh_ttl = value
+        },
+        .None => (),
+    }
+    let refresh_exp: i64 = iat + mut_refresh_ttl
     let client: OAuthClientRow = params.client.clone()
-    let effective_scopes: Vec<str> = params.scopes.clone()
+    let effective_scopes: Vec<str> = resource_policy.effective_scopes.clone()
     let audience_ids: Vec<str> = if params.resources.len() > 0u64 {
-        oauth_token_audience_identifiers(
-            config.clone(),
-            params.resources.clone(),
-            effective_scopes.clone(),
-        )
+        resource_policy.audience_identifiers.clone()
     } else {
         Vec.new<str>()
     };
@@ -2947,6 +3008,9 @@ pub fn oauth_token_create_user_tokens(
     }
     let access_token: str = if is_jwt_access {
         let audience_json: str = oauth_token_audience_json(audience_ids.clone())
+        let extra_claims: str = oauth_resource_strip_reserved_claims(
+            resource_policy.custom_claims_json.clone(),
+        )
         let signed: Result<str, AuthError> = oauth_token_sign_access_jwt(
             config.clone(),
             params.user.clone(),
@@ -2957,6 +3021,9 @@ pub fn oauth_token_create_user_tokens(
             exp,
             params.session_id.clone(),
             confirmation.clone(),
+            extra_claims,
+            resource_policy.signing_algorithm.clone(),
+            resource_policy.signing_key_id.clone(),
         );
         match signed {
             .Ok(value) => value,
@@ -3151,6 +3218,70 @@ pub fn oauth_token_replace_json_field(
     Option.Some(out)
 }
 
+pub fn oauth_token_append_extra_claims_json(base_json: str, extra_json: str) -> str {
+    let base: Option<std.json.Value> = oauthp_json_parse(base_json.clone())
+    let extra: Option<std.json.Value> = oauthp_json_parse(extra_json.clone())
+    let base_keys: Vec<str> = Vec.new<str>()
+    match base.clone() {
+        .Some(.Object { keys, values }) => {
+            let _ = values
+            let i: u64 = 0u64
+            while i < keys.len() {
+                base_keys.push(keys[i].clone())
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let out: str = "{"
+    let mut_first: bool = true
+    match extra {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if !base_keys.contains(key.clone()) && key != "active".clone() && key != "token_type".clone() {
+                    mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    match base {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_token_introspection_allowed(
+    config: Config,
+    caller: Option<str>,
+    issuer_client_id: str,
+    resources: Vec<str>,
+) -> bool needs { sql.Db } {
+    let caller_id: str = match caller {
+        .Some(value) => value,
+        .None => return true,
+    };
+    if caller_id == issuer_client_id {
+        return true
+    }
+    if resources.len() == 0u64 {
+        return false
+    }
+    oauth_resource_client_linked_to_any(config.clone(), caller_id, resources)
+}
+
 pub fn oauth_token_validate_access_token(
     config: Config,
     token: str,
@@ -3185,11 +3316,20 @@ pub fn oauth_token_validate_access_token(
                 if client.disabled == Option.Some(true) {
                     return oauth_token_inactive_validation()
                 }
-                match introspecting_client_id.clone() {
-                    .Some(caller) => if caller != azp {
-                        return oauth_token_inactive_validation()
-                    },
-                    .None => (),
+                let userinfo_aud: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
+                let mut_aud_resources: Vec<str> = Vec.new<str>()
+                for aud_value in oauth_resource_audience_values(oauthp_json_field(claims.clone(), "aud".clone())) {
+                    if aud_value != userinfo_aud.clone() {
+                        mut_aud_resources.push(aud_value.clone())
+                    }
+                }
+                if !oauth_token_introspection_allowed(
+                    config.clone(),
+                    introspecting_client_id.clone(),
+                    azp.clone(),
+                    mut_aud_resources,
+                ) {
+                    return oauth_token_inactive_validation()
                 }
                 match oauthp_json_str(claims.clone(), "sid".clone()) {
                     .Some(sid) => if !sid.is_empty()
@@ -3258,11 +3398,13 @@ pub fn oauth_token_validate_access_token(
     if client.disabled == Option.Some(true) {
         return oauth_token_inactive_validation()
     }
-    match introspecting_client_id.clone() {
-        .Some(caller) => if caller != row.client_id {
-            return oauth_token_inactive_validation()
-        },
-        .None => (),
+    if !oauth_token_introspection_allowed(
+        config.clone(),
+        introspecting_client_id.clone(),
+        row.client_id.clone(),
+        resources.clone(),
+    ) {
+        return oauth_token_inactive_validation()
     }
     let active_session: Option<str> = match row.session_id.clone() {
         .Some(session_id) => if session_id.is_empty() {
@@ -3301,7 +3443,15 @@ pub fn oauth_token_validate_access_token(
         let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
         for resource in resources.clone() {
             if resource != userinfo {
-                return oauth_token_inactive_validation()
+                let found_resource: Result<Option<OAuthResourceRow>, AuthError> = try {
+                    Result.Ok(oauth_resource_find(config.clone(), resource.clone())?)
+                } catch {
+                    _ => Result.Err(oauthp_storage_error()),
+                };
+                match found_resource {
+                    .Ok(.Some(_)) => (),
+                    _ => return oauth_token_inactive_validation(),
+                }
             }
             if !mut_audience.contains(resource.clone()) {
                 mut_audience.push(resource.clone())
@@ -3351,8 +3501,15 @@ pub fn oauth_token_validate_access_token(
     }
     out.push("}")
     let _ = mut_first
+    let mut_payload: str = out
+    if resources.len() > 0u64 {
+        let custom_json: str = oauth_resource_strip_reserved_claims(
+            oauth_resource_custom_claims_json(config.clone(), resources.clone()),
+        )
+        mut_payload = oauth_token_append_extra_claims_json(mut_payload, custom_json)
+    }
     oauth_token_active_validation(
-        out,
+        mut_payload,
         oauthp_parse_string_array(row.requested_user_info_claims.clone()),
     )
 }

@@ -947,6 +947,8 @@ function referenceOAuthProviderSchemaOption(
     "oauthClientAssertion",
     "oauthRefreshToken",
     "oauthAccessToken",
+    "oauthResource",
+    "oauthClientResource",
   ] as const) {
     const schema = config.schema[model];
     if (!schema) continue;
@@ -1089,6 +1091,83 @@ function referenceOAuthProviderPluginOptions(
         ) {
           return false;
         }
+        const email = typeof user?.email === "string" ? user.email : "";
+        if (emails.length > 0 && !emails.includes(email)) return false;
+        if (roles.length > 0) {
+          const role = typeof user?.role === "string" ? user.role : "";
+          if (!roles.includes(role)) return false;
+        }
+        return true;
+      };
+    }
+  }
+  if (config.resources !== undefined) {
+    options.resources = config.resources.map((entry) =>
+      typeof entry === "string"
+        ? entry
+        : {
+            ...entry,
+            ...(entry.allowedScopes !== undefined
+              ? { allowedScopes: [...entry.allowedScopes] }
+              : {}),
+            ...(entry.customClaims !== undefined
+              ? { customClaims: { ...entry.customClaims } }
+              : {}),
+            ...(entry.metadata !== undefined
+              ? { metadata: { ...entry.metadata } }
+              : {}),
+          },
+    );
+  }
+  if (config.resourceSeedMode !== undefined) {
+    options.resourceSeedMode = config.resourceSeedMode;
+  }
+  if (config.resourceSeedScope !== undefined) {
+    options.resourceSeedScope = config.resourceSeedScope;
+  }
+  if (config.enforcePerClientResources !== undefined) {
+    options.enforcePerClientResources = config.enforcePerClientResources;
+  }
+  if (config.clientRegistrationDefaultResources !== undefined) {
+    options.clientRegistrationDefaultResources = [
+      ...config.clientRegistrationDefaultResources,
+    ];
+  }
+  if (config.clientRegistrationAllowedResources !== undefined) {
+    options.clientRegistrationAllowedResources = [
+      ...config.clientRegistrationAllowedResources,
+    ];
+  }
+  if (
+    config.identifierValidatorAllowedPrefixes !== undefined ||
+    config.identifierValidatorDeniedPrefixes !== undefined
+  ) {
+    const allowed = config.identifierValidatorAllowedPrefixes ?? [];
+    const denied = config.identifierValidatorDeniedPrefixes ?? [];
+    options.identifierValidator = (identifier: string): boolean => {
+      if (allowed.length > 0 && !allowed.some((prefix) => identifier.startsWith(prefix))) {
+        return false;
+      }
+      if (denied.some((prefix) => identifier.startsWith(prefix))) {
+        return false;
+      }
+      return true;
+    };
+  }
+  if (config.resourcePrivileges !== undefined) {
+    const privileges = config.resourcePrivileges;
+    if (privileges.enabled) {
+      const emails = privileges.allowedEmails ?? [];
+      const roles = privileges.allowedRoles ?? [];
+      const actions = privileges.actions ?? [];
+      options.resourcePrivileges = ({
+        user,
+        action,
+      }: {
+        user?: Record<string, unknown>;
+        action: string;
+      }): boolean => {
+        if (actions.length > 0 && !actions.includes(action)) return false;
         const email = typeof user?.email === "string" ? user.email : "";
         if (emails.length > 0 && !emails.includes(email)) return false;
         if (roles.length > 0) {
@@ -7371,6 +7450,187 @@ async function runReferenceSiweDirect(
   }
 }
 
+async function loadReferenceOAuthResourceModules(): Promise<{
+  verifyAccessTokenRequest: (request: unknown, opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  requestToResourceInput: (request: Request) => Record<string, unknown>;
+  createResourceServerChallenge: (
+    error: unknown,
+    resource: string | string[],
+    opts?: Record<string, unknown>,
+  ) => { statusCode?: number; status?: string; message?: string; body?: unknown; headers?: unknown } | undefined;
+  oauthProviderResourceClient: (auth: unknown) => {
+    getActions: () => {
+      getProtectedResourceMetadata: (
+        overrides: Record<string, unknown>,
+        opts?: { externalScopes?: string[] },
+      ) => Promise<Record<string, unknown>>;
+    };
+  };
+}> {
+  const cloneRoot = await pinnedCloneRoot();
+  const cloneRequire = createRequire(
+    resolve(cloneRoot, "packages/better-auth/package.json"),
+  );
+  const oauth2Entry = cloneRequire.resolve("better-auth/oauth2");
+  const oauth2 = (await import(pathToFileURL(oauth2Entry).href)) as Record<
+    string,
+    unknown
+  >;
+  const providerEntry = resolve(cloneRoot, "packages/oauth-provider/dist/index.mjs");
+  const provider = (await import(pathToFileURL(providerEntry).href)) as Record<
+    string,
+    unknown
+  >;
+  const clientResourceEntry = resolve(
+    cloneRoot,
+    "packages/oauth-provider/dist/client-resource.mjs",
+  );
+  const clientResource = (await import(
+    pathToFileURL(clientResourceEntry).href
+  )) as Record<string, unknown>;
+  return {
+    verifyAccessTokenRequest: oauth2.verifyAccessTokenRequest as never,
+    requestToResourceInput: oauth2.requestToResourceInput as never,
+    createResourceServerChallenge: provider.createResourceServerChallenge as never,
+    oauthProviderResourceClient: clientResource.oauthProviderResourceClient as never,
+  };
+}
+
+async function runReferenceOAuthResourceDirect(
+  operation: string,
+  input: Record<string, unknown>,
+  getAuth: () => Record<string, unknown> | null,
+): Promise<unknown> {
+  const modules = await loadReferenceOAuthResourceModules();
+  if (operation === "oauthResource.handler") {
+    const resource = typeof input.resource === "string" ? input.resource : "";
+    if (!resource) throw new Error("oauthResource.handler requires resource");
+    const url = typeof input.url === "string" ? input.url : "";
+    if (!url) throw new Error("oauthResource.handler requires url");
+    const method = typeof input.method === "string" ? input.method : "GET";
+    const headers = isRecord(input.headers)
+      ? Object.fromEntries(
+          Object.entries(input.headers).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        )
+      : {};
+    const request = new Request(url, { method, headers });
+    const scopes = Array.isArray(input.scopes)
+      ? input.scopes.filter((value): value is string => typeof value === "string")
+      : undefined;
+    const issuer = typeof input.issuer === "string" ? input.issuer : "";
+    const jwksUrl = typeof input.jwksUrl === "string" ? input.jwksUrl : undefined;
+    const verifyOptions: Record<string, unknown> = {
+      issuer,
+      audience: resource,
+    };
+    const verify: Record<string, unknown> = {
+      verifyOptions,
+      requiredScopes: scopes,
+      jwksUrl,
+    };
+    if (isRecord(input.remoteVerify)) {
+      verify.remoteVerify = { ...input.remoteVerify };
+    }
+    if (
+      Array.isArray(input.dpopSigningAlgorithms) ||
+      typeof input.dpopProofMaxAgeSeconds === "number"
+    ) {
+      verify.dpop = {
+        ...(Array.isArray(input.dpopSigningAlgorithms)
+          ? {
+              signingAlgorithms: input.dpopSigningAlgorithms.filter(
+                (value): value is string => typeof value === "string",
+              ),
+            }
+          : {}),
+        ...(typeof input.dpopProofMaxAgeSeconds === "number"
+          ? { proofMaxAgeSeconds: input.dpopProofMaxAgeSeconds }
+          : {}),
+      };
+    }
+    try {
+      const payload = await modules.verifyAccessTokenRequest(
+        modules.requestToResourceInput(request),
+        verify,
+      );
+      return {
+        status: 200,
+        body: JSON.stringify(payload),
+        headers: [["content-type", "application/json"]],
+      };
+    } catch (error) {
+      const challenge = modules.createResourceServerChallenge(
+        error,
+        resource,
+        {
+          request,
+          ...(Array.isArray(input.dpopSigningAlgorithms)
+            ? {
+                dpopSigningAlgorithms: input.dpopSigningAlgorithms.filter(
+                  (value): value is string => typeof value === "string",
+                ),
+              }
+            : {}),
+        },
+      );
+      if (!challenge) throw error;
+      const headers = new Headers(challenge.headers as ConstructorParameters<typeof Headers>[0]);
+      const pairs: Array<[string, string]> = [];
+      headers.forEach((value, key) => pairs.push([key, value]));
+      return {
+        status: challenge.statusCode ?? 401,
+        body: JSON.stringify(
+          challenge.body ?? { message: challenge.message ?? "Unauthorized" },
+        ),
+        headers: pairs,
+      };
+    }
+  }
+  if (operation === "oauthResource.metadata") {
+    const auth = getAuth();
+    if (!auth) throw new Error("Reference peer is not initialized");
+    const resource = typeof input.resource === "string" ? input.resource : "";
+    if (!resource) throw new Error("oauthResource.metadata requires resource");
+    const overrides = isRecord(input.overrides)
+      ? { ...input.overrides }
+      : {};
+    const externalScopes = Array.isArray(input.externalScopes)
+      ? input.externalScopes.filter(
+          (value): value is string => typeof value === "string",
+        )
+      : undefined;
+    const client = modules.oauthProviderResourceClient(auth);
+    const actions = client.getActions();
+    try {
+      const metadata = await actions.getProtectedResourceMetadata(
+        { ...overrides, resource },
+        externalScopes !== undefined ? { externalScopes } : undefined,
+      );
+      return {
+        status: 200,
+        body: JSON.stringify(metadata),
+        headers: [
+          ["content-type", "application/json"],
+          [
+            "cache-control",
+            "public, max-age=15, stale-while-revalidate=15, stale-if-error=86400",
+          ],
+        ],
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        status: 400,
+        body: JSON.stringify({ error: "invalid_request", error_description: message }),
+        headers: [["content-type", "application/json"]],
+      };
+    }
+  }
+  throw new Error(`Unknown oauth-resource direct operation: ${operation}`);
+}
+
 async function runReferenceOAuthProviderDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -7385,7 +7645,14 @@ async function runReferenceOAuthProviderDirect(
     : "";
   const methodBySuffix: Record<string, string> = {
     adminCreateOAuthClient: "adminCreateOAuthClient",
+    adminCreateOAuthResource: "adminCreateOAuthResource",
+    adminDeleteOAuthResource: "adminDeleteOAuthResource",
+    adminGetOAuthResource: "adminGetOAuthResource",
+    adminLinkClientResource: "adminLinkClientResource",
+    adminListOAuthResources: "adminListOAuthResources",
+    adminUnlinkClientResource: "adminUnlinkClientResource",
     adminUpdateOAuthClient: "adminUpdateOAuthClient",
+    adminUpdateOAuthResource: "adminUpdateOAuthResource",
     createOAuthClient: "createOAuthClient",
     deleteOAuthClient: "deleteOAuthClient",
     deleteOAuthConsent: "deleteOAuthConsent",
@@ -7431,8 +7698,16 @@ async function runReferenceOAuthProviderDirect(
     "getOAuthClientPublic",
     "getOAuthConsent",
   ]);
+  const paramsMethods = new Set([
+    "adminDeleteOAuthResource",
+    "adminGetOAuthResource",
+    "adminLinkClientResource",
+    "adminUnlinkClientResource",
+    "adminUpdateOAuthResource",
+  ]);
   const bodyMethods = new Set([
     "adminCreateOAuthClient",
+    "adminCreateOAuthResource",
     "adminUpdateOAuthClient",
     "createOAuthClient",
     "deleteOAuthClient",
@@ -7451,7 +7726,19 @@ async function runReferenceOAuthProviderDirect(
     "updateOAuthClient",
     "updateOAuthConsent",
   ]);
-  if (queryMethods.has(methodName)) {
+  if (paramsMethods.has(methodName)) {
+    const params = isRecord(input.params)
+      ? input.params
+      : isRecord(input.query)
+        ? input.query
+        : isRecord(input.body)
+          ? input.body
+          : {};
+    args.params = { ...params };
+    if (methodName === "adminUpdateOAuthResource") {
+      args.body = isRecord(input.body) ? { ...input.body } : {};
+    }
+  } else if (queryMethods.has(methodName)) {
     const query = isRecord(input.query)
       ? input.query
       : isRecord(input.body)
@@ -7896,6 +8183,7 @@ async function runReferenceWorker(): Promise<void> {
   let pool: Pool | null = null;
   let server: Server | null = null;
   let authApi: Record<string, unknown> | null = null;
+  let authRef: Record<string, unknown> | null = null;
   let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
   let activeProfile: ReferenceProfile | null = null;
@@ -7930,6 +8218,7 @@ async function runReferenceWorker(): Promise<void> {
     }
     globalThis.fetch = baseFetch;
     authApi = null;
+    authRef = null;
     internalAdapter = null;
     schema = "public";
     activeProfile = null;
@@ -9452,6 +9741,7 @@ async function runReferenceWorker(): Promise<void> {
           }
           const auth = betterAuth(options);
           authApi = auth.api;
+          authRef = auth as unknown as Record<string, unknown>;
           const authContext = await auth.$context;
           if (
             oauthConfig &&
@@ -9573,6 +9863,20 @@ async function runReferenceWorker(): Promise<void> {
                 activeProfile.deviceAuthorization.schema?.deviceCode
                   ?.modelName ?? "deviceCode",
               );
+            }
+            if (activeProfile?.oauthProvider !== undefined) {
+              const provider = activeProfile.oauthProvider;
+              for (const model of [
+                "oauthClient",
+                "oauthConsent",
+                "oauthClientAssertion",
+                "oauthRefreshToken",
+                "oauthAccessToken",
+                "oauthResource",
+                "oauthClientResource",
+              ] as const) {
+                tableNames.add(provider.schema?.[model]?.modelName ?? model);
+              }
             }
             if (activeProfile?.organization !== undefined) {
               const org = activeProfile.organization;
@@ -10015,6 +10319,15 @@ async function runReferenceWorker(): Promise<void> {
               authApi,
               message.operation,
               message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            message.operation.startsWith("oauthResource.")
+          ) {
+            value = await runReferenceOAuthResourceDirect(
+              message.operation,
+              message.input,
+              () => authRef,
             );
           } else if (
             typeof message.operation === "string" &&

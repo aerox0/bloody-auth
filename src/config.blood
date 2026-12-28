@@ -1414,6 +1414,22 @@ pub struct OAuthProviderInitialAccessToken {
     pub reference_id: Option<str>,
 }
 
+/// Typed declarative form of one configured `oauthProvider.resources` entry.
+@derive(Eq)
+pub struct OAuthProviderResourceInput {
+    pub identifier: str,
+    pub name: Option<str>,
+    pub access_token_ttl: Option<u64>,
+    pub refresh_token_ttl: Option<u64>,
+    pub signing_algorithm: Option<str>,
+    pub signing_key_id: Option<str>,
+    pub allowed_scopes: Option<Vec<str>>,
+    pub custom_claims_json: Option<str>,
+    pub dpop_bound_access_tokens_required: Option<bool>,
+    pub disabled: Option<bool>,
+    pub metadata_json: Option<str>,
+}
+
 /// Matched `@better-auth/oauth-provider` v1.7.31 plugin options. Upstream
 /// JavaScript callbacks map to typed declarative settings (redirect origin
 /// allowlists, flow rules, privilege allowlists, static initial-access
@@ -1473,6 +1489,18 @@ pub struct OAuthProviderSettings {
     pub post_login_should_redirect: OAuthProviderRedirectMode,
     pub post_login_consent_reference_id: str,
     pub initial_access_tokens: Vec<OAuthProviderInitialAccessToken>,
+    pub resources: Vec<OAuthProviderResourceInput>,
+    pub resource_seed_mode: str,
+    pub resource_seed_scope: str,
+    pub enforce_per_client_resources: bool,
+    pub client_registration_default_resources: Vec<str>,
+    pub client_registration_allowed_resources: Vec<str>,
+    pub identifier_validator_allowed_prefixes: Vec<str>,
+    pub identifier_validator_denied_prefixes: Vec<str>,
+    pub resource_privileges_enabled: bool,
+    pub resource_privileges_allowed_emails: Vec<str>,
+    pub resource_privileges_allowed_roles: Vec<str>,
+    pub resource_privileges_actions: Vec<str>,
 }
 
 pub fn OAuthProviderSettings.default() -> OAuthProviderSettings {
@@ -1547,6 +1575,18 @@ pub fn OAuthProviderSettings.default() -> OAuthProviderSettings {
         post_login_should_redirect: .Never,
         post_login_consent_reference_id: "none".clone(),
         initial_access_tokens: Vec.new<OAuthProviderInitialAccessToken>(),
+        resources: Vec.new<OAuthProviderResourceInput>(),
+        resource_seed_mode: "insertOnly".clone(),
+        resource_seed_scope: "adapter".clone(),
+        enforce_per_client_resources: true,
+        client_registration_default_resources: Vec.new<str>(),
+        client_registration_allowed_resources: Vec.new<str>(),
+        identifier_validator_allowed_prefixes: Vec.new<str>(),
+        identifier_validator_denied_prefixes: Vec.new<str>(),
+        resource_privileges_enabled: false,
+        resource_privileges_allowed_emails: Vec.new<str>(),
+        resource_privileges_allowed_roles: Vec.new<str>(),
+        resource_privileges_actions: Vec.new<str>(),
     }
 }
 
@@ -3855,6 +3895,8 @@ pub fn apply_oauth_provider_model_entries(
     let mut_have_assertion: bool = false
     let mut_have_refresh: bool = false
     let mut_have_access: bool = false
+    let mut_have_resource: bool = false
+    let mut_have_client_resource: bool = false
     for entry in models {
         if entry.model == "oauthClient" {
             mut_have_client = true
@@ -3866,6 +3908,10 @@ pub fn apply_oauth_provider_model_entries(
             mut_have_refresh = true
         } else if entry.model == "oauthAccessToken" {
             mut_have_access = true
+        } else if entry.model == "oauthResource" {
+            mut_have_resource = true
+        } else if entry.model == "oauthClientResource" {
+            mut_have_client_resource = true
         }
         out.push(entry.clone())
     }
@@ -3897,6 +3943,18 @@ pub fn apply_oauth_provider_model_entries(
         out.push(oauth_provider_model_config(
             "oauthAccessToken".clone(),
             "oauthAccessToken".clone(),
+        ))
+    }
+    if !mut_have_resource {
+        out.push(oauth_provider_model_config(
+            "oauthResource".clone(),
+            "oauthResource".clone(),
+        ))
+    }
+    if !mut_have_client_resource {
+        out.push(oauth_provider_model_config(
+            "oauthClientResource".clone(),
+            "oauthClientResource".clone(),
         ))
     }
     out
@@ -8706,6 +8764,8 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
     let mut_assertion: bool = false
     let mut_refresh: bool = false
     let mut_access: bool = false
+    let mut_resource: bool = false
+    let mut_client_resource: bool = false
     for entry in config.models {
         if entry.model == "oauthClient" {
             mut_client = true
@@ -8717,17 +8777,24 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
             mut_refresh = true
         } else if entry.model == "oauthAccessToken" {
             mut_access = true
+        } else if entry.model == "oauthResource" {
+            mut_resource = true
+        } else if entry.model == "oauthClientResource" {
+            mut_client_resource = true
         }
     }
     if !settings.enabled {
         if mut_client || mut_consent || mut_assertion || mut_refresh || mut_access
+            || mut_resource || mut_client_resource
             || settings != OAuthProviderSettings.default()
         {
             fail invalid_config()
         }
         return
     }
-    if !mut_client || !mut_consent || !mut_assertion || !mut_refresh || !mut_access {
+    if !mut_client || !mut_consent || !mut_assertion || !mut_refresh || !mut_access
+        || !mut_resource || !mut_client_resource
+    {
         fail invalid_config()
     }
     if !settings.disable_jwt_plugin {
@@ -9013,6 +9080,169 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
             .None => (),
         }
         mut_tokens.push(entry.token.clone())
+    }
+    let mut_resource_ids: Vec<str> = Vec.new<str>()
+    if settings.resources.len() > 64u64 {
+        fail invalid_config()
+    }
+    for entry in settings.resources.clone() {
+        let identifier: str = entry.identifier.clone()
+        if identifier.is_empty() || identifier.len > 8192u64 {
+            fail invalid_config()
+        }
+        let parsed_resource: Option<OAuthUrlParts> = oauthp_url_parse(identifier.clone())
+        match parsed_resource {
+            .Some(parts) => {
+                if parts.scheme == "javascript"
+                    || parts.scheme == "data"
+                    || parts.scheme == "vbscript"
+                    || identifier.contains("#".clone())
+                {
+                    fail invalid_config()
+                }
+            },
+            .None => fail invalid_config(),
+        }
+        if mut_resource_ids.contains(identifier.clone()) {
+            fail invalid_config()
+        }
+        mut_resource_ids.push(identifier.clone())
+        match entry.name.clone() {
+            .Some(value) => if value.is_empty() || value.len > 512u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.access_token_ttl.clone() {
+            .Some(value) => if value == 0u64 || value > 315_576_000u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.refresh_token_ttl.clone() {
+            .Some(value) => if value == 0u64 || value > 315_576_000u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.signing_algorithm.clone() {
+            .Some(alg) => if alg != "EdDSA"
+                && alg != "ES256"
+                && alg != "ES512"
+                && alg != "PS256"
+                && alg != "RS256"
+            {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.signing_key_id.clone() {
+            .Some(value) => if value.is_empty() || value.len > 512u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.allowed_scopes.clone() {
+            .Some(scopes) => {
+                if scopes.len() > 64u64 {
+                    fail invalid_config()
+                }
+                let seen_scopes: Vec<str> = Vec.new<str>()
+                for scope in scopes {
+                    if scope.is_empty()
+                        || scope.len > 256u64
+                        || scope.contains(" ".clone())
+                        || seen_scopes.contains(scope.clone())
+                    {
+                        fail invalid_config()
+                    }
+                    seen_scopes.push(scope.clone())
+                }
+            },
+            .None => (),
+        }
+        match entry.custom_claims_json.clone() {
+            .Some(raw) => if raw.len > 65536u64 || !valid_json_object_text(raw) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.metadata_json.clone() {
+            .Some(raw) => if raw.len > 65536u64 || !valid_json_object_text(raw) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+    if settings.resource_seed_mode != "insertOnly"
+        && settings.resource_seed_mode != "merge"
+        && settings.resource_seed_mode != "overwrite"
+    {
+        fail invalid_config()
+    }
+    if settings.resource_seed_scope != "adapter"
+        && settings.resource_seed_scope != "process"
+    {
+        fail invalid_config()
+    }
+    for identifier in settings.client_registration_default_resources.clone() {
+        if !mut_resource_ids.contains(identifier.clone()) {
+            fail invalid_config()
+        }
+    }
+    for identifier in settings.client_registration_allowed_resources.clone() {
+        if !mut_resource_ids.contains(identifier.clone()) {
+            fail invalid_config()
+        }
+    }
+    for prefix in settings.identifier_validator_allowed_prefixes.clone() {
+        if prefix.is_empty() || prefix.len > 2048u64 || delivery_has_control(prefix.clone(), false) {
+            fail invalid_config()
+        }
+    }
+    for prefix in settings.identifier_validator_denied_prefixes.clone() {
+        if prefix.is_empty() || prefix.len > 2048u64 || delivery_has_control(prefix.clone(), false) {
+            fail invalid_config()
+        }
+    }
+    for email in settings.resource_privileges_allowed_emails.clone() {
+        if email.is_empty() {
+            fail invalid_config()
+        }
+    }
+    for role in settings.resource_privileges_allowed_roles.clone() {
+        if role.is_empty() {
+            fail invalid_config()
+        }
+    }
+    let mut_actions: Vec<str> = Vec.new<str>()
+    for action in settings.resource_privileges_actions.clone() {
+        if action != "create"
+            && action != "read"
+            && action != "update"
+            && action != "delete"
+            && action != "list"
+            && action != "link"
+            && action != "unlink"
+        {
+            fail invalid_config()
+        }
+        if mut_actions.contains(action.clone()) {
+            fail invalid_config()
+        }
+        mut_actions.push(action.clone())
+    }
+}
+
+priv fn valid_json_object_text(text: str) -> bool {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { .. }) => true,
+        _ => false,
     }
 }
 

@@ -1,0 +1,2421 @@
+namespace bloody_auth
+
+// OAuth 2.1 protected resources (Task 5.9): persisted resource policy CRUD,
+// client/resource links, RFC 8707 resource indicators, RFC 9728 metadata and
+// challenges, and the `require_resource` resource-server verification entry.
+
+@derive(sql.Row, Eq)
+pub struct OAuthResourceRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "identifier") pub identifier: str,
+    @sql.Row(column: "name") pub name: str,
+    @sql.Row(column: "accessTokenTtl") pub access_token_ttl: Option<i64>,
+    @sql.Row(column: "refreshTokenTtl") pub refresh_token_ttl: Option<i64>,
+    @sql.Row(column: "signingAlgorithm") pub signing_algorithm: Option<str>,
+    @sql.Row(column: "signingKeyId") pub signing_key_id: Option<str>,
+    @sql.Row(column: "allowedScopes") pub allowed_scopes: Option<str>,
+    @sql.Row(column: "customClaims") pub custom_claims: Option<str>,
+    @sql.Row(column: "dpopBoundAccessTokensRequired") pub dpop_bound_access_tokens_required: Option<bool>,
+    @sql.Row(column: "disabled") pub disabled: Option<bool>,
+    @sql.Row(column: "createdAt") pub created_at: Option<str>,
+    @sql.Row(column: "updatedAt") pub updated_at: Option<str>,
+    @sql.Row(column: "policyVersion") pub policy_version: Option<i64>,
+    @sql.Row(column: "metadata") pub metadata: Option<str>,
+}
+
+@derive(sql.Row, Eq)
+pub struct OAuthClientResourceRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "clientId") pub client_id: str,
+    @sql.Row(column: "resourceId") pub resource_id: str,
+    @sql.Row(column: "metadata") pub metadata: Option<str>,
+    @sql.Row(column: "createdAt") pub created_at: Option<str>,
+}
+
+@derive(Eq)
+pub struct OAuthResourceWrite {
+    pub identifier: str,
+    pub name: Option<str>,
+    pub access_token_ttl: Option<i64>,
+    pub refresh_token_ttl: Option<i64>,
+    pub signing_algorithm: Option<str>,
+    pub signing_key_id: Option<str>,
+    pub allowed_scopes: Option<Vec<str>>,
+    pub custom_claims_json: Option<str>,
+    pub dpop_bound_access_tokens_required: Option<bool>,
+    pub disabled: Option<bool>,
+    pub metadata_json: Option<str>,
+}
+
+@derive(Eq)
+pub struct OAuthResourcePolicy {
+    pub audience_identifiers: Vec<str>,
+    pub access_token_ttl: Option<i64>,
+    pub refresh_token_ttl: Option<i64>,
+    pub signing_algorithm: Option<str>,
+    pub signing_key_id: Option<str>,
+    pub custom_claims_json: str,
+    pub dpop_required: bool,
+    pub effective_scopes: Vec<str>,
+}
+
+pub fn oauth_resource_is_jws_algorithm(alg: str) -> bool {
+    alg == "EdDSA"
+        || alg == "ES256"
+        || alg == "ES512"
+        || alg == "PS256"
+        || alg == "RS256"
+}
+
+pub fn oauth_resource_uri_error(identifier: str) -> Option<str> {
+    if identifier.is_empty() || identifier.len > 8192u64 {
+        return Option.Some("resource must be an absolute URI".clone())
+    }
+    let parts: Option<OAuthUrlParts> = oauthp_url_parse(identifier.clone())
+    let parsed: OAuthUrlParts = match parts {
+        .Some(value) => value,
+        .None => return Option.Some("resource must be an absolute URI".clone()),
+    };
+    if identifier.contains("#".clone()) {
+        return Option.Some("resource must not contain a fragment".clone())
+    }
+    if parsed.scheme == "javascript"
+        || parsed.scheme == "data"
+        || parsed.scheme == "vbscript"
+    {
+        return Option.Some(
+            "resource cannot use javascript:, data:, or vbscript: scheme".clone(),
+        )
+    }
+    Option.None
+}
+
+pub fn oauth_resource_identifier_validator_reason(
+    config: Config,
+    identifier: str,
+) -> Option<str> {
+    let settings: OAuthProviderSettings = config.oauth_provider
+    let allowed: Vec<str> = settings.identifier_validator_allowed_prefixes.clone()
+    let denied: Vec<str> = settings.identifier_validator_denied_prefixes.clone()
+    if allowed.len() > 0u64 || denied.len() > 0u64 {
+        let mut_allowed_ok: bool = allowed.len() == 0u64
+        for prefix in allowed.clone() {
+            if identifier.starts_with(prefix.clone()) {
+                mut_allowed_ok = true
+            }
+        }
+        let mut_denied: bool = false
+        for prefix in denied.clone() {
+            if identifier.starts_with(prefix.clone()) {
+                mut_denied = true
+            }
+        }
+        if !mut_allowed_ok || mut_denied {
+            return Option.Some(
+                "resource identifier ${identifier} failed validation".clone(),
+            )
+        }
+        return Option.None
+    }
+    match oauth_resource_uri_error(identifier.clone()) {
+        .Some(message) => Option.Some(
+            "resource identifier ${identifier} is invalid: ${message}".clone(),
+        ),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_select(config: Config) -> str {
+    oauthp_model_select(config, "oauthResource".clone())
+}
+
+pub fn oauth_resource_find(
+    config: Config,
+    identifier: str,
+) -> Option<OAuthResourceRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthResource".clone())
+    let col: str = oauthp_column(
+        config.clone(),
+        "oauthResource".clone(),
+        "identifier".clone(),
+        "identifier".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "oauthResource".clone(),
+        "identifier".clone(),
+        identifier,
+    )?
+    let statement: str = "SELECT ${oauth_resource_select(config.clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<OAuthResourceRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<OAuthResourceRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_list(
+    config: Config,
+) -> Vec<OAuthResourceRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthResource".clone())
+    let statement: str = "SELECT ${oauth_resource_select(config.clone())} FROM ${table}"
+    let result: Result<Vec<OAuthResourceRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<OAuthResourceRow>(statement, [])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_json_opt_number(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => std.text.show(number),
+        .None => "null".clone(),
+    }
+}
+
+pub fn oauth_resource_json_opt_array(value: Option<str>) -> str {
+    match value {
+        .Some(raw) => if raw.trim().is_empty() {
+            "null".clone()
+        } else {
+            raw.clone()
+        },
+        .None => "null".clone(),
+    }
+}
+
+pub fn oauth_resource_json_opt_object(value: Option<str>) -> str {
+    match value {
+        .Some(raw) => {
+            if raw.trim().is_empty() {
+                "null".clone()
+            } else {
+                let parsed: Option<std.json.Value> = oauthp_json_parse(raw.clone())
+                match parsed {
+                    .Some(.Object { .. }) => raw.clone(),
+                    .Some(.Str { value }) => {
+                        match oauthp_json_parse(value.clone()) {
+                            .Some(.Object { .. }) => value,
+                            _ => "null".clone(),
+                        }
+                    },
+                    _ => "null".clone(),
+                }
+            }
+        },
+        .None => "null".clone(),
+    }
+}
+
+pub fn oauth_resource_row_json(row: OAuthResourceRow) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(row.id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "identifier".clone(), json_quote(row.identifier.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(row.name.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "accessTokenTtl".clone(), oauth_resource_json_opt_number(row.access_token_ttl))
+    mut_first = json_object_entry(mut out, mut_first, "refreshTokenTtl".clone(), oauth_resource_json_opt_number(row.refresh_token_ttl))
+    mut_first = json_object_entry(mut out, mut_first, "signingAlgorithm".clone(), oauthp_json_opt_str(row.signing_algorithm.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "signingKeyId".clone(), oauthp_json_opt_str(row.signing_key_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "allowedScopes".clone(), oauth_resource_json_opt_array(row.allowed_scopes.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "customClaims".clone(), oauth_resource_json_opt_object(row.custom_claims.clone()))
+    let dpop_required: bool = row.dpop_bound_access_tokens_required == Option.Some(true)
+    let disabled: bool = row.disabled == Option.Some(true)
+    mut_first = json_object_entry(mut out, mut_first, "dpopBoundAccessTokensRequired".clone(), if dpop_required { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "disabled".clone(), if disabled { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), oauthp_json_opt_str(row.created_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "updatedAt".clone(), oauthp_json_opt_str(row.updated_at.clone()))
+    let policy_version: i64 = match row.policy_version.clone() {
+        .Some(value) => value,
+        .None => 1i64,
+    };
+    mut_first = json_object_entry(mut out, mut_first, "policyVersion".clone(), std.text.show(policy_version))
+    mut_first = json_object_entry(mut out, mut_first, "metadata".clone(), oauth_resource_json_opt_object(row.metadata.clone()))
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_resource_insert(
+    config: Config,
+    write: OAuthResourceWrite,
+) -> OAuthResourceRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "oauthResource".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let iat: i64 = oauthp_now_seconds()
+    let timestamp: str = oauthp_iso_from_ms(iat * 1000i64)
+    let name: str = match write.name.clone() {
+        .Some(value) => value,
+        .None => write.identifier.clone(),
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), oauth_token_field_json(config.clone(), "oauthResource".clone(), "id".clone(), id_text.clone()))
+    }
+    mut_first = json_object_entry(mut out, mut_first, "identifier".clone(), json_quote(write.identifier.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(name))
+    mut_first = json_object_entry(mut out, mut_first, "accessTokenTtl".clone(), oauth_resource_json_opt_number(write.access_token_ttl))
+    mut_first = json_object_entry(mut out, mut_first, "refreshTokenTtl".clone(), oauth_resource_json_opt_number(write.refresh_token_ttl))
+    mut_first = json_object_entry(mut out, mut_first, "signingAlgorithm".clone(), oauthp_json_opt_str(write.signing_algorithm.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "signingKeyId".clone(), oauthp_json_opt_str(write.signing_key_id.clone()))
+    let allowed_json: str = match write.allowed_scopes.clone() {
+        .Some(list) => oauthp_encode_string_array(list),
+        .None => "null".clone(),
+    };
+    mut_first = json_object_entry(mut out, mut_first, "allowedScopes".clone(), allowed_json)
+    let custom_json: str = match write.custom_claims_json.clone() {
+        .Some(raw) => if raw.trim().is_empty() { "null".clone() } else { raw.clone() },
+        .None => "null".clone(),
+    };
+    mut_first = json_object_entry(mut out, mut_first, "customClaims".clone(), custom_json)
+    let dpop_required: bool = write.dpop_bound_access_tokens_required == Option.Some(true)
+    let disabled: bool = write.disabled == Option.Some(true)
+    mut_first = json_object_entry(mut out, mut_first, "dpopBoundAccessTokensRequired".clone(), if dpop_required { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "disabled".clone(), if disabled { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(timestamp.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "updatedAt".clone(), json_quote(timestamp.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "policyVersion".clone(), "1".clone())
+    let metadata_json: str = match write.metadata_json.clone() {
+        .Some(raw) => if raw.trim().is_empty() { "null".clone() } else { raw.clone() },
+        .None => "null".clone(),
+    };
+    mut_first = json_object_entry(mut out, mut_first, "metadata".clone(), metadata_json)
+    out.push("}")
+    let _ = mut_first
+    let create_json: str = project_create_row(out, "oauthResource".clone(), config.clone())?
+    let (statement, params) = build_insert(config.clone(), "oauthResource".clone(), create_json, include_id)?
+    let id_col: str = oauthp_column(config.clone(), "oauthResource".clone(), "id".clone(), "id".clone())
+    let returning: str = "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+    let result: Result<Option<OAuthIdRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<OAuthIdRow>(returning, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(.Some(row)) => {
+            let found: Option<OAuthResourceRow> = try {
+                oauth_resource_find(config.clone(), write.identifier.clone())?
+            } catch {
+                _ => Option.None,
+            };
+            match found {
+                .Some(value) => value,
+                .None => fail oauthp_storage_error(),
+            }
+        },
+        .Ok(.None) => fail oauthp_storage_error(),
+        .Err(sql.Error.UniqueViolation) => fail oauthp_provider_error(
+            400u16,
+            "invalid_request".clone(),
+            "resource ${write.identifier} already exists".clone(),
+        ),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_update(
+    config: Config,
+    identifier: str,
+    update_json: str,
+    updated_at: str,
+) -> Option<OAuthResourceRow> needs { sql.Db } fails { AuthError } {
+    let where_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "oauthResource".clone(),
+        "identifier".clone(),
+        identifier,
+    )?
+    let (statement, params): (str, Vec<sql.Val>) = build_update(
+        config.clone(),
+        "oauthResource".clone(),
+        update_json,
+        "identifier".clone(),
+        where_bind,
+    )?
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(changes) => if changes == 0i64 {
+            Option.None
+        } else {
+            oauth_resource_find(config.clone(), identifier.clone())?
+        },
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_delete(
+    config: Config,
+    identifier: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthResource".clone())
+    let col: str = oauthp_column(
+        config.clone(),
+        "oauthResource".clone(),
+        "identifier".clone(),
+        "identifier".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "oauthResource".clone(),
+        "identifier".clone(),
+        identifier,
+    )?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_list_links(
+    config: Config,
+    client_id: str,
+) -> Vec<OAuthClientResourceRow> needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthClientResource".clone())
+    let col: str = oauthp_column(
+        config.clone(),
+        "oauthClientResource".clone(),
+        "clientId".clone(),
+        "clientId".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "oauthClientResource".clone(),
+        "clientId".clone(),
+        client_id,
+    )?
+    let select: str = oauthp_model_select(config.clone(), "oauthClientResource".clone())
+    let statement: str = "SELECT ${select} FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let result: Result<Vec<OAuthClientResourceRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<OAuthClientResourceRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+pub fn oauth_resource_client_linked_to_any(
+    config: Config,
+    client_id: str,
+    resource_identifiers: Vec<str>,
+) -> bool needs { sql.Db } {
+    if resource_identifiers.len() == 0u64 {
+        return false
+    }
+    let links: Result<Vec<OAuthClientResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_list_links(config.clone(), client_id.clone())?)
+    } catch {
+        _ => Result.Ok(Vec.new<OAuthClientResourceRow>()),
+    };
+    match links {
+        .Ok(rows) => {
+            for row in rows {
+                if resource_identifiers.contains(row.resource_id.clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn oauth_resource_insert_link(
+    config: Config,
+    client_id: str,
+    resource_id: str,
+) -> Result<bool, AuthError> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let explicit_id: Result<Option<str>, AuthError> = try {
+        Result.Ok(explicit_insert_id(config.clone(), "oauthClientResource".clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let id_opt: Option<str> = match explicit_id {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let include_id: bool = id_opt is Option.Some { .. }
+    let id_text: str = match id_opt {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let timestamp: str = oauthp_iso_from_ms(oauthp_now_seconds() * 1000i64)
+    let out: str = "{"
+    let mut_first: bool = true
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), oauth_token_field_json(config.clone(), "oauthClientResource".clone(), "id".clone(), id_text.clone()))
+    }
+    mut_first = json_object_entry(mut out, mut_first, "clientId".clone(), json_quote(client_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "resourceId".clone(), json_quote(resource_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "metadata".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(timestamp))
+    out.push("}")
+    let _ = mut_first
+    let create_json: Result<str, AuthError> = try {
+        Result.Ok(project_create_row(out, "oauthClientResource".clone(), config.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let canonical: str = match create_json {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let built: Result<(str, Vec<sql.Val>), AuthError> = try {
+        Result.Ok(build_insert(config.clone(), "oauthClientResource".clone(), canonical, include_id)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let (statement, params): (str, Vec<sql.Val>) = match built {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(_) => Result.Ok(false),
+        .Err(sql.Error.UniqueViolation) => Result.Ok(true),
+        .Err(_) => Result.Err(oauthp_storage_error()),
+    }
+}
+
+pub fn oauth_resource_unlink(
+    config: Config,
+    client_id: str,
+    resource_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = oauthp_table(config.clone(), "oauthClientResource".clone())
+    let client_col: str = oauthp_column(config.clone(), "oauthClientResource".clone(), "clientId".clone(), "clientId".clone())
+    let resource_col: str = oauthp_column(config.clone(), "oauthClientResource".clone(), "resourceId".clone(), "resourceId".clone())
+    let client_bind: sql.Val = bind_field_text(config.clone(), "oauthClientResource".clone(), "clientId".clone(), client_id)?
+    let resource_bind: sql.Val = bind_field_text(config.clone(), "oauthClientResource".clone(), "resourceId".clone(), resource_id)?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(client_col)} = ? AND ${quote_ident(resource_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [client_bind, resource_bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seed configured resources once at host startup
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_seed(config: Config) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let settings: OAuthProviderSettings = config.oauth_provider
+    if !config.features.oauth_provider || !settings.enabled {
+        return
+    }
+    if settings.resources.len() == 0u64 {
+        return
+    }
+    let mode: str = settings.resource_seed_mode.clone()
+    let now: str = oauthp_iso_from_ms(oauthp_now_seconds() * 1000i64)
+    for entry in settings.resources.clone() {
+        let identifier: str = entry.identifier.clone()
+        let existing: Option<OAuthResourceRow> = oauth_resource_find(config.clone(), identifier.clone())?
+        if existing is Option.None {
+            let write: OAuthResourceWrite = OAuthResourceWrite {
+                identifier: identifier.clone(),
+                name: entry.name.clone(),
+                access_token_ttl: match entry.access_token_ttl.clone() {
+                    .Some(value) => Option.Some(value.to_i64()),
+                    .None => Option.None,
+                },
+                refresh_token_ttl: match entry.refresh_token_ttl.clone() {
+                    .Some(value) => Option.Some(value.to_i64()),
+                    .None => Option.None,
+                },
+                signing_algorithm: entry.signing_algorithm.clone(),
+                signing_key_id: entry.signing_key_id.clone(),
+                allowed_scopes: entry.allowed_scopes.clone(),
+                custom_claims_json: entry.custom_claims_json.clone(),
+                dpop_bound_access_tokens_required: entry.dpop_bound_access_tokens_required.clone(),
+                disabled: entry.disabled.clone(),
+                metadata_json: entry.metadata_json.clone(),
+            };
+            let inserted: Result<OAuthResourceRow, AuthError> = try {
+                Result.Ok(oauth_resource_insert(config.clone(), write)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match inserted {
+                .Ok(_) => continue,
+                .Err(err) => {
+                    if err.code == "invalid_request".clone() {
+                        // Concurrent insert won; fall through to merge/overwrite.
+                    } else {
+                        fail err
+                    }
+                },
+            }
+        }
+        if mode == "insertOnly".clone() {
+            continue
+        }
+        let mut_update: str = "{\"updatedAt\":${json_quote(now.clone())}"
+        if mode == "overwrite".clone() {
+            let name: str = match entry.name.clone() {
+                .Some(value) => value,
+                .None => identifier.clone(),
+            };
+            let allowed_json: str = match entry.allowed_scopes.clone() {
+                .Some(list) => oauthp_encode_string_array(list),
+                .None => "null".clone(),
+            };
+            let custom_json: str = match entry.custom_claims_json.clone() {
+                .Some(raw) => if raw.trim().is_empty() { "null".clone() } else { raw.clone() },
+                .None => "null".clone(),
+            };
+            let metadata_json: str = match entry.metadata_json.clone() {
+                .Some(raw) => if raw.trim().is_empty() { "null".clone() } else { raw.clone() },
+                .None => "null".clone(),
+            };
+            let access_ttl: str = match entry.access_token_ttl.clone() {
+                .Some(value) => std.text.show(value),
+                .None => "null".clone(),
+            };
+            let refresh_ttl: str = match entry.refresh_token_ttl.clone() {
+                .Some(value) => std.text.show(value),
+                .None => "null".clone(),
+            };
+            let dpop_required: str = if entry.dpop_bound_access_tokens_required == Option.Some(true) { "true".clone() } else { "false".clone() };
+            let disabled: str = if entry.disabled == Option.Some(true) { "true".clone() } else { "false".clone() };
+            let mut_first: bool = false
+            let _ = mut_first
+            mut_update.push(",\"name\":${json_quote(name)}")
+            mut_update.push(",\"accessTokenTtl\":${access_ttl}")
+            mut_update.push(",\"refreshTokenTtl\":${refresh_ttl}")
+            mut_update.push(",\"signingAlgorithm\":${oauthp_json_opt_str(entry.signing_algorithm.clone())}")
+            mut_update.push(",\"signingKeyId\":${oauthp_json_opt_str(entry.signing_key_id.clone())}")
+            mut_update.push(",\"allowedScopes\":${allowed_json}")
+            mut_update.push(",\"customClaims\":${custom_json}")
+            mut_update.push(",\"dpopBoundAccessTokensRequired\":${dpop_required}")
+            mut_update.push(",\"disabled\":${disabled}")
+            mut_update.push(",\"metadata\":${metadata_json}")
+        } else {
+            if entry.name.clone() is Option.Some { .. } {
+                let name_value: str = entry.name.clone().unwrap_or("".clone())
+                mut_update.push(",\"name\":${json_quote(name_value)}")
+            }
+            if entry.access_token_ttl.clone() is Option.Some { .. } {
+                mut_update.push(",\"accessTokenTtl\":${std.text.show(entry.access_token_ttl.clone().unwrap_or(0u64))}")
+            }
+            if entry.refresh_token_ttl.clone() is Option.Some { .. } {
+                mut_update.push(",\"refreshTokenTtl\":${std.text.show(entry.refresh_token_ttl.clone().unwrap_or(0u64))}")
+            }
+            if entry.signing_algorithm.clone() is Option.Some { .. } {
+                mut_update.push(",\"signingAlgorithm\":${oauthp_json_opt_str(entry.signing_algorithm.clone())}")
+            }
+            if entry.signing_key_id.clone() is Option.Some { .. } {
+                mut_update.push(",\"signingKeyId\":${oauthp_json_opt_str(entry.signing_key_id.clone())}")
+            }
+            if entry.allowed_scopes.clone() is Option.Some { .. } {
+                let list: Vec<str> = entry.allowed_scopes.clone().unwrap_or(Vec.new<str>())
+                mut_update.push(",\"allowedScopes\":${oauthp_encode_string_array(list)}")
+            }
+            if entry.custom_claims_json.clone() is Option.Some { .. } {
+                let raw: str = entry.custom_claims_json.clone().unwrap_or("".clone())
+                let rendered: str = if raw.trim().is_empty() { "null".clone() } else { raw }
+                mut_update.push(",\"customClaims\":${rendered}")
+            }
+            if entry.dpop_bound_access_tokens_required.clone() is Option.Some { .. } {
+                let value: bool = entry.dpop_bound_access_tokens_required == Option.Some(true)
+                let rendered: str = if value { "true".clone() } else { "false".clone() }
+                mut_update.push(",\"dpopBoundAccessTokensRequired\":${rendered}")
+            }
+            if entry.disabled.clone() is Option.Some { .. } {
+                let value: bool = entry.disabled == Option.Some(true)
+                let rendered: str = if value { "true".clone() } else { "false".clone() }
+                mut_update.push(",\"disabled\":${rendered}")
+            }
+            if entry.metadata_json.clone() is Option.Some { .. } {
+                let raw: str = entry.metadata_json.clone().unwrap_or("".clone())
+                let rendered: str = if raw.trim().is_empty() { "null".clone() } else { raw }
+                mut_update.push(",\"metadata\":${rendered}")
+            }
+        }
+        mut_update.push("}")
+        let _ = oauth_resource_update(config.clone(), identifier.clone(), mut_update, now.clone())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource policy resolution (RFC 8707)
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_empty_policy(scopes: Vec<str>) -> OAuthResourcePolicy {
+    OAuthResourcePolicy {
+        audience_identifiers: Vec.new<str>(),
+        access_token_ttl: Option.None,
+        refresh_token_ttl: Option.None,
+        signing_algorithm: Option.None,
+        signing_key_id: Option.None,
+        custom_claims_json: "{}".clone(),
+        dpop_required: false,
+        effective_scopes: scopes.clone(),
+    }
+}
+
+pub fn oauth_resource_unique(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for value in values {
+        if !value.is_empty() && !out.contains(value.clone()) {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+pub fn oauth_resource_policy_error(
+    code: str,
+    description: str,
+) -> AuthError {
+    oauthp_provider_error(400u16, code, description)
+}
+
+pub fn oauth_resource_resolve_policy(
+    config: Config,
+    client_id: str,
+    resources: Vec<str>,
+    requested_scopes: Vec<str>,
+) -> Result<OAuthResourcePolicy, AuthError> needs { sql.Db } {
+    let requested: Vec<str> = oauth_resource_unique(resources)
+    if requested.len() == 0u64 {
+        return Result.Ok(oauth_resource_empty_policy(requested_scopes))
+    }
+    let userinfo: str = oauthp_endpoint_url(config.clone(), "/oauth2/userinfo".clone())
+    let resolved: Vec<OAuthResourceRow> = Vec.new<OAuthResourceRow>()
+    let mut_resolved: Vec<OAuthResourceRow> = resolved
+    for identifier in requested.clone() {
+        if identifier == userinfo {
+            continue
+        }
+        let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let row: Option<OAuthResourceRow> = match found {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        };
+        let resource: OAuthResourceRow = match row {
+            .Some(value) => value,
+            .None => return Result.Err(oauth_resource_policy_error(
+                "invalid_target".clone(),
+                "requested resource ${identifier} is not configured".clone(),
+            )),
+        };
+        if resource.disabled == Option.Some(true) {
+            return Result.Err(oauth_resource_policy_error(
+                "invalid_target".clone(),
+                "requested resource ${identifier} is disabled".clone(),
+            ))
+        }
+        mut_resolved.push(resource)
+    }
+    if config.oauth_provider.enforce_per_client_resources && mut_resolved.len() > 0u64 {
+        let links: Result<Vec<OAuthClientResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_list_links(config.clone(), client_id.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let rows: Vec<OAuthClientResourceRow> = match links {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        };
+        let linked: Vec<str> = Vec.new<str>()
+        for link in rows {
+            linked.push(link.resource_id.clone())
+        }
+        let unlinked: Vec<str> = Vec.new<str>()
+        for resource in mut_resolved.clone() {
+            if !linked.contains(resource.identifier.clone()) {
+                unlinked.push(resource.identifier.clone())
+            }
+        }
+        if unlinked.len() > 0u64 {
+            let joined: str = std.text.join(unlinked.clone(), ", ".clone())
+            return Result.Err(oauth_resource_policy_error(
+                "invalid_target".clone(),
+                "client ${client_id} is not linked to resource(s) ${joined}".clone(),
+            ))
+        }
+    }
+    let mut_effective: Vec<str> = requested_scopes.clone()
+    for resource in mut_resolved.clone() {
+        match resource.allowed_scopes.clone() {
+            .Some(raw) => {
+                let allowed: Vec<str> = oauthp_parse_string_array(Option.Some(raw.clone()))
+                let intersection: Vec<str> = Vec.new<str>()
+                for scope in mut_effective.clone() {
+                    if allowed.contains(scope.clone()) {
+                        intersection.push(scope.clone())
+                    }
+                }
+                if intersection.len() == 0u64 {
+                    return Result.Err(oauth_resource_policy_error(
+                        "invalid_scope".clone(),
+                        "none of the requested scopes are allowed for resource ${resource.identifier}".clone(),
+                    ))
+                }
+                mut_effective = intersection
+            },
+            .None => (),
+        }
+    }
+    let mut_access_ttl: Option<i64> = Option.None
+    let mut_refresh_ttl: Option<i64> = Option.None
+    for resource in mut_resolved.clone() {
+        match resource.access_token_ttl.clone() {
+            .Some(value) => match mut_access_ttl.clone() {
+                .Some(current) => if value < current {
+                    mut_access_ttl = Option.Some(value)
+                },
+                .None => mut_access_ttl = Option.Some(value),
+            },
+            .None => (),
+        }
+        match resource.refresh_token_ttl.clone() {
+            .Some(value) => match mut_refresh_ttl.clone() {
+                .Some(current) => if value < current {
+                    mut_refresh_ttl = Option.Some(value)
+                },
+                .None => mut_refresh_ttl = Option.Some(value),
+            },
+            .None => (),
+        }
+    }
+    let mut_algs: Vec<str> = Vec.new<str>()
+    let mut_kids: Vec<str> = Vec.new<str>()
+    for resource in mut_resolved.clone() {
+        match resource.signing_algorithm.clone() {
+            .Some(value) => if !mut_algs.contains(value.clone()) {
+                mut_algs.push(value)
+            },
+            .None => (),
+        }
+        match resource.signing_key_id.clone() {
+            .Some(value) => if !mut_kids.contains(value.clone()) {
+                mut_kids.push(value)
+            },
+            .None => (),
+        }
+    }
+    if mut_algs.len() > 1u64 {
+        return Result.Err(oauth_resource_policy_error(
+            "invalid_request".clone(),
+            "multi-resource request has conflicting signingAlgorithm pins; a single JWS signature cannot satisfy multiple algorithms".clone(),
+        ))
+    }
+    if mut_kids.len() > 1u64 {
+        return Result.Err(oauth_resource_policy_error(
+            "invalid_request".clone(),
+            "multi-resource request has conflicting signingKeyId pins; a single JWS signature cannot satisfy multiple key ids".clone(),
+        ))
+    }
+    let signing_algorithm: Option<str> = if mut_algs.len() == 1u64 {
+        Option.Some(mut_algs[0u64].clone())
+    } else {
+        Option.None
+    };
+    let signing_key_id: Option<str> = if mut_kids.len() == 1u64 {
+        Option.Some(mut_kids[0u64].clone())
+    } else {
+        Option.None
+    };
+    let merged_claims: str = oauth_resource_merge_claims_from_rows(mut_resolved.clone())
+    let mut_dpop_required: bool = false
+    for resource in mut_resolved.clone() {
+        if resource.dpop_bound_access_tokens_required == Option.Some(true) {
+            mut_dpop_required = true
+        }
+    }
+    let mut_audience: Vec<str> = Vec.new<str>()
+    for identifier in requested.clone() {
+        if !mut_audience.contains(identifier.clone()) {
+            mut_audience.push(identifier.clone())
+        }
+    }
+    if requested_scopes.contains("openid".clone()) && !mut_audience.contains(userinfo.clone()) {
+        mut_audience.push(userinfo)
+    }
+    Result.Ok(OAuthResourcePolicy {
+        audience_identifiers: mut_audience,
+        access_token_ttl: mut_access_ttl,
+        refresh_token_ttl: mut_refresh_ttl,
+        signing_algorithm: signing_algorithm,
+        signing_key_id: signing_key_id,
+        custom_claims_json: merged_claims,
+        dpop_required: mut_dpop_required,
+        effective_scopes: mut_effective,
+    })
+}
+
+pub fn oauth_resource_merge_claims_from_rows(rows: Vec<OAuthResourceRow>) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    for row in rows {
+        let raw_opt: Option<str> = row.custom_claims.clone()
+        let raw: str = match raw_opt {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let parsed: Option<std.json.Value> = oauthp_json_parse(raw.clone())
+        let value: std.json.Value = match parsed {
+            .Some(.Object { .. }) => parsed.unwrap_or(std.json.Value.Null),
+            .Some(.Str { value: inner }) => match oauthp_json_parse(inner.clone()) {
+                .Some(.Object { .. }) => match oauthp_json_parse(inner) {
+                    .Some(inner_value) => inner_value,
+                    .None => continue,
+                },
+                _ => continue,
+            },
+            _ => continue,
+        };
+        match value {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    let key: str = keys[i].clone()
+                    if !oauth_resource_json_object_has_key(out.clone(), key.clone()) {
+                        mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                    } else {
+                        out = oauth_resource_json_object_set(out, key, values[i].clone().encode())
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_resource_json_object_has_key(text: str, key: str) -> bool {
+    match oauthp_json_parse(text.clone()) {
+        .Some(.Object { keys, values }) => {
+            let _ = values
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn oauth_resource_json_object_set(text: str, key: str, value_json: str) -> str {
+    let root: Option<std.json.Value> = oauthp_json_parse(text.clone())
+    match root {
+        .Some(.Object { keys, values }) => {
+            let out: str = "{"
+            let mut_first: bool = true
+            let mut_replaced: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    mut_first = json_object_entry(mut out, mut_first, key.clone(), value_json.clone())
+                    mut_replaced = true
+                } else {
+                    mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                }
+                i += 1u64
+            }
+            if !mut_replaced {
+                mut_first = json_object_entry(mut out, mut_first, key, value_json)
+            }
+            out.push("}")
+            let _ = mut_first
+            out
+        },
+        _ => "{}".clone(),
+    }
+}
+
+pub fn oauth_resource_custom_claims_json(
+    config: Config,
+    resource_identifiers: Vec<str>,
+) -> str needs { sql.Db } {
+    if resource_identifiers.len() == 0u64 {
+        return "{}".clone()
+    }
+    let rows: Vec<OAuthResourceRow> = Vec.new<OAuthResourceRow>()
+    let mut_rows: Vec<OAuthResourceRow> = rows
+    for identifier in resource_identifiers.clone() {
+        let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+        } catch {
+            _ => Result.Err(oauthp_storage_error()),
+        };
+        match found {
+            .Ok(.Some(row)) => mut_rows.push(row),
+            _ => (),
+        }
+    }
+    oauth_resource_merge_claims_from_rows(mut_rows)
+}
+
+pub fn oauth_resource_strip_reserved_claims(claims_json: str) -> str {
+    let parsed: Option<std.json.Value> = oauthp_json_parse(claims_json.clone())
+    let value: std.json.Value = match parsed {
+        .Some(.Object { .. }) => parsed.unwrap_or(std.json.Value.Null),
+        _ => return "{}".clone(),
+    };
+    let out: str = "{"
+    let mut_first: bool = true
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                let reserved: bool = key == "iss"
+                    || key == "sub"
+                    || key == "aud"
+                    || key == "exp"
+                    || key == "iat"
+                    || key == "jti"
+                    || key == "client_id"
+                    || key == "scope"
+                    || key == "auth_time"
+                    || key == "acr"
+                    || key == "amr"
+                    || key == "cnf"
+                if !reserved {
+                    mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_resource_audience_values(aud: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match aud {
+        .Some(.Str { value }) => if !value.is_empty() {
+            out.push(value.clone())
+        },
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value),
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn oauth_resource_is_audience_allowed(
+    config: Config,
+    aud: Option<std.json.Value>,
+    implicit_audiences: Vec<str>,
+) -> bool needs { sql.Db } {
+    let values: Vec<str> = oauth_resource_audience_values(aud)
+    if values.len() > 64u64 {
+        return false
+    }
+    for value in values {
+        if implicit_audiences.contains(value.clone()) {
+            continue
+        }
+        let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+            Result.Ok(oauth_resource_find(config.clone(), value.clone())?)
+        } catch {
+            _ => Result.Err(oauthp_storage_error()),
+        };
+        match found {
+            .Ok(.Some(_)) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Admin CRUD endpoints (server-only operations)
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_decode_path_param(value: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(value.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.percent_decode_bytes(bytes.view_of())?)
+    } catch {
+        _ => Option.None,
+    };
+    match decoded {
+        .Some(raw) => {
+            let text_opt: Option<str> = try {
+                Option.Some(std.bytes.to_str(raw.view_of())?)
+            } catch {
+                _ => Option.None,
+            };
+            match text_opt {
+                .Some(text) => text,
+                .None => value.clone(),
+            }
+        },
+        .None => value.clone(),
+    }
+}
+
+pub fn oauth_resource_call_param(call: Call, name: str) -> Option<str> {
+    for param in call.route_params.clone() {
+        if param.name == name {
+            return Option.Some(param.value.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn oauth_resource_api_error(err: AuthError) -> Reply {
+    if err.code == "UNAUTHORIZED".clone() && err.message == "Unauthorized".clone() {
+        return oauthp_error_json(401u16, "UNAUTHORIZED".clone(), "Unauthorized".clone())
+    }
+    oauthp_oauth_api_error(err)
+}
+
+pub fn oauth_resource_check_privileges(
+    config: Config,
+    session_opt: Option<SessionContext>,
+    action: str,
+    resource_id: Option<str>,
+) -> Result<(), AuthError> {
+    let _ = resource_id
+    let session_ctx: SessionContext = match session_opt {
+        .Some(value) => value,
+        .None => return Result.Err(oauthp_privileges_denied_error()),
+    };
+    let settings: OAuthProviderSettings = config.oauth_provider
+    if !settings.resource_privileges_enabled {
+        return Result.Ok(())
+    }
+    let actions: Vec<str> = settings.resource_privileges_actions.clone()
+    if actions.len() > 0u64 && !actions.contains(action.clone()) {
+        return Result.Err(oauthp_privileges_denied_error())
+    }
+    let allowed_emails: Vec<str> = settings.resource_privileges_allowed_emails.clone()
+    if allowed_emails.len() > 0u64
+        && !allowed_emails.contains(session_ctx.user.email.clone())
+    {
+        return Result.Err(oauthp_privileges_denied_error())
+    }
+    let allowed_roles: Vec<str> = settings.resource_privileges_allowed_roles.clone()
+    if allowed_roles.len() > 0u64 {
+        let role: str = match oauthp_user_role(session_ctx) {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        if !allowed_roles.contains(role) {
+            return Result.Err(oauthp_privileges_denied_error())
+        }
+    }
+    Result.Ok(())
+}
+
+pub fn oauth_resource_parse_json_body(call: Call) -> Result<Option<std.json.Value>, Reply> {
+    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
+    if !has_body {
+        return Result.Ok(Option.None)
+    }
+    let raw_type: str = call.content_type ?? ""
+    let media: str = media_type(raw_type.clone())
+    if media != "application/json" {
+        return Result.Err(oauthp_validation_error_reply(
+            "[body] Invalid input: expected object".clone(),
+        ))
+    }
+    match oauthp_json_parse(call.input.clone()) {
+        .Some(value) if value is .Object { .. } => Result.Ok(Option.Some(value)),
+        .Some(other) => Result.Err(oauthp_validation_error_reply(
+            "[body] Invalid input: expected object, received ${oauthp_json_kind(other)}".clone(),
+        )),
+        .None => Result.Err(oauthp_validation_error_reply(
+            "[body] Invalid input: expected object".clone(),
+        )),
+    }
+}
+
+priv fn oauth_resource_field_kind(value: std.json.Value) -> str {
+    oauthp_json_kind(value)
+}
+
+pub fn oauth_resource_parse_create_input(
+    config: Config,
+    root: std.json.Value,
+    require_identifier: bool,
+) -> Result<OAuthResourceWrite, Reply> {
+    let _ = config
+    let keys: buf<str> = match root.clone() {
+        .Object { keys, values } => {
+            let _ = values
+            keys
+        },
+        other => return Result.Err(oauthp_validation_error_reply(
+            "[body] Invalid input: expected object, received ${oauth_resource_field_kind(other)}".clone(),
+        )),
+    };
+    let values: buf<std.json.Value> = match root {
+        .Object { keys: _keys, values } => values,
+        _ => std.buf.new<std.json.Value>(),
+    };
+    let mut_identifier: Option<str> = Option.None
+    let mut_name: Option<str> = Option.None
+    let mut_access_ttl: Option<i64> = Option.None
+    let mut_refresh_ttl: Option<i64> = Option.None
+    let mut_alg: Option<str> = Option.None
+    let mut_key_id: Option<str> = Option.None
+    let mut_allowed: Option<Vec<str>> = Option.None
+    let mut_custom: Option<str> = Option.None
+    let mut_dpop: Option<bool> = Option.None
+    let mut_disabled: Option<bool> = Option.None
+    let mut_metadata: Option<str> = Option.None
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        let value: std.json.Value = values[i].clone()
+        if key == "identifier" {
+            match value {
+                .Str { value } => mut_identifier = Option.Some(value),
+                .Null => mut_identifier = Option.None,
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.identifier] Invalid input: expected string, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "name" {
+            match value {
+                .Str { value } => mut_name = Option.Some(value),
+                .Null => mut_name = Option.None,
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.name] Invalid input: expected string, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "accessTokenTtl" || key == "refreshTokenTtl" {
+            match value {
+                .Null => (),
+                .Number { .. } => match value.clone().as_i64() {
+                    .Some(number) => if number <= 0i64 {
+                        return Result.Err(oauthp_validation_error_reply(
+                            "[body.${key}] Invalid input: expected positive integer".clone(),
+                        ))
+                    } else if key == "accessTokenTtl" {
+                        mut_access_ttl = Option.Some(number)
+                    } else {
+                        mut_refresh_ttl = Option.Some(number)
+                    },
+                    .None => return Result.Err(oauthp_validation_error_reply(
+                        "[body.${key}] Invalid input: expected integer".clone(),
+                    )),
+                },
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.${key}] Invalid input: expected number, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "signingAlgorithm" {
+            match value {
+                .Null => mut_alg = Option.None,
+                .Str { value } => if !oauth_resource_is_jws_algorithm(value.clone()) {
+                    return Result.Err(oauthp_validation_error_reply(
+                        "[body.signingAlgorithm] Invalid input: unsupported signing algorithm".clone(),
+                    ))
+                } else {
+                    mut_alg = Option.Some(value)
+                },
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.signingAlgorithm] Invalid input: expected string, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "signingKeyId" {
+            match value {
+                .Null => mut_key_id = Option.None,
+                .Str { value } => mut_key_id = Option.Some(value),
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.signingKeyId] Invalid input: expected string, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "allowedScopes" {
+            match value {
+                .Null => mut_allowed = Option.None,
+                .List { items } => {
+                    let scopes: Vec<str> = Vec.new<str>()
+                    let j: u64 = 0u64
+                    while j < items.len() {
+                        match items[j].clone() {
+                            .Str { value } => scopes.push(value),
+                            other => return Result.Err(oauthp_validation_error_reply(
+                                "[body.allowedScopes.${j}] Invalid input: expected string, received ${oauth_resource_field_kind(other)}".clone(),
+                            )),
+                        }
+                        j += 1u64
+                    }
+                    mut_allowed = Option.Some(scopes)
+                },
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.allowedScopes] Invalid input: expected array, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "customClaims" || key == "metadata" {
+            match value {
+                .Null => if key == "customClaims" {
+                    mut_custom = Option.None
+                } else {
+                    mut_metadata = Option.None
+                },
+                .Object { .. } => if key == "customClaims" {
+                    mut_custom = Option.Some(value.clone().encode())
+                } else {
+                    mut_metadata = Option.Some(value.clone().encode())
+                },
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.${key}] Invalid input: expected record, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "dpopBoundAccessTokensRequired" {
+            match value {
+                .Bool { value } => mut_dpop = Option.Some(value),
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.dpopBoundAccessTokensRequired] Invalid input: expected boolean, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        } else if key == "disabled" {
+            match value {
+                .Bool { value } => mut_disabled = Option.Some(value),
+                other => return Result.Err(oauthp_validation_error_reply(
+                    "[body.disabled] Invalid input: expected boolean, received ${oauth_resource_field_kind(other)}".clone(),
+                )),
+            }
+        }
+        i += 1u64
+    }
+    let identifier: str = match mut_identifier {
+        .Some(value) => value,
+        .None => if require_identifier {
+            return Result.Err(oauthp_error_json(
+                400u16,
+                "invalid_request".clone(),
+                "identifier is required".clone(),
+            ))
+        } else {
+            "".clone()
+        },
+    };
+    Result.Ok(OAuthResourceWrite {
+        identifier: identifier,
+        name: mut_name,
+        access_token_ttl: mut_access_ttl,
+        refresh_token_ttl: mut_refresh_ttl,
+        signing_algorithm: mut_alg,
+        signing_key_id: mut_key_id,
+        allowed_scopes: mut_allowed,
+        custom_claims_json: mut_custom,
+        dpop_bound_access_tokens_required: mut_dpop,
+        disabled: mut_disabled,
+        metadata_json: mut_metadata,
+    })
+}
+
+pub fn oauth_provider_admin_create_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "create".clone(), Option.None) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let parsed_body: Result<Option<std.json.Value>, Reply> = oauth_resource_parse_json_body(call.clone())
+    let root_opt: Option<std.json.Value> = match parsed_body {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let root: std.json.Value = match root_opt {
+        .Some(value) => value,
+        .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+    };
+    let parsed: Result<OAuthResourceWrite, Reply> = oauth_resource_parse_create_input(config.clone(), root, true)
+    let write: OAuthResourceWrite = match parsed {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if write.identifier.is_empty() {
+        return oauthp_error_json(400u16, "invalid_request".clone(), "identifier is required".clone())
+    }
+    match oauth_resource_identifier_validator_reason(config.clone(), write.identifier.clone()) {
+        .Some(reason) => return oauthp_error_json(400u16, "invalid_target".clone(), reason),
+        .None => (),
+    }
+    let existing: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), write.identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match existing {
+        .Ok(.Some(_)) => return oauthp_error_json(
+            400u16,
+            "invalid_request".clone(),
+            "resource ${write.identifier} already exists".clone(),
+        ),
+        .Err(err) => return oauth_resource_api_error(err),
+        .Ok(.None) => (),
+    }
+    let inserted: Result<OAuthResourceRow, AuthError> = try {
+        Result.Ok(oauth_resource_insert(config.clone(), write.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match inserted {
+        .Ok(row) => oauthp_json_reply(200u16, oauth_resource_row_json(row)),
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+pub fn oauth_provider_admin_list_resources(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "list".clone(), Option.None) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let rows: Result<Vec<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_list(config.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match rows {
+        .Ok(list) => {
+            let out: str = "["
+            let first: bool = true
+            let mut_first: bool = first
+            for row in list {
+                if !mut_first {
+                    out.push(",")
+                }
+                mut_first = false
+                out.push(oauth_resource_row_json(row))
+            }
+            out.push("]")
+            oauthp_json_reply(200u16, out)
+        },
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+priv fn oauth_resource_input_field(call: Call, key: str) -> Option<str> {
+    match oauthp_json_parse(call.input.clone()) {
+        .Some(root) => match oauthp_json_field(root, key.clone()) {
+            .Some(.Str { value }) => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn oauth_resource_identifier_param(call: Call) -> str {
+    match oauth_resource_call_param(call.clone(), "identifier".clone()) {
+        .Some(value) => oauth_resource_decode_path_param(value),
+        .None => match oauth_resource_input_field(call.clone(), "identifier".clone()) {
+            .Some(value) => oauth_resource_decode_path_param(value),
+            .None => "".clone(),
+        },
+    }
+}
+
+priv fn oauth_resource_client_param(call: Call) -> str {
+    match oauth_resource_call_param(call.clone(), "client_id".clone()) {
+        .Some(value) => oauth_resource_decode_path_param(value),
+        .None => match oauth_resource_call_param(call.clone(), "clientId".clone()) {
+            .Some(value) => oauth_resource_decode_path_param(value),
+            .None => match oauth_resource_input_field(call.clone(), "client_id".clone()) {
+                .Some(value) => oauth_resource_decode_path_param(value),
+                .None => match oauth_resource_input_field(call.clone(), "clientId".clone()) {
+                    .Some(value) => oauth_resource_decode_path_param(value),
+                    .None => "".clone(),
+                },
+            },
+        },
+    }
+}
+
+pub fn oauth_provider_admin_get_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let identifier: str = oauth_resource_identifier_param(call.clone())
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "read".clone(), Option.Some(identifier.clone())) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match found {
+        .Ok(.Some(row)) => oauthp_json_reply(200u16, oauth_resource_row_json(row)),
+        .Ok(.None) => oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "resource ${identifier} not found".clone(),
+        ),
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+pub fn oauth_provider_admin_update_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let identifier: str = oauth_resource_identifier_param(call.clone())
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "update".clone(), Option.Some(identifier.clone())) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let existing: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match existing {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "resource ${identifier} not found".clone(),
+        ),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let parsed_body: Result<Option<std.json.Value>, Reply> = oauth_resource_parse_json_body(call.clone())
+    let root_opt: Option<std.json.Value> = match parsed_body {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let root: std.json.Value = match root_opt {
+        .Some(value) => value,
+        .None => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+    };
+    let parsed: Result<OAuthResourceWrite, Reply> = oauth_resource_parse_create_input(config.clone(), root.clone(), false)
+    let write: OAuthResourceWrite = match parsed {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let timestamp: str = oauthp_iso_from_ms(oauthp_now_seconds() * 1000i64)
+    let mut_update: str = "{\"updatedAt\":${json_quote(timestamp.clone())}"
+    // Only fields explicitly present in the request body are updated.
+    match root {
+        .Object { keys, values } => {
+            let mut_present: Vec<str> = Vec.new<str>()
+            let mut_key_i: u64 = 0u64
+            while mut_key_i < keys.len() {
+                mut_present.push(keys[mut_key_i].clone())
+                mut_key_i += 1u64
+            }
+            let _ = values
+            if mut_present.contains("name".clone()) {
+                mut_update.push(",\"name\":${oauthp_json_opt_str(write.name.clone())}")
+            }
+            if mut_present.contains("accessTokenTtl".clone()) {
+                mut_update.push(",\"accessTokenTtl\":${oauth_resource_json_opt_number(write.access_token_ttl)}")
+            }
+            if mut_present.contains("refreshTokenTtl".clone()) {
+                mut_update.push(",\"refreshTokenTtl\":${oauth_resource_json_opt_number(write.refresh_token_ttl)}")
+            }
+            if mut_present.contains("signingAlgorithm".clone()) {
+                mut_update.push(",\"signingAlgorithm\":${oauthp_json_opt_str(write.signing_algorithm.clone())}")
+            }
+            if mut_present.contains("signingKeyId".clone()) {
+                mut_update.push(",\"signingKeyId\":${oauthp_json_opt_str(write.signing_key_id.clone())}")
+            }
+            if mut_present.contains("allowedScopes".clone()) {
+                let allowed_json: str = match write.allowed_scopes.clone() {
+                    .Some(list) => oauthp_encode_string_array(list),
+                    .None => "null".clone(),
+                };
+                mut_update.push(",\"allowedScopes\":${allowed_json}")
+            }
+            if mut_present.contains("customClaims".clone()) {
+                let raw: str = match write.custom_claims_json.clone() {
+                    .Some(value) => value,
+                    .None => "null".clone(),
+                };
+                mut_update.push(",\"customClaims\":${raw}")
+            }
+            if mut_present.contains("dpopBoundAccessTokensRequired".clone()) {
+                let value: bool = write.dpop_bound_access_tokens_required == Option.Some(true)
+                let rendered: str = if value { "true".clone() } else { "false".clone() }
+                mut_update.push(",\"dpopBoundAccessTokensRequired\":${rendered}")
+            }
+            if mut_present.contains("disabled".clone()) {
+                let value: bool = write.disabled == Option.Some(true)
+                let rendered: str = if value { "true".clone() } else { "false".clone() }
+                mut_update.push(",\"disabled\":${rendered}")
+            }
+            if mut_present.contains("metadata".clone()) {
+                let raw: str = match write.metadata_json.clone() {
+                    .Some(value) => value,
+                    .None => "null".clone(),
+                };
+                mut_update.push(",\"metadata\":${raw}")
+            }
+        },
+        _ => (),
+    }
+    mut_update.push("}")
+    let updated: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_update(config.clone(), identifier.clone(), mut_update, timestamp)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match updated {
+        .Ok(.Some(row)) => oauthp_json_reply(200u16, oauth_resource_row_json(row)),
+        .Ok(.None) => oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "resource ${identifier} not found".clone(),
+        ),
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+pub fn oauth_provider_admin_delete_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let identifier: str = oauth_resource_identifier_param(call.clone())
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "delete".clone(), Option.Some(identifier.clone())) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let existing: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match existing {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "resource ${identifier} not found".clone(),
+        ),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let deleted: Result<(), AuthError> = try {
+        Result.Ok(oauth_resource_delete(config.clone(), identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match deleted {
+        .Ok(()) => oauthp_json_reply(200u16, "{\"deleted\":true}".clone()),
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+pub fn oauth_provider_admin_link_client_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let resource_id: str = oauth_resource_identifier_param(call.clone())
+    let client_id: str = oauth_resource_client_param(call.clone())
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "link".clone(), Option.Some(resource_id.clone())) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let resource_found: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), resource_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match resource_found {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "resource ${resource_id} not found".clone(),
+        ),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let client_found: Result<Option<OAuthClientRow>, AuthError> = try {
+        Result.Ok(oauthp_find_client(config.clone(), client_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match client_found {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return oauthp_error_json(
+            404u16,
+            "not_found".clone(),
+            "client ${client_id} not found".clone(),
+        ),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let linked: Result<bool, AuthError> = oauth_resource_insert_link(config.clone(), client_id, resource_id)
+    match linked {
+        .Ok(already) => if already {
+            oauthp_json_reply(200u16, "{\"linked\":true,\"alreadyLinked\":true}".clone())
+        } else {
+            oauthp_json_reply(200u16, "{\"linked\":true}".clone())
+        },
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+pub fn oauth_provider_admin_unlink_client_resource(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let resource_id: str = oauth_resource_identifier_param(call.clone())
+    let client_id: str = oauth_resource_client_param(call.clone())
+    let session_opt: Option<SessionContext> = oauthp_optional_session(call.clone())
+    match oauth_resource_check_privileges(config.clone(), session_opt, "unlink".clone(), Option.Some(resource_id.clone())) {
+        .Ok(()) => (),
+        .Err(err) => return oauth_resource_api_error(err),
+    }
+    let unlinked: Result<(), AuthError> = try {
+        Result.Ok(oauth_resource_unlink(config.clone(), client_id, resource_id)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match unlinked {
+        .Ok(()) => oauthp_json_reply(200u16, "{\"unlinked\":true}".clone()),
+        .Err(err) => oauth_resource_api_error(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9728 protected resource metadata
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_metadata_json(
+    config: Config,
+    row: OAuthResourceRow,
+) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    // Merge row.metadata extension fields first, then stamp canonical fields.
+    match row.metadata.clone() {
+        .Some(raw) => {
+            let parsed_meta: Option<std.json.Value> = oauthp_json_parse(raw.clone())
+            let mut_meta: Option<std.json.Value> = match parsed_meta {
+                .Some(.Str { value }) => oauthp_json_parse(value.clone()),
+                .Some(value) => Option.Some(value),
+                .None => Option.None,
+            };
+            match mut_meta {
+                .Some(.Object { keys, values }) => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "resource".clone(), json_quote(row.identifier.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "authorization_servers".clone(), "[${json_quote(oauthp_issuer(config.clone()))}]".clone())
+    let algs: Vec<str> = oauth_token_dpop_signing_algorithms(config.clone())
+    mut_first = json_object_entry(mut out, mut_first, "dpop_signing_alg_values_supported".clone(), oauthp_encode_string_array(algs))
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_resource_host_metadata_json(
+    config: Config,
+    row: OAuthResourceRow,
+) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    match row.metadata.clone() {
+        .Some(raw) => {
+            let parsed_meta: Option<std.json.Value> = oauthp_json_parse(raw.clone())
+            let mut_meta: Option<std.json.Value> = match parsed_meta {
+                .Some(.Str { value }) => oauthp_json_parse(value.clone()),
+                .Some(value) => Option.Some(value),
+                .None => Option.None,
+            };
+            match mut_meta {
+                .Some(.Object { keys, values }) => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "resource".clone(), json_quote(row.identifier.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "authorization_servers".clone(), "[${json_quote(oauthp_issuer(config.clone()))}]".clone())
+    mut_first = json_object_entry(mut out, mut_first, "bearer_methods_supported".clone(), "[\"header\"]".clone())
+    let algs: Vec<str> = oauth_token_dpop_signing_algorithms(config.clone())
+    mut_first = json_object_entry(mut out, mut_first, "dpop_signing_alg_values_supported".clone(), oauthp_encode_string_array(algs))
+    if row.dpop_bound_access_tokens_required == Option.Some(true) {
+        mut_first = json_object_entry(mut out, mut_first, "dpop_bound_access_tokens_required".clone(), "true".clone())
+    }
+    match row.allowed_scopes.clone() {
+        .Some(raw) => {
+            let scopes: Vec<str> = oauthp_parse_string_array(Option.Some(raw))
+            if scopes.len() > 0u64 {
+                mut_first = json_object_entry(mut out, mut_first, "scopes_supported".clone(), oauthp_encode_string_array(scopes))
+            }
+        },
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+pub fn oauth_provider_protected_resource_metadata_reply(
+    config: Config,
+    method: http.Method,
+    full_path: str,
+) -> Option<Reply> needs { sql.Db } {
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        return Option.None
+    }
+    let prefix: str = "/.well-known/oauth-protected-resource"
+    if !full_path.starts_with(prefix.clone()) {
+        return Option.None
+    }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return Option.Some(
+            Reply.empty(405u16).with_header("Allow".clone(), "GET, HEAD".clone()),
+        )
+    }
+    let suffix: str = full_path[prefix.len..full_path.len].clone()
+    let mut_suffix: str = suffix.clone()
+    if mut_suffix.ends_with("/".clone()) && mut_suffix.len > 1u64 {
+        mut_suffix = mut_suffix[0u64..mut_suffix.len - 1u64].clone()
+    }
+    let mut_identifier: str = ""
+    match oauthp_url_parse(oauthp_base_url(config.clone())) {
+        .Some(parts) => {
+            let base_origin: str = parts.origin.clone()
+            if mut_suffix.is_empty() {
+                mut_identifier = base_origin.clone()
+            } else {
+                mut_identifier = "${base_origin}${mut_suffix}"
+            }
+        },
+        .None => return Option.Some(Reply.empty(404u16)),
+    }
+    let found: Result<Option<OAuthResourceRow>, AuthError> = try {
+        Result.Ok(oauth_resource_find(config.clone(), mut_identifier.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: OAuthResourceRow = match found {
+        .Ok(.Some(value)) => value,
+        _ => return Option.Some(Reply.empty(404u16)),
+    };
+    if row.disabled == Option.Some(true) {
+        return Option.Some(Reply.empty(404u16))
+    }
+    let cache_control: str = oauthp_metadata_cache_control()
+    if method is http.Method.Head {
+        return Option.Some(
+            Reply.empty(200u16)
+                .with_added_header("Cache-Control".clone(), cache_control)
+                .with_added_header("Content-Type".clone(), "application/json".clone()),
+        )
+    }
+    let body: str = oauth_resource_host_metadata_json(config, row)
+    Option.Some(
+        oauthp_json_reply(200u16, body)
+            .with_added_header("Cache-Control".clone(), cache_control),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Resource-server challenges and require_resource
+// ---------------------------------------------------------------------------
+
+pub fn oauth_resource_request_url(call: Call) -> str {
+    let mut_scheme: str = "http".clone()
+    match call.forwarded_proto.clone() {
+        .Some(value) => if !value.is_empty() {
+            mut_scheme = credential_ascii_lower(value.clone())
+        },
+        .None => match oauthp_url_parse(call.config.origin.clone()) {
+            .Some(parts) => mut_scheme = parts.scheme.clone(),
+            .None => (),
+        },
+    }
+    let mut_host: str = call.host.clone()
+    if mut_host.is_empty() {
+        match oauthp_url_parse(call.config.origin.clone()) {
+            .Some(parts) => mut_host = parts.authority.clone(),
+            .None => mut_host = "localhost".clone(),
+        }
+    }
+    let path: str = if call.path.is_empty() { "/".clone() } else { call.path.clone() };
+    if call.query.is_empty() {
+        "${mut_scheme}://${mut_host}${path}"
+    } else {
+        "${mut_scheme}://${mut_host}${path}?${call.query}"
+    }
+}
+
+pub fn oauth_resource_metadata_url(resource: str) -> Option<str> {
+    match oauthp_url_parse(resource.clone()) {
+        .Some(parts) => {
+            if parts.origin == "null".clone() || parts.origin.is_empty() {
+                return Option.None
+            }
+            let mut_path: str = parts.path.clone()
+            if mut_path.ends_with("/".clone()) && mut_path.len >= 1u64 {
+                mut_path = mut_path[0u64..mut_path.len - 1u64].clone()
+            }
+            let mut_url: str = "${parts.origin}/.well-known/oauth-protected-resource${mut_path}"
+            match parts.query.clone() {
+                .Some(query) => if !query.is_empty() {
+                    mut_url.push("?")
+                    mut_url.push(query)
+                },
+                .None => (),
+            }
+            Option.Some(mut_url)
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn oauth_resource_parse_authorization(
+    header: Option<str>,
+) -> Option<(str, str)> {
+    let raw: str = match header {
+        .Some(value) => value.trim().clone(),
+        .None => return Option.None,
+    };
+    if raw.is_empty() {
+        return Option.None
+    }
+    let mut_space: Option<u64> = Option.None
+    let mut_i: u64 = 0u64
+    while mut_i < raw.len {
+        let b: u8 = raw.byte(mut_i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            mut_space = Option.Some(mut_i)
+            break
+        }
+        mut_i += 1u64
+    }
+    let scheme_raw: str = match mut_space {
+        .Some(index) => raw[0u64..index].clone(),
+        .None => return Option.Some(("Unknown".clone(), raw.clone())),
+    };
+    let scheme: str = credential_ascii_lower(scheme_raw.clone())
+    if scheme != "bearer" && scheme != "dpop" {
+        return Option.Some(("Unknown".clone(), raw.clone()))
+    }
+    let mut_start: u64 = mut_space.unwrap_or(0u64)
+    while mut_start < raw.len && (raw.byte(mut_start) == 32u8 || raw.byte(mut_start) == 9u8) {
+        mut_start += 1u64
+    }
+    let token: str = raw[mut_start..raw.len].trim().clone()
+    if token.is_empty() {
+        return Option.None
+    }
+    if scheme == "dpop" {
+        Option.Some(("DPoP".clone(), token))
+    } else {
+        Option.Some(("Bearer".clone(), token))
+    }
+}
+
+pub fn oauth_resource_presented_scheme(call: Call) -> str {
+    match oauth_resource_parse_authorization(oauthp_header_value(call, "authorization".clone())) {
+        .Some(pair) => pair.0.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn oauth_resource_scope_tokens_valid(scopes: Vec<str>) -> bool {
+    for scope in scopes {
+        if scope.is_empty() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < scope.len {
+            let b: u8 = scope.byte(i)
+            let allowed: bool = b == 33u8 || (b >= 35u8 && b <= 91u8) || (b >= 93u8 && b <= 126u8)
+            if !allowed {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+pub fn oauth_resource_build_dpop_challenge(
+    config: Config,
+    error_code: str,
+    description: str,
+    scope: str,
+) -> str {
+    let algs: Vec<str> = oauth_token_dpop_signing_algorithms(config)
+    let joined: str = oauth_token_scope_text(algs)
+    let desc: str = oauth_token_format_challenge_description(description)
+    let mut_out: str = "DPoP error=\"${oauth_token_quote_auth_param(error_code)}\""
+    if !scope.is_empty() {
+        mut_out.push(", scope=\"${oauth_token_quote_auth_param(scope)}\"")
+    }
+    if !desc.is_empty() {
+        mut_out.push(", error_description=\"${desc}\"")
+    }
+    mut_out.push(", algs=\"${oauth_token_quote_auth_param(joined)}\"")
+    mut_out
+}
+
+pub fn oauth_resource_build_bearer_challenge(
+    resource: str,
+    error_code: str,
+    description: str,
+    scope: str,
+    insufficient: bool,
+) -> str {
+    let metadata_url: str = match oauth_resource_metadata_url(resource.clone()) {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let desc: str = if error_code.is_empty() && !insufficient {
+        "".clone()
+    } else {
+        oauth_token_format_challenge_description(description)
+    };
+    let mut_out: str = "Bearer"
+    let mut_first: bool = true
+    if !error_code.is_empty() {
+        mut_out.push(" error=\"${oauth_token_quote_auth_param(error_code)}\"")
+        mut_first = false
+    }
+    if insufficient {
+        if !scope.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" scope=\"${oauth_token_quote_auth_param(scope)}\"")
+            mut_first = false
+        }
+        if !metadata_url.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" resource_metadata=\"${oauth_token_quote_auth_param(metadata_url)}\"")
+            mut_first = false
+        }
+        if !desc.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" error_description=\"${desc}\"")
+            mut_first = false
+        }
+    } else {
+        if !desc.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" error_description=\"${desc}\"")
+            mut_first = false
+        }
+        if !metadata_url.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" resource_metadata=\"${oauth_token_quote_auth_param(metadata_url)}\"")
+            mut_first = false
+        }
+        if !scope.is_empty() {
+            if !mut_first {
+                mut_out.push(",")
+            }
+            mut_out.push(" scope=\"${oauth_token_quote_auth_param(scope)}\"")
+            mut_first = false
+        }
+    }
+    let _ = mut_first
+    mut_out
+}
+
+pub fn oauth_resource_error_code_for_challenge(err: AuthError) -> str {
+    if err.code == "UNAUTHORIZED".clone() {
+        return "".clone()
+    }
+    if err.code == "insufficient_scope".clone() {
+        return "insufficient_scope".clone()
+    }
+    if err.code == "invalid_dpop_proof".clone() {
+        return "invalid_dpop_proof".clone()
+    }
+    if err.code == "invalid_token".clone() {
+        return "invalid_token".clone()
+    }
+    if err.status == 401u16 {
+        return "invalid_token".clone()
+    }
+    "".clone()
+}
+
+pub fn oauth_resource_challenge_reply(
+    call: Call,
+    resource: str,
+    err: AuthError,
+) -> Reply {
+    let config: Config = call.config.clone()
+    let error_code: str = oauth_resource_error_code_for_challenge(err.clone())
+    let insufficient: bool = err.code == "insufficient_scope".clone()
+    let mut_description: str = err.message.clone()
+    let mut_scope: str = "".clone()
+    if insufficient {
+        let prefix: str = "access token is missing required scope: ".clone()
+        if mut_description.starts_with(prefix.clone()) {
+            mut_scope = mut_description[prefix.len..mut_description.len].clone()
+        }
+    }
+    let scheme: str = oauth_resource_presented_scheme(call.clone())
+    let mut_use_dpop: bool = scheme == "DPoP".clone()
+    if !mut_use_dpop
+        && (error_code == "invalid_dpop_proof".clone()
+            || (error_code == "invalid_token".clone()
+                && mut_description.contains("DPoP".clone())))
+    {
+        if scheme == "Bearer".clone() || scheme.is_empty() {
+            mut_use_dpop = true
+        }
+    }
+    let challenge: str = if mut_use_dpop {
+        let dpop_code: str = if error_code.is_empty() {
+            "invalid_token".clone()
+        } else {
+            error_code.clone()
+        };
+        oauth_resource_build_dpop_challenge(
+            config.clone(),
+            dpop_code,
+            mut_description.clone(),
+            mut_scope.clone(),
+        )
+    } else {
+        oauth_resource_build_bearer_challenge(
+            resource.clone(),
+            error_code.clone(),
+            mut_description.clone(),
+            mut_scope.clone(),
+            insufficient,
+        )
+    };
+    let body: str = if error_code.is_empty() {
+        "{\"message\":${json_quote(mut_description.clone())}}".clone()
+    } else if insufficient {
+        "{\"message\":${json_quote(mut_description.clone())},\"error\":\"insufficient_scope\",\"error_description\":${json_quote(mut_description.clone())},\"scope\":${json_quote(mut_scope.clone())}}".clone()
+    } else {
+        "{\"message\":${json_quote(mut_description.clone())},\"error\":${json_quote(error_code.clone())},\"error_description\":${json_quote(mut_description.clone())}}".clone()
+    };
+    let status: u16 = if insufficient { 403u16 } else { 401u16 };
+    oauthp_with_challenge(oauthp_json_reply(status, body), challenge)
+}
+
+pub fn oauth_resource_fail(
+    status: u16,
+    code: str,
+    message: str,
+) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+pub fn oauth_resource_granted_scopes(payload_json: str) -> Result<Vec<str>, AuthError> {
+    let payload: std.json.Value = match oauthp_json_parse(payload_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone())),
+    };
+    match oauthp_json_field(payload.clone(), "scope".clone()) {
+        .None => Result.Ok(Vec.new<str>()),
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                return Result.Err(oauth_resource_fail(
+                    401u16,
+                    "invalid_token".clone(),
+                    "access token scope claim is invalid".clone(),
+                ))
+            }
+            let scopes: Vec<str> = oauth_token_split_scopes_strict(value)
+            if !oauth_resource_scope_tokens_valid(scopes.clone()) {
+                return Result.Err(oauth_resource_fail(
+                    401u16,
+                    "invalid_token".clone(),
+                    "access token scope claim is invalid".clone(),
+                ))
+            }
+            Result.Ok(scopes)
+        },
+        .Some(_) => Result.Err(oauth_resource_fail(
+            401u16,
+            "invalid_token".clone(),
+            "access token scope claim is invalid".clone(),
+        )),
+    }
+}
+
+pub fn oauth_resource_verify_access_token(
+    config: Config,
+    token: str,
+    resource: str,
+) -> Result<str, AuthError> needs { sql.Db, std.sys.Clock } {
+    if !config.oauth_provider.disable_jwt_plugin && token.split(".").len() == 3u64 {
+        match oauth_token_verify_jwt(config.clone(), token.clone()) {
+            OAuthJwtVerify.Valid { claims_json } => {
+                let claims: std.json.Value = match oauthp_json_parse(claims_json.clone()) {
+                    .Some(value) if value is .Object { .. } => value,
+                    _ => return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone())),
+                };
+                let header_value: Option<std.json.Value> = oauthp_decode_jwt_part(token.split(".")[0u64].clone())
+                let mut_typ_ok: bool = false
+                match header_value {
+                    .Some(header) => {
+                        let typ: str = oauthp_json_str(header, "typ".clone()) ?? "".clone()
+                        if typ == "at+jwt".clone() || typ.is_empty() {
+                            mut_typ_ok = true
+                        }
+                    },
+                    .None => (),
+                }
+                if !mut_typ_ok {
+                    return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+                }
+                let azp: str = oauthp_json_str(claims.clone(), "azp".clone()) ?? "".clone()
+                if azp.is_empty() {
+                    return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+                }
+                let aud_values: Vec<str> = oauth_resource_audience_values(oauthp_json_field(claims.clone(), "aud".clone()))
+                if !aud_values.contains(resource.clone()) {
+                    return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+                }
+                return Result.Ok(claims_json)
+            },
+            OAuthJwtVerify.InvalidClaims => {
+                let payload_value: Option<std.json.Value> = oauthp_decode_jwt_part(token.split(".")[1u64].clone())
+                let now: i64 = oauthp_now_seconds()
+                let mut_expired: bool = false
+                match payload_value {
+                    .Some(payload) => match oauthp_json_i64(payload, "exp".clone()) {
+                        .Some(exp) => if exp <= now {
+                            mut_expired = true
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                if mut_expired {
+                    return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "token expired".clone()))
+                }
+                return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+            },
+            OAuthJwtVerify.InvalidSignature => {
+                if token.contains(".".clone()) {
+                    return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+                }
+            },
+        }
+    } else if token.contains(".".clone()) {
+        return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+    }
+    let validation: OAuthAccessValidation = oauth_token_validate_access_token(
+        config.clone(),
+        token.clone(),
+        Option.None,
+    )
+    if !validation.active {
+        return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "token inactive".clone()))
+    }
+    let payload: std.json.Value = match oauthp_json_parse(validation.payload_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone())),
+    };
+    let aud_values: Vec<str> = oauth_resource_audience_values(oauthp_json_field(payload.clone(), "aud".clone()))
+    if !aud_values.contains(resource.clone()) {
+        return Result.Err(oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()))
+    }
+    Result.Ok(validation.payload_json.clone())
+}
+
+pub fn require_resource(
+    call: Call,
+    resource: str,
+    scopes: Vec<str>,
+) -> str needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let config: Config = call.config.clone()
+    if !oauth_resource_scope_tokens_valid(scopes.clone()) {
+        fail oauth_resource_fail(500u16, "server_error".clone(), "invalid required scope".clone())
+    }
+    let auth_header: Option<str> = oauthp_header_value(call.clone(), "authorization".clone())
+    let parsed_auth: Option<(str, str)> = oauth_resource_parse_authorization(auth_header)
+    let (scheme, token): (str, str) = match parsed_auth {
+        .Some(value) => value,
+        .None => fail oauth_resource_fail(401u16, "UNAUTHORIZED".clone(), "missing authorization header".clone()),
+    };
+    if scheme == "Unknown".clone() {
+        fail oauth_resource_fail(401u16, "invalid_token".clone(), "authorization scheme must be Bearer or DPoP".clone())
+    }
+    let claims_json: Result<str, AuthError> = oauth_resource_verify_access_token(config.clone(), token.clone(), resource.clone())
+    let payload_json: str = match claims_json {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let payload: std.json.Value = match oauthp_json_parse(payload_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail oauth_resource_fail(401u16, "invalid_token".clone(), "invalid access token".clone()),
+    };
+    let cnf_jkt: Option<str> = match oauthp_json_field(payload.clone(), "cnf".clone()) {
+        .Some(value) => oauth_token_confirmation_jkt(Option.Some(value.encode())),
+        .None => Option.None,
+    };
+    if cnf_jkt.clone() is Option.None && scheme == "DPoP".clone() {
+        fail oauth_resource_fail(401u16, "invalid_token".clone(), "DPoP authorization requires a DPoP-bound access token".clone())
+    }
+    if cnf_jkt.clone() is Option.Some { .. } {
+        if scheme != "DPoP".clone() {
+            fail oauth_resource_fail(401u16, "invalid_token".clone(), "DPoP-bound access token requires the DPoP authorization scheme".clone())
+        }
+        let proof_header: Option<str> = oauthp_header_value(call.clone(), "dpop".clone())
+        let proof_jwt: str = match proof_header {
+            .Some(value) => value,
+            .None => fail oauth_resource_fail(401u16, "invalid_dpop_proof".clone(), "DPoP proof header is required".clone()),
+        };
+        let method: str = match call.method {
+            http.Method.Get => "GET".clone(),
+            http.Method.Post => "POST".clone(),
+            http.Method.Put => "PUT".clone(),
+            http.Method.Delete => "DELETE".clone(),
+            http.Method.Patch => "PATCH".clone(),
+            http.Method.Head => "HEAD".clone(),
+            http.Method.Options => "OPTIONS".clone(),
+            http.Method.Trace => "TRACE".clone(),
+            http.Method.Query => "QUERY".clone(),
+            _ => "GET".clone(),
+        };
+        let url: str = oauth_resource_request_url(call.clone())
+        match oauth_token_verify_dpop(
+            config.clone(),
+            proof_jwt,
+            method,
+            url,
+            Option.Some(token.clone()),
+            cnf_jkt.clone(),
+            true,
+            true,
+        ) {
+            .Ok(_) => (),
+            .Err(message) => fail oauth_resource_fail(401u16, "invalid_dpop_proof".clone(), message),
+        }
+    }
+    let granted: Vec<str> = match oauth_resource_granted_scopes(payload_json.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let missing: Vec<str> = Vec.new<str>()
+    for scope in scopes.clone() {
+        if !granted.contains(scope.clone()) {
+            missing.push(scope.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        let joined: str = std.text.join(missing.clone(), " ".clone())
+        fail oauth_resource_fail(
+            403u16,
+            "insufficient_scope".clone(),
+            "access token is missing required scope: ${joined}".clone(),
+        )
+    }
+    payload_json
+}
