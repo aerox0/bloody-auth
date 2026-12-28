@@ -545,6 +545,9 @@ priv fn parse_models(
     if features.passkey {
         mut_models = bloody_auth.apply_passkey_model_entries(mut_models)
     }
+    if features.siwe {
+        mut_models = bloody_auth.apply_siwe_model_entries(mut_models)
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2955,6 +2958,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "api_key".clone(),
                 "jwt".clone(),
                 "passkey".clone(),
+                "siwe".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -2982,6 +2986,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 api_key: opt_bool(table.clone(), "api_key", defaults.api_key)?,
                 jwt: opt_bool(table.clone(), "jwt", defaults.jwt)?,
                 passkey: opt_bool(table.clone(), "passkey", defaults.passkey)?,
+                siwe: opt_bool(table.clone(), "siwe", defaults.siwe)?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
                 username: opt_bool(table.clone(), "username", defaults.username)?,
@@ -5183,6 +5188,154 @@ priv fn parse_passkey(
     }
 }
 
+priv fn parse_siwe_ens_records_json(
+    text: str,
+) -> Vec<bloody_auth.SiweEnsRecord> fails { HostError } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => fail invalid_config("siwe ens_lookup_json must be valid JSON"),
+    };
+    let records: Vec<bloody_auth.SiweEnsRecord> =
+        Vec.new<bloody_auth.SiweEnsRecord>()
+    match root {
+        .List { items } => {
+            let item_index: u64 = 0u64
+            while item_index < items.len() {
+            let item: std.json.Value = items[item_index].clone()
+            match item {
+            .Object { keys, values } => {
+                let _ = values
+                let mut_wallet: Option<str> = Option.None
+                let mut_name: Option<str> = Option.None
+                let mut_avatar: Option<str> = Option.None
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    let key: str = keys[i].clone()
+                    if key == "walletAddress" {
+                        match values[i].clone() {
+                            .Str { value } => mut_wallet = Option.Some(value),
+                            _ => fail invalid_config(
+                                "siwe ens_lookup_json walletAddress must be a string",
+                            ),
+                        }
+                    } else if key == "name" {
+                        match values[i].clone() {
+                            .Str { value } => mut_name = Option.Some(value),
+                            _ => fail invalid_config(
+                                "siwe ens_lookup_json name must be a string",
+                            ),
+                        }
+                    } else if key == "avatar" {
+                        match values[i].clone() {
+                            .Str { value } => mut_avatar = Option.Some(value),
+                            _ => fail invalid_config(
+                                "siwe ens_lookup_json avatar must be a string",
+                            ),
+                        }
+                    } else {
+                        fail invalid_config(
+                            "siwe ens_lookup_json contains unsupported field ${key}",
+                        )
+                    }
+                    i += 1u64
+                }
+                let wallet: str = match mut_wallet {
+                    .Some(value) => value,
+                    .None => fail invalid_config(
+                        "siwe ens_lookup_json requires walletAddress",
+                    ),
+                };
+                records.push(bloody_auth.SiweEnsRecord {
+                    wallet_address: wallet,
+                    name: mut_name,
+                    avatar: mut_avatar,
+                })
+            },
+            _ => fail invalid_config(
+                "siwe ens_lookup_json entries must be objects",
+            ),
+            }
+            item_index += 1u64
+            }
+        },
+        _ => fail invalid_config("siwe ens_lookup_json must be an array"),
+    }
+    records
+}
+
+priv fn parse_siwe(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.SiweSettings fails { HostError } {
+    let defaults: bloody_auth.SiweSettings =
+        bloody_auth.SiweSettings.default()
+    match table_field(auth, "siwe")? {
+        .None => bloody_auth.SiweSettings {
+            enabled: features.siwe,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "domain".clone(),
+                "email_domain_name".clone(),
+                "anonymous".clone(),
+                "nonce_kind".clone(),
+                "nonce_value".clone(),
+                "ens_lookup_json".clone(),
+            ], "auth.siwe")?
+            let nonce_kind: bloody_auth.ValueGeneratorKind =
+                parse_value_generator_kind(
+                    opt_str(table.clone(), "nonce_kind", "default".clone())?,
+                    "siwe nonce_kind",
+                )?
+            let ens_records: Vec<bloody_auth.SiweEnsRecord> =
+                match table.get("ens_lookup_json") {
+                    .None => Vec.new<bloody_auth.SiweEnsRecord>(),
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            Vec.new<bloody_auth.SiweEnsRecord>()
+                        } else {
+                            parse_siwe_ens_records_json(v)?
+                        },
+                        _ => fail invalid_config(
+                            "ens_lookup_json must be a string",
+                        ),
+                    },
+                };
+            bloody_auth.SiweSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.siwe)?,
+                domain: opt_str(
+                    table.clone(),
+                    "domain",
+                    defaults.domain.clone(),
+                )?,
+                email_domain_name: opt_str_option(
+                    table.clone(),
+                    "email_domain_name".clone(),
+                )?,
+                anonymous: opt_bool(
+                    table.clone(),
+                    "anonymous",
+                    defaults.anonymous,
+                )?,
+                nonce_kind: nonce_kind,
+                nonce_value: opt_str(
+                    table,
+                    "nonce_value",
+                    defaults.nonce_value.clone(),
+                )?,
+                ens_records: ens_records,
+            }
+        },
+    }
+}
+
 priv fn parse_multi_session(
     auth: toml.Value,
     features: bloody_auth.Features,
@@ -6499,6 +6652,7 @@ pub fn load_settings(
         "api_key".clone(),
         "jwt".clone(),
         "passkey".clone(),
+        "siwe".clone(),
         "admin".clone(),
         "anonymous".clone(),
         "username".clone(),
@@ -6584,6 +6738,8 @@ pub fn load_settings(
         parse_jwt(auth.clone(), features.clone())?
     let passkey: bloody_auth.PasskeySettings =
         parse_passkey(auth.clone(), features.clone())?
+    let siwe: bloody_auth.SiweSettings =
+        parse_siwe(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -6784,6 +6940,7 @@ pub fn load_settings(
         api_key: api_key,
         jwt: jwt,
         passkey: passkey,
+        siwe: siwe,
         admin: admin,
         anonymous: anonymous,
         username: username,

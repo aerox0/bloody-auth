@@ -1,0 +1,2089 @@
+namespace bloody_auth
+
+// SIWE (Sign-In with Ethereum) feature implementing pinned Better Auth
+// v1.7.31 `siwe`: POST /siwe/nonce and /siwe/get-nonce issue a single-use
+// verification nonce under `siwe:<nonce>`, POST /siwe/verify parses and binds
+// the signed ERC-4361 message, atomically consumes the nonce before signature
+// work, verifies EIP-191/secp256k1 with pure Blood primitives, maps the
+// wallet/chain to a user, applies the typed email/ENS policy, and issues a
+// session cookie.
+
+pub const SIWE_ERR_INVALID_NONCE: str =
+    "SIWE getNonce must return an ERC-4361 nonce: 8-250 alphanumeric characters."
+pub const SIWE_ERR_MISMATCH: str =
+    "Unauthorized: SIWE message does not match the expected nonce, domain, address, or chain ID"
+pub const SIWE_ERR_INVALID_NONCE_CONSUME: str =
+    "Unauthorized: Invalid or expired nonce"
+pub const SIWE_ERR_EXPIRED: str = "Unauthorized: SIWE message has expired"
+pub const SIWE_ERR_NOT_YET_VALID: str =
+    "Unauthorized: SIWE message is not yet valid"
+pub const SIWE_ERR_INVALID_SIGNATURE: str =
+    "Unauthorized: Invalid SIWE signature"
+pub const SIWE_ERR_GENERIC: str = "Something went wrong. Please try again later."
+pub const SIWE_ERR_EMAIL_REQUIRED_REFINE: str =
+    "Email is required when the anonymous plugin option is disabled."
+pub const SIWE_ERR_EMAIL_REQUIRED_HANDLER: str =
+    "Email is required when anonymous is disabled."
+pub const SIWE_NONCE_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+@derive(sql.Row, Eq)
+pub struct SiweWalletAddressRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "userId") pub user_id: str,
+    @sql.Row(column: "address") pub address: str,
+    @sql.Row(column: "chainId") pub chain_id: i64,
+    @sql.Row(column: "isPrimary") pub is_primary: Option<bool>,
+    @sql.Row(column: "createdAt") pub created_at: str,
+}
+
+@derive(Eq)
+priv struct SiweVerifyBody {
+    pub message: str,
+    pub signature: str,
+    pub email: Option<str>,
+}
+
+@derive(Eq)
+priv struct SiweParsedMessage {
+    pub scheme: Option<str>,
+    pub domain: Option<str>,
+    pub address: Option<str>,
+    pub uri: Option<str>,
+    pub version: Option<str>,
+    pub chain_id: Option<i64>,
+    pub nonce: Option<str>,
+    pub issued_at: Option<str>,
+    pub expiration_time: Option<str>,
+    pub not_before: Option<str>,
+    pub request_id: Option<str>,
+}
+
+priv enum SiweVerifyFailure {
+    Generic,
+    Api { err: AuthError },
+}
+
+priv fn siwe_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+@derive(std.Json, Eq)
+priv struct SiweStatusErrorBody {
+    pub message: str,
+    pub status: u16,
+}
+
+@derive(std.Json, Eq)
+priv struct SiweCodedStatusErrorBody {
+    pub message: str,
+    pub code: str,
+    pub status: u16,
+}
+
+priv fn siwe_status_reply(status: u16, message: str) -> Reply {
+    Reply.json(
+        status,
+        SiweStatusErrorBody {
+            message: message.clone(),
+            status: status,
+        },
+    )
+}
+
+priv fn siwe_coded_status_reply(status: u16, code: str, message: str) -> Reply {
+    Reply.json(
+        status,
+        SiweCodedStatusErrorBody {
+            message: message.clone(),
+            code: code.clone(),
+            status: status,
+        },
+    )
+}
+
+priv fn siwe_generic_error() -> AuthError {
+    siwe_error(401u16, "UNAUTHORIZED".clone(), SIWE_ERR_GENERIC.clone())
+}
+
+priv fn siwe_internal_storage_error() -> AuthError {
+    siwe_error(
+        500u16,
+        "INTERNAL_SERVER_ERROR".clone(),
+        "Internal Server Error".clone(),
+    )
+}
+
+priv fn siwe_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn siwe_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn siwe_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn siwe_json_kind(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "undefined".clone(),
+        .Some(.Null) => "null".clone(),
+        .Some(.Str { .. }) => "string".clone(),
+        .Some(.Bool { .. }) => "boolean".clone(),
+        .Some(.Number { .. }) => "number".clone(),
+        .Some(.List { .. }) => "array".clone(),
+        .Some(.Object { .. }) => "object".clone(),
+    }
+}
+
+priv fn siwe_parse_body_root(call: Call) -> (bool, str, Option<std.json.Value>) {
+    if call.input.trim().is_empty() {
+        return (false, "undefined".clone(), Option.None)
+    }
+    match siwe_json_parse(call.input.clone()) {
+        .Some(value) => {
+            let is_object: bool = value is .Object { .. }
+            let kind: str = siwe_json_kind(Option.Some(value.clone()))
+            (is_object, kind, Option.Some(value))
+        },
+        .None => (false, "undefined".clone(), Option.None),
+    }
+}
+
+priv fn siwe_unknown_key_errors(
+    root: std.json.Value,
+    allowed: Vec<str>,
+) -> Vec<str> {
+    let errors: Vec<str> = Vec.new<str>()
+    match root {
+        .Object { keys, values } => {
+            let _ = values
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if !allowed.contains(keys[i].clone()) {
+                    errors.push(
+                        "[body] Unrecognized key: \"${keys[i]}\"".clone(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    errors
+}
+
+priv fn siwe_validation_reply(errors: Vec<str>) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), join_errors(errors))
+}
+
+// ---------------------------------------------------------------------------
+// Body validation
+// ---------------------------------------------------------------------------
+
+priv fn siwe_validate_nonce_body(call: Call) -> Result<(), Reply> {
+    if call.input.trim().is_empty() {
+        return Result.Ok(())
+    }
+    let parsed: Option<std.json.Value> = siwe_json_parse(call.input.clone())
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => {
+            return Result.Err(siwe_validation_reply([
+                "[body] Invalid input: expected object, received undefined".clone(),
+            ]))
+        },
+    };
+    if !(root is .Object { .. }) {
+        return Result.Err(siwe_validation_reply([
+            "[body] Invalid input: expected object, received ${siwe_json_kind(Option.Some(root.clone()))}".clone(),
+        ]))
+    }
+    let errors: Vec<str> = siwe_unknown_key_errors(root, Vec.new<str>())
+    if errors.len() > 0u64 {
+        return Result.Err(siwe_validation_reply(errors))
+    }
+    Result.Ok(())
+}
+
+priv fn siwe_validate_verify_body(
+    config: Config,
+    call: Call,
+) -> Result<SiweVerifyBody, Reply> {
+    let parsed: (bool, str, Option<std.json.Value>) = siwe_parse_body_root(call)
+    if !parsed.0 {
+        let message: str = if parsed.1 == "undefined" {
+            "[body] Invalid input: expected object, received undefined".clone()
+        } else {
+            "[body] Invalid input: expected object, received ${parsed.1}".clone()
+        };
+        return Result.Err(siwe_validation_reply([message]))
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => {
+            return Result.Err(siwe_validation_reply([
+                "[body] Invalid input: expected object, received undefined".clone(),
+            ]))
+        },
+    };
+    let errors: Vec<str> = siwe_unknown_key_errors(
+        root.clone(),
+        [
+            "message".clone(),
+            "signature".clone(),
+            "email".clone(),
+        ],
+    )
+    let message_value: Option<std.json.Value> =
+        siwe_json_field(root.clone(), "message".clone())
+    let mut_message: str = ""
+    match message_value.clone() {
+        .None => errors.push(
+            "[body.message] Invalid input: expected string, received undefined".clone(),
+        ),
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                errors.push(
+                    "[body.message] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_message = value
+            }
+        },
+        .Some(_) => errors.push(
+            "[body.message] Invalid input: expected string, received ${siwe_json_kind(message_value)}".clone(),
+        ),
+    }
+    let signature_value: Option<std.json.Value> =
+        siwe_json_field(root.clone(), "signature".clone())
+    let mut_signature: str = ""
+    match signature_value.clone() {
+        .None => errors.push(
+            "[body.signature] Invalid input: expected string, received undefined".clone(),
+        ),
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                errors.push(
+                    "[body.signature] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_signature = value
+            }
+        },
+        .Some(_) => errors.push(
+            "[body.signature] Invalid input: expected string, received ${siwe_json_kind(signature_value)}".clone(),
+        ),
+    }
+    let email_value: Option<std.json.Value> =
+        siwe_json_field(root, "email".clone())
+    let mut_email: Option<str> = Option.None
+    let mut_email_truthy: bool = false
+    match email_value.clone() {
+        .None => (),
+        .Some(.Str { value }) => {
+            if !value.is_empty() {
+                mut_email_truthy = true
+            }
+            if !valid_email(value.clone()) {
+                errors.push("[body.email] Invalid email address".clone())
+            } else {
+                mut_email = Option.Some(value)
+            }
+        },
+        .Some(.Null) => errors.push(
+            "[body.email] Invalid input: expected string, received null".clone(),
+        ),
+        .Some(_) => errors.push(
+            "[body.email] Invalid input: expected string, received ${siwe_json_kind(email_value)}".clone(),
+        ),
+    }
+    if !config.siwe.anonymous && !mut_email_truthy {
+        errors.push(
+            "[body.email] ${SIWE_ERR_EMAIL_REQUIRED_REFINE}".clone(),
+        )
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(siwe_validation_reply(errors))
+    }
+    if !config.siwe.anonymous && mut_email is Option.None {
+        return Result.Err(siwe_validation_reply([
+            "[body.email] ${SIWE_ERR_EMAIL_REQUIRED_REFINE}".clone(),
+        ]))
+    }
+    Result.Ok(SiweVerifyBody {
+        message: mut_message,
+        signature: mut_signature,
+        email: mut_email,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// String / time helpers
+// ---------------------------------------------------------------------------
+
+priv fn siwe_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn siwe_trim(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end && siwe_is_ws(text.byte(start)) {
+        start += 1u64
+    }
+    while end > start && siwe_is_ws(text.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if start == 0u64 && end == text.len {
+        text.clone()
+    } else {
+        text[start..end].clone()
+    }
+}
+
+priv fn siwe_ascii_lower(text: str) -> str {
+    credential_ascii_lower(text)
+}
+
+priv fn siwe_valid_nonce(nonce: str) -> bool {
+    if nonce.len < SIWE_NONCE_MIN_LENGTH || nonce.len > SIWE_NONCE_MAX_LENGTH {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < nonce.len {
+        let b: u8 = nonce.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn siwe_identifier(nonce: str) -> str {
+    "${SIWE_VERIFICATION_IDENTIFIER_PREFIX}${nonce}"
+}
+
+priv fn siwe_random_alnum(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
+    if length == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let set_len: u64 = SIWE_NONCE_ALPHABET.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < length {
+        let chunk_result: Result<Vec<u8>, AuthError> = try {
+            Result.Ok(std.sys.Random.bytes(64u64)?)
+        } catch {
+            _ => Result.Err(siwe_error(
+                500u16,
+                "SIWE_INVALID_NONCE".clone(),
+                SIWE_ERR_INVALID_NONCE.clone(),
+            )),
+        };
+        let chunk: Vec<u8> = match chunk_result {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        };
+        if chunk.len() == 0u64 {
+            return Result.Err(siwe_error(
+                500u16,
+                "SIWE_INVALID_NONCE".clone(),
+                SIWE_ERR_INVALID_NONCE.clone(),
+            ))
+        }
+        for b in chunk {
+            if out.len >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(
+                    mut out,
+                    SIWE_NONCE_ALPHABET.byte(value % set_len),
+                )
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn siwe_generate_nonce(config: Config) -> Result<str, AuthError> needs { std.sys.Random } {
+    match config.siwe.nonce_kind {
+        .Default => siwe_random_alnum(SIWE_DEFAULT_NONCE_LENGTH),
+        .Fixed => Result.Ok(config.siwe.nonce_value.clone()),
+        .Prefix => {
+            let suffix: Result<str, AuthError> =
+                siwe_random_alnum(SIWE_DEFAULT_NONCE_LENGTH)
+            match suffix {
+                .Ok(value) => Result.Ok("${config.siwe.nonce_value}${value}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Suffix => {
+            let prefix: Result<str, AuthError> =
+                siwe_random_alnum(SIWE_DEFAULT_NONCE_LENGTH)
+            match prefix {
+                .Ok(value) => Result.Ok("${value}${config.siwe.nonce_value}"),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+priv fn siwe_expires_after(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?)
+    } catch {
+        _ => Option.None,
+    };
+    match added {
+        .Some(ts) => format_iso_millis(ts),
+        .None => format_iso_millis(now_ts),
+    }
+}
+
+priv fn siwe_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn siwe_parse_digits_ms(text: str) -> Option<i64> {
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn siwe_all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parse RFC 3339 / ISO-8601 timestamps (including years past 2262 that
+/// overflow nanosecond Timestamp) into milliseconds since the Unix epoch.
+priv fn siwe_date_parse_ms(text: str) -> Option<i64> {
+    let raw: str = siwe_trim(text)
+    if raw.len < 10u64 {
+        return Option.None
+    }
+    let year_text: str = raw[0u64..4u64].clone()
+    if !siwe_all_digits(year_text.clone())
+        || raw.byte(4u64) != 45u8
+        || raw.byte(7u64) != 45u8
+    {
+        return Option.None
+    }
+    let month_text: str = raw[5u64..7u64].clone()
+    let day_text: str = raw[8u64..10u64].clone()
+    if !siwe_all_digits(month_text.clone()) || !siwe_all_digits(day_text.clone()) {
+        return Option.None
+    }
+    let year: i32 = match siwe_parse_digits_ms(year_text) {
+        .Some(value) => value.to_i32(),
+        .None => return Option.None,
+    };
+    let month: i64 = match siwe_parse_digits_ms(month_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let day: i64 = match siwe_parse_digits_ms(day_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 {
+        return Option.None
+    }
+    let month_value: std.time.Month = match std.time.Month.check(month.to_u8()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let day_value: std.time.Day = match std.time.Day.check(day.to_u8()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let date_opt: Option<std.time.Date> = try {
+        Option.Some(std.time.date(year, month_value, day_value)?)
+    } catch {
+        _ => Option.None,
+    };
+    let date: std.time.Date = match date_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let days: i64 = std.time.days_from_civil(date)
+    let mut_ms: i64 = days * 86_400_000i64
+    if raw.len == 10u64 {
+        return Option.Some(mut_ms)
+    }
+    let sep: u8 = raw.byte(10u64)
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        return Option.None
+    }
+    if raw.len < 19u64
+        || raw.byte(13u64) != 58u8
+        || raw.byte(16u64) != 58u8
+    {
+        return Option.None
+    }
+    let hour_text: str = raw[11u64..13u64].clone()
+    let minute_text: str = raw[14u64..16u64].clone()
+    let second_text: str = raw[17u64..19u64].clone()
+    if !siwe_all_digits(hour_text.clone())
+        || !siwe_all_digits(minute_text.clone())
+        || !siwe_all_digits(second_text.clone())
+    {
+        return Option.None
+    }
+    let hour: i64 = match siwe_parse_digits_ms(hour_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let minute: i64 = match siwe_parse_digits_ms(minute_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let second: i64 = match siwe_parse_digits_ms(second_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if hour > 23i64 || minute > 59i64 || second > 59i64 {
+        return Option.None
+    }
+    mut_ms += (hour * 3600i64 + minute * 60i64 + second) * 1000i64
+    let mut_index: u64 = 19u64
+    if mut_index < raw.len && raw.byte(mut_index) == 46u8 {
+        mut_index += 1u64
+        let mut_frac_digits: u64 = 0u64
+        let mut_frac_ms: i64 = 0i64
+        let mut_scale: i64 = 100i64
+        while mut_index < raw.len {
+            let b: u8 = raw.byte(mut_index)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            if mut_frac_digits < 3u64 {
+                mut_frac_ms += (b - 48u8).to_i64() * mut_scale
+                mut_scale /= 10i64
+            }
+            mut_frac_digits += 1u64
+            mut_index += 1u64
+        }
+        if mut_frac_digits == 0u64 {
+            return Option.None
+        }
+        mut_ms += mut_frac_ms
+    }
+    if mut_index >= raw.len {
+        return Option.Some(mut_ms)
+    }
+    let tz: u8 = raw.byte(mut_index)
+    if tz == 90u8 || tz == 122u8 {
+        if mut_index + 1u64 != raw.len {
+            return Option.None
+        }
+        return Option.Some(mut_ms)
+    }
+    if tz != 43u8 && tz != 45u8 {
+        return Option.None
+    }
+    if raw.len != mut_index + 6u64 || raw.byte(mut_index + 3u64) != 58u8 {
+        return Option.None
+    }
+    let off_hour_text: str = raw[mut_index + 1u64..mut_index + 3u64].clone()
+    let off_min_text: str = raw[mut_index + 4u64..mut_index + 6u64].clone()
+    if !siwe_all_digits(off_hour_text.clone()) || !siwe_all_digits(off_min_text.clone()) {
+        return Option.None
+    }
+    let off_hour: i64 = match siwe_parse_digits_ms(off_hour_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let off_min: i64 = match siwe_parse_digits_ms(off_min_text) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if off_hour > 23i64 || off_min > 59i64 {
+        return Option.None
+    }
+    let offset_ms: i64 = (off_hour * 60i64 + off_min) * 60_000i64
+    if tz == 43u8 {
+        mut_ms -= offset_ms
+    } else {
+        mut_ms += offset_ms
+    }
+    Option.Some(mut_ms)
+}
+
+// ---------------------------------------------------------------------------
+// ERC-4361 parser and domain normalization
+// ---------------------------------------------------------------------------
+
+priv fn siwe_split_lines(message: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let mut_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < message.len {
+        if message.byte(i) == 10u8 {
+            let mut_end: u64 = i
+            if mut_end > mut_start && message.byte(mut_end - 1u64) == 13u8 {
+                mut_end -= 1u64
+            }
+            lines.push(message[mut_start..mut_end].clone())
+            mut_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let mut_end: u64 = message.len
+    if mut_end > mut_start && message.byte(mut_end - 1u64) == 13u8 {
+        mut_end -= 1u64
+    }
+    lines.push(message[mut_start..mut_end].clone())
+    lines
+}
+
+priv fn siwe_scheme_valid(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let first: u8 = text.byte(0u64)
+    let first_alpha: bool = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_alpha {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 43u8 && b != 46u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn siwe_parse_header_line(line: str) -> Option<(Option<str>, str)> {
+    let suffix: str =
+        " wants you to sign in with your Ethereum account:".clone()
+    if line.len <= suffix.len || !line.ends_with(suffix.clone()) {
+        return Option.None
+    }
+    let prefix: str = line[0u64..line.len - suffix.len].clone()
+    let mut_scheme: Option<str> = Option.None
+    let mut_domain: str = prefix.clone()
+    let mut_sep: Option<u64> = Option.None
+    let mut_i: u64 = 0u64
+    while mut_i + 2u64 < prefix.len {
+        if prefix.byte(mut_i) == 58u8
+            && prefix.byte(mut_i + 1u64) == 47u8
+            && prefix.byte(mut_i + 2u64) == 47u8
+        {
+            mut_sep = Option.Some(mut_i)
+            break
+        }
+        mut_i += 1u64
+    }
+    match mut_sep {
+        .Some(sep) => {
+            let scheme_candidate: str = prefix[0u64..sep].clone()
+            if siwe_scheme_valid(scheme_candidate.clone()) {
+                mut_scheme = Option.Some(scheme_candidate)
+                mut_domain = prefix[sep + 3u64..prefix.len].clone()
+            }
+        },
+        .None => (),
+    }
+    if mut_domain.is_empty() {
+        return Option.None
+    }
+    let j: u64 = 0u64
+    while j < mut_domain.len {
+        let b: u8 = mut_domain.byte(j)
+        if siwe_is_ws(b) || b < 32u8 {
+            return Option.None
+        }
+        j += 1u64
+    }
+    Option.Some((mut_scheme, mut_domain))
+}
+
+priv fn siwe_parse_chain_id_number(value: str) -> Option<i64> {
+    let trimmed: str = siwe_trim(value)
+    if trimmed.is_empty() {
+        return Option.Some(0i64)
+    }
+    let lower: str = siwe_ascii_lower(trimmed.clone())
+    if lower.starts_with("0x".clone()) && lower.len > 2u64 {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64_radix(
+                lower[2u64..lower.len].clone(),
+                16u8,
+            )?)
+        } catch {
+            _ => Option.None,
+        };
+        return match parsed {
+            .Some(number) => {
+                if number > std.i64.MAX.to_u64() {
+                    Option.None
+                } else {
+                    Option.Some(number.to_i64())
+                }
+            },
+            .None => Option.None,
+        }
+    }
+    let number_opt: Option<f64> = try {
+        Option.Some(std.num.parse_f64(trimmed.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let number: f64 = match number_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !number.is_finite() || std.f64.trunc(number) != number {
+        return Option.None
+    }
+    if number < -9_000_000_000_000_000_000.0
+        || number > 9_000_000_000_000_000_000.0
+    {
+        return Option.None
+    }
+    Option.Some(number.to_i64())
+}
+
+priv fn siwe_parse_field_line(
+    line: str,
+    parsed: SiweParsedMessage,
+) -> SiweParsedMessage {
+    let mut_result: SiweParsedMessage = parsed.clone()
+    let mut_sep: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i + 1u64 < line.len {
+        if line.byte(i) == 58u8 && line.byte(i + 1u64) == 32u8 {
+            mut_sep = Option.Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let sep: u64 = match mut_sep {
+        .Some(value) => value,
+        .None => return mut_result.clone(),
+    };
+    if sep == 0u64 {
+        return mut_result.clone()
+    }
+    let key: str = line[0u64..sep].clone()
+    let k: u64 = 0u64
+    while k < key.len {
+        let b: u8 = key.byte(k)
+        let letter: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !letter && b != 32u8 {
+            return mut_result.clone()
+        }
+        k += 1u64
+    }
+    let value: str = line[sep + 2u64..line.len].clone()
+    if key == "URI" {
+        mut_result.uri = Option.Some(value)
+    } else if key == "Version" {
+        mut_result.version = Option.Some(value)
+    } else if key == "Chain ID" {
+        match siwe_parse_chain_id_number(value) {
+            .Some(chain) => mut_result.chain_id = Option.Some(chain),
+            .None => (),
+        }
+    } else if key == "Nonce" {
+        mut_result.nonce = Option.Some(value)
+    } else if key == "Issued At" {
+        mut_result.issued_at = Option.Some(value)
+    } else if key == "Expiration Time" {
+        mut_result.expiration_time = Option.Some(value)
+    } else if key == "Not Before" {
+        mut_result.not_before = Option.Some(value)
+    } else if key == "Request ID" {
+        mut_result.request_id = Option.Some(value)
+    }
+    mut_result.clone()
+}
+
+priv fn siwe_parse_message(message: str) -> SiweParsedMessage {
+    let mut_result: SiweParsedMessage = SiweParsedMessage {
+        scheme: Option.None,
+        domain: Option.None,
+        address: Option.None,
+        uri: Option.None,
+        version: Option.None,
+        chain_id: Option.None,
+        nonce: Option.None,
+        issued_at: Option.None,
+        expiration_time: Option.None,
+        not_before: Option.None,
+        request_id: Option.None,
+    }
+    let lines: Vec<str> = siwe_split_lines(message)
+    if lines.len() > 0u64 {
+        match siwe_parse_header_line(lines[0u64].clone()) {
+            .Some(pair) => {
+                mut_result.scheme = pair.0
+                mut_result.domain = Option.Some(pair.1)
+            },
+            .None => (),
+        }
+    }
+    if lines.len() > 1u64 {
+        let address_line: str = siwe_trim(lines[1u64].clone())
+        if siwe_address_hex_valid(address_line.clone()) {
+            mut_result.address = Option.Some(address_line)
+        }
+    }
+    for line in lines {
+        mut_result = siwe_parse_field_line(line, mut_result)
+    }
+    mut_result
+}
+
+priv fn siwe_normalize_domain(domain: str) -> str {
+    let trimmed: str = siwe_trim(domain)
+    let lower: str = siwe_ascii_lower(trimmed)
+    let mut_start: u64 = 0u64
+    if lower.len > 0u64 {
+        let first: u8 = lower.byte(0u64)
+        let first_alpha: bool = (first >= 97u8 && first <= 122u8)
+        if first_alpha {
+            let mut_i: u64 = 1u64
+            let mut_scheme_ok: bool = true
+            while mut_i < lower.len {
+                let b: u8 = lower.byte(mut_i)
+                let alpha: bool = b >= 97u8 && b <= 122u8
+                let digit: bool = b >= 48u8 && b <= 57u8
+                if b == 58u8 {
+                    if mut_i + 2u64 < lower.len
+                        && lower.byte(mut_i + 1u64) == 47u8
+                        && lower.byte(mut_i + 2u64) == 47u8
+                    {
+                        mut_start = mut_i + 3u64
+                    }
+                    break
+                }
+                if !alpha && !digit && b != 43u8 && b != 46u8 && b != 45u8 {
+                    mut_scheme_ok = false
+                    break
+                }
+                mut_i += 1u64
+            }
+            let _ = mut_scheme_ok
+        }
+    }
+    let without_scheme: str = if mut_start > 0u64 {
+        lower[mut_start..lower.len].clone()
+    } else {
+        lower
+    }
+    let mut_path: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < without_scheme.len {
+        if without_scheme.byte(i) == 47u8 {
+            mut_path = Option.Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match mut_path {
+        .Some(index) => without_scheme[0u64..index].clone(),
+        .None => without_scheme,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wallet/account persistence
+// ---------------------------------------------------------------------------
+
+priv fn siwe_wallet_table(config: Config) -> str {
+    qualified_table(config.clone(), "walletAddress".clone())
+}
+
+priv fn siwe_wallet_select(config: Config) -> str {
+    canonical_select_list(config.clone(), "walletAddress".clone())
+}
+
+pub fn siwe_find_wallet_exact(
+    config: Config,
+    address: str,
+    chain_id: i64,
+) -> Option<SiweWalletAddressRow> needs { sql.Db } fails { AuthError } {
+    let address_col: str =
+        model_column(config.clone(), "walletAddress".clone(), "address".clone())
+            ?? "address".clone()
+    let chain_col: str =
+        model_column(config.clone(), "walletAddress".clone(), "chainId".clone())
+            ?? "chainId".clone()
+    let address_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "walletAddress".clone(),
+        "address".clone(),
+        address.clone(),
+    )?
+    let chain_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "walletAddress".clone(),
+        "chainId".clone(),
+        std.text.show(chain_id),
+    )?
+    let statement: str =
+        "SELECT ${siwe_wallet_select(config.clone())} FROM ${siwe_wallet_table(config.clone())} WHERE ${quote_ident(address_col)} = ? AND ${quote_ident(chain_col)} = ? LIMIT 1"
+    let result: Result<Option<SiweWalletAddressRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<SiweWalletAddressRow>(
+            statement,
+            [address_bind, chain_bind],
+        )?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail siwe_internal_storage_error(),
+    }
+}
+
+pub fn siwe_find_wallet_any(
+    config: Config,
+    address: str,
+) -> Option<SiweWalletAddressRow> needs { sql.Db } fails { AuthError } {
+    let address_col: str =
+        model_column(config.clone(), "walletAddress".clone(), "address".clone())
+            ?? "address".clone()
+    let address_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "walletAddress".clone(),
+        "address".clone(),
+        address.clone(),
+    )?
+    let statement: str =
+        "SELECT ${siwe_wallet_select(config.clone())} FROM ${siwe_wallet_table(config.clone())} WHERE ${quote_ident(address_col)} = ? LIMIT 1"
+    let result: Result<Option<SiweWalletAddressRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<SiweWalletAddressRow>(
+            statement,
+            [address_bind],
+        )?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail siwe_internal_storage_error(),
+    }
+}
+
+priv fn siwe_insert_wallet_row(
+    config: Config,
+    user_id: str,
+    address: str,
+    chain_id: i64,
+    is_primary: bool,
+    created_at: str,
+) -> () needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> =
+        explicit_insert_id(config.clone(), "walletAddress".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    if include_id {
+        match explicit_id.clone() {
+            .Some(value) => {
+                mut_first = json_object_entry(
+                    mut out,
+                    mut_first,
+                    "id".clone(),
+                    json_quote(value),
+                )
+            },
+            .None => (),
+        }
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "userId".clone(),
+        json_quote(user_id.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "address".clone(),
+        json_quote(address.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "chainId".clone(),
+        std.text.show(chain_id),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "isPrimary".clone(),
+        if is_primary { "true".clone() } else { "false".clone() },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "createdAt".clone(),
+        json_quote(created_at.clone()),
+    )
+    out.push("}")
+    let _ = mut_first
+    let create_json: str =
+        project_create_row(out, "walletAddress".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "walletAddress".clone(),
+        create_json,
+        include_id,
+    )?
+    match explicit_id {
+        .Some(_) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    fail siwe_internal_storage_error()
+                },
+                .Err(_) => fail siwe_internal_storage_error(),
+            }
+        },
+        .None => {
+            let id_col: str =
+                model_column(config.clone(), "walletAddress".clone(), "id".clone())
+                    ?? "id".clone()
+            let returning: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<IdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<IdRow>(returning, params.view_of())?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match result {
+                .Ok(.Some(_)) => (),
+                _ => fail siwe_internal_storage_error(),
+            }
+        },
+    }
+}
+
+priv fn siwe_insert_wallet_and_account(
+    config: Config,
+    user_id: str,
+    address: str,
+    chain_id: i64,
+    is_primary: bool,
+    created_at: str,
+) -> () needs { sql.Db, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    siwe_insert_wallet_row(
+        config.clone(),
+        user_id.clone(),
+        address.clone(),
+        chain_id,
+        is_primary,
+        created_at.clone(),
+    )?
+    let account_json: str =
+        "{\"userId\":${json_quote(user_id)},\"providerId\":\"siwe\",\"accountId\":${json_quote("${address}:${std.text.show(chain_id)}")},\"createdAt\":${json_quote(created_at.clone())},\"updatedAt\":${json_quote(created_at)}}"
+    let stored_account: Option<StoredAccount> =
+        insert_account_with_config(config, account_json)?
+    match stored_account {
+        .Some(_) => (),
+        .None => fail siwe_internal_storage_error(),
+    }
+}
+
+priv fn siwe_create_user_tx(
+    config: Config,
+    call: Call,
+    name: str,
+    email: str,
+    image: str,
+    wallet_address: str,
+    chain_id: i64,
+) -> Result<User, AuthError> needs {
+    sql.Db,
+    IdentityHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let candidate: User = User {
+        id: "".clone(),
+        name: name.clone(),
+        email: credential_ascii_lower(email.clone()),
+        email_verified: false,
+        image: Option.Some(image.clone()),
+        created_at: now_text.clone(),
+        updated_at: now_text.clone(),
+    }
+    let fields_json: str = last_login_method_merge_create_fields_or(
+        config.clone(),
+        call.clone(),
+        "{}".clone(),
+    )
+    let attempt: Result<User, AuthError> = try {
+        let created: User = sql.tx(|mut tx: sql.Tx| -> User {
+            let inserted: User = provide { sql.InTx(tx.id()) } {
+                let created_user: User = insert_user_record_with_config(
+                    config.clone(),
+                    candidate.clone(),
+                    fields_json.clone(),
+                    false,
+                    false,
+                )?
+                siwe_insert_wallet_and_account(
+                    config.clone(),
+                    created_user.id.clone(),
+                    wallet_address.clone(),
+                    chain_id,
+                    true,
+                    now_text.clone(),
+                )?
+                created_user
+            }
+            match IdentityHooks.before_commit(inserted.clone()) {
+                .Veto => fail siwe_error(
+                    400u16,
+                    "FAILED_TO_CREATE_USER".clone(),
+                    "Failed to create user".clone(),
+                ),
+                .Continue => (),
+            }
+            inserted
+        })?
+        Result.Ok(created)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(siwe_internal_storage_error()),
+    };
+    match attempt {
+        .Ok(created) => {
+            IdentityHooks.after_create(IdentityEffect {
+                hook: "user.create.after".clone(),
+                user: created.clone(),
+            });
+            Result.Ok(created)
+        },
+        .Err(err) => Result.Err(err),
+    }
+}
+
+priv fn siwe_consume_claim(config: Config, identifier: Option<str>) needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+} {
+    match identifier {
+        .Some(value) => {
+            let _consumed: Option<Verification> = try {
+                consume_verification_with_config(config, value)?
+            } catch {
+                _ => Option.None,
+            };
+        },
+        .None => (),
+    }
+}
+
+priv fn siwe_ens_lookup(
+    config: Config,
+    wallet_address: str,
+) -> (Option<str>, Option<str>) {
+    let wanted: str = siwe_ascii_lower(wallet_address)
+    for record in config.siwe.ens_records {
+        if siwe_ascii_lower(record.wallet_address.clone()) == wanted {
+            let matched: SiweEnsRecord = record.clone()
+            return (matched.name, matched.avatar)
+        }
+    }
+    (Option.None, Option.None)
+}
+
+// ---------------------------------------------------------------------------
+// Verify completion after message binding and signature verification
+// ---------------------------------------------------------------------------
+
+priv fn siwe_verify_complete(
+    config: Config,
+    call: Call,
+    body: SiweVerifyBody,
+    wallet_address: str,
+    chain_id: i64,
+) -> Result<Reply, SiweVerifyFailure> needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let exact_result: Result<Option<SiweWalletAddressRow>, AuthError> = try {
+        Result.Ok(siwe_find_wallet_exact(
+            config.clone(),
+            wallet_address.clone(),
+            chain_id,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let exact: Option<SiweWalletAddressRow> = match exact_result {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(.Generic),
+    };
+    let existing_exact: bool = exact is Option.Some { .. }
+    let mut_user: Option<User> = Option.None
+    match exact.clone() {
+        .Some(row) => {
+            let found_result: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_id_with_config(
+                    config.clone(),
+                    row.user_id.clone(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match found_result {
+                .Ok(value) => mut_user = value,
+                .Err(_) => return Result.Err(.Generic),
+            }
+        },
+        .None => {
+            let any_result: Result<Option<SiweWalletAddressRow>, AuthError> =
+                try {
+                    Result.Ok(siwe_find_wallet_any(
+                        config.clone(),
+                        wallet_address.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                };
+            let any_row: Option<SiweWalletAddressRow> = match any_result {
+                .Ok(value) => value,
+                .Err(_) => return Result.Err(.Generic),
+            };
+            match any_row {
+                .Some(row) => {
+                    let found_result: Result<Option<User>, AuthError> = try {
+                        Result.Ok(find_user_by_id_with_config(
+                            config.clone(),
+                            row.user_id.clone(),
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match found_result {
+                        .Ok(value) => mut_user = value,
+                        .Err(_) => return Result.Err(.Generic),
+                    }
+                },
+                .None => (),
+            }
+        },
+    }
+
+    let mut_created_new_user: bool = false
+    let user: User = match mut_user {
+        .Some(value) => value,
+        .None => {
+            mut_created_new_user = true
+            let normalized_email: Option<str> = match body.email.clone() {
+                .Some(value) => Option.Some(credential_ascii_lower(value)),
+                .None => Option.None,
+            };
+            let wallet_email: str =
+                match config.siwe.email_domain_name.clone() {
+                    .Some(domain) => "${wallet_address}@${domain}",
+                    .None => "${credential_ascii_lower(wallet_address.clone())}@siwe.placeholder.invalid",
+                }
+            let mut_user_email: str = wallet_email.clone()
+            let mut_claim_identifier: Option<str> = Option.None
+            if !config.siwe.anonymous {
+                match normalized_email.clone() {
+                    .Some(email_value) => {
+                        if !email_value.is_empty() {
+                            let identifier: str =
+                                "siwe-email-claim-${email_value}"
+                            let reserve_result: Result<bool, AuthError> = try {
+                                Result.Ok(reserve_verification_with_config(
+                                    config.clone(),
+                                    identifier.clone(),
+                                    wallet_address.clone(),
+                                    siwe_expires_after(SIWE_EMAIL_CLAIM_TTL_SECONDS),
+                                )?)
+                            } catch {
+                                err => Result.Err(err),
+                            };
+                            let reserved: bool = match reserve_result {
+                                .Ok(value) => value,
+                                .Err(_) => false,
+                            };
+                            if reserved {
+                                mut_claim_identifier =
+                                    Option.Some(identifier.clone())
+                                let existing_email_result: Result<Option<User>, AuthError> =
+                                    try {
+                                        Result.Ok(find_user_by_email_with_config(
+                                            config.clone(),
+                                            email_value.clone(),
+                                        )?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    };
+                                let existing_email: Option<User> =
+                                    match existing_email_result {
+                                        .Ok(value) => value,
+                                        .Err(_) => {
+                                            siwe_consume_claim(
+                                                config.clone(),
+                                                mut_claim_identifier.clone(),
+                                            )
+                                            return Result.Err(.Generic)
+                                        },
+                                    };
+                                if existing_email is Option.None {
+                                    mut_user_email = email_value
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            let ens: (Option<str>, Option<str>) = siwe_ens_lookup(
+                config.clone(),
+                wallet_address.clone(),
+            );
+            let display_name: str = match ens.0 {
+                .Some(value) => value,
+                .None => wallet_address.clone(),
+            };
+            let avatar: str = match ens.1 {
+                .Some(value) => value,
+                .None => "".clone(),
+            };
+            match validate_user_info_assert_with_method(
+                config.clone(),
+                "create-user".clone(),
+                "".clone(),
+                "siwe".clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    siwe_consume_claim(
+                        config.clone(),
+                        mut_claim_identifier.clone(),
+                    )
+                    return Result.Err(.Api { err: err })
+                },
+            }
+            let first_attempt: Result<User, AuthError> = siwe_create_user_tx(
+                config.clone(),
+                call.clone(),
+                display_name.clone(),
+                mut_user_email.clone(),
+                avatar.clone(),
+                wallet_address.clone(),
+                chain_id,
+            );
+            let mut_final_user: Option<User> = Option.None
+            match first_attempt {
+                .Ok(created) => mut_final_user = Option.Some(created),
+                .Err(_) => {
+                    let can_fallback: bool = match normalized_email.clone() {
+                        .Some(email_value) => {
+                            !email_value.is_empty()
+                                && mut_user_email == email_value
+                        },
+                        .None => false,
+                    };
+                    if can_fallback {
+                        match normalized_email.clone() {
+                            .Some(email_value) => {
+                                let claimed_result: Result<Option<User>, AuthError> =
+                                    try {
+                                        Result.Ok(find_user_by_email_with_config(
+                                            config.clone(),
+                                            email_value.clone(),
+                                        )?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    };
+                                let claimed_user: Option<User> =
+                                    match claimed_result {
+                                        .Ok(value) => value,
+                                        .Err(_) => {
+                                            siwe_consume_claim(
+                                                config.clone(),
+                                                mut_claim_identifier.clone(),
+                                            )
+                                            return Result.Err(.Generic)
+                                        },
+                                    };
+                                let wallet_check_result: Result<Option<SiweWalletAddressRow>, AuthError> =
+                                    try {
+                                        Result.Ok(siwe_find_wallet_exact(
+                                            config.clone(),
+                                            wallet_address.clone(),
+                                            chain_id,
+                                        )?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    };
+                                let registered_wallet: Option<SiweWalletAddressRow> =
+                                    match wallet_check_result {
+                                        .Ok(value) => value,
+                                        .Err(_) => {
+                                            siwe_consume_claim(
+                                                config.clone(),
+                                                mut_claim_identifier.clone(),
+                                            )
+                                            return Result.Err(.Generic)
+                                        },
+                                    };
+                                if claimed_user is Option.Some { .. }
+                                    && registered_wallet is Option.None
+                                {
+                                    match siwe_create_user_tx(
+                                        config.clone(),
+                                        call.clone(),
+                                        display_name.clone(),
+                                        wallet_email.clone(),
+                                        avatar.clone(),
+                                        wallet_address.clone(),
+                                        chain_id,
+                                    ) {
+                                        .Ok(created) => {
+                                            mut_final_user =
+                                                Option.Some(created)
+                                        },
+                                        .Err(_) => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+            }
+            siwe_consume_claim(config.clone(), mut_claim_identifier.clone());
+            match mut_final_user {
+                .Some(created) => created,
+                .None => return Result.Err(.Generic),
+            }
+        },
+    };
+
+    let existing_user: User = user
+    if !mut_created_new_user && !existing_exact {
+        let now_text: str = format_iso_millis(std.sys.Clock.wall())
+        let insert_result: Result<(), AuthError> = try {
+            let outcome: () = sql.tx(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    siwe_insert_wallet_and_account(
+                        config.clone(),
+                        existing_user.id.clone(),
+                        wallet_address.clone(),
+                        chain_id,
+                        false,
+                        now_text.clone(),
+                    )?
+                }
+            })?;
+            Result.Ok(outcome)
+        } catch {
+            AuthError { cause, status, code, message } => Result.Err(AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            }),
+            _ => Result.Err(siwe_internal_storage_error()),
+        };
+        match insert_result {
+            .Ok(()) => (),
+            .Err(_) => return Result.Err(.Generic),
+        }
+    }
+
+    let session_result: Result<Session, AuthError> = try {
+        Result.Ok(issue_session(existing_user.id.clone(), call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(.Generic),
+    };
+    let headers: Vec<Header> = match lifecycle_session_cookie_headers(
+        call.clone(),
+        config.clone(),
+        session.clone(),
+        existing_user.clone(),
+        Option.None,
+        Option.None,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(.Generic),
+    };
+    let body_json: str =
+        "{\"token\":${json_quote(session.token.clone())},\"success\":true,\"user\":{\"id\":${json_quote(existing_user.id.clone())},\"walletAddress\":${json_quote(wallet_address.clone())},\"chainId\":${std.text.show(chain_id)}}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    Result.Ok(siwe_prepend_headers(reply, headers))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+
+pub fn siwe_get_nonce(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    match siwe_validate_nonce_body(call.clone()) {
+        .Ok(()) => (),
+        .Err(reply) => return reply,
+    }
+    let nonce: str = match siwe_generate_nonce(config.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    if !siwe_valid_nonce(nonce.clone()) {
+        return siwe_coded_status_reply(
+            500u16,
+            "SIWE_INVALID_NONCE".clone(),
+            SIWE_ERR_INVALID_NONCE.clone(),
+        )
+    }
+    let expires_at: str = siwe_expires_after(SIWE_NONCE_EXPIRY_SECONDS)
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: siwe_identifier(nonce.clone()),
+        value: nonce.clone(),
+        expires_at: expires_at,
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    let saved_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), row)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match saved_result {
+        .Ok(.Some(_)) => Reply.json(200u16, SiweNonceOutput { nonce: nonce }),
+        .Ok(.None) => error_reply(siwe_error(
+            500u16,
+            "FAILED_TO_CREATE_VERIFICATION".clone(),
+            "Unable to create verification".clone(),
+        )),
+        .Err(err) => {
+            if err.code == "FAILED_TO_CREATE_VERIFICATION" {
+                error_reply(err)
+            } else {
+                error_reply(siwe_error(
+                    500u16,
+                    "INTERNAL_SERVER_ERROR".clone(),
+                    "Internal Server Error".clone(),
+                ))
+            }
+        },
+    }
+}
+
+pub fn siwe_verify_message(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let body: SiweVerifyBody =
+        match siwe_validate_verify_body(config.clone(), call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let parsed: SiweParsedMessage = siwe_parse_message(body.message.clone())
+    let nonce: str = match parsed.nonce.clone() {
+        .Some(value) => value,
+        .None => {
+            return siwe_coded_status_reply(
+                401u16,
+                "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+                SIWE_ERR_MISMATCH.clone(),
+            )
+        },
+    };
+    if !siwe_valid_nonce(nonce.clone()) {
+        return siwe_coded_status_reply(
+            401u16,
+            "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+            SIWE_ERR_MISMATCH.clone(),
+        )
+    }
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            siwe_identifier(nonce.clone()),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let consumed: Option<Verification> = match consumed_result {
+        .Ok(value) => value,
+        .Err(_) => return siwe_status_reply(401u16, SIWE_ERR_GENERIC.clone()),
+    };
+    match consumed {
+        .Some(_) => (),
+        .None => {
+            return siwe_coded_status_reply(
+                401u16,
+                "UNAUTHORIZED_INVALID_OR_EXPIRED_NONCE".clone(),
+                SIWE_ERR_INVALID_NONCE_CONSUME.clone(),
+            )
+        },
+    }
+    let wallet_address: str = match parsed.address.clone() {
+        .Some(value) => match siwe_checksum_address(value) {
+            .Some(checksummed) => checksummed,
+            .None => {
+                return siwe_coded_status_reply(
+                    401u16,
+                    "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+                    SIWE_ERR_MISMATCH.clone(),
+                )
+            },
+        },
+        .None => {
+            return siwe_coded_status_reply(
+                401u16,
+                "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+                SIWE_ERR_MISMATCH.clone(),
+            )
+        },
+    };
+    let chain_id: i64 = match parsed.chain_id {
+        .Some(value) => value,
+        .None => {
+            return siwe_coded_status_reply(
+                401u16,
+                "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+                SIWE_ERR_MISMATCH.clone(),
+            )
+        },
+    };
+    if chain_id <= 0i64 {
+        return siwe_coded_status_reply(
+            401u16,
+            "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+            SIWE_ERR_MISMATCH.clone(),
+        )
+    }
+    let domain_matches: bool = match parsed.domain.clone() {
+        .Some(domain) => {
+            !domain.is_empty()
+                && siwe_normalize_domain(domain)
+                    == siwe_normalize_domain(config.siwe.domain.clone())
+        },
+        .None => false,
+    };
+    if !domain_matches {
+        return siwe_coded_status_reply(
+            401u16,
+            "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+            SIWE_ERR_MISMATCH.clone(),
+        )
+    }
+    let now_ms: i64 = siwe_now_ms()
+    match parsed.expiration_time.clone() {
+        .Some(value) => match siwe_date_parse_ms(value) {
+            .Some(expires_at) => if now_ms >= expires_at {
+                return siwe_coded_status_reply(
+                    401u16,
+                    "UNAUTHORIZED_SIWE_MESSAGE_EXPIRED".clone(),
+                    SIWE_ERR_EXPIRED.clone(),
+                )
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match parsed.not_before.clone() {
+        .Some(value) => match siwe_date_parse_ms(value) {
+            .Some(not_before) => if now_ms < not_before {
+                return siwe_coded_status_reply(
+                    401u16,
+                    "UNAUTHORIZED_SIWE_MESSAGE_NOT_YET_VALID".clone(),
+                    SIWE_ERR_NOT_YET_VALID.clone(),
+                )
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let signature_ok: bool = siwe_verify_eip191(
+        body.message.clone(),
+        body.signature.clone(),
+        wallet_address.clone(),
+    );
+    if !signature_ok {
+        return siwe_status_reply(401u16, SIWE_ERR_INVALID_SIGNATURE.clone())
+    }
+    let completed: Result<Reply, SiweVerifyFailure> = siwe_verify_complete(
+        config.clone(),
+        call.clone(),
+        body,
+        wallet_address,
+        chain_id,
+    );
+    match completed {
+        .Ok(reply) => reply,
+        .Err(.Generic) => siwe_status_reply(401u16, SIWE_ERR_GENERIC.clone()),
+        .Err(.Api { err }) => error_reply(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and handler contract
+// ---------------------------------------------------------------------------
+
+pub fn siwe_operation(op_id: str) -> bool {
+    op_id == "getSiweNonce"
+        || op_id == "getNonce"
+        || op_id == "verifySiweMessage"
+}
+
+pub fn siwe_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if op_id == "getSiweNonce" || op_id == "getNonce" {
+        siwe_get_nonce(call)
+    } else if op_id == "verifySiweMessage" {
+        siwe_verify_message(call)
+    } else {
+        error_reply(siwe_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+}
+
+pub fn siwe_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/siwe/nonce" {
+        "getSiweNonce".clone()
+    } else if relative == "/siwe/get-nonce" {
+        "getNonce".clone()
+    } else if relative == "/siwe/verify" {
+        "verifySiweMessage".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(siwe_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+    siwe_handle_op(op_id, call)
+}
+
+priv fn siwe_schema_type(field_type: FieldType) -> str {
+    match field_type {
+        .String | .Uuid | .Json | .StringArray | .NumberArray => "text".clone(),
+        .Integer | .BigInt => "integer".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "timestamp with time zone".clone(),
+    }
+}
+
+priv fn siwe_error_spec(code: str, status: u16, message: str) -> ErrorSpec {
+    ErrorSpec {
+        code: code.clone(),
+        status: status,
+        message: message.clone(),
+    }
+}
+
+pub fn siwe_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.siwe || !config.siwe.enabled {
+        fail siwe_error(
+            400u16,
+            "invalid_feature".clone(),
+            "siwe feature is not enabled".clone(),
+        )
+    }
+    let nonce_errors: Vec<ErrorSpec> = [
+        siwe_error_spec(
+            "SIWE_INVALID_NONCE".clone(),
+            500u16,
+            SIWE_ERR_INVALID_NONCE.clone(),
+        ),
+        siwe_error_spec(
+            "FAILED_TO_CREATE_VERIFICATION".clone(),
+            500u16,
+            "Unable to create verification".clone(),
+        ),
+        siwe_error_spec(
+            "VALIDATION_ERROR".clone(),
+            400u16,
+            "Validation Error".clone(),
+        ),
+    ]
+    let verify_errors: Vec<ErrorSpec> = [
+        siwe_error_spec(
+            "VALIDATION_ERROR".clone(),
+            400u16,
+            "Validation Error".clone(),
+        ),
+        siwe_error_spec(
+            "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH".clone(),
+            401u16,
+            SIWE_ERR_MISMATCH.clone(),
+        ),
+        siwe_error_spec(
+            "UNAUTHORIZED_INVALID_OR_EXPIRED_NONCE".clone(),
+            401u16,
+            SIWE_ERR_INVALID_NONCE_CONSUME.clone(),
+        ),
+        siwe_error_spec(
+            "UNAUTHORIZED_SIWE_MESSAGE_EXPIRED".clone(),
+            401u16,
+            SIWE_ERR_EXPIRED.clone(),
+        ),
+        siwe_error_spec(
+            "UNAUTHORIZED_SIWE_MESSAGE_NOT_YET_VALID".clone(),
+            401u16,
+            SIWE_ERR_NOT_YET_VALID.clone(),
+        ),
+    ]
+    let nonce_op: Operation = Operation {
+        id: "getSiweNonce".clone(),
+        method: .Post,
+        path: "/siwe/nonce".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "SiweNonceInput".clone(),
+        output_type: "SiweNonceOutput".clone(),
+        handler: .Builtin,
+        errors: nonce_errors.clone(),
+        ..Operation.default("getSiweNonce", .Post, "/siwe/nonce")
+    }
+    let alias_op: Operation = Operation {
+        id: "getNonce".clone(),
+        method: .Post,
+        path: "/siwe/get-nonce".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "SiweNonceInput".clone(),
+        output_type: "SiweNonceOutput".clone(),
+        handler: .Builtin,
+        errors: nonce_errors,
+        ..Operation.default("getNonce", .Post, "/siwe/get-nonce")
+    }
+    let verify_op: Operation = Operation {
+        id: "verifySiweMessage".clone(),
+        method: .Post,
+        path: "/siwe/verify".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "SiweVerifyMessageInput".clone(),
+        output_type: "SiweVerifyMessageOutput".clone(),
+        handler: .Builtin,
+        errors: verify_errors,
+        ..Operation.default("verifySiweMessage", .Post, "/siwe/verify")
+    }
+    let types: Vec<PublicType> = [
+        PublicType {
+            name: "SiweNonceInput".clone(),
+            fields: Vec.new<PublicField>(),
+        },
+        PublicType {
+            name: "SiweNonceOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "nonce".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "SiweVerifyMessageInput".clone(),
+            fields: [
+                PublicField {
+                    name: "message".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "signature".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "email".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                },
+            ],
+        },
+        PublicType {
+            name: "SiweVerifyUserOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "id".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "walletAddress".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "chainId".clone(),
+                    type_name: "number".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "SiweVerifyMessageOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "token".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "success".clone(),
+                    type_name: "bool".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "user".clone(),
+                    type_name: "json".clone(),
+                    optional: false,
+                },
+            ],
+        },
+    ]
+    let resolved: ResolvedModel =
+        match resolved_model(config.clone(), "walletAddress".clone()) {
+            .Some(value) => value,
+            .None => fail siwe_error(
+                400u16,
+                "invalid_feature".clone(),
+                "walletAddress model is unavailable".clone(),
+            ),
+        };
+    let schema_fields: Vec<SchemaField> = Vec.new<SchemaField>()
+    for field in resolved.fields.clone() {
+        schema_fields.push(SchemaField {
+            name: field.column.clone(),
+            data_type: siwe_schema_type(field.field_type),
+            nullable: field.nullable,
+        })
+    }
+    let schema_exts: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: resolved.table.clone(),
+            fields: schema_fields,
+        },
+    ]
+    Feature {
+        name: "siwe".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: schema_exts,
+        public_types: types,
+        operations: [nonce_op, alias_op, verify_op],
+        ..Feature.new("siwe")
+    }
+}

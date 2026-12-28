@@ -103,6 +103,12 @@ const passkeyCoveredOperations = new Set([
   "updatePasskey",
 ]);
 
+const siweCoveredOperations = new Set([
+  "getSiweNonce",
+  "getNonce",
+  "verifySiweMessage",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -250,7 +256,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(161);
+    expect(coveredNonCore).toHaveLength(164);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -314,6 +320,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "passkey" &&
             row.mode === "http" &&
             passkeyCoveredOperations.has(row.operation)) ||
+          (row.feature === "siwe" &&
+            row.mode === "http" &&
+            siweCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -395,6 +404,11 @@ describe("versioned contract inventory", () => {
               passkeyCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "siwe" &&
+              row.mode === "http" &&
+              siweCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -443,6 +457,7 @@ describe("versioned contract inventory", () => {
         apiKey?: string;
         jwt?: string;
         passkey?: string;
+        siwe?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -557,7 +572,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/194\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/197\/844 covered rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
     expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/getJwks\/getToken/i);
@@ -592,6 +607,23 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.passkey).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.passkey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.4 Passkey/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/Plan 05 Task 5\.5/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/3 SIWE/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/Keccak-256/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/EIP-191/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/secp256k1/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/atomic|single-use/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/race|single winner/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/ERC-4361/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/email|ENS/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/schema CLI|mapped\/UUID\/serial\/configured/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/typed façades|typed facades/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/EIP-1271|uncovered|withheld/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.siwe).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.scope).toMatch(/3 Plan 05 Task 5\.5 SIWE/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/EIP-1271/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/Passkey vendor trust-anchor|passkey vendor/i);
     expect(matrix.claimBoundary.joseAlgorithms).toMatch(/EdDSA|Ed25519/i);
     expect(matrix.claimBoundary.joseAlgorithms).toMatch(/ES256/i);
@@ -656,8 +688,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/194\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/187\/844|183\/844|176\/844|174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/197\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/194\/844|187\/844|183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -675,8 +707,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(194);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 194);
+    expect(matrix.summary.coveredRows).toBe(197);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 197);
     const keyOf = (row: {
       feature: string;
       operation: string;

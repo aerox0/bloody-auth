@@ -27,6 +27,7 @@ import {
   parseApiKeyConfig,
   parseJwtConfig,
   parsePasskeyConfig,
+  parseSiweConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -771,6 +772,7 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "createdAt",
     "aaguid",
   ],
+  walletAddress: ["userId", "address", "chainId", "isPrimary", "createdAt"],
   apikey: [
     "configId",
     "name",
@@ -1469,6 +1471,25 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model: "passkey",
         table: passkeySchema.modelName ?? "passkey",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const siweSchema = profile.siwe?.schema?.walletAddress;
+  if (siweSchema) {
+    const fields =
+      siweSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            siweSchema.fields,
+            "walletAddress",
+            "siwe.schema.walletAddress.fields",
+          );
+    if (siweSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "walletAddress",
+        table: siweSchema.modelName ?? "walletAddress",
         fields,
         additionalFields: [],
       });
@@ -2875,6 +2896,8 @@ function hostConfigToml(
     profile.passkey !== undefined
       ? parsePasskeyConfig(profile.passkey)
       : undefined;
+  const siweConfig =
+    profile.siwe !== undefined ? parseSiweConfig(profile.siwe) : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3296,6 +3319,7 @@ function hostConfigToml(
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
     `jwt = ${jwtConfig !== undefined ? "true" : "false"}`,
     `passkey = ${passkeyConfig !== undefined ? "true" : "false"}`,
+    `siwe = ${siweConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3969,6 +3993,38 @@ function hostConfigToml(
           if (passkeyConfig.authentication?.afterVerification?.fail !== undefined) {
             lines.push(
               `authentication_after_verification_fail = ${passkeyConfig.authentication.afterVerification.fail ? "true" : "false"}`,
+            );
+          }
+          return lines;
+        })()
+      : []),
+    ...(siweConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.siwe]",
+            "enabled = true",
+            `domain = ${tomlString(siweConfig.domain)}`,
+          ];
+          if (siweConfig.emailDomainName !== undefined) {
+            lines.push(
+              `email_domain_name = ${tomlString(siweConfig.emailDomainName)}`,
+            );
+          }
+          if (siweConfig.anonymous !== undefined) {
+            lines.push(
+              `anonymous = ${siweConfig.anonymous ? "true" : "false"}`,
+            );
+          }
+          if (siweConfig.nonce !== undefined) {
+            lines.push(`nonce_kind = ${tomlString(siweConfig.nonce.kind)}`);
+            if (siweConfig.nonce.value !== undefined) {
+              lines.push(`nonce_value = ${tomlString(siweConfig.nonce.value)}`);
+            }
+          }
+          if (siweConfig.ensLookup !== undefined) {
+            lines.push(
+              `ens_lookup_json = ${tomlString(JSON.stringify(siweConfig.ensLookup))}`,
             );
           }
           return lines;

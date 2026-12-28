@@ -1,0 +1,1002 @@
+namespace bloody_auth
+
+// Pure Blood Ethereum primitives for SIWE: Keccak-256 (original Keccak padding
+// 0x01, not SHA3-256), EIP-191 personal_sign hashing, ERC-55 checksum
+// addresses, and secp256k1 ECDSA public-key recovery. No FFI, no native
+// libsecp256k1 wrapper, no std.crypto SHA3 (absent in Blood 0.0.25).
+
+priv const SIWE_KECCAK_ROUND_CONSTANTS: [u64; 24] = [
+    0x0000000000000001u64,
+    0x0000000000008082u64,
+    0x800000000000808au64,
+    0x8000000080008000u64,
+    0x000000000000808bu64,
+    0x0000000080000001u64,
+    0x8000000080008081u64,
+    0x8000000000008009u64,
+    0x000000000000008au64,
+    0x0000000000000088u64,
+    0x0000000080008009u64,
+    0x000000008000000au64,
+    0x000000008000808bu64,
+    0x800000000000008bu64,
+    0x8000000000008089u64,
+    0x8000000000008003u64,
+    0x8000000000008002u64,
+    0x8000000000000080u64,
+    0x000000000000800au64,
+    0x800000008000000au64,
+    0x8000000080008081u64,
+    0x8000000000008080u64,
+    0x0000000080000001u64,
+    0x8000000080008008u64,
+]
+
+// Rotation offsets indexed by x + 5*y.
+priv const SIWE_KECCAK_ROTATIONS: [u64; 25] = [
+    0u64, 1u64, 62u64, 28u64, 27u64,
+    36u64, 44u64, 6u64, 55u64, 20u64,
+    3u64, 10u64, 43u64, 25u64, 39u64,
+    41u64, 45u64, 15u64, 21u64, 8u64,
+    18u64, 2u64, 61u64, 56u64, 14u64,
+]
+
+priv fn siwe_keccak_permute(state: [u64; 25]) -> [u64; 25] {
+    let st: [u64; 25] = state
+    let round: u64 = 0u64
+    while round < 24u64 {
+        // theta
+        let c: [u64; 5] = [0u64; 5]
+        let x: u64 = 0u64
+        while x < 5u64 {
+            c[x] = st[x] ^ st[x + 5u64] ^ st[x + 10u64] ^ st[x + 15u64]
+                ^ st[x + 20u64]
+            x += 1u64
+        }
+        x = 0u64
+        while x < 5u64 {
+            let d: u64 = c[(x + 4u64) % 5u64]
+                ^ std.u64.rotate_left(c[(x + 1u64) % 5u64], 1u64)
+            let y: u64 = 0u64
+            while y < 5u64 {
+                st[x + 5u64 * y] = st[x + 5u64 * y] ^ d
+                y += 1u64
+            }
+            x += 1u64
+        }
+        // rho and pi
+        let b: [u64; 25] = [0u64; 25]
+        let y: u64 = 0u64
+        while y < 5u64 {
+            x = 0u64
+            while x < 5u64 {
+                let idx: u64 = x + 5u64 * y
+                let nx: u64 = y
+                let ny: u64 = (2u64 * x + 3u64 * y) % 5u64
+                b[nx + 5u64 * ny] = std.u64.rotate_left(
+                    st[idx],
+                    SIWE_KECCAK_ROTATIONS[idx],
+                )
+                x += 1u64
+            }
+            y += 1u64
+        }
+        // chi
+        y = 0u64
+        while y < 5u64 {
+            x = 0u64
+            while x < 5u64 {
+                let idx: u64 = x + 5u64 * y
+                let i1: u64 = ((x + 1u64) % 5u64) + 5u64 * y
+                let i2: u64 = ((x + 2u64) % 5u64) + 5u64 * y
+                st[idx] = b[idx] ^ (b[i1] ^ 0xffffffffffffffffu64) & b[i2]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        // iota
+        st[0] = st[0] ^ SIWE_KECCAK_ROUND_CONSTANTS[round]
+        round += 1u64
+    }
+    st
+}
+
+priv fn siwe_keccak_absorb_block(
+    state: [u64; 25],
+    block: [u8; 136],
+) -> [u64; 25] {
+    let st: [u64; 25] = state
+    let lane: u64 = 0u64
+    while lane < 17u64 {
+        let mut_word: u64 = 0u64
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let byte_value: u64 = block[lane * 8u64 + j].to_u64()
+            mut_word = mut_word | (byte_value << (8u64 * j))
+            j += 1u64
+        }
+        st[lane] = st[lane] ^ mut_word
+        lane += 1u64
+    }
+    siwe_keccak_permute(st)
+}
+
+pub fn siwe_keccak256(data: [u8]) -> [u8; 32] {
+    let state: [u64; 25] = [0u64; 25]
+    let mut_offset: u64 = 0u64
+    while mut_offset + 136u64 <= data.len {
+        let block: [u8; 136] = [0u8; 136]
+        let i: u64 = 0u64
+        while i < 136u64 {
+            block[i] = data[mut_offset + i]
+            i += 1u64
+        }
+        state = siwe_keccak_absorb_block(state, block)
+        mut_offset += 136u64
+    }
+    let final_block: [u8; 136] = [0u8; 136]
+    let remaining: u64 = data.len - mut_offset
+    let k: u64 = 0u64
+    while k < remaining {
+        final_block[k] = data[mut_offset + k]
+        k += 1u64
+    }
+    final_block[remaining] = final_block[remaining] ^ 0x01u8
+    final_block[135] = final_block[135] ^ 0x80u8
+    state = siwe_keccak_absorb_block(state, final_block)
+    let out: [u8; 32] = [0u8; 32]
+    let lane: u64 = 0u64
+    while lane < 4u64 {
+        let word: u64 = state[lane]
+        let j: u64 = 0u64
+        while j < 8u64 {
+            out[lane * 8u64 + j] = ((word >> (8u64 * j)) & 0xffu64).to_u8()
+            j += 1u64
+        }
+        lane += 1u64
+    }
+    out
+}
+
+pub fn siwe_keccak_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = siwe_keccak256(data)
+    std.enc.hex_str(digest)
+}
+
+/// EIP-191 personal_sign digest: keccak256("\x19Ethereum Signed Message:\n" +
+/// decimal UTF-8 byte length + message).
+pub fn siwe_eip191_hash(message: str) -> [u8; 32] {
+    let body: Vec<u8> = std.bytes.of_str(message.clone())
+    let prefix: str = "\x19Ethereum Signed Message:\n${std.text.show(body.len())}"
+    let prefix_bytes: Vec<u8> = std.bytes.of_str(prefix)
+    let combined: Vec<u8> = Vec.with_capacity<u8>(
+        prefix_bytes.len() + body.len(),
+    )
+    for b in prefix_bytes {
+        combined.push(b)
+    }
+    for b in body {
+        combined.push(b)
+    }
+    siwe_keccak256(combined.view_of())
+}
+
+pub fn siwe_address_hex_valid(address: str) -> bool {
+    if address.len != 42u64 {
+        return false
+    }
+    if address.byte(0u64) != 48u8 || address.byte(1u64) != 120u8 {
+        return false
+    }
+    let i: u64 = 2u64
+    while i < 42u64 {
+        let b: u8 = address.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !digit {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// ERC-55 mixed-case checksum encoding. Returns None when the input is not a
+/// 0x-prefixed 40-hex-digit address.
+pub fn siwe_checksum_address(address: str) -> Option<str> {
+    if !siwe_address_hex_valid(address.clone()) {
+        return Option.None
+    }
+    let lower: str = credential_ascii_lower(address.clone())
+    let body: str = lower[2u64..42u64].clone()
+    let body_bytes: Vec<u8> = std.bytes.of_str(body.clone())
+    let digest: [u8; 32] = siwe_keccak256(body_bytes.view_of())
+    let hex_digest: str = std.enc.hex_str(digest)
+    let out: str = "0x"
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let b: u8 = body.byte(i)
+        let nibble: u8 = hex_digest.byte(i)
+        let value: u8 = if nibble >= 48u8 && nibble <= 57u8 {
+            nibble - 48u8
+        } else if nibble >= 97u8 && nibble <= 102u8 {
+            nibble - 97u8 + 10u8
+        } else {
+            0u8
+        }
+        let ch: u8 = if value >= 8u8 && b >= 97u8 && b <= 102u8 {
+            b - 32u8
+        } else {
+            b
+        }
+        std.text.push_byte(mut out, ch)
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// secp256k1 Jacobian point arithmetic over std.bigint
+// ---------------------------------------------------------------------------
+
+priv struct SiweSecpCurve {
+    pub p: std.bigint.BigInt,
+    pub n: std.bigint.BigInt,
+    pub gx: std.bigint.BigInt,
+    pub gy: std.bigint.BigInt,
+    pub half_n: std.bigint.BigInt,
+}
+
+@derive(Eq)
+priv struct SiweJacPoint {
+    pub x: std.bigint.BigInt,
+    pub y: std.bigint.BigInt,
+    pub z: std.bigint.BigInt,
+}
+
+priv fn siwe_secp_curve() -> Option<SiweSecpCurve> {
+    let p: Option<std.bigint.BigInt> = jose_bigint_from_hex(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f".clone(),
+    )
+    let n: Option<std.bigint.BigInt> = jose_bigint_from_hex(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".clone(),
+    )
+    let gx: Option<std.bigint.BigInt> = jose_bigint_from_hex(
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".clone(),
+    )
+    let gy: Option<std.bigint.BigInt> = jose_bigint_from_hex(
+        "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8".clone(),
+    )
+    let p_value: std.bigint.BigInt = match p {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let n_value: std.bigint.BigInt = match n {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let gx_value: std.bigint.BigInt = match gx {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let gy_value: std.bigint.BigInt = match gy {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let half_n: Option<std.bigint.BigInt> = jose_bigint_mod(
+        std.bigint.BigInt.shr(n_value.clone(), 1u64),
+        n_value.clone(),
+    )
+    let half_n_value: std.bigint.BigInt = match half_n {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    Option.Some(SiweSecpCurve {
+        p: p_value,
+        n: n_value,
+        gx: gx_value,
+        gy: gy_value,
+        half_n: half_n_value,
+    })
+}
+
+priv fn siwe_jac_infinity() -> SiweJacPoint {
+    SiweJacPoint {
+        x: std.bigint.BigInt.one(),
+        y: std.bigint.BigInt.one(),
+        z: std.bigint.BigInt.zero(),
+    }
+}
+
+priv fn siwe_jac_from_affine(
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+) -> SiweJacPoint {
+    SiweJacPoint {
+        x: x.clone(),
+        y: y.clone(),
+        z: std.bigint.BigInt.one(),
+    }
+}
+
+priv fn siwe_jac_is_infinity(point: SiweJacPoint) -> bool {
+    point.z.is_zero()
+}
+
+priv fn siwe_jac_double(
+    point: SiweJacPoint,
+    curve: SiweSecpCurve,
+) -> Option<SiweJacPoint> {
+    if siwe_jac_is_infinity(point.clone()) || point.y.is_zero() {
+        return Option.Some(siwe_jac_infinity())
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let xx: std.bigint.BigInt = match jose_bigint_mod_mul(
+        point.x.clone(),
+        point.x.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let yy: std.bigint.BigInt = match jose_bigint_mod_mul(
+        point.y.clone(),
+        point.y.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let yyyy: std.bigint.BigInt = match jose_bigint_mod_mul(
+        yy.clone(),
+        yy.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let s: std.bigint.BigInt = match jose_bigint_mod_mul(
+        std.bigint.BigInt.from_u64(4u64),
+        match jose_bigint_mod_mul(point.x.clone(), yy, p.clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let m: std.bigint.BigInt = match jose_bigint_mod_mul(
+        std.bigint.BigInt.from_u64(3u64),
+        xx,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let m2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        m.clone(),
+        m.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let two_s: std.bigint.BigInt = match jose_bigint_mod_mul(
+        std.bigint.BigInt.from_u64(2u64),
+        s.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_sub(m2, two_s, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let s_minus_x3: std.bigint.BigInt = match jose_bigint_mod_sub(
+        s,
+        x3.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let m_times: std.bigint.BigInt = match jose_bigint_mod_mul(
+        m,
+        s_minus_x3,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let eight_yyyy: std.bigint.BigInt = match jose_bigint_mod_mul(
+        std.bigint.BigInt.from_u64(8u64),
+        yyyy,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let y3: std.bigint.BigInt = match jose_bigint_mod_sub(
+        m_times,
+        eight_yyyy,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let two_y: std.bigint.BigInt = match jose_bigint_mod(
+        std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(2u64), point.y.clone()),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        two_y,
+        point.z.clone(),
+        p,
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    Option.Some(SiweJacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+    })
+}
+
+priv fn siwe_jac_add(
+    a: SiweJacPoint,
+    b: SiweJacPoint,
+    curve: SiweSecpCurve,
+) -> Option<SiweJacPoint> {
+    if siwe_jac_is_infinity(a.clone()) {
+        return Option.Some(b.clone())
+    }
+    if siwe_jac_is_infinity(b.clone()) {
+        return Option.Some(a.clone())
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let z1z1: std.bigint.BigInt = match jose_bigint_mod_mul(
+        a.z.clone(),
+        a.z.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z2z2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        b.z.clone(),
+        b.z.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let u1: std.bigint.BigInt = match jose_bigint_mod_mul(
+        a.x.clone(),
+        z2z2.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let u2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        b.x.clone(),
+        z1z1.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z2z2z2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        z2z2,
+        b.z.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let s1: std.bigint.BigInt = match jose_bigint_mod_mul(
+        a.y.clone(),
+        z2z2z2,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z1z1z1: std.bigint.BigInt = match jose_bigint_mod_mul(
+        z1z1,
+        a.z.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let s2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        b.y.clone(),
+        z1z1z1,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    if u1 == u2 {
+        if s1 == s2 {
+            return siwe_jac_double(a, curve)
+        }
+        return Option.Some(siwe_jac_infinity())
+    }
+    let h: std.bigint.BigInt = match jose_bigint_mod_sub(u2, u1.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let r: std.bigint.BigInt = match jose_bigint_mod_sub(s2, s1.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let h2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        h.clone(),
+        h.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let h3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        h.clone(),
+        h2.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let u1h2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        u1,
+        h2,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let r2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        r.clone(),
+        r.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let two_u1h2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        std.bigint.BigInt.from_u64(2u64),
+        u1h2.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_sub(
+        match jose_bigint_mod_sub(r2, h3.clone(), p.clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        two_u1h2,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let u1h2_minus_x3: std.bigint.BigInt = match jose_bigint_mod_sub(
+        u1h2,
+        x3.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let r_times: std.bigint.BigInt = match jose_bigint_mod_mul(
+        r,
+        u1h2_minus_x3,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let s1h3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        s1,
+        h3,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let y3: std.bigint.BigInt = match jose_bigint_mod_sub(
+        r_times,
+        s1h3,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        match jose_bigint_mod_mul(h, a.z.clone(), p.clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        b.z.clone(),
+        p,
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    Option.Some(SiweJacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+    })
+}
+
+priv fn siwe_jac_scalar_mul(
+    scalar: std.bigint.BigInt,
+    point: SiweJacPoint,
+    curve: SiweSecpCurve,
+) -> Option<SiweJacPoint> {
+    if scalar.is_neg() {
+        return Option.None
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(scalar.clone())
+    let mut_result: SiweJacPoint = siwe_jac_infinity()
+    let mut_i: u64 = bits
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        mut_result = match siwe_jac_double(mut_result, curve.clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let bit: std.bigint.BigInt = std.bigint.BigInt.bit_and(
+            std.bigint.BigInt.shr(scalar.clone(), mut_i),
+            std.bigint.BigInt.one(),
+        )
+        if !bit.is_zero() {
+            mut_result = match siwe_jac_add(mut_result, point.clone(), curve.clone()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            };
+        }
+    }
+    Option.Some(mut_result)
+}
+
+priv fn siwe_jac_to_affine(
+    point: SiweJacPoint,
+    curve: SiweSecpCurve,
+) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    if siwe_jac_is_infinity(point.clone()) {
+        return Option.None
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let z_inv: std.bigint.BigInt = match jose_bigint_modinv(point.z, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z_inv2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        z_inv.clone(),
+        z_inv.clone(),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let z_inv3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        z_inv2.clone(),
+        z_inv,
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x: std.bigint.BigInt = match jose_bigint_mod_mul(point.x, z_inv2, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let y: std.bigint.BigInt = match jose_bigint_mod_mul(point.y, z_inv3, p) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    Option.Some((x, y))
+}
+
+priv fn siwe_bigint_modpow(
+    base: std.bigint.BigInt,
+    exponent: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    let n: std.bigint.BigInt = modulus
+    if n.is_zero() || n.is_neg() {
+        return Option.None
+    }
+    let mut_result: Option<std.bigint.BigInt> = Option.Some(std.bigint.BigInt.one())
+    let mut_base: Option<std.bigint.BigInt> = jose_bigint_mod(base, n.clone())
+    let mut_exp: std.bigint.BigInt = exponent.clone()
+    while !mut_exp.is_zero() {
+        let odd: bool = !std.bigint.BigInt.bit_and(
+            mut_exp.clone(),
+            std.bigint.BigInt.one(),
+        ).is_zero()
+        if odd {
+            let current: std.bigint.BigInt = match mut_result {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            let base_value: std.bigint.BigInt = match mut_base {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            mut_result = jose_bigint_mod_mul(current, base_value, n.clone())
+        }
+        mut_exp = std.bigint.BigInt.shr(mut_exp, 1u64)
+        if !mut_exp.is_zero() {
+            let base_value: std.bigint.BigInt = match mut_base {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            mut_base = jose_bigint_mod_mul(
+                base_value.clone(),
+                base_value,
+                n.clone(),
+            )
+        }
+    }
+    mut_result
+}
+
+priv fn siwe_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option.Some(b - 65u8 + 10u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option.Some(b - 97u8 + 10u8)
+    }
+    Option.None
+}
+
+priv fn siwe_parse_signature_hex(signature: str) -> Option<[u8; 65]> {
+    if signature.len != 132u64 {
+        return Option.None
+    }
+    if signature.byte(0u64) != 48u8 || signature.byte(1u64) != 120u8 {
+        return Option.None
+    }
+    let out: [u8; 65] = [0u8; 65]
+    let i: u64 = 0u64
+    while i < 65u64 {
+        let hi: Option<u8> = siwe_hex_nibble(signature.byte(2u64 + i * 2u64))
+        let lo: Option<u8> = siwe_hex_nibble(signature.byte(2u64 + i * 2u64 + 1u64))
+        let high: u8 = match hi {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let low: u8 = match lo {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        out[i] = (high << 4u8) | low
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+priv fn siwe_bytes32_from_sig(raw: [u8; 65], offset: u64) -> Option<std.bigint.BigInt> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        bytes.push(raw[offset + i])
+        i += 1u64
+    }
+    rs256_bigint_from_bytes(bytes.view_of())
+}
+
+/// Recover the checksummed Ethereum address that produced `signature` over
+/// `message` under EIP-191. Signature must be 0x-prefixed 65-byte hex with
+/// low-s ECDSA (v 27/28 or normalized 0/1). Returns None on malformed or
+/// invalid signatures.
+pub fn siwe_recover_address(message: str, signature: str) -> Option<str> {
+    let curve: SiweSecpCurve = match siwe_secp_curve() {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let raw: [u8; 65] = match siwe_parse_signature_hex(signature) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let r: std.bigint.BigInt = match siwe_bytes32_from_sig(raw, 0u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let s: std.bigint.BigInt = match siwe_bytes32_from_sig(raw, 32u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let v: u8 = raw[64]
+    let mut_recid: u8 = 0u8
+    if v == 27u8 || v == 0u8 {
+        mut_recid = 0u8
+    } else if v == 28u8 || v == 1u8 {
+        mut_recid = 1u8
+    } else {
+        return Option.None
+    }
+    if r.is_neg() || s.is_neg() || r.is_zero() || s.is_zero() {
+        return Option.None
+    }
+    if r >= curve.n.clone() || s >= curve.n.clone() {
+        return Option.None
+    }
+    if s > curve.half_n.clone() {
+        return Option.None
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let n: std.bigint.BigInt = curve.n.clone()
+    let x: std.bigint.BigInt = r.clone()
+    if x >= p.clone() {
+        return Option.None
+    }
+    let x2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        x.clone(),
+        x.clone(),
+        p.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_mul(x2, x.clone(), p.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let rhs: std.bigint.BigInt = match jose_bigint_mod_add(
+        x3,
+        std.bigint.BigInt.from_u64(7u64),
+        p.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let sqrt_exponent: std.bigint.BigInt = match jose_bigint_mod(
+        std.bigint.BigInt.shr(
+            std.bigint.BigInt.add(p.clone(), std.bigint.BigInt.one()),
+            2u64,
+        ),
+        p.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let mut_y: std.bigint.BigInt = match siwe_bigint_modpow(
+        rhs.clone(),
+        sqrt_exponent,
+        p.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let y_check: std.bigint.BigInt = match jose_bigint_mod_mul(
+        mut_y.clone(),
+        mut_y.clone(),
+        p.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if y_check != rhs {
+        return Option.None
+    }
+    let y_parity: bool = !std.bigint.BigInt.bit_and(
+        mut_y.clone(),
+        std.bigint.BigInt.one(),
+    ).is_zero()
+    let wanted_odd: bool = mut_recid == 1u8
+    if y_parity != wanted_odd {
+        mut_y = match jose_bigint_mod_sub(
+            std.bigint.BigInt.zero(),
+            mut_y,
+            p.clone(),
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    }
+    let r_point: SiweJacPoint = siwe_jac_from_affine(x, mut_y);
+    let hash: [u8; 32] = siwe_eip191_hash(message)
+    let z_raw: std.bigint.BigInt = match rs256_bigint_from_bytes(hash) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let z: std.bigint.BigInt = match jose_bigint_mod(z_raw, n.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let r_inv: std.bigint.BigInt = match jose_bigint_modinv(r.clone(), n.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let neg_z: std.bigint.BigInt = match jose_bigint_mod_sub(
+        std.bigint.BigInt.zero(),
+        z,
+        n.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let u1: std.bigint.BigInt = match jose_bigint_mod_mul(
+        neg_z,
+        r_inv.clone(),
+        n.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let u2: std.bigint.BigInt = match jose_bigint_mod_mul(s, r_inv, n.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let g: SiweJacPoint = siwe_jac_from_affine(
+        curve.gx.clone(),
+        curve.gy.clone(),
+    );
+    let p1: SiweJacPoint = match siwe_jac_scalar_mul(u1, g, curve.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let p2: SiweJacPoint = match siwe_jac_scalar_mul(u2, r_point, curve.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let sum: SiweJacPoint = match siwe_jac_add(p1, p2, curve.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let affine: (std.bigint.BigInt, std.bigint.BigInt) =
+        match siwe_jac_to_affine(sum, curve.clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let public_key: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    match rs256_bigint_to_bytes_padded(affine.0, 32u64) {
+        .Some(bytes) => for b in bytes {
+            public_key.push(b)
+        },
+        .None => return Option.None,
+    }
+    match rs256_bigint_to_bytes_padded(affine.1, 32u64) {
+        .Some(bytes) => for b in bytes {
+            public_key.push(b)
+        },
+        .None => return Option.None,
+    }
+    let digest: [u8; 32] = siwe_keccak256(public_key.view_of())
+    let address: str = "0x${std.enc.hex_str(digest[12u64..32u64].clone())}"
+    siwe_checksum_address(address)
+}
+
+pub fn siwe_verify_eip191(
+    message: str,
+    signature: str,
+    address: str,
+) -> bool {
+    if !siwe_address_hex_valid(address.clone()) {
+        return false
+    }
+    let recovered: Option<str> = siwe_recover_address(message, signature)
+    match recovered {
+        .Some(value) => credential_ascii_lower(value)
+            == credential_ascii_lower(address),
+        .None => false,
+    }
+}

@@ -20,6 +20,7 @@ import {
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
   type ProfilePasskeyConfig,
+  type ProfileSiweConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -53,6 +54,7 @@ import {
   type PeerEffectEvent,
 } from "./peer-common.js";
 import { pin, validatePin } from "./reference.js";
+import { siweRandomNonce, siweVerifyMessage } from "./siwe-wallet.js";
 import { pinnedProviderEndpoints } from "./social-providers.js";
 
 export type { PeerEffectEvent } from "./peer-common.js";
@@ -695,6 +697,95 @@ function referencePasskeyPluginOptions(
   }
   const schema = referencePasskeySchemaOption(config);
   if (schema !== undefined) options.schema = schema;
+  return options;
+}
+
+type ReferenceSiweFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceSiweFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceSiweFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    siwe?: ReferenceSiweFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.siwe ??
+    (isRecord(loaded.default) && typeof loaded.default.siwe === "function"
+      ? (loaded.default.siwe as ReferenceSiweFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference siwe plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceSiwePluginOptions(
+  config: ProfileSiweConfig,
+): Record<string, unknown> {
+  const nonceConfig = config.nonce ?? { kind: "default" };
+  const options: Record<string, unknown> = {
+    domain: config.domain,
+    async getNonce(): Promise<string> {
+      if (nonceConfig.kind === "default") return siweRandomNonce(17);
+      if (nonceConfig.kind === "fixed") return nonceConfig.value ?? "";
+      if (nonceConfig.kind === "prefix") {
+        return `${nonceConfig.value ?? ""}${siweRandomNonce(17)}`;
+      }
+      return `${siweRandomNonce(17)}${nonceConfig.value ?? ""}`;
+    },
+    async verifyMessage(args: {
+      message?: unknown;
+      signature?: unknown;
+      address?: unknown;
+    }): Promise<boolean> {
+      if (
+        typeof args.message !== "string" ||
+        typeof args.signature !== "string" ||
+        typeof args.address !== "string"
+      ) {
+        return false;
+      }
+      try {
+        return siweVerifyMessage(args.message, args.signature, args.address);
+      } catch {
+        return false;
+      }
+    },
+  };
+  if (config.emailDomainName !== undefined) {
+    options.emailDomainName = config.emailDomainName;
+  }
+  if (config.anonymous !== undefined) options.anonymous = config.anonymous;
+  if (config.ensLookup !== undefined) {
+    const records = config.ensLookup.map((record) => ({ ...record }));
+    options.ensLookup = async (args: { walletAddress?: unknown }) => {
+      if (typeof args.walletAddress !== "string") return undefined;
+      const wanted = args.walletAddress.toLowerCase();
+      const record = records.find(
+        (entry) => entry.walletAddress.toLowerCase() === wanted,
+      );
+      if (!record) return undefined;
+      return {
+        ...(record.name !== undefined ? { name: record.name } : {}),
+        ...(record.avatar !== undefined ? { avatar: record.avatar } : {}),
+      };
+    };
+  }
+  if (config.schema?.walletAddress !== undefined) {
+    const schema = config.schema.walletAddress;
+    options.schema = {
+      walletAddress: {
+        ...(schema.modelName !== undefined
+          ? { modelName: schema.modelName }
+          : {}),
+        ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+      },
+    };
+  }
   return options;
 }
 
@@ -2232,6 +2323,16 @@ export async function migrateReference(
           factory(referencePasskeyPluginOptions(config.passkey)),
         ];
       }
+      if (config.siwe !== undefined) {
+        const factory = await loadReferenceSiweFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceSiwePluginOptions(config.siwe)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2311,6 +2412,9 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const passkey = reference.passkey
       ? { schema: reference.passkey.schema }
       : undefined;
+    const siwe = reference.siwe
+      ? { schema: reference.siwe.schema }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -2360,6 +2464,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       apiKey,
       jwt,
       passkey,
+      siwe,
       organization,
       admin,
       anonymous,
@@ -6712,6 +6817,108 @@ async function runReferencePasskeyDirect(
   }
 }
 
+async function runReferenceSiweDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("siwe.facade.");
+  const prefix = isFacade ? "siwe.facade." : "siwe.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    getSiweNonce: "getSiweNonce",
+    nonce: "getSiweNonce",
+    getNonce: "getNonce",
+    verifySiweMessage: "verifySiweMessage",
+    verify: "verifySiweMessage",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown siwe direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (hasHeaders || methodName === "verifySiweMessage") args.headers = headers;
+  if (methodName === "verifySiweMessage") {
+    args.request = new Request("http://localhost/api/auth/siwe/verify", {
+      method: "POST",
+      headers,
+    });
+  }
+  if (isRecord(input.query)) args.query = { ...input.query };
+  if (isRecord(input.body)) {
+    args.body = { ...input.body };
+  } else if (methodName !== "verifySiweMessage") {
+    args.body = {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -8360,6 +8567,17 @@ async function runReferenceWorker(): Promise<void> {
               passkeyFactory(referencePasskeyPluginOptions(passkeyConfig)),
             ];
           }
+          const siweConfig = workerConfig.profile.siwe;
+          if (siweConfig) {
+            const siweFactory = await loadReferenceSiweFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              siweFactory(referenceSiwePluginOptions(siweConfig)),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -8557,6 +8775,12 @@ async function runReferenceWorker(): Promise<void> {
             if (activeProfile?.passkey !== undefined) {
               tableNames.add(
                 activeProfile.passkey.schema?.passkey?.modelName ?? "passkey",
+              );
+            }
+            if (activeProfile?.siwe !== undefined) {
+              tableNames.add(
+                activeProfile.siwe.schema?.walletAddress?.modelName ??
+                  "walletAddress",
               );
             }
             if (activeProfile?.organization !== undefined) {
@@ -8958,6 +9182,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferencePasskeyDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("siwe.facade.") ||
+              message.operation.startsWith("siwe.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceSiweDirect(
               authApi,
               message.operation,
               message.input,

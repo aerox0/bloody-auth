@@ -14,6 +14,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("jwt.direct.")
         || operation.starts_with("passkey.facade.")
         || operation.starts_with("passkey.direct.")
+        || operation.starts_with("siwe.facade.")
+        || operation.starts_with("siwe.direct.")
 }
 
 priv fn protocols_input_error(
@@ -351,6 +353,15 @@ pub fn protocols_probe_execute(
     }
     if operation.starts_with("passkey.".clone()) {
         return protocols_passkey_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("siwe.".clone()) {
+        return protocols_siwe_probe(
             auth,
             operation,
             input.clone(),
@@ -1135,6 +1146,233 @@ priv fn protocols_passkey_update_input(
         id: mut_id,
         name: mut_name,
     })
+}
+
+priv fn protocols_siwe_verify_input(
+    body_json: str,
+) -> Result<bloody_auth.SiweVerifyMessageInput, str> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(body_json)?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => return Result.Err(
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ),
+    };
+    let is_object: bool = root is .Object { .. }
+    if !is_object {
+        let kind: str = bloody_auth.field_kind(
+            bloody_auth.body_field_from_json(root),
+        )
+        return Result.Err(
+            "[body] Invalid input: expected object, received ${kind}".clone(),
+        )
+    }
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let mut_message: str = ""
+    match protocols_field(root.clone(), "message".clone()) {
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                mut_errors.push(
+                    "[body.message] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_message = value
+            }
+        },
+        .Some(other) => {
+            let kind: str = bloody_auth.field_kind(
+                bloody_auth.body_field_from_json(other),
+            )
+            mut_errors.push(
+                "[body.message] Invalid input: expected string, received ${kind}".clone(),
+            )
+        },
+        .None => mut_errors.push(
+            "[body.message] Invalid input: expected string, received undefined".clone(),
+        ),
+    }
+    let mut_signature: str = ""
+    match protocols_field(root.clone(), "signature".clone()) {
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                mut_errors.push(
+                    "[body.signature] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_signature = value
+            }
+        },
+        .Some(other) => {
+            let kind: str = bloody_auth.field_kind(
+                bloody_auth.body_field_from_json(other),
+            )
+            mut_errors.push(
+                "[body.signature] Invalid input: expected string, received ${kind}".clone(),
+            )
+        },
+        .None => mut_errors.push(
+            "[body.signature] Invalid input: expected string, received undefined".clone(),
+        ),
+    }
+    let mut_email: Option<str> = Option.None
+    match protocols_field(root.clone(), "email".clone()) {
+        .None => (),
+        .Some(.Null) => (),
+        .Some(.Str { value }) => mut_email = Option.Some(value),
+        .Some(other) => {
+            let kind: str = bloody_auth.field_kind(
+                bloody_auth.body_field_from_json(other),
+            )
+            mut_errors.push(
+                "[body.email] Invalid input: expected string, received ${kind}".clone(),
+            )
+        },
+    }
+    match root {
+        .Object { keys, values } => {
+            let _ = values
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: str = keys[i].clone()
+                if key != "message" && key != "signature" && key != "email" {
+                    mut_errors.push(
+                        "[body] Unrecognized key: \"${key}\"".clone(),
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(bloody_auth.join_errors(mut_errors))
+    }
+    Result.Ok(bloody_auth.SiweVerifyMessageInput {
+        message: mut_message,
+        signature: mut_signature,
+        email: mut_email,
+    })
+}
+
+pub fn protocols_siwe_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let is_facade: bool = operation.starts_with("siwe.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["siwe.facade.".len..operation.len].clone()
+    } else if operation.starts_with("siwe.direct.".clone()) {
+        operation["siwe.direct.".len..operation.len].clone()
+    } else {
+        "".clone()
+    };
+    let op_id: str = if suffix == "getSiweNonce" || suffix == "nonce" {
+        "getSiweNonce".clone()
+    } else if suffix == "getNonce" {
+        "getNonce".clone()
+    } else if suffix == "verifySiweMessage" || suffix == "verify" {
+        "verifySiweMessage".clone()
+    } else {
+        return Result.Err(protocols_input_error("unknown siwe direct operation"))
+    };
+    if is_facade {
+        if op_id == "getSiweNonce" {
+            let outcome: Result<
+                bloody_auth.SiweNonceOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_siwe_get_siwe_nonce(
+                    auth,
+                    ctx,
+                    bloody_auth.SiweNonceInput {},
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "getNonce" {
+            let outcome: Result<
+                bloody_auth.SiweNonceOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_siwe_get_nonce(
+                    auth,
+                    ctx,
+                    bloody_auth.SiweNonceInput {},
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        let parsed: Result<bloody_auth.SiweVerifyMessageInput, str> =
+            protocols_siwe_verify_input(body_json)
+        let typed_input: bloody_auth.SiweVerifyMessageInput = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return protocols_facade_validation_error(message),
+        };
+        let outcome: Result<
+            bloody_auth.SiweVerifyMessageOutput,
+            bloody_auth.AuthError,
+        > = try {
+            Result.Ok(bloody_auth.api_siwe_verify_message(
+                auth,
+                ctx,
+                typed_input,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => protocols_api_key_facade_value(value),
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let payload: str = if op_id == "getSiweNonce" || op_id == "getNonce" {
+        body_json
+    } else {
+        body_json
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, false),
+        .Err(err) => protocols_error_envelope(err, false),
+    }
 }
 
 pub fn protocols_passkey_probe(

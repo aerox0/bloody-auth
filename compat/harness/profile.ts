@@ -362,6 +362,33 @@ export type ProfilePasskeyConfig = {
   schema?: ProfilePasskeySchemaConfig;
 };
 
+export type ProfileSiweNonceConfig = {
+  kind: "default" | "fixed" | "prefix" | "suffix";
+  value?: string;
+};
+
+export type ProfileSiweEnsRecord = {
+  walletAddress: string;
+  name?: string;
+  avatar?: string;
+};
+
+export type ProfileSiweSchemaConfig = {
+  walletAddress?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfileSiweConfig = {
+  domain: string;
+  emailDomainName?: string;
+  anonymous?: boolean;
+  nonce?: ProfileSiweNonceConfig;
+  ensLookup?: ProfileSiweEnsRecord[];
+  schema?: ProfileSiweSchemaConfig;
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -865,6 +892,7 @@ export type Profile = {
   apiKey?: ProfileApiKeyConfig;
   jwt?: ProfileJwtConfig;
   passkey?: ProfilePasskeyConfig;
+  siwe?: ProfileSiweConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -920,6 +948,7 @@ const PROFILE_KEYS = new Set([
   "apiKey",
   "jwt",
   "passkey",
+  "siwe",
   "twoFactor",
   "organization",
   "admin",
@@ -956,6 +985,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "apiKey",
   "jwt",
   "passkey",
+  "siwe",
   "twoFactor",
   "organization",
   "admin",
@@ -3698,6 +3728,211 @@ export function parsePasskeyConfig(value: unknown): ProfilePasskeyConfig {
   }
   if (value.schema !== undefined) {
     config.schema = parsePasskeySchemaConfig(value.schema);
+  }
+  return config;
+}
+
+function siweBoundedText(
+  value: unknown,
+  label: string,
+  maxLength: number,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > maxLength ||
+    hasControlCharacter(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded string`);
+  }
+  return value;
+}
+
+function parseSiweSchemaConfig(value: unknown): ProfileSiweSchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("siwe.schema must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["walletAddress"]), "siwe.schema");
+  const schema: ProfileSiweSchemaConfig = {};
+  if (value.walletAddress !== undefined) {
+    if (!isPlainRecord(value.walletAddress)) {
+      throw new TypeError("siwe.schema.walletAddress must be a plain object");
+    }
+    assertKnownKeys(
+      value.walletAddress,
+      new Set(["modelName", "fields"]),
+      "siwe.schema.walletAddress",
+    );
+    const model: NonNullable<ProfileSiweSchemaConfig["walletAddress"]> = {};
+    if (value.walletAddress.modelName !== undefined) {
+      if (
+        typeof value.walletAddress.modelName !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value.walletAddress.modelName)
+      ) {
+        throw new TypeError(
+          "siwe.schema.walletAddress.modelName must be a valid table name",
+        );
+      }
+      model.modelName = value.walletAddress.modelName;
+    }
+    if (value.walletAddress.fields !== undefined) {
+      if (!isPlainRecord(value.walletAddress.fields)) {
+        throw new TypeError("siwe.schema.walletAddress.fields must be a plain object");
+      }
+      const allowed = new Set([
+        "userId",
+        "address",
+        "chainId",
+        "isPrimary",
+        "createdAt",
+      ]);
+      const fields: Record<string, string> = {};
+      for (const [canonical, column] of Object.entries(
+        value.walletAddress.fields,
+      )) {
+        if (!allowed.has(canonical)) {
+          throw new TypeError(
+            `siwe.schema.walletAddress.fields.${canonical} is not a walletAddress field`,
+          );
+        }
+        if (
+          typeof column !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+        ) {
+          throw new TypeError(
+            `siwe.schema.walletAddress.fields.${canonical} must be a column name`,
+          );
+        }
+        fields[canonical] = column;
+      }
+      if (Object.keys(fields).length > 0) model.fields = fields;
+    }
+    schema.walletAddress = model;
+  }
+  return schema;
+}
+
+export function parseSiweConfig(value: unknown): ProfileSiweConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile siwe must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "domain",
+      "emailDomainName",
+      "anonymous",
+      "nonce",
+      "ensLookup",
+      "schema",
+    ]),
+    "siwe",
+  );
+  rejectCallbackValue(value, "siwe");
+  const domain = siweBoundedText(value.domain, "siwe.domain", 2048);
+  if (/\s/.test(domain)) {
+    throw new TypeError("siwe.domain must not contain whitespace");
+  }
+  const config: ProfileSiweConfig = { domain };
+  if (value.emailDomainName !== undefined) {
+    const emailDomainName = siweBoundedText(
+      value.emailDomainName,
+      "siwe.emailDomainName",
+      253,
+    );
+    if (/[\s@]/.test(emailDomainName)) {
+      throw new TypeError("siwe.emailDomainName is invalid");
+    }
+    config.emailDomainName = emailDomainName;
+  }
+  if (value.anonymous !== undefined) {
+    if (typeof value.anonymous !== "boolean") {
+      throw new TypeError("siwe.anonymous must be a boolean");
+    }
+    config.anonymous = value.anonymous;
+  }
+  if (value.nonce !== undefined) {
+    if (!isPlainRecord(value.nonce)) {
+      throw new TypeError("siwe.nonce must be a plain object");
+    }
+    assertKnownKeys(value.nonce, new Set(["kind", "value"]), "siwe.nonce");
+    const kind = value.nonce.kind;
+    if (
+      kind !== "default" &&
+      kind !== "fixed" &&
+      kind !== "prefix" &&
+      kind !== "suffix"
+    ) {
+      throw new TypeError(
+        "siwe.nonce.kind must be default, fixed, prefix or suffix",
+      );
+    }
+    if (kind === "default") {
+      if (value.nonce.value !== undefined) {
+        throw new TypeError("siwe.nonce.value is not allowed for default");
+      }
+      config.nonce = { kind };
+    } else {
+      const nonceValue = value.nonce.value;
+      if (
+        typeof nonceValue !== "string" ||
+        nonceValue.length > 4096 ||
+        hasControlCharacter(nonceValue)
+      ) {
+        throw new TypeError("siwe.nonce.value must be a bounded string");
+      }
+      config.nonce = { kind, value: nonceValue };
+    }
+  }
+  if (value.ensLookup !== undefined) {
+    if (!Array.isArray(value.ensLookup)) {
+      throw new TypeError("siwe.ensLookup must be an array");
+    }
+    if (value.ensLookup.length > 64) {
+      throw new TypeError("siwe.ensLookup must have at most 64 entries");
+    }
+    const records: ProfileSiweEnsRecord[] = [];
+    value.ensLookup.forEach((entry, index) => {
+      if (!isPlainRecord(entry)) {
+        throw new TypeError(`siwe.ensLookup[${index}] must be a plain object`);
+      }
+      rejectCallbackValue(entry, `siwe.ensLookup[${index}]`);
+      assertKnownKeys(
+        entry,
+        new Set(["walletAddress", "name", "avatar"]),
+        `siwe.ensLookup[${index}]`,
+      );
+      if (
+        typeof entry.walletAddress !== "string" ||
+        !/^0x[a-fA-F0-9]{40}$/.test(entry.walletAddress)
+      ) {
+        throw new TypeError(
+          `siwe.ensLookup[${index}].walletAddress must be an Ethereum address`,
+        );
+      }
+      const record: ProfileSiweEnsRecord = {
+        walletAddress: entry.walletAddress,
+      };
+      if (entry.name !== undefined) {
+        record.name = siweBoundedText(
+          entry.name,
+          `siwe.ensLookup[${index}].name`,
+          256,
+        );
+      }
+      if (entry.avatar !== undefined) {
+        record.avatar = siweBoundedText(
+          entry.avatar,
+          `siwe.ensLookup[${index}].avatar`,
+          2048,
+        );
+      }
+      records.push(record);
+    });
+    config.ensLookup = records;
+  }
+  if (value.schema !== undefined) {
+    config.schema = parseSiweSchemaConfig(value.schema);
   }
   return config;
 }
@@ -8490,6 +8725,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.passkey !== undefined) {
     reference.passkey = parsePasskeyConfig(profile.passkey);
   }
+  if (profile.siwe !== undefined) {
+    reference.siwe = parseSiweConfig(profile.siwe);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -8564,6 +8802,7 @@ export function validateReferenceProfile(
   if (value.apiKey !== undefined) parseApiKeyConfig(value.apiKey);
   if (value.jwt !== undefined) parseJwtConfig(value.jwt);
   if (value.passkey !== undefined) parsePasskeyConfig(value.passkey);
+  if (value.siwe !== undefined) parseSiweConfig(value.siwe);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
