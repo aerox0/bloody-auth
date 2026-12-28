@@ -539,6 +539,9 @@ priv fn parse_models(
     if features.api_key {
         mut_models = bloody_auth.apply_api_key_model_entries(mut_models)
     }
+    if features.jwt {
+        mut_models = bloody_auth.apply_jwt_model_entries(mut_models)
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2947,6 +2950,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "bearer".clone(),
                 "one_time_token".clone(),
                 "api_key".clone(),
+                "jwt".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -2972,6 +2976,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 bearer: opt_bool(table.clone(), "bearer", defaults.bearer)?,
                 one_time_token: opt_bool(table.clone(), "one_time_token", defaults.one_time_token)?,
                 api_key: opt_bool(table.clone(), "api_key", defaults.api_key)?,
+                jwt: opt_bool(table.clone(), "jwt", defaults.jwt)?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
                 username: opt_bool(table.clone(), "username", defaults.username)?,
@@ -4588,6 +4593,243 @@ priv fn parse_api_key(
     }
 }
 
+priv fn parse_jwt_key_pair_config(
+    table: toml.Value,
+    label: str,
+) -> bloody_auth.JwtKeyPairConfig fails { HostError } {
+    check_keys(table.clone(), [
+        "alg".clone(),
+        "crv".clone(),
+        "modulus_length".clone(),
+    ], label)?
+    let alg_text: str = required_str(table.clone(), "alg")?
+    let alg: bloody_auth.JwtAlgorithm = match bloody_auth.jwt_algorithm_parse(alg_text) {
+        .Some(value) => value,
+        .None => fail invalid_config("${label}.alg is not supported"),
+    };
+    let crv: Option<str> = match table.get("crv") {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Str { v } => Option.Some(v),
+            _ => fail invalid_config("${label}.crv must be a string"),
+        },
+    };
+    let modulus_length: Option<u64> = opt_u64_option(table, "modulus_length")?;
+    bloody_auth.JwtKeyPairConfig {
+        alg: alg,
+        crv: crv,
+        modulus_length: modulus_length,
+    }
+}
+
+priv fn parse_jwt(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.JwtSettings fails { HostError } {
+    let defaults: bloody_auth.JwtSettings = bloody_auth.JwtSettings.default()
+    match table_field(auth, "jwt")? {
+        .None => bloody_auth.JwtSettings {
+            enabled: features.jwt,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "session_cookie_cache".clone(),
+                "disable_setting_jwt_header".clone(),
+                "key_pair_alg".clone(),
+                "key_pair_alg_explicit".clone(),
+                "key_pair_crv".clone(),
+                "key_pair_modulus_length".clone(),
+                "disable_private_key_encryption".clone(),
+                "rotation_interval".clone(),
+                "grace_period".clone(),
+                "remote_url".clone(),
+                "jwks_path".clone(),
+                "issuer".clone(),
+                "audience".clone(),
+                "expiration_time".clone(),
+                "define_payload_json".clone(),
+                "subject_source".clone(),
+                "key_pair_configs".clone(),
+            ], "auth.jwt")?
+            let alg_text: str = opt_str(table.clone(), "key_pair_alg", "EdDSA".clone())?
+            let alg: bloody_auth.JwtAlgorithm = match bloody_auth.jwt_algorithm_parse(alg_text) {
+                .Some(value) => value,
+                .None => fail invalid_config("unknown jwt key_pair_alg"),
+            };
+            let alg_present: bool = table.get("key_pair_alg") is Option.Some { .. }
+            let alg_explicit: bool = opt_bool(
+                table.clone(),
+                "key_pair_alg_explicit",
+                alg_present,
+            )?
+            let crv: Option<str> = match table.get("key_pair_crv") {
+                .None => Option.None,
+                .Some(value) => match value {
+                    .Str { v } => Option.Some(v),
+                    _ => fail invalid_config("key_pair_crv must be a string"),
+                },
+            };
+            let modulus_length: Option<u64> =
+                opt_u64_option(table.clone(), "key_pair_modulus_length")?
+            let key_pair_config: bloody_auth.JwtKeyPairConfig =
+                bloody_auth.JwtKeyPairConfig {
+                    alg: alg,
+                    crv: crv,
+                    modulus_length: modulus_length,
+                }
+            let key_pair_configs: Vec<bloody_auth.JwtKeyPairConfig> =
+                Vec.new<bloody_auth.JwtKeyPairConfig>()
+            match table.get("key_pair_configs") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => key_pair_configs.push(
+                                    parse_jwt_key_pair_config(
+                                        item,
+                                        "auth.jwt.key_pair_configs",
+                                    )?,
+                                ),
+                                _ => fail invalid_config(
+                                    "auth.jwt.key_pair_configs entries must be tables",
+                                ),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "auth.jwt.key_pair_configs must be an array of tables",
+                    ),
+                },
+            }
+            let rotation_raw: Option<u64> =
+                opt_u64_option(table.clone(), "rotation_interval")?
+            let rotation_interval: Option<u64> = match rotation_raw {
+                .Some(value) => if value == 0u64 {
+                    Option.None
+                } else {
+                    Option.Some(value)
+                },
+                .None => Option.None,
+            };
+            let grace_period: Option<u64> =
+                opt_u64_option(table.clone(), "grace_period")?
+            let remote_url: Option<str> = match table.get("remote_url") {
+                .None => Option.None,
+                .Some(value) => match value {
+                    .Str { v } => Option.Some(v),
+                    _ => fail invalid_config("remote_url must be a string"),
+                },
+            };
+            let issuer: Option<str> = match table.get("issuer") {
+                .None => Option.None,
+                .Some(value) => match value {
+                    .Str { v } => Option.Some(v),
+                    _ => fail invalid_config("issuer must be a string"),
+                },
+            };
+            let audience: Option<bloody_auth.JwtAudience> = match table.get("audience") {
+                .None => Option.None,
+                .Some(value) => match value {
+                    .Str { v } => {
+                        let single_values: Vec<str> = Vec.new<str>()
+                        single_values.push(v.clone())
+                        Option.Some(bloody_auth.JwtAudience {
+                            values: single_values,
+                            as_array: false,
+                        })
+                    },
+                    .Array { items } => {
+                        let values: Vec<str> = Vec.new<str>()
+                        for item in items {
+                            match item {
+                                .Str { v } => values.push(v.clone()),
+                                _ => fail invalid_config(
+                                    "audience must be a string or array of strings",
+                                ),
+                            }
+                        }
+                        Option.Some(bloody_auth.JwtAudience {
+                            values: values,
+                            as_array: true,
+                        })
+                    },
+                    _ => fail invalid_config(
+                        "audience must be a string or array of strings",
+                    ),
+                },
+            };
+            let expiration_time: Option<bloody_auth.JwtExpiration> =
+                match table.get("expiration_time") {
+                    .None => Option.None,
+                    .Some(value) => match value {
+                        .Int { v } => Option.Some(bloody_auth.JwtExpiration.Seconds {
+                            value: v,
+                        }),
+                        .Str { v } => Option.Some(bloody_auth.JwtExpiration.Span {
+                            value: v,
+                        }),
+                        _ => fail invalid_config(
+                            "expiration_time must be an integer or time span string",
+                        ),
+                    },
+                };
+            let define_payload_json: Option<str> = match table.get("define_payload_json") {
+                .None => Option.None,
+                .Some(value) => match value {
+                    .Str { v } => if v.is_empty() {
+                        Option.None
+                    } else {
+                        Option.Some(v)
+                    },
+                    _ => fail invalid_config("define_payload_json must be a string"),
+                },
+            };
+            let jwks_path: str = opt_str(
+                table.clone(),
+                "jwks_path",
+                defaults.jwks_path.clone(),
+            )?;
+            bloody_auth.JwtSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.jwt)?,
+                session_cookie_cache: opt_bool(
+                    table.clone(),
+                    "session_cookie_cache",
+                    defaults.session_cookie_cache,
+                )?,
+                disable_setting_jwt_header: opt_bool(
+                    table.clone(),
+                    "disable_setting_jwt_header",
+                    defaults.disable_setting_jwt_header,
+                )?,
+                key_pair_config: key_pair_config,
+                key_pair_alg_explicit: alg_explicit,
+                key_pair_configs: key_pair_configs,
+                disable_private_key_encryption: opt_bool(
+                    table.clone(),
+                    "disable_private_key_encryption",
+                    defaults.disable_private_key_encryption,
+                )?,
+                rotation_interval: rotation_interval,
+                grace_period: grace_period,
+                remote_url: remote_url,
+                jwks_path: jwks_path,
+                issuer: issuer,
+                audience: audience,
+                expiration_time: expiration_time,
+                define_payload_json: define_payload_json,
+                subject_source: opt_str(
+                    table,
+                    "subject_source",
+                    defaults.subject_source.clone(),
+                )?,
+            }
+        },
+    }
+}
+
 priv fn parse_multi_session(
     auth: toml.Value,
     features: bloody_auth.Features,
@@ -5902,6 +6144,7 @@ pub fn load_settings(
         "bearer".clone(),
         "one_time_token".clone(),
         "api_key".clone(),
+        "jwt".clone(),
         "admin".clone(),
         "anonymous".clone(),
         "username".clone(),
@@ -5983,6 +6226,8 @@ pub fn load_settings(
         parse_one_time_token(auth.clone(), features.clone())?
     let api_key: bloody_auth.ApiKeySettings =
         parse_api_key(auth.clone(), features.clone())?
+    let jwt: bloody_auth.JwtSettings =
+        parse_jwt(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -6181,6 +6426,7 @@ pub fn load_settings(
         bearer: bearer,
         one_time_token: one_time_token,
         api_key: api_key,
+        jwt: jwt,
         admin: admin,
         anonymous: anonymous,
         username: username,

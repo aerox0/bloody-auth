@@ -25,6 +25,7 @@ import {
   parseBearerConfig,
   parseOneTimeTokenConfig,
   parseApiKeyConfig,
+  parseJwtConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -749,6 +750,14 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   rateLimit: ["key", "count", "lastRequest"],
+  jwks: [
+    "publicKey",
+    "privateKey",
+    "createdAt",
+    "expiresAt",
+    "alg",
+    "crv",
+  ],
   apikey: [
     "configId",
     "name",
@@ -1409,6 +1418,25 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model: "apikey",
         table: apiKeySchema.modelName ?? "apikey",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const jwtSchema = profile.jwt?.schema?.jwks;
+  if (jwtSchema) {
+    const fields =
+      jwtSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            jwtSchema.fields,
+            "jwks",
+            "jwt.schema.jwks.fields",
+          );
+    if (jwtSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "jwks",
+        table: jwtSchema.modelName ?? "jwks",
         fields,
         additionalFields: [],
       });
@@ -2809,6 +2837,8 @@ function hostConfigToml(
       : undefined;
   const apiKeyConfig =
     profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
+  const jwtConfig =
+    profile.jwt !== undefined ? parseJwtConfig(profile.jwt) : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3228,6 +3258,7 @@ function hostConfigToml(
     `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
+    `jwt = ${jwtConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3753,6 +3784,75 @@ function hostConfigToml(
                 ])
             : apiKeyConfigTomlLines(apiKeyConfig)),
         ]
+      : []),
+    ...(jwtConfig !== undefined
+      ? (() => {
+          const keyPairConfig = jwtConfig.jwks?.keyPairConfig;
+          const keyPairAlg = keyPairConfig?.alg ?? "EdDSA";
+          const lines: string[] = [
+            "",
+            "[auth.jwt]",
+            "enabled = true",
+            `session_cookie_cache = ${jwtConfig.sessionCookieCache ? "true" : "false"}`,
+            `disable_setting_jwt_header = ${jwtConfig.disableSettingJwtHeader ? "true" : "false"}`,
+            `key_pair_alg = ${tomlString(keyPairAlg)}`,
+            `key_pair_alg_explicit = ${keyPairConfig !== undefined ? "true" : "false"}`,
+          ];
+          if (keyPairConfig?.crv !== undefined) {
+            lines.push(`key_pair_crv = ${tomlString(keyPairConfig.crv)}`);
+          }
+          if (keyPairConfig?.modulusLength !== undefined) {
+            lines.push(`key_pair_modulus_length = ${keyPairConfig.modulusLength}`);
+          }
+          lines.push(
+            `disable_private_key_encryption = ${jwtConfig.jwks?.disablePrivateKeyEncryption ? "true" : "false"}`,
+            `jwks_path = ${tomlString(jwtConfig.jwks?.jwksPath ?? "/jwks")}`,
+            `subject_source = ${tomlString(jwtConfig.jwt?.subject ?? "user.id")}`,
+          );
+          if (jwtConfig.jwks?.rotationInterval !== undefined) {
+            lines.push(`rotation_interval = ${jwtConfig.jwks.rotationInterval}`);
+          }
+          if (jwtConfig.jwks?.gracePeriod !== undefined) {
+            lines.push(`grace_period = ${jwtConfig.jwks.gracePeriod}`);
+          }
+          if (jwtConfig.jwks?.remoteUrl !== undefined) {
+            lines.push(`remote_url = ${tomlString(jwtConfig.jwks.remoteUrl)}`);
+          }
+          if (jwtConfig.jwt?.issuer !== undefined) {
+            lines.push(`issuer = ${tomlString(jwtConfig.jwt.issuer)}`);
+          }
+          if (jwtConfig.jwt?.audience !== undefined) {
+            lines.push(
+              `audience = ${Array.isArray(jwtConfig.jwt.audience) ? JSON.stringify(jwtConfig.jwt.audience) : tomlString(jwtConfig.jwt.audience)}`,
+            );
+          }
+          if (jwtConfig.jwt?.expirationTime !== undefined) {
+            lines.push(
+              typeof jwtConfig.jwt.expirationTime === "number"
+                ? `expiration_time = ${jwtConfig.jwt.expirationTime}`
+                : `expiration_time = ${tomlString(jwtConfig.jwt.expirationTime)}`,
+            );
+          }
+          if (jwtConfig.jwt?.definePayload !== undefined) {
+            lines.push(
+              `define_payload_json = ${tomlString(JSON.stringify(jwtConfig.jwt.definePayload))}`,
+            );
+          }
+          for (const extra of jwtConfig.jwks?.keyPairConfigs ?? []) {
+            lines.push(
+              "",
+              "[[auth.jwt.key_pair_configs]]",
+              `alg = ${tomlString(extra.alg)}`,
+            );
+            if (extra.crv !== undefined) {
+              lines.push(`crv = ${tomlString(extra.crv)}`);
+            }
+            if (extra.modulusLength !== undefined) {
+              lines.push(`modulus_length = ${extra.modulusLength}`);
+            }
+          }
+          return lines;
+        })()
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined
       ? [

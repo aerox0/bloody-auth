@@ -18,6 +18,7 @@ import {
   type ProfileBearerConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
+  type ProfileJwtConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -520,6 +521,117 @@ function referenceApiKeyPluginArgs(
   const options = referenceApiKeyConfigurationOptions(config);
   if (schema) options.schema = schema;
   return [options, undefined];
+}
+
+type ReferenceJwtFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceJwtFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceJwtFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/jwt");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    jwt?: ReferenceJwtFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.jwt ??
+    (isRecord(loaded.default) && typeof loaded.default.jwt === "function"
+      ? (loaded.default.jwt as ReferenceJwtFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference jwt plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceJwtSchemaOption(
+  config: ProfileJwtConfig,
+): Record<string, unknown> | undefined {
+  const schema = config.schema?.jwks;
+  if (!schema) return undefined;
+  return {
+    jwks: {
+      ...(schema.modelName !== undefined ? { modelName: schema.modelName } : {}),
+      ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+    },
+  };
+}
+
+function referenceJwtPluginOptions(
+  config: ProfileJwtConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.sessionCookieCache !== undefined) {
+    options.sessionCookieCache = config.sessionCookieCache;
+  }
+  if (config.disableSettingJwtHeader !== undefined) {
+    options.disableSettingJwtHeader = config.disableSettingJwtHeader;
+  }
+  if (config.jwks !== undefined) {
+    const jwks: Record<string, unknown> = {};
+    if (config.jwks.remoteUrl !== undefined) jwks.remoteUrl = config.jwks.remoteUrl;
+    if (config.jwks.keyPairConfig !== undefined) {
+      jwks.keyPairConfig = { ...config.jwks.keyPairConfig };
+    }
+    if (config.jwks.keyPairConfigs !== undefined) {
+      jwks.keyPairConfigs = config.jwks.keyPairConfigs.map((entry) => ({
+        ...entry,
+      }));
+    }
+    if (config.jwks.disablePrivateKeyEncryption !== undefined) {
+      jwks.disablePrivateKeyEncryption =
+        config.jwks.disablePrivateKeyEncryption;
+    }
+    if (config.jwks.rotationInterval !== undefined) {
+      jwks.rotationInterval = config.jwks.rotationInterval;
+    }
+    if (config.jwks.gracePeriod !== undefined) {
+      jwks.gracePeriod = config.jwks.gracePeriod;
+    }
+    if (config.jwks.jwksPath !== undefined) jwks.jwksPath = config.jwks.jwksPath;
+    options.jwks = jwks;
+  }
+  if (config.jwt !== undefined) {
+    const jwtOptions: Record<string, unknown> = {};
+    if (config.jwt.issuer !== undefined) jwtOptions.issuer = config.jwt.issuer;
+    if (config.jwt.audience !== undefined) {
+      jwtOptions.audience = Array.isArray(config.jwt.audience)
+        ? [...config.jwt.audience]
+        : config.jwt.audience;
+    }
+    if (config.jwt.expirationTime !== undefined) {
+      jwtOptions.expirationTime = config.jwt.expirationTime;
+    }
+    if (config.jwt.definePayload !== undefined) {
+      const claims = JSON.parse(
+        JSON.stringify(config.jwt.definePayload),
+      ) as Record<string, unknown>;
+      jwtOptions.definePayload = async () => {
+        return JSON.parse(JSON.stringify(claims)) as Record<string, unknown>;
+      };
+    }
+    if (config.jwt.subject !== undefined) {
+      const selector = config.jwt.subject;
+      jwtOptions.getSubject = async (data: unknown): Promise<string> => {
+        const sessionData = isRecord(data) ? data : {};
+        const user = isRecord(sessionData.user) ? sessionData.user : {};
+        const session = isRecord(sessionData.session) ? sessionData.session : {};
+        if (selector === "user.id") return String(user.id ?? "");
+        if (selector === "user.email") return String(user.email ?? "");
+        if (selector === "user.name") return String(user.name ?? "");
+        if (selector === "session.token") return String(session.token ?? "");
+        if (selector === "session.id") return String(session.id ?? "");
+        if (selector === "session.userId") return String(session.userId ?? "");
+        return String(user.id ?? "");
+      };
+    }
+    options.jwt = jwtOptions;
+  }
+  const schema = referenceJwtSchemaOption(config);
+  if (schema !== undefined) options.schema = schema;
+  return options;
 }
 
 type ReferenceCaptchaFactory = (
@@ -1948,6 +2060,16 @@ export async function migrateReference(
           factory(...args),
         ];
       }
+      if (config.jwt !== undefined) {
+        const factory = await loadReferenceJwtFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceJwtPluginOptions(config.jwt)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2023,6 +2145,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const apiKey = reference.apiKey
       ? { schema: reference.apiKey.schema }
       : undefined;
+    const jwt = reference.jwt ? { schema: reference.jwt.schema } : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -2070,6 +2193,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       plugins: options.plugins,
       twoFactor,
       apiKey,
+      jwt,
       organization,
       admin,
       anonymous,
@@ -6219,6 +6343,103 @@ async function runReferenceApiKeyDirect(
   }
 }
 
+async function runReferenceJwtDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("jwt.facade.");
+  const prefix = isFacade ? "jwt.facade." : "jwt.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    signJWT: "signJWT",
+    sign: "signJWT",
+    verifyJWT: "verifyJWT",
+    verify: "verifyJWT",
+    getToken: "getToken",
+    token: "getToken",
+    getJwtToken: "getToken",
+    getJwks: "getJwks",
+    jwks: "getJwks",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown jwt direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (hasHeaders) args.headers = headers;
+  if (methodName === "signJWT" || methodName === "verifyJWT") {
+    args.body = isRecord(input.body) ? input.body : {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -7845,6 +8066,17 @@ async function runReferenceWorker(): Promise<void> {
               apiKeyFactory(...args),
             ];
           }
+          const jwtConfig = workerConfig.profile.jwt;
+          if (jwtConfig) {
+            const jwtFactory = await loadReferenceJwtFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              jwtFactory(referenceJwtPluginOptions(jwtConfig)),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -8412,6 +8644,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceApiKeyDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("jwt.facade.") ||
+              message.operation.startsWith("jwt.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceJwtDirect(
               authApi,
               message.operation,
               message.input,

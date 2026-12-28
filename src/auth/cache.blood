@@ -933,7 +933,7 @@ pub fn encode_session_cache_value(
     data_json: str,
     ttl_seconds: i64,
     expires_at_ms: i64,
-) -> Result<str, AuthError> needs { CacheSigner, std.sys.Clock, std.sys.Random } {
+) -> Result<str, AuthError> needs { CacheSigner, sql.Db, std.sys.Clock, std.sys.Random } {
     match config.session_cache.strategy {
         .Compact => {
             let normalized: str = match cache_normalize_json_object(data_json) {
@@ -957,10 +957,18 @@ pub fn encode_session_cache_value(
                 .Some(v) => v,
                 .None => return Result.Err(cache_invalid_payload()),
             }
-            try {
-                Result.Ok(CacheSigner.sign(call, normalized, ttl_seconds)?)
-            } catch {
-                err => Result.Err(err),
+            if config.features.jwt && config.jwt.enabled && config.jwt.session_cookie_cache {
+                try {
+                    Result.Ok(jwt_cookie_cache_sign(config.clone(), normalized, ttl_seconds)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            } else {
+                try {
+                    Result.Ok(CacheSigner.sign(call, normalized, ttl_seconds)?)
+                } catch {
+                    err => Result.Err(err),
+                }
             }
         },
         .Jwe => {
@@ -988,7 +996,7 @@ pub fn decode_session_cache_value(
     config: Config,
     value: str,
     now_ms: i64,
-) -> Option<DecodedSessionCache> needs { CacheSigner, std.sys.Clock } {
+) -> Option<DecodedSessionCache> needs { CacheSigner, sql.Db, std.sys.Clock } {
     if value.is_empty() || value.len > MAX_SESSION_CACHE_VALUE_BYTES {
         return .None
     }
@@ -1091,7 +1099,13 @@ pub fn decode_session_cache_value(
             cache_parse_payload_value(config, session_value, now_ms, expires_ms)
         },
         .Jwt => {
-            let verified: VerifiedCache = match CacheSigner.verify(call, value.clone()) {
+            let verified_opt: Option<VerifiedCache> =
+                if config.features.jwt && config.jwt.enabled && config.jwt.session_cookie_cache {
+                    jwt_cookie_cache_verify(config.clone(), value.clone())
+                } else {
+                    CacheSigner.verify(call, value.clone())
+                };
+            let verified: VerifiedCache = match verified_opt {
                 .Some(v) => v,
                 .None => return .None,
             }
@@ -1709,6 +1723,7 @@ pub fn set_session_cache_headers_json(
     pending: Vec<Header>,
 ) -> Result<Vec<Header>, AuthError> needs {
     CacheSigner,
+    sql.Db,
     std.sys.Clock,
     std.sys.Random,
 } {

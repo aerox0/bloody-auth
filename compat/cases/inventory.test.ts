@@ -86,6 +86,13 @@ const apiKeyCoveredOperations = new Set([
   "verifyApiKey",
 ]);
 
+const jwtCoveredOperations = new Set([
+  "getJwks",
+  "getToken",
+  "signJWT",
+  "verifyJWT",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -233,7 +240,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(150);
+    expect(coveredNonCore).toHaveLength(154);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -291,6 +298,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "api-key" &&
             (row.mode === "http" || row.mode === "library") &&
             apiKeyCoveredOperations.has(row.operation)) ||
+          (row.feature === "jwt" &&
+            (row.mode === "http" || row.mode === "library") &&
+            jwtCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -362,6 +372,11 @@ describe("versioned contract inventory", () => {
               apiKeyCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "jwt" &&
+              (row.mode === "http" || row.mode === "library") &&
+              jwtCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -408,6 +423,7 @@ describe("versioned contract inventory", () => {
         bearer?: string;
         oneTimeToken?: string;
         apiKey?: string;
+        jwt?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -521,10 +537,33 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
-    expect(matrix.claimBoundary.scope).toMatch(/183\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
+    expect(matrix.claimBoundary.scope).toMatch(/187\/844 covered rows/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/getJwks\/getToken/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/signJWT\/verifyJWT/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/purpose-separated|purpose separation/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/EdDSA|Ed25519/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/ES256/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/ES512/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/PS256/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/RS256/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/remoteUrl/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/EdDSA|Ed25519/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/ES256/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/ES512/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/PS256/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/RS256/i);
+    expect(matrix.claimBoundary.joseAlgorithms).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/API-key/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/exhausted/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/tryAgainIn/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/JWT/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/remoteUrl/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/plugin\/client\/package exports/i);
     expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
     expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);
@@ -566,7 +605,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/verification\.update/);
     expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/hook data/i);
     expect(matrix.claimBoundary.withheldByDesign).not.toMatch(/magic-link|banned OAuth|fault-injected/i);
-    expect(matrix.claimBoundary.disclosedGaps).toMatch(/non-RS256/i);
+    expect(matrix.claimBoundary.disclosedGaps).not.toMatch(/non-RS256/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/session\.create\.before/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/post-consume/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/banned OAuth\/magic-link\/email-verification/i);
@@ -577,8 +616,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/183\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/176\/844|174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/187\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -596,8 +635,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(183);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 183);
+    expect(matrix.summary.coveredRows).toBe(187);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 187);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -944,6 +983,32 @@ describe("versioned contract inventory", () => {
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/uncovered/i);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.2/);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
+      }
+    }
+    const jwtRows = matrix.rows.filter((row) => row.feature === "jwt");
+    expect(jwtRows).toHaveLength(13);
+    for (const row of jwtRows) {
+      if (
+        (row.mode === "http" || row.mode === "library") &&
+        jwtCoveredOperations.has(row.operation)
+      ) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("jwt");
+        expect(row.cases, row.operation).toContain("compat/cases/jwt.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.3/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+        expect(row.notes, row.operation).toMatch(/fixture-only/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.3/);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
       }
     }

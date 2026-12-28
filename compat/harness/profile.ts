@@ -287,6 +287,47 @@ export type ProfileApiKeyConfig = ProfileApiKeyConfiguration & {
   schema?: ProfileApiKeySchemaConfig;
 };
 
+export type ProfileJwtAlgorithm = "EdDSA" | "ES256" | "ES512" | "PS256" | "RS256";
+
+export type ProfileJwtKeyPairConfig = {
+  alg: ProfileJwtAlgorithm;
+  crv?: "Ed25519";
+  modulusLength?: number;
+};
+
+export type ProfileJwtAudience = string | string[];
+
+export type ProfileJwtPluginOptions = {
+  issuer?: string;
+  audience?: ProfileJwtAudience;
+  expirationTime?: number | string;
+  definePayload?: Record<string, unknown>;
+  subject?: string;
+};
+
+export type ProfileJwtSchemaConfig = {
+  jwks?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfileJwtConfig = {
+  sessionCookieCache?: boolean;
+  disableSettingJwtHeader?: boolean;
+  jwks?: {
+    remoteUrl?: string;
+    keyPairConfig?: ProfileJwtKeyPairConfig;
+    keyPairConfigs?: ProfileJwtKeyPairConfig[];
+    disablePrivateKeyEncryption?: boolean;
+    rotationInterval?: number;
+    gracePeriod?: number;
+    jwksPath?: string;
+  };
+  jwt?: ProfileJwtPluginOptions;
+  schema?: ProfileJwtSchemaConfig;
+};
+
 export type ProfileOAuthProxyConfig = {
   enabled?: boolean;
   currentURL?: string;
@@ -771,6 +812,7 @@ export type Profile = {
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
+  jwt?: ProfileJwtConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -823,6 +865,7 @@ const PROFILE_KEYS = new Set([
   "bearer",
   "oneTimeToken",
   "apiKey",
+  "jwt",
   "twoFactor",
   "organization",
   "admin",
@@ -857,6 +900,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "bearer",
   "oneTimeToken",
   "apiKey",
+  "jwt",
   "twoFactor",
   "organization",
   "admin",
@@ -2995,6 +3039,372 @@ export function parseApiKeyConfig(value: unknown): ProfileApiKeyConfig {
     ...single,
     ...(schema !== undefined ? { schema } : {}),
   };
+}
+
+const PROFILE_JWT_ALGORITHMS = new Set([
+  "EdDSA",
+  "ES256",
+  "ES512",
+  "PS256",
+  "RS256",
+] as const);
+
+const PROFILE_JWT_FIELDS = [
+  "publicKey",
+  "privateKey",
+  "createdAt",
+  "expiresAt",
+  "alg",
+  "crv",
+] as const;
+
+const PROFILE_JWT_SUBJECTS = new Set([
+  "user.id",
+  "user.email",
+  "user.name",
+  "session.token",
+  "session.id",
+  "session.userId",
+]);
+
+const PROFILE_JWT_TIME_STRING =
+  /^(\+|\-)? ?(\d+|\d+\.\d+) ?(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)(?: (ago|from now))?$/i;
+
+function parseJwtKeyPairConfig(
+  value: unknown,
+  label: string,
+): ProfileJwtKeyPairConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(value, new Set(["alg", "crv", "modulusLength"]), label);
+  rejectCallbackValue(value, label);
+  const alg = value.alg;
+  if (
+    typeof alg !== "string" ||
+    !PROFILE_JWT_ALGORITHMS.has(alg as ProfileJwtAlgorithm)
+  ) {
+    throw new TypeError(`${label}.alg is not a supported JWT algorithm`);
+  }
+  const config: ProfileJwtKeyPairConfig = { alg: alg as ProfileJwtAlgorithm };
+  if (value.crv !== undefined) {
+    if (alg !== "EdDSA" || value.crv !== "Ed25519") {
+      throw new TypeError(`${label}.crv must be Ed25519 for EdDSA only`);
+    }
+    config.crv = "Ed25519";
+  }
+  if (value.modulusLength !== undefined) {
+    if (alg !== "PS256" && alg !== "RS256") {
+      throw new TypeError(`${label}.modulusLength is only supported for RSA algorithms`);
+    }
+    if (
+      typeof value.modulusLength !== "number" ||
+      !Number.isInteger(value.modulusLength) ||
+      value.modulusLength < 2048 ||
+      value.modulusLength > 8192 ||
+      value.modulusLength % 8 !== 0
+    ) {
+      throw new TypeError(
+        `${label}.modulusLength must be an integer between 2048 and 8192 divisible by 8`,
+      );
+    }
+    config.modulusLength = value.modulusLength;
+  }
+  return config;
+}
+
+function parseJwtSchemaConfig(value: unknown): ProfileJwtSchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("jwt.schema must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["jwks"]), "jwt.schema");
+  if (value.jwks === undefined) return {};
+  if (!isPlainRecord(value.jwks)) {
+    throw new TypeError("jwt.schema.jwks must be a plain object");
+  }
+  assertKnownKeys(
+    value.jwks,
+    new Set(["modelName", "fields"]),
+    "jwt.schema.jwks",
+  );
+  const schema: ProfileJwtSchemaConfig = { jwks: {} };
+  if (value.jwks.modelName !== undefined) {
+    if (
+      typeof value.jwks.modelName !== "string" ||
+      !API_KEY_COLUMN_NAME.test(value.jwks.modelName)
+    ) {
+      throw new TypeError("jwt.schema.jwks.modelName must be a valid table name");
+    }
+    schema.jwks!.modelName = value.jwks.modelName;
+  }
+  if (value.jwks.fields !== undefined) {
+    if (!isPlainRecord(value.jwks.fields)) {
+      throw new TypeError("jwt.schema.jwks.fields must be a plain object");
+    }
+    const fields: Record<string, string> = {};
+    for (const [canonical, column] of Object.entries(value.jwks.fields)) {
+      if (
+        !(PROFILE_JWT_FIELDS as readonly string[]).includes(canonical)
+      ) {
+        throw new TypeError(
+          `jwt.schema.jwks.fields.${canonical} is not a jwks field`,
+        );
+      }
+      if (typeof column !== "string" || !API_KEY_COLUMN_NAME.test(column)) {
+        throw new TypeError(
+          `jwt.schema.jwks.fields.${canonical} must be a column name`,
+        );
+      }
+      fields[canonical] = column;
+    }
+    if (Object.keys(fields).length > 0) {
+      schema.jwks!.fields = fields;
+    }
+  }
+  return schema;
+}
+
+export function parseJwtConfig(value: unknown): ProfileJwtConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile jwt must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "sessionCookieCache",
+      "disableSettingJwtHeader",
+      "jwks",
+      "jwt",
+      "schema",
+    ]),
+    "jwt",
+  );
+  rejectCallbackValue(value, "jwt");
+  for (const forbidden of ["adapter"]) {
+    if ((value as Record<string, unknown>)[forbidden] !== undefined) {
+      throw new TypeError(
+        `jwt.${forbidden} custom callbacks are not supported; use typed local/remote JWKS configuration`,
+      );
+    }
+  }
+  const config: ProfileJwtConfig = {};
+  for (const key of ["sessionCookieCache", "disableSettingJwtHeader"] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`jwt.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  if (value.jwks !== undefined) {
+    if (!isPlainRecord(value.jwks)) {
+      throw new TypeError("jwt.jwks must be a plain object");
+    }
+    assertKnownKeys(
+      value.jwks,
+      new Set([
+        "remoteUrl",
+        "keyPairConfig",
+        "keyPairConfigs",
+        "disablePrivateKeyEncryption",
+        "rotationInterval",
+        "gracePeriod",
+        "jwksPath",
+      ]),
+      "jwt.jwks",
+    );
+    rejectCallbackValue(value.jwks, "jwt.jwks");
+    const jwks: NonNullable<ProfileJwtConfig["jwks"]> = {};
+    if (value.jwks.remoteUrl !== undefined) {
+      jwks.remoteUrl = apiKeyBoundedString(
+        value.jwks.remoteUrl,
+        "jwt.jwks.remoteUrl",
+        2048,
+      );
+    }
+    if (value.jwks.keyPairConfig !== undefined) {
+      jwks.keyPairConfig = parseJwtKeyPairConfig(
+        value.jwks.keyPairConfig,
+        "jwt.jwks.keyPairConfig",
+      );
+    }
+    if (value.jwks.remoteUrl !== undefined && jwks.keyPairConfig?.alg === undefined) {
+      throw new TypeError(
+        "jwt.jwks.remoteUrl requires keyPairConfig.alg",
+      );
+    }
+    if (value.jwks.keyPairConfigs !== undefined) {
+      if (!Array.isArray(value.jwks.keyPairConfigs)) {
+        throw new TypeError("jwt.jwks.keyPairConfigs must be an array");
+      }
+      if (value.jwks.keyPairConfigs.length > 16) {
+        throw new TypeError("jwt.jwks.keyPairConfigs must have at most 16 entries");
+      }
+      jwks.keyPairConfigs = value.jwks.keyPairConfigs.map((entry, index) =>
+        parseJwtKeyPairConfig(entry, `jwt.jwks.keyPairConfigs[${index}]`),
+      );
+    }
+    if (value.jwks.disablePrivateKeyEncryption !== undefined) {
+      if (typeof value.jwks.disablePrivateKeyEncryption !== "boolean") {
+        throw new TypeError(
+          "jwt.jwks.disablePrivateKeyEncryption must be a boolean",
+        );
+      }
+      jwks.disablePrivateKeyEncryption = value.jwks.disablePrivateKeyEncryption;
+    }
+    for (const key of ["rotationInterval", "gracePeriod"] as const) {
+      if (value.jwks[key] !== undefined) {
+        const seconds = value.jwks[key];
+        if (
+          typeof seconds !== "number" ||
+          !Number.isInteger(seconds) ||
+          seconds < 0 ||
+          seconds > 315_576_000
+        ) {
+          throw new TypeError(
+            `jwt.jwks.${key} must be an integer between 0 and 315576000`,
+          );
+        }
+        jwks[key] = seconds;
+      }
+    }
+    if (value.jwks.jwksPath !== undefined) {
+      if (
+        typeof value.jwks.jwksPath !== "string" ||
+        value.jwks.jwksPath.length === 0 ||
+        value.jwks.jwksPath.length > 512 ||
+        !value.jwks.jwksPath.startsWith("/") ||
+        value.jwks.jwksPath.includes("..") ||
+        hasControlCharacter(value.jwks.jwksPath)
+      ) {
+        throw new TypeError(
+          "jwt.jwks.jwksPath must be a non-empty path starting with '/' and not contain '..'",
+        );
+      }
+      jwks.jwksPath = value.jwks.jwksPath;
+    }
+    config.jwks = jwks;
+  }
+  if (value.jwt !== undefined) {
+    if (!isPlainRecord(value.jwt)) {
+      throw new TypeError("jwt.jwt must be a plain object");
+    }
+    assertKnownKeys(
+      value.jwt,
+      new Set([
+        "issuer",
+        "audience",
+        "expirationTime",
+        "definePayload",
+        "subject",
+        "sign",
+        "getSubject",
+      ]),
+      "jwt.jwt",
+    );
+    rejectCallbackValue(value.jwt, "jwt.jwt");
+    for (const callback of ["sign", "getSubject"] as const) {
+      if (value.jwt[callback] !== undefined) {
+        throw new TypeError(
+          `jwt.jwt.${callback} JavaScript callbacks are not supported; use typed subject/definePayload configuration`,
+        );
+      }
+    }
+    const jwtOptions: ProfileJwtPluginOptions = {};
+    if (value.jwt.issuer !== undefined) {
+      jwtOptions.issuer = apiKeyBoundedString(
+        value.jwt.issuer,
+        "jwt.jwt.issuer",
+        2048,
+      );
+    }
+    if (value.jwt.audience !== undefined) {
+      if (typeof value.jwt.audience === "string") {
+        jwtOptions.audience = apiKeyBoundedString(
+          value.jwt.audience,
+          "jwt.jwt.audience",
+          2048,
+        );
+      } else if (Array.isArray(value.jwt.audience)) {
+        if (
+          value.jwt.audience.length === 0 ||
+          value.jwt.audience.length > 16
+        ) {
+          throw new TypeError("jwt.jwt.audience must be a non-empty array");
+        }
+        jwtOptions.audience = value.jwt.audience.map((entry, index) =>
+          apiKeyBoundedString(entry, `jwt.jwt.audience[${index}]`, 2048),
+        );
+      } else {
+        throw new TypeError("jwt.jwt.audience must be a string or string array");
+      }
+    }
+    if (value.jwt.expirationTime !== undefined) {
+      const expiration = value.jwt.expirationTime;
+      if (typeof expiration === "number") {
+        if (
+          !Number.isFinite(expiration) ||
+          !Number.isInteger(expiration) ||
+          !Number.isSafeInteger(expiration)
+        ) {
+          throw new TypeError(
+            "jwt.jwt.expirationTime number must be a safe integer",
+          );
+        }
+        jwtOptions.expirationTime = expiration;
+      } else if (typeof expiration === "string") {
+        if (
+          expiration.length === 0 ||
+          expiration.length > 128 ||
+          !PROFILE_JWT_TIME_STRING.test(expiration)
+        ) {
+          throw new TypeError("jwt.jwt.expirationTime must be a valid time span");
+        }
+        const match = PROFILE_JWT_TIME_STRING.exec(expiration)!;
+        if (match[4] && match[1]) {
+          throw new TypeError("jwt.jwt.expirationTime must be a valid time span");
+        }
+        jwtOptions.expirationTime = expiration;
+      } else {
+        throw new TypeError(
+          "jwt.jwt.expirationTime must be a number or time span string",
+        );
+      }
+    }
+    if (value.jwt.definePayload !== undefined) {
+      if (!isPlainRecord(value.jwt.definePayload)) {
+        throw new TypeError("jwt.jwt.definePayload must be a plain object");
+      }
+      const cloned = cloneSerializable(
+        value.jwt.definePayload,
+        "jwt.jwt.definePayload",
+        new Set(),
+      );
+      if (!isPlainRecord(cloned)) {
+        throw new TypeError("jwt.jwt.definePayload must be a plain object");
+      }
+      if (JSON.stringify(cloned).length > 16_384) {
+        throw new TypeError("jwt.jwt.definePayload is too large");
+      }
+      jwtOptions.definePayload = cloned;
+    }
+    if (value.jwt.subject !== undefined) {
+      if (
+        typeof value.jwt.subject !== "string" ||
+        !PROFILE_JWT_SUBJECTS.has(value.jwt.subject)
+      ) {
+        throw new TypeError(
+          "jwt.jwt.subject must be one of user.id, user.email, user.name, session.token, session.id, session.userId",
+        );
+      }
+      jwtOptions.subject = value.jwt.subject;
+    }
+    config.jwt = jwtOptions;
+  }
+  if (value.schema !== undefined) {
+    config.schema = parseJwtSchemaConfig(value.schema);
+  }
+  return config;
 }
 
 const OAUTH_PROXY_URL_PLACEHOLDERS = /\{(?:origin|port|host)\}/g;
@@ -7527,6 +7937,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.apiKey !== undefined) {
     reference.apiKey = parseApiKeyConfig(profile.apiKey);
   }
+  if (profile.jwt !== undefined) {
+    reference.jwt = parseJwtConfig(profile.jwt);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -7599,6 +8012,7 @@ export function validateReferenceProfile(
     parseOneTimeTokenConfig(value.oneTimeToken);
   }
   if (value.apiKey !== undefined) parseApiKeyConfig(value.apiKey);
+  if (value.jwt !== undefined) parseJwtConfig(value.jwt);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
