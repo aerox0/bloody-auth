@@ -21,6 +21,20 @@ pub fn oauth_token_split_scopes(scope: str) -> Vec<str> {
     out
 }
 
+/// Space-delimited scope parser that preserves empty segments so empty or
+/// double-spaced scope values fail scope validation like upstream `.split(" ")`.
+pub fn oauth_token_split_scopes_strict(scope: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if scope.is_empty() {
+        out.push("".clone())
+        return out
+    }
+    for part in scope.split(" ") {
+        out.push(part.clone())
+    }
+    out
+}
+
 pub fn oauth_token_is_user_delegated_scope(scope: str) -> bool {
     scope == "openid"
         || scope == "profile"
@@ -561,7 +575,7 @@ priv fn oauth_token_grant_client_credentials(
     };
     let requested_scopes: Vec<str> = match requested_scope.clone() {
         .Some(text) => {
-            let parsed: Vec<str> = oauth_token_split_scopes(text)
+            let parsed: Vec<str> = oauth_token_split_scopes_strict(text)
             let invalid: Vec<str> = Vec.new<str>()
             for scope in parsed.clone() {
                 if !cc_scopes.contains(scope.clone()) || oauth_token_is_user_delegated_scope(scope.clone()) {
@@ -747,7 +761,7 @@ priv fn oauth_token_grant_refresh(
         .Err(reply) => return reply,
     };
     let requested_scopes_opt: Option<Vec<str>> = match requested_scope {
-        .Some(text) => Option.Some(oauth_token_split_scopes(text)),
+        .Some(text) => Option.Some(oauth_token_split_scopes_strict(text)),
         .None => Option.None,
     };
     match requested_scopes_opt.clone() {
@@ -1126,14 +1140,13 @@ pub fn oauth_token_parse_authorization(
                 return Option.Some(("Unknown".clone(), raw))
             }
             let lower: str = credential_ascii_lower(scheme_raw.clone())
-            let scheme: str = if lower == "bearer" {
-                "Bearer".clone()
-            } else if lower == "dpop" {
-                "DPoP".clone()
-            } else {
-                "Unknown".clone()
-            };
-            Option.Some((scheme, token))
+            if lower == "bearer" {
+                return Option.Some(("Bearer".clone(), token))
+            }
+            if lower == "dpop" {
+                return Option.Some(("DPoP".clone(), token))
+            }
+            Option.Some(("Unknown".clone(), raw))
         },
     }
 }
@@ -1469,13 +1482,7 @@ priv fn oauth_provider_introspect_inner(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    if mut_token.starts_with("Bearer ".clone())
-        || mut_token.starts_with("bearer ".clone())
-        || mut_token.starts_with("DPoP ".clone())
-        || mut_token.starts_with("dpop ".clone())
-    {
-        mut_token = oauth_token_strip_token_scheme(mut_token)
-    }
+    mut_token = oauth_token_strip_token_scheme(mut_token)
     if mut_token.is_empty() {
         return oauth_token_invalid_request(
             "missing a required token for introspection".clone(),
@@ -2066,6 +2073,106 @@ pub fn oauth_token_apply_session_logout(
     }
 }
 
+/// Shared session-deletion helper used by every session-revocation path so
+/// session-bound OAuth tokens are revoked and back-channel logout plans are
+/// applied regardless of which route removed the session row.
+pub fn oauth_token_delete_session_record_with_logout(
+    config: Config,
+    session: Session,
+) -> () needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Client,
+} fails { AuthError } {
+    let plan: Option<OAuthLogoutPlan> = if config.features.oauth_provider
+        && config.oauth_provider.enabled
+    {
+        oauth_token_prepare_session_logout(
+            config.clone(),
+            session.id.clone(),
+            session.user_id.clone(),
+        )
+    } else {
+        Option.None
+    };
+    delete_session_by_token_with_config(config.clone(), session.token.clone())?;
+    match plan {
+        .Some(value) => oauth_token_apply_session_logout(config.clone(), value),
+        .None => (),
+    }
+}
+
+pub fn oauth_token_delete_session_by_token_with_logout(
+    config: Config,
+    token: str,
+) -> () needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Client,
+} fails { AuthError } {
+    let mut_plan: Option<OAuthLogoutPlan> = Option.None
+    if config.features.oauth_provider && config.oauth_provider.enabled {
+        let found: Result<Option<Session>, AuthError> = try {
+            Result.Ok(find_session_by_token_with_config(config.clone(), token.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match found {
+            .Ok(.Some(session)) => {
+                mut_plan = oauth_token_prepare_session_logout(
+                    config.clone(),
+                    session.id.clone(),
+                    session.user_id.clone(),
+                )
+            },
+            .Ok(.None) => (),
+            .Err(err) => fail err,
+        }
+    }
+    delete_session_by_token_with_config(config.clone(), token)?;
+    match mut_plan {
+        .Some(plan) => oauth_token_apply_session_logout(config.clone(), plan),
+        .None => (),
+    }
+}
+
+pub fn oauth_token_delete_sessions_by_user_with_logout(
+    config: Config,
+    user_id: str,
+) -> () needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Client,
+} fails { AuthError } {
+    let mut_plans: Vec<OAuthLogoutPlan> = Vec.new<OAuthLogoutPlan>()
+    if config.features.oauth_provider && config.oauth_provider.enabled {
+        let now_text: str = oauthp_iso_from_ms(oauthp_now_ms())
+        let sessions: Vec<Session> = list_sessions_by_user_with_config(
+            config.clone(),
+            user_id.clone(),
+            false,
+            now_text,
+        )?
+        for session in sessions {
+            match oauth_token_prepare_session_logout(
+                config.clone(),
+                session.id.clone(),
+                session.user_id.clone(),
+            ) {
+                .Some(plan) => mut_plans.push(plan),
+                .None => (),
+            }
+        }
+    }
+    delete_sessions_by_user_with_config(config.clone(), user_id)?;
+    for plan in mut_plans {
+        oauth_token_apply_session_logout(config.clone(), plan)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RP-Initiated Logout / end-session
 // ---------------------------------------------------------------------------
@@ -2498,7 +2605,63 @@ pub fn oauth_token_get_registered_logout_redirect(
         .None => (Option.Some(uri), false),
         .Some(value) => {
             let encoded: str = "state=${url_search_params_encode(value)}".clone()
-            (Option.Some(oauthp_append_query_params(uri, encoded)), false)
+            let mut_before_hash: str = uri.clone()
+            let mut_fragment: str = ""
+            let hash_at: Option<u64> = try {
+                Option.Some(uri.find("#")?)
+            } catch {
+                _ => Option.None,
+            };
+            match hash_at {
+                .Some(at) => {
+                    mut_before_hash = uri[0u64..at].clone()
+                    mut_fragment = uri[at..uri.len].clone()
+                },
+                .None => (),
+            }
+            let query_at: Option<u64> = try {
+                Option.Some(mut_before_hash.find("?")?)
+            } catch {
+                _ => Option.None,
+            };
+            let base: str = match query_at {
+                .Some(at) => mut_before_hash[0u64..at].clone(),
+                .None => mut_before_hash.clone(),
+            };
+            let existing: str = match query_at {
+                .Some(at) => mut_before_hash[at + 1u64..mut_before_hash.len].clone(),
+                .None => "".clone(),
+            };
+            let kept: str = ""
+            if !existing.is_empty() {
+                for part in existing.split("&") {
+                    if part.is_empty() {
+                        continue
+                    }
+                    let eq_at: Option<u64> = try {
+                        Option.Some(part.find("=")?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    let key: str = match eq_at {
+                        .Some(at) => part[0u64..at].clone(),
+                        .None => part.clone(),
+                    };
+                    if oauth_token_form_decode(key) == "state".clone() {
+                        continue
+                    }
+                    if !kept.is_empty() {
+                        kept.push("&")
+                    }
+                    kept.push(part.clone())
+                }
+            }
+            let query: str = if kept.is_empty() {
+                encoded
+            } else {
+                "${kept}&${encoded}".clone()
+            };
+            (Option.Some("${base}?${query}${mut_fragment}".clone()), false)
         },
     }
 }
@@ -3299,37 +3462,5 @@ pub fn oauth_provider_signout_route(call: Call) -> Reply needs {
     http.Client,
     OAuthProviderService,
 } {
-    let config: Config = call.config.clone()
-    if !config.features.oauth_provider || !config.oauth_provider.enabled {
-        return sign_out(call)
-    }
-    let mut_plan: Option<OAuthLogoutPlan> = Option.None
-    match session_token_from_cookie(call.clone(), config.cookies.clone()) {
-        .Some(token) => {
-            let found: Result<Option<Session>, AuthError> = try {
-                Result.Ok(find_session_by_token_with_config(config.clone(), token)?)
-            } catch {
-                err => Result.Err(err),
-            };
-            match found {
-                .Ok(.Some(session)) => {
-                    mut_plan = oauth_token_prepare_session_logout(
-                        config.clone(),
-                        session.id.clone(),
-                        session.user_id.clone(),
-                    )
-                },
-                _ => (),
-            }
-        },
-        .None => (),
-    }
-    let reply: Reply = sign_out(call)
-    if reply.status == 200u16 {
-        match mut_plan {
-            .Some(plan) => oauth_token_apply_session_logout(config.clone(), plan),
-            .None => (),
-        }
-    }
-    reply
+    sign_out(call)
 }

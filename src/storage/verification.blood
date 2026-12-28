@@ -300,6 +300,16 @@ priv fn verification_id_json(config: Config, id: str) -> str fails { AuthError }
     }
 }
 
+@derive(sql.Row)
+priv struct VerificationLockRow {
+    pub ok: bool,
+}
+
+@derive(sql.Row)
+priv struct VerificationProbeRow {
+    pub present: i64,
+}
+
 priv fn verification_core_json(
     config: Config,
     row: Verification,
@@ -1129,8 +1139,10 @@ priv fn consume_verification_candidate(
 /// `internalAdapter.reserveVerificationValue`. Bypasses verification hooks
 /// (upstream calls `adapter.create` directly), honors configured identifier
 /// storage processing, and returns false when the reservation already exists.
-/// Under `serial` ids the database generates the primary key, so uniqueness is
-/// not enforceable (same pinned upstream limitation).
+/// Under `serial` ids the database generates the primary key, so Blood
+/// serializes reservations with a transaction-scoped advisory lock plus an
+/// identifier existence check; this is intentionally stricter than pinned
+/// upstream, whose serial id generation replaces the deterministic id.
 pub fn reserve_verification_with_config(
     config: Config,
     identifier: str,
@@ -1163,21 +1175,42 @@ pub fn reserve_verification_with_config(
     let now_iso: str = format_iso_millis(std.sys.Clock.wall())
     let row: Verification = Verification {
         id: reservation_id.clone(),
-        identifier: stored_identifier,
+        identifier: stored_identifier.clone(),
         value: value.clone(),
         expires_at: expires_at.clone(),
         created_at: now_iso.clone(),
         updated_at: now_iso,
     }
     if config.id_generation is IdGeneration.Serial {
-        let serial_attempt: Result<Verification, AuthError> = try {
-            let inserted: Verification = sql.tx(|mut tx: sql.Tx| -> Verification {
+        let table: str = qualified_table(config.clone(), "verification".clone())
+        let identifier_col: str = verification_col(
+            config.clone(),
+            "identifier".clone(),
+            "identifier".clone(),
+        )
+        let serial_attempt: Result<bool, AuthError> = try {
+            let inserted: bool = sql.tx(|mut tx: sql.Tx| -> bool {
                 provide { sql.InTx(tx.id()) } {
-                    insert_verification_in_tx(
+                    let lock_key: str =
+                        "bloody_auth_verification_reservation:${config.schema_name}:${stored_identifier}"
+                    let _: VerificationLockRow = sql.query_one<VerificationLockRow>(
+                        "SELECT true AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(?)::bigint)) AS lock",
+                        [sql.text(lock_key)],
+                    )?
+                    let existing: Option<VerificationProbeRow> =
+                        sql.query_opt<VerificationProbeRow>(
+                            "SELECT 1::bigint AS present FROM ${table} WHERE ${quote_ident(identifier_col)} = ? LIMIT 1",
+                            [sql.text(stored_identifier.clone())],
+                        )?
+                    if existing is Option.Some { .. } {
+                        return false
+                    }
+                    let _ = insert_verification_in_tx(
                         config.clone(),
                         row.clone(),
                         Option.None,
                     )?
+                    true
                 }
             })?;
             Result.Ok(inserted)
@@ -1191,8 +1224,9 @@ pub fn reserve_verification_with_config(
             _ => Result.Err(verification_storage_error()),
         };
         match serial_attempt {
-            .Ok(_) => return true,
-            .Err(err) => fail err,
+            .Ok(true) => return true,
+            .Ok(false) => return false,
+            .Err(err) => fail AuthError.new(.Internal, err.status, err.code.clone(), err.message.clone()),
         }
     }
     let attempt: Result<bool, AuthError> = try {

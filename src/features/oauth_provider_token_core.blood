@@ -808,54 +808,6 @@ pub fn oauth_token_validate_client_scopes(
     }
 }
 
-pub fn oauth_token_authenticate_client(
-    call: Call,
-    body: OAuthTokenBody,
-    config: Config,
-    expected_audience: str,
-    grant_type: Option<str>,
-    require_credentials: bool,
-) -> Result<(OAuthClientRow, Option<str>, Option<str>), Reply> needs { sql.Db, std.sys.Clock } {
-    let extracted: Option<OAuthTokenCredentials> =
-        oauth_token_extract_credentials(call, body, config.clone(), expected_audience)?
-    let creds: OAuthTokenCredentials = match extracted {
-        .Some(value) => value,
-        .None => {
-            return Result.Err(oauth_token_error_reply(
-                400u16,
-                "invalid_request".clone(),
-                "Missing required client_id".clone(),
-            ))
-        },
-    };
-    if creds.client_id.is_empty() {
-        return Result.Err(oauth_token_error_reply(
-            400u16,
-            "invalid_request".clone(),
-            "Missing required client_id".clone(),
-        ))
-    }
-    if require_credentials
-        && creds.kind is OAuthCredentialKind.Public
-    {
-        return Result.Err(oauth_token_error_reply(
-            400u16,
-            "invalid_client".clone(),
-            "Missing required client credentials".clone(),
-        ))
-    }
-    let pre_verified: bool = creds.kind is OAuthCredentialKind.PreVerified
-    let client: OAuthClientRow = oauth_token_validate_client_credentials(
-        config,
-        creds.client_id.clone(),
-        creds.client_secret.clone(),
-        pre_verified,
-        grant_type,
-        Option.Some(creds.method.clone()),
-    )?;
-    Result.Ok((client, Option.Some(creds.method.clone()), Option.None))
-}
-
 // ---------------------------------------------------------------------------
 // Token rows and storage helpers
 // ---------------------------------------------------------------------------
@@ -1108,7 +1060,11 @@ pub fn oauth_token_insert_refresh(
     };
     match oauth_token_find_refresh_by_id(config.clone(), inserted_id)? {
         .Some(row) => row,
-        .None => fail oauthp_storage_error(),
+        .None => fail oauth_token_error(
+            400u16,
+            "invalid_grant".clone(),
+            "grant revoked during token issuance".clone(),
+        ),
     }
 }
 
@@ -1208,7 +1164,18 @@ pub fn oauth_token_insert_access(
     };
     match oauth_token_find_access_by_id(config.clone(), inserted_id.clone())? {
         .Some(row) => row,
-        .None => fail oauthp_storage_error(),
+        .None => {
+            if write.refresh_id.clone() is Option.Some { .. }
+                || write.authorization_code_id.clone() is Option.Some { .. }
+            {
+                fail oauth_token_error(
+                    400u16,
+                    "invalid_grant".clone(),
+                    "grant revoked during token issuance".clone(),
+                )
+            }
+            fail oauthp_storage_error()
+        },
     }
 }
 
@@ -1293,21 +1260,15 @@ pub fn oauth_token_delete_tokens_for_code(
     } catch {
         err => Result.Err(err),
     };
-    match access_bind.clone() {
+    match access_bind {
         .Ok(bind) => {
-            let _ = try { sql.exec("DELETE FROM ${access_table} WHERE ${quote_ident(access_col)} = ?", [bind.clone()])? } catch { _ => 0i64 }
+            let _ = try { sql.exec("DELETE FROM ${access_table} WHERE ${quote_ident(access_col)} = ?", [bind])? } catch { _ => 0i64 }
         },
         .Err(_) => (),
     }
     match refresh_bind {
         .Ok(bind) => {
             let _ = try { sql.exec("DELETE FROM ${refresh_table} WHERE ${quote_ident(refresh_col)} = ?", [bind])? } catch { _ => 0i64 }
-        },
-        .Err(_) => (),
-    }
-    match access_bind {
-        .Ok(bind) => {
-            let _ = try { sql.exec("DELETE FROM ${access_table} WHERE ${quote_ident(access_col)} = ?", [bind])? } catch { _ => 0i64 }
         },
         .Err(_) => (),
     }
@@ -1601,66 +1562,23 @@ pub fn oauth_token_reserve_dpop_replay(
     config: Config,
     proof: OAuthDpopProof,
 ) -> Result<(), str> needs { sql.Db, std.sys.Clock } {
-    if config.id_generation is IdGeneration.Serial {
-        // Matches upstream: database-generated serial ids cannot enforce a
-        // derived primary-key reservation (warned, not single use).
-        return Result.Ok(())
-    }
     let identifier: str = "dpop-proof:${proof.replay_key}"
-    let stored_identifier: str = process_verification_identifier(config.clone(), identifier.clone())
-    let namespaced: str = "reserve:${identifier}"
-    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(namespaced.clone()).view_of())
-    let id: str = if config.id_generation is IdGeneration.Uuid {
-        let raw: [u8; 16] = [0u8; 16]
-        let i: u64 = 0u64
-        while i < 16u64 {
-            raw[i] = digest[i]
-            i += 1u64
-        }
-        raw[6u64] = (raw[6u64] & 0x0fu8) | 0x50u8
-        raw[8u64] = (raw[8u64] & 0x3fu8) | 0x80u8
-        let hex: str = std.enc.hex_str(raw)
-        "${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}"
-    } else {
-        let slice: [u8; 24] = [0u8; 24]
-        let i: u64 = 0u64
-        while i < 24u64 {
-            slice[i] = digest[i]
-            i += 1u64
-        }
-        std.enc.base64_str(slice, std.enc.Base64.UrlNoPad)
-    };
-    let now_ms: i64 = oauthp_now_ms()
-    let now_iso: str = oauthp_iso_from_ms(now_ms)
     let expires_iso: str = oauthp_iso_from_ms(proof.expires_at_ms)
-    let table: str = oauthp_table(config.clone(), "verification".clone())
-    let id_col: str = oauthp_column(config.clone(), "verification".clone(), "id".clone(), "id".clone())
-    let identifier_col: str = oauthp_column(config.clone(), "verification".clone(), "identifier".clone(), "identifier".clone())
-    let value_col: str = oauthp_column(config.clone(), "verification".clone(), "value".clone(), "value".clone())
-    let expires_col: str = oauthp_column(config.clone(), "verification".clone(), "expiresAt".clone(), "expiresAt".clone())
-    let created_col: str = oauthp_column(config.clone(), "verification".clone(), "createdAt".clone(), "createdAt".clone())
-    let updated_col: str = oauthp_column(config.clone(), "verification".clone(), "updatedAt".clone(), "updatedAt".clone())
-    let id_bind: Result<sql.Val, AuthError> = try {
-        Result.Ok(bind_field_text(config.clone(), "verification".clone(), "id".clone(), id.clone())?)
+    let reserved: Result<bool, AuthError> = try {
+        Result.Ok(reserve_verification_with_config(
+            config.clone(),
+            identifier,
+            proof.replay_key.clone(),
+            expires_iso,
+        )?)
     } catch {
-        err => Result.Err(err),
+        _ => Result.Err(oauthp_storage_error()),
     };
-    match id_bind {
-        .Ok(bind) => {
-            let statement: str = "INSERT INTO ${table} (${quote_ident(id_col)}, ${quote_ident(identifier_col)}, ${quote_ident(value_col)}, ${quote_ident(expires_col)}, ${quote_ident(created_col)}, ${quote_ident(updated_col)}) VALUES (?, ?, ?, ?, ?, ?)"
-            let result: Result<i64, sql.Error> = try {
-                Result.Ok(sql.exec(statement, [bind, sql.text(stored_identifier), sql.text(proof.replay_key), sql.text(expires_iso), sql.text(now_iso.clone()), sql.text(now_iso)])?)
-            } catch {
-                err => Result.Err(err),
-            };
-            match result {
-                .Ok(_) => Result.Ok(()),
-                .Err(sql.Error.UniqueViolation) => Result.Err(
-                    "DPoP proof jti has already been used".clone(),
-                ),
-                .Err(_) => Result.Err("DPoP proof replay store unavailable".clone()),
-            }
-        },
+    match reserved {
+        .Ok(true) => Result.Ok(()),
+        .Ok(false) => Result.Err(
+            "DPoP proof jti has already been used".clone(),
+        ),
         .Err(_) => Result.Err("DPoP proof replay store unavailable".clone()),
     }
 }
@@ -2554,15 +2472,6 @@ pub fn oauth_token_jwt_active_payload(
     out.push("}")
     let _ = mut_first
     Option.Some(out)
-}
-
-pub fn oauth_token_parse_claims_value(
-    value: Option<str>,
-) -> Option<std.json.Value> {
-    match value {
-        .Some(raw) => oauthp_json_parse(raw),
-        .None => Option.None,
-    }
 }
 
 // ---------------------------------------------------------------------------

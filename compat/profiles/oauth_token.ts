@@ -320,8 +320,30 @@ export const oauthTokenConfiguredProfile: Profile = oauthTokenProfileFor({
   jwt: defaultJwt,
 });
 
+export const oauthTokenSerialDpopProfile: Profile = oauthTokenProfileFor({
+  id: "oauth_token-serial-dpop",
+  base: mappingProfile("serial", "default"),
+  oauthProvider: defaultOAuthProvider({
+    dpopProofMaxAgeSeconds: 60,
+    dpopSigningAlgorithms: ["ES256", "EdDSA"],
+  }),
+  jwt: defaultJwt,
+});
+
 export const oauthDeviceOAuthProfile: Profile = oauthTokenProfileFor({
   id: "oauth_device_oauth",
+  oauthProvider: defaultOAuthProvider(),
+  deviceAuthorization: {
+    expiresIn: "5min",
+    interval: "1s",
+    oauthProviderDeviceGrant: true,
+  },
+  jwt: defaultJwt,
+});
+
+export const oauthDeviceSerialProfile: Profile = oauthTokenProfileFor({
+  id: "oauth_device_serial",
+  base: mappingProfile("serial", "default"),
   oauthProvider: defaultOAuthProvider(),
   deviceAuthorization: {
     expiresIn: "5min",

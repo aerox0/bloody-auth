@@ -26,13 +26,19 @@ import {
   oauthTokenProfile,
   oauthTokenReuseProfile,
   oauthTokenRotationProfile,
+  oauthTokenSerialDpopProfile,
   oauthTokenSerialProfile,
   oauthDeviceOAuthProfile,
+  oauthDeviceSerialProfile,
 } from "../profiles/oauth_token.js";
 import {
   oauthProviderDisabledProfile,
   oauthProviderPairwiseProfile,
 } from "../profiles/oauth_provider.js";
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function uniqueEmail(label: string): string {
   return `${label}-${randomBytes(6).toString("hex")}@example.test`;
@@ -136,6 +142,7 @@ async function authorizeCode(
     scope: string;
     state: string;
     nonce?: string;
+    dpopJkt?: string;
   },
 ): Promise<string> {
   const origin = s.profile.origin;
@@ -152,6 +159,7 @@ async function authorizeCode(
     code_challenge_method: "S256",
   });
   if (input.nonce !== undefined) query.set("nonce", input.nonce);
+  if (input.dpopJkt !== undefined) query.set("dpop_jkt", input.dpopJkt);
   const authorize = await s.a.request(`/oauth2/authorize?${query}`, {
     method: "GET",
     credentials: "omit",
@@ -530,6 +538,47 @@ scenario("oauth_token lifecycle", async (s) => {
     'Bearer error="invalid_token", error_description="Invalid access token"',
   );
   expect(await invalidToken.json()).toMatchObject({ error: "invalid_token" });
+  const unknownSchemeUserInfo = await s.a.request("/oauth2/userinfo", {
+    method: "GET",
+    credentials: "omit",
+    headers: { authorization: `Basic ${tokens.access_token}` },
+  });
+  expect(unknownSchemeUserInfo.status).toBe(401);
+  expect(await unknownSchemeUserInfo.json()).toMatchObject({
+    error: "invalid_token",
+  });
+  const mixedSchemeIntrospection = await introspectToken(
+    s.b,
+    client,
+    `bEaReR ${tokens.access_token}`,
+  );
+  expect(mixedSchemeIntrospection.body).toMatchObject({
+    active: true,
+    client_id: client.client_id,
+  });
+
+  const emptyScopeRefresh = await exchangeCode(s.a, {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: client.client_secret!,
+    refresh_token: tokens.refresh_token,
+    scope: "",
+  });
+  expect(emptyScopeRefresh.status).toBe(400);
+  expect(await emptyScopeRefresh.json()).toMatchObject({
+    error: "invalid_scope",
+  });
+  const doubleSpaceRefresh = await exchangeCode(s.b, {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: client.client_secret!,
+    refresh_token: tokens.refresh_token,
+    scope: "openid  offline_access",
+  });
+  expect(doubleSpaceRefresh.status).toBe(400);
+  expect(await doubleSpaceRefresh.json()).toMatchObject({
+    error: "invalid_scope",
+  });
 
   // Refresh token rotation, introspection and family revocation on reuse.
   const refreshForm = {
@@ -754,6 +803,24 @@ scenario("oauth_token lifecycle", async (s) => {
   });
   expect(ccScoped.status).toBe(200);
   expect(((await ccScoped.json()) as any).scope).toBe("m2m:read");
+  const ccEmptyScope = await exchangeCode(s.a, {
+    grant_type: "client_credentials",
+    client_id: ccClient.client_id,
+    client_secret: ccClient.client_secret!,
+    scope: "",
+  });
+  expect(ccEmptyScope.status).toBe(400);
+  expect(await ccEmptyScope.json()).toMatchObject({ error: "invalid_scope" });
+  const ccDoubleSpaceScope = await exchangeCode(s.b, {
+    grant_type: "client_credentials",
+    client_id: ccClient.client_id,
+    client_secret: ccClient.client_secret!,
+    scope: "m2m:read  m2m:write",
+  });
+  expect(ccDoubleSpaceScope.status).toBe(400);
+  expect(await ccDoubleSpaceScope.json()).toMatchObject({
+    error: "invalid_scope",
+  });
   const ccInvalid = await exchangeCode(s.a, {
     grant_type: "client_credentials",
     client_id: ccClient.client_id,
@@ -1005,40 +1072,93 @@ scenario("oauth_token grant security", async (s) => {
   expect(revokedRefresh.status).toBe(400);
   expect(await revokedRefresh.json()).toMatchObject({ error: "invalid_grant" });
 
-  // Concurrent redemption of one code: exactly one caller wins.
-  const raceVerifier = randomBytes(32).toString("base64url");
-  const raceCode = await authorizeCode(s, {
-    clientId: client.client_id,
-    redirectUri,
-    cookie: user.cookie,
-    verifier: raceVerifier,
-    scope: "openid offline_access",
-    state: "security-race",
+  // Concurrent redemption of one code across hosts: exactly one caller wins
+  // (pinned upstream may additionally fail the in-flight winner when a replay
+  // arrives mid-issuance, so retry a fresh code until a one-winner race occurs).
+  let raceWinner: {
+    access_token: string;
+    refresh_token: string;
+    id_token: string;
+  } | null = null;
+  for (let attempt = 0; attempt < 8 && raceWinner === null; attempt += 1) {
+    const raceVerifier = randomBytes(32).toString("base64url");
+    const raceCode = await authorizeCode(s, {
+      clientId: client.client_id,
+      redirectUri,
+      cookie: user.cookie,
+      verifier: raceVerifier,
+      scope: "openid offline_access",
+      state: `security-race-${attempt}`,
+    });
+    const raceForm = {
+      grant_type: "authorization_code",
+      client_id: client.client_id,
+      client_secret: client.client_secret!,
+      code: raceCode,
+      redirect_uri: redirectUri,
+      code_verifier: raceVerifier,
+    };
+    const [raceOne, raceTwo] = await Promise.all([
+      exchangeCode(s.a, raceForm).then(async (response) => ({
+        status: response.status,
+        body: await response.json(),
+      })),
+      waitMs(2)
+        .then(() => exchangeCode(s.b, raceForm))
+        .then(async (response) => ({
+          status: response.status,
+          body: await response.json(),
+        })),
+    ]);
+    const raceResults = [raceOne, raceTwo];
+    const raceWinners = raceResults.filter((entry) => entry.status === 200);
+    const raceFailures = raceResults.filter((entry) => entry.status === 400);
+    expect(raceWinners.length).toBeLessThanOrEqual(1);
+    expect(raceWinners.length + raceFailures.length).toBe(2);
+    for (const failure of raceFailures) {
+      const failureBody = failure.body as {
+        error?: string;
+        error_description?: string;
+      };
+      expect(failureBody).toMatchObject({ error: "invalid_grant" });
+      expect(["invalid code", "grant revoked during token issuance"]).toContain(
+        failureBody.error_description,
+      );
+    }
+    if (raceWinners.length === 1) {
+      raceWinner = raceWinners[0]!.body as {
+        access_token: string;
+        refresh_token: string;
+        id_token: string;
+      };
+    }
+  }
+  expect(raceWinner).not.toBeNull();
+  expect(raceWinner!.access_token).toBeTruthy();
+  expect(raceWinner!.refresh_token).toBeTruthy();
+  const raceIdToken = await jose.jwtVerify(
+    raceWinner!.id_token,
+    jose.createLocalJWKSet(await fetchJwks(s)),
+    { issuer: base, audience: client.client_id },
+  );
+  expect(raceIdToken.payload.sub).toBe(user.id);
+  expect(raceIdToken.payload.iss).toBe(base);
+  expect(raceIdToken.payload.aud).toBe(client.client_id);
+  expect(raceIdToken.payload.at_hash).toEqual(expect.any(String));
+  const raceIntrospection = await introspectToken(
+    s.a,
+    client,
+    raceWinner!.access_token,
+  );
+  expect(raceIntrospection.status).toBe(200);
+  expect(raceIntrospection.body).toMatchObject({
+    active: expect.any(Boolean),
   });
-  const raceForm = {
-    grant_type: "authorization_code",
-    client_id: client.client_id,
-    client_secret: client.client_secret!,
-    code: raceCode,
-    redirect_uri: redirectUri,
-    code_verifier: raceVerifier,
-  };
-  const [raceOne, raceTwo] = await Promise.all([
-    exchangeCode(s.a, raceForm).then(async (response) => ({
-      status: response.status,
-      body: await response.json(),
-    })),
-    exchangeCode(s.a, raceForm).then(async (response) => ({
-      status: response.status,
-      body: await response.json(),
-    })),
-  ]);
-  const raceResults = [raceOne, raceTwo];
-  expect(raceResults.filter((entry) => entry.status === 200).length).toBeLessThanOrEqual(1);
-  const raceFailures = raceResults.filter((entry) => entry.status === 400);
-  expect(raceFailures.length).toBeGreaterThanOrEqual(1);
-  for (const failure of raceFailures) {
-    expect(failure.body).toMatchObject({ error: "invalid_grant" });
+  if (raceIntrospection.body.active) {
+    expect(raceIntrospection.body).toMatchObject({
+      client_id: client.client_id,
+      sub: user.id,
+    });
   }
 
   // Public client with PKCE only.
@@ -1331,6 +1451,16 @@ it(
       const redirectUri = "https://rp.example.test/callback";
       const tokenEndpoint = `${base}/oauth2/token`;
       const userinfoEndpoint = `${base}/oauth2/userinfo`;
+      const dpopMetadata = await s.a.request(
+        "~/.well-known/oauth-authorization-server/api/auth",
+        { method: "GET", credentials: "omit" },
+      );
+      expect(dpopMetadata.status).toBe(200);
+      expect(
+        ((await dpopMetadata.json()) as {
+          dpop_signing_alg_values_supported: string[];
+        }).dpop_signing_alg_values_supported,
+      ).toEqual(["ES256", "EdDSA"]);
       const user = await signUp(s.b, origin, "dpop");
       const keyPair = await jose.generateKeyPair("ES256", { extractable: true });
       const publicJwk = await jose.exportJWK(keyPair.publicKey);
@@ -2048,6 +2178,51 @@ it(
       });
       expect(sessionAfter.status).toBe(200);
       expect(await sessionAfter.json()).toBeNull();
+
+      const stateRedirect = "https://rp.example.test/logout?state=old&keep=1";
+      const stateSession = await signIn(s.b, origin, user.email, user.password);
+      const stateClient = await adminCreateClient(s.a, stateSession.cookie, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+        enable_end_session: true,
+        skip_consent: true,
+        post_logout_redirect_uris: [stateRedirect],
+      });
+      const stateVerifier = randomBytes(32).toString("base64url");
+      const stateCode = await authorizeCode(s, {
+        clientId: stateClient.client_id,
+        redirectUri,
+        cookie: stateSession.cookie,
+        verifier: stateVerifier,
+        scope: "openid offline_access",
+        state: "state-replace",
+      });
+      const stateExchange = await exchangeCode(s.a, {
+        grant_type: "authorization_code",
+        client_id: stateClient.client_id,
+        client_secret: stateClient.client_secret!,
+        code: stateCode,
+        redirect_uri: redirectUri,
+        code_verifier: stateVerifier,
+      });
+      expect(stateExchange.status).toBe(200);
+      const stateTokens = (await stateExchange.json()) as { id_token: string };
+      const stateQuery = new URLSearchParams({
+        id_token_hint: stateTokens.id_token,
+        post_logout_redirect_uri: stateRedirect,
+        state: "hs256-new",
+      });
+      const stateEnd = await s.a.request(`/oauth2/end-session?${stateQuery}`, {
+        method: "GET",
+        credentials: "omit",
+        headers: { accept: "application/json", cookie: stateSession.cookie },
+      });
+      expect(stateEnd.status, await stateEnd.clone().text()).toBe(200);
+      const stateEndBody = (await stateEnd.json()) as { redirect: boolean; url: string };
+      expect(stateEndBody.redirect).toBe(true);
+      const stateEndUrl = new URL(stateEndBody.url);
+      expect(stateEndUrl.searchParams.getAll("state")).toEqual(["hs256-new"]);
+      expect(stateEndUrl.searchParams.get("keep")).toBe("1");
 
       const publicClient = await registerClient(s.b, origin, {
         redirect_uris: ["http://localhost:9100/cb"],
@@ -3036,6 +3211,16 @@ it(
           expect(Number(verified.payload.exp) - Number(verified.payload.iat)).toBeLessThanOrEqual(120);
         };
 
+        const waitForSingleLogout = async (sid: string) => {
+          const token = await waitForLogoutToken(records, client.client_id, sid);
+          expect(
+            records.filter(
+              (entry) => entry.aud === client.client_id && entry.sid === sid,
+            ),
+          ).toHaveLength(1);
+          return token;
+        };
+
         const user = await signUp(s.b, origin, "backchannel");
         const firstTokens = await issue(user.cookie);
         const firstSid = await currentSessionId(s.a, user.cookie);
@@ -3117,11 +3302,7 @@ it(
         );
         expect(completed.headers.get("cache-control")).toBe("no-store");
         expect(await currentSessionId(s.b, user.cookie)).toBeUndefined();
-        const firstLogoutToken = await waitForLogoutToken(
-          records,
-          client.client_id,
-          firstSid!,
-        );
+        const firstLogoutToken = await waitForSingleLogout(firstSid!);
         await assertLogoutToken(firstLogoutToken, firstSid!, user.id);
         expect((await introspectToken(s.a, client, firstTokens.access_token)).body).toEqual({
           active: false,
@@ -3179,7 +3360,7 @@ it(
         expect(secondBody).toContain("Logged out");
         expect(await currentSessionId(s.a, secondSignIn.cookie)).toBeUndefined();
         await assertLogoutToken(
-          await waitForLogoutToken(records, client.client_id, secondSid!),
+          await waitForSingleLogout(secondSid!),
           secondSid!,
           user.id,
         );
@@ -3218,7 +3399,7 @@ it(
         expect(hinted.headers.get("location")).toBe(`${logoutUri}?state=hint-state`);
         expect(await currentSessionId(s.b, thirdSignIn.cookie)).toBeUndefined();
         await assertLogoutToken(
-          await waitForLogoutToken(records, client.client_id, thirdSid!),
+          await waitForSingleLogout(thirdSid!),
           thirdSid!,
           user.id,
         );
@@ -3239,13 +3420,160 @@ it(
         expect(signOut.status, await signOut.clone().text()).toBe(200);
         expect(await currentSessionId(s.b, fourthSignIn.cookie)).toBeUndefined();
         await assertLogoutToken(
-          await waitForLogoutToken(records, client.client_id, fourthSid!),
+          await waitForSingleLogout(fourthSid!),
           fourthSid!,
           user.id,
         );
         expect((await introspectToken(s.b, client, fourthTokens.access_token)).body).toEqual({
           active: false,
         });
+
+        const issueNarrowed = async (cookie: string) => {
+          const initial = await issue(cookie);
+          const narrowedResponse = await exchangeCode(s.a, {
+            grant_type: "refresh_token",
+            client_id: client.client_id,
+            client_secret: client.client_secret!,
+            refresh_token: initial.refresh_token,
+            scope: "openid",
+          });
+          expect(
+            narrowedResponse.status,
+            await narrowedResponse.clone().text(),
+          ).toBe(200);
+          const narrowed = (await narrowedResponse.json()) as {
+            access_token: string;
+            refresh_token: string;
+          };
+          return { initial, narrowed };
+        };
+        const assertSessionTokensEnded = async (
+          tokens: { access_token: string },
+          refreshToken: string,
+        ) => {
+          expect((await introspectToken(s.a, client, tokens.access_token)).body).toEqual({
+            active: false,
+          });
+          const refreshAfter = await exchangeCode(s.b, {
+            grant_type: "refresh_token",
+            client_id: client.client_id,
+            client_secret: client.client_secret!,
+            refresh_token: refreshToken,
+          });
+          expect(refreshAfter.status).toBe(400);
+          expect(await refreshAfter.json()).toMatchObject({
+            error: "invalid_grant",
+          });
+        };
+        const rawSessionToken = async (sid: string) => {
+          const rows = await s.db.query(
+            "SELECT token FROM session WHERE id = $1",
+            [sid],
+          );
+          expect(rows.rows).toHaveLength(1);
+          return String(rows.rows[0].token);
+        };
+
+        const revokeCurrent = await signIn(
+          s.a,
+          origin,
+          user.email,
+          user.password,
+        );
+        const revokeCurrentSid = await currentSessionId(
+          s.b,
+          revokeCurrent.cookie,
+        );
+        const revokeTarget = await signIn(
+          s.b,
+          origin,
+          user.email,
+          user.password,
+        );
+        const revokeTargetSid = await currentSessionId(
+          s.a,
+          revokeTarget.cookie,
+        );
+        const revokeTargetTokens = await issueNarrowed(revokeTarget.cookie);
+        const revokedSingle = await postJson(
+          s.a,
+          origin,
+          "/revoke-session",
+          { token: await rawSessionToken(revokeTargetSid!) },
+          { cookie: revokeCurrent.cookie },
+        );
+        expect(revokedSingle.status, await revokedSingle.clone().text()).toBe(200);
+        expect(await revokedSingle.json()).toMatchObject({ status: true });
+        expect(await currentSessionId(s.a, revokeTarget.cookie)).toBeUndefined();
+        expect(await currentSessionId(s.b, revokeCurrent.cookie)).toBe(
+          revokeCurrentSid,
+        );
+        await assertSessionTokensEnded(
+          revokeTargetTokens.initial,
+          revokeTargetTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(revokeTargetSid!),
+          revokeTargetSid!,
+          user.id,
+        );
+
+        const revokeAllTokens = await issueNarrowed(revokeCurrent.cookie);
+        const revokedAll = await postJson(
+          s.b,
+          origin,
+          "/revoke-sessions",
+          {},
+          { cookie: revokeCurrent.cookie },
+        );
+        expect(revokedAll.status, await revokedAll.clone().text()).toBe(200);
+        expect(await revokedAll.json()).toMatchObject({ status: true });
+        expect(await currentSessionId(s.a, revokeCurrent.cookie)).toBeUndefined();
+        await assertSessionTokensEnded(
+          revokeAllTokens.initial,
+          revokeAllTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(revokeCurrentSid!),
+          revokeCurrentSid!,
+          user.id,
+        );
+
+        const otherKeep = await signIn(
+          s.a,
+          origin,
+          user.email,
+          user.password,
+        );
+        const otherKeepSid = await currentSessionId(s.b, otherKeep.cookie);
+        const otherDrop = await signIn(
+          s.b,
+          origin,
+          user.email,
+          user.password,
+        );
+        const otherDropSid = await currentSessionId(s.a, otherDrop.cookie);
+        const otherDropTokens = await issueNarrowed(otherDrop.cookie);
+        const revokedOthers = await postJson(
+          s.a,
+          origin,
+          "/revoke-other-sessions",
+          {},
+          { cookie: otherKeep.cookie },
+        );
+        expect(revokedOthers.status, await revokedOthers.clone().text()).toBe(200);
+        expect(await revokedOthers.json()).toMatchObject({ status: true });
+        expect(await currentSessionId(s.b, otherDrop.cookie)).toBeUndefined();
+        expect(await currentSessionId(s.a, otherKeep.cookie)).toBe(otherKeepSid);
+        await assertSessionTokensEnded(
+          otherDropTokens.initial,
+          otherDropTokens.narrowed.refresh_token,
+        );
+        await assertLogoutToken(
+          await waitForSingleLogout(otherDropSid!),
+          otherDropSid!,
+          user.id,
+        );
       });
     } finally {
       if (previousTrustRoots === undefined) {
@@ -3792,6 +4120,7 @@ it(
             path: string;
             visibility: string;
             policy: string;
+            errors: string[];
           }>;
           public_types: string[];
         };
@@ -3818,6 +4147,23 @@ it(
             policy: "public",
           });
         }
+        for (const id of [
+          "oauth2Token",
+          "oauth2UserInfo",
+          "oauth2Introspect",
+          "oauth2Revoke",
+          "oauth2EndSession",
+          "oauth2EndSessionConfirmation",
+        ]) {
+          expect(byId.get(id)?.errors, id).toEqual(
+            expect.arrayContaining([
+              "invalid_dpop_proof",
+              "unsupported_grant_type",
+              "invalid_user",
+              "unsupported_token_type",
+            ]),
+          );
+        }
         for (const type of [
           "OAuthProviderTokenInput",
           "OAuthProviderTokenOutput",
@@ -3833,6 +4179,627 @@ it(
         }
         expect(base).toBe(`${origin}/api/auth`);
       }
+    });
+  },
+);
+
+it(
+  "oauth_token concurrent refresh rotation race across hosts",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthTokenProfile, async (s) => {
+      const origin = s.profile.origin;
+      const base = `${origin}/api/auth`;
+      const redirectUri = "https://rp.example.test/refresh-race";
+      const user = await signUp(s.b, origin, "refresh-race");
+      const client = await registerClient(s.a, origin, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+      });
+      const issueParent = async () => {
+        const verifier = randomBytes(32).toString("base64url");
+        const code = await authorizeCode(s, {
+          clientId: client.client_id,
+          redirectUri,
+          cookie: user.cookie,
+          verifier,
+          scope: "openid offline_access",
+          state: `refresh-race-${randomBytes(4).toString("hex")}`,
+        });
+        const issued = await exchangeCode(s.a, {
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        });
+        expect(issued.status, await issued.clone().text()).toBe(200);
+        return (await issued.json()) as {
+          access_token: string;
+          refresh_token: string;
+        };
+      };
+      let winner: {
+        parentRefreshToken: string;
+        access_token: string;
+        refresh_token: string;
+        id_token: string;
+      } | null = null;
+      for (let attempt = 0; attempt < 8 && winner === null; attempt += 1) {
+        const parent = await issueParent();
+        const refreshForm = {
+          grant_type: "refresh_token",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          refresh_token: parent.refresh_token,
+        };
+        const [first, second] = await Promise.all([
+          exchangeCode(s.a, refreshForm).then(async (response) => ({
+            status: response.status,
+            body: await response.json(),
+          })),
+          waitMs(2)
+            .then(() => exchangeCode(s.b, refreshForm))
+            .then(async (response) => ({
+              status: response.status,
+              body: await response.json(),
+            })),
+        ]);
+        const results = [first, second];
+        const winners = results.filter((entry) => entry.status === 200);
+        const failures = results.filter((entry) => entry.status === 400);
+        expect(winners.length).toBeLessThanOrEqual(1);
+        for (const failure of failures) {
+          expect(failure.body).toMatchObject({ error: "invalid_grant" });
+        }
+        if (winners.length === 1) {
+          winner = {
+            parentRefreshToken: parent.refresh_token,
+            ...(winners[0]!.body as {
+              access_token: string;
+              refresh_token: string;
+              id_token: string;
+            }),
+          };
+        }
+      }
+      expect(winner).not.toBeNull();
+      expect(winner!.access_token).toBeTruthy();
+      expect(winner!.refresh_token).toBeTruthy();
+      expect(winner!.refresh_token).not.toBe(winner!.parentRefreshToken);
+      const idToken = await jose.jwtVerify(
+        winner!.id_token,
+        jose.createLocalJWKSet(await fetchJwks(s)),
+        { issuer: base, audience: client.client_id },
+      );
+      expect(idToken.payload.sub).toBe(user.id);
+
+      const parentReplay = await exchangeCode(s.a, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret!,
+        refresh_token: winner!.parentRefreshToken,
+      });
+      expect(parentReplay.status).toBe(400);
+      expect(await parentReplay.json()).toMatchObject({
+        error: "invalid_grant",
+      });
+      const childAfterFamilyRevoke = await exchangeCode(s.b, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret!,
+        refresh_token: winner!.refresh_token,
+      });
+      expect(childAfterFamilyRevoke.status).toBe(400);
+      expect(await childAfterFamilyRevoke.json()).toMatchObject({
+        error: "invalid_grant",
+      });
+    });
+  },
+);
+
+it(
+  "oauth_token revocation ownership hints revoked and unknown tokens",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthTokenProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/revoke-ownership";
+      const user = await signUp(s.b, origin, "revoke-ownership");
+      const client = await registerClient(s.a, origin, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+      });
+      const otherClient = await registerClient(s.b, origin, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+      });
+      const issue = async () => {
+        const verifier = randomBytes(32).toString("base64url");
+        const code = await authorizeCode(s, {
+          clientId: client.client_id,
+          redirectUri,
+          cookie: user.cookie,
+          verifier,
+          scope: "openid offline_access",
+          state: `revoke-${randomBytes(4).toString("hex")}`,
+        });
+        const response = await exchangeCode(s.a, {
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        });
+        expect(response.status, await response.clone().text()).toBe(200);
+        return (await response.json()) as {
+          access_token: string;
+          refresh_token: string;
+        };
+      };
+      const tokens = await issue();
+
+      const foreignAccess = await revokeToken(
+        s.a,
+        otherClient,
+        tokens.access_token,
+        { token_type_hint: "access_token" },
+      );
+      const foreignAccessText = await foreignAccess.clone().text();
+      expect(foreignAccess.status, foreignAccessText).toBe(200);
+      expect(["", "null"]).toContain(foreignAccessText);
+      expect((await introspectToken(s.b, client, tokens.access_token)).body).toMatchObject({
+        active: true,
+        client_id: client.client_id,
+      });
+      expect((await userInfoRequest(s.a, tokens.access_token)).status).toBe(200);
+
+      const foreignRefresh = await revokeToken(
+        s.b,
+        otherClient,
+        tokens.refresh_token,
+        { token_type_hint: "refresh_token" },
+      );
+      const foreignRefreshText = await foreignRefresh.clone().text();
+      expect(foreignRefresh.status, foreignRefreshText).toBe(200);
+      expect(["", "null"]).toContain(foreignRefreshText);
+      const refreshed = await exchangeCode(s.a, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret!,
+        refresh_token: tokens.refresh_token,
+      });
+      expect(refreshed.status, await refreshed.clone().text()).toBe(200);
+      const refreshedTokens = (await refreshed.json()) as {
+        access_token: string;
+        refresh_token: string;
+      };
+
+      const wrongHint = await revokeToken(
+        s.a,
+        client,
+        refreshedTokens.refresh_token,
+        { token_type_hint: "access_token" },
+      );
+      expect(wrongHint.status).toBe(400);
+      expect(await wrongHint.json()).toMatchObject({ error: "invalid_request" });
+
+      const revokeAccess = await revokeToken(
+        s.a,
+        client,
+        refreshedTokens.access_token,
+        { token_type_hint: "access_token" },
+      );
+      const revokeAccessText = await revokeAccess.clone().text();
+      expect(revokeAccess.status, revokeAccessText).toBe(200);
+      expect(["", "null"]).toContain(revokeAccessText);
+      expect((await introspectToken(s.b, client, refreshedTokens.access_token)).body).toEqual({
+        active: false,
+      });
+      const revokedAccessAgain = await revokeToken(
+        s.b,
+        client,
+        refreshedTokens.access_token,
+        { token_type_hint: "access_token" },
+      );
+      expect(revokedAccessAgain.status).toBe(400);
+      expect(await revokedAccessAgain.json()).toMatchObject({
+        error: "invalid_request",
+      });
+
+      const revokeRefresh = await revokeToken(
+        s.b,
+        client,
+        refreshedTokens.refresh_token,
+        { token_type_hint: "refresh_token" },
+      );
+      const revokeRefreshText = await revokeRefresh.clone().text();
+      expect(revokeRefresh.status, revokeRefreshText).toBe(200);
+      expect(["", "null"]).toContain(revokeRefreshText);
+      expect(
+        (await introspectToken(s.a, client, refreshedTokens.refresh_token, {
+          token_type_hint: "refresh_token",
+        })).body,
+      ).toEqual({ active: false });
+      const revokedAgain = await revokeToken(
+        s.a,
+        client,
+        refreshedTokens.refresh_token,
+        { token_type_hint: "refresh_token" },
+      );
+      expect(revokedAgain.status).toBe(400);
+      expect(await revokedAgain.json()).toMatchObject({
+        error: "invalid_request",
+        error_description: "refresh token revoked",
+      });
+      const refreshAfterRevoke = await exchangeCode(s.b, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret!,
+        refresh_token: refreshedTokens.refresh_token,
+      });
+      expect(refreshAfterRevoke.status).toBe(400);
+      expect(await refreshAfterRevoke.json()).toMatchObject({
+        error: "invalid_grant",
+      });
+
+      const unknownAccess = await revokeToken(s.a, client, "unknown-token", {
+        token_type_hint: "access_token",
+      });
+      expect(unknownAccess.status).toBe(400);
+      expect(await unknownAccess.json()).toMatchObject({
+        error: "invalid_request",
+      });
+      const unknownNoHint = await revokeToken(s.b, client, "unknown-token");
+      expect(unknownNoHint.status).toBe(400);
+      expect(await unknownNoHint.json()).toMatchObject({
+        error: "invalid_request",
+      });
+
+      const fallbackTokens = await issue();
+      const ignoredHint = await revokeToken(s.a, client, fallbackTokens.access_token, {
+        token_type_hint: "unknown-hint",
+      });
+      const ignoredHintText = await ignoredHint.clone().text();
+      expect(ignoredHint.status, ignoredHintText).toBe(200);
+      expect(["", "null"]).toContain(ignoredHintText);
+      expect((await introspectToken(s.b, client, fallbackTokens.access_token)).body).toEqual({
+        active: false,
+      });
+    });
+  },
+);
+
+it(
+  "oauth_token serial id DPoP replay protection",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthTokenSerialDpopProfile, async (s) => {
+      const origin = s.profile.origin;
+      const base = `${origin}/api/auth`;
+      const redirectUri = "https://rp.example.test/serial-dpop";
+      const tokenEndpoint = `${base}/oauth2/token`;
+      const user = await signUp(s.b, origin, "serial-dpop");
+      const keyPair = await jose.generateKeyPair("ES256", { extractable: true });
+      const publicJwk = await jose.exportJWK(keyPair.publicKey);
+      const jkt = await jose.calculateJwkThumbprint(publicJwk, "sha256");
+      const client = await adminCreateClient(s.a, user.cookie, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+        dpop_bound_access_tokens: true,
+      });
+      const issue = async (state: string) => {
+        const verifier = randomBytes(32).toString("base64url");
+        const code = await authorizeCode(s, {
+          clientId: client.client_id,
+          redirectUri,
+          cookie: user.cookie,
+          verifier,
+          scope: "openid offline_access",
+          state,
+          dpopJkt: jkt,
+        });
+        return { code, verifier };
+      };
+      const first = await issue("serial-dpop-1");
+      const proofJti = randomBytes(12).toString("hex");
+      const proof = await makeDpopProof({
+        privateKey: keyPair.privateKey,
+        publicJwk,
+        htm: "POST",
+        htu: tokenEndpoint,
+        jti: proofJti,
+      });
+      const firstExchange = await exchangeCode(
+        s.a,
+        {
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code: first.code,
+          redirect_uri: redirectUri,
+          code_verifier: first.verifier,
+        },
+        { DPoP: proof },
+      );
+      expect(firstExchange.status, await firstExchange.clone().text()).toBe(200);
+      const tokens = (await firstExchange.json()) as {
+        access_token: string;
+        token_type: string;
+      };
+      expect(tokens.token_type).toBe("DPoP");
+      expect((await introspectToken(s.b, client, tokens.access_token)).body).toMatchObject({
+        active: true,
+        token_type: "DPoP",
+        cnf: { jkt },
+      });
+
+      const second = await issue("serial-dpop-2");
+      const replayedProof = await exchangeCode(
+        s.b,
+        {
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code: second.code,
+          redirect_uri: redirectUri,
+          code_verifier: second.verifier,
+        },
+        { DPoP: proof },
+      );
+      if (s.pairing.b === "blood") {
+        expect(replayedProof.status).toBe(400);
+        expect(await replayedProof.json()).toMatchObject({
+          error: "invalid_dpop_proof",
+          error_description: "DPoP proof jti has already been used",
+        });
+      } else {
+        // Pinned upstream replaces deterministic verification ids under serial
+        // ids and therefore accepts the replay; Blood keeps the reservation.
+        expect(replayedProof.status, await replayedProof.clone().text()).toBe(200);
+      }
+
+      const third = await issue("serial-dpop-3");
+      const freshProof = await exchangeCode(
+        s.a,
+        {
+          grant_type: "authorization_code",
+          client_id: client.client_id,
+          client_secret: client.client_secret!,
+          code: third.code,
+          redirect_uri: redirectUri,
+          code_verifier: third.verifier,
+        },
+        {
+          DPoP: await makeDpopProof({
+            privateKey: keyPair.privateKey,
+            publicJwk,
+            htm: "POST",
+            htu: tokenEndpoint,
+          }),
+        },
+      );
+      expect(freshProof.status, await freshProof.clone().text()).toBe(200);
+    });
+  },
+);
+
+it(
+  "oauth_token serial id private_key_jwt assertions and device code audience",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthTokenSerialProfile, async (s) => {
+      const origin = s.profile.origin;
+      const base = `${origin}/api/auth`;
+      const redirectUri = "https://rp.example.test/serial-pkjwt";
+      const tokenEndpoint = `${base}/oauth2/token`;
+      const introspectEndpoint = `${base}/oauth2/introspect`;
+      const revokeEndpoint = `${base}/oauth2/revoke`;
+      const user = await signUp(s.b, origin, "serial-pkjwt");
+      const keyPair = generateKeyPairSync("ed25519");
+      const jwk = ed25519Jwk(keyPair.publicKey, "serial-assertion-key");
+      const client = await adminCreateClient(s.a, user.cookie, {
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "private_key_jwt",
+        jwks: { keys: [jwk] },
+      });
+      const now = Math.floor(Date.now() / 1000);
+      const makeAssertion = (aud: string, jti: string) =>
+        signClientAssertion(
+          keyPair.privateKey,
+          { alg: "EdDSA", kid: "serial-assertion-key", typ: "JWT" },
+          {
+            iss: client.client_id,
+            sub: client.client_id,
+            aud,
+            iat: now,
+            exp: now + 120,
+            jti,
+          },
+        );
+      const assertionType =
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+      const issueCode = async (state: string) => {
+        const verifier = randomBytes(32).toString("base64url");
+        const code = await authorizeCode(s, {
+          clientId: client.client_id,
+          redirectUri,
+          cookie: user.cookie,
+          verifier,
+          scope: "openid offline_access",
+          state,
+        });
+        return { code, verifier };
+      };
+      const firstJti = randomBytes(12).toString("hex");
+      const firstAssertion = makeAssertion(tokenEndpoint, firstJti);
+      const first = await issueCode("serial-pkjwt-1");
+      const firstExchange = await exchangeCode(s.a, {
+        grant_type: "authorization_code",
+        code: first.code,
+        redirect_uri: redirectUri,
+        code_verifier: first.verifier,
+        client_assertion_type: assertionType,
+        client_assertion: firstAssertion,
+      });
+      expect(firstExchange.status, await firstExchange.clone().text()).toBe(200);
+      const tokens = (await firstExchange.json()) as {
+        access_token: string;
+        refresh_token: string;
+      };
+
+      const introspect = await postForm(s.b, "/oauth2/introspect", {
+        token: tokens.access_token,
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          introspectEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(introspect.status, await introspect.clone().text()).toBe(200);
+      expect(await introspect.json()).toMatchObject({
+        active: true,
+        client_id: client.client_id,
+        sub: user.id,
+      });
+
+      const revoke = await postForm(s.a, "/oauth2/revoke", {
+        token: tokens.access_token,
+        token_type_hint: "access_token",
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          revokeEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(revoke.status, await revoke.clone().text()).toBe(200);
+      const afterRevoke = await postForm(s.b, "/oauth2/introspect", {
+        token: tokens.access_token,
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          introspectEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(afterRevoke.status, await afterRevoke.clone().text()).toBe(200);
+      expect(await afterRevoke.json()).toEqual({ active: false });
+
+      // Pinned upstream accepts repeated assertions under serial IDs (the
+      // deterministic tombstone id is replaced by a database-generated id).
+      const replay = await issueCode("serial-pkjwt-replay");
+      const replayExchange = await exchangeCode(s.b, {
+        grant_type: "authorization_code",
+        code: replay.code,
+        redirect_uri: redirectUri,
+        code_verifier: replay.verifier,
+        client_assertion_type: assertionType,
+        client_assertion: firstAssertion,
+      });
+      expect(replayExchange.status, await replayExchange.clone().text()).toBe(200);
+      const replayTokens = (await replayExchange.json()) as {
+        access_token: string;
+      };
+      expect(replayTokens.access_token).toBeTruthy();
+    });
+
+    await runPair(oauthDeviceSerialProfile, async (s) => {
+      const origin = s.profile.origin;
+      const base = `${origin}/api/auth`;
+      const deviceEndpoint = `${base}/device/code`;
+      const tokenEndpoint = `${base}/oauth2/token`;
+      const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
+      const user = await signUp(s.b, origin, "serial-device-pkjwt");
+      const keyPair = generateKeyPairSync("ed25519");
+      const jwk = ed25519Jwk(keyPair.publicKey, "device-assertion-key");
+      const client = await adminCreateClient(s.a, user.cookie, {
+        token_endpoint_auth_method: "private_key_jwt",
+        grant_types: [deviceGrant, "refresh_token"],
+        scope: "openid",
+        application_type: "native",
+        jwks: { keys: [jwk] },
+      });
+      const now = Math.floor(Date.now() / 1000);
+      const makeAssertion = (aud: string, jti: string) =>
+        signClientAssertion(
+          keyPair.privateKey,
+          { alg: "EdDSA", kid: "device-assertion-key", typ: "JWT" },
+          {
+            iss: client.client_id,
+            sub: client.client_id,
+            aud,
+            iat: now,
+            exp: now + 120,
+            jti,
+          },
+        );
+      const assertionType =
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+      const wrongAudience = await postForm(s.a, "/device/code", {
+        scope: "openid",
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          tokenEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(wrongAudience.status).toBe(401);
+      expect(await wrongAudience.json()).toMatchObject({
+        error: "invalid_client",
+      });
+      const deviceCodeResponse = await postForm(s.b, "/device/code", {
+        scope: "openid",
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          deviceEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(
+        deviceCodeResponse.status,
+        await deviceCodeResponse.clone().text(),
+      ).toBe(200);
+      const deviceCode = (await deviceCodeResponse.json()) as {
+        device_code: string;
+        user_code: string;
+      };
+      const verification = await s.a.request(
+        `/device?user_code=${encodeURIComponent(deviceCode.user_code)}`,
+        {
+          method: "GET",
+          credentials: "omit",
+          headers: { cookie: user.cookie },
+        },
+      );
+      expect(verification.status).toBe(200);
+      expect(await verification.json()).toMatchObject({
+        client_id: client.client_id,
+      });
+      const approved = await postJson(
+        s.b,
+        origin,
+        "/device/approve",
+        { userCode: deviceCode.user_code },
+        { cookie: user.cookie },
+      );
+      expect(approved.status, await approved.clone().text()).toBe(200);
+      const tokenResponse = await postForm(s.a, "/oauth2/token", {
+        grant_type: deviceGrant,
+        device_code: deviceCode.device_code,
+        client_assertion_type: assertionType,
+        client_assertion: makeAssertion(
+          tokenEndpoint,
+          randomBytes(12).toString("hex"),
+        ),
+      });
+      expect(tokenResponse.status, await tokenResponse.clone().text()).toBe(200);
+      const tokens = (await tokenResponse.json()) as {
+        access_token: string;
+        token_type: string;
+      };
+      expect(tokens.token_type).toBe("Bearer");
+      expect(tokens.access_token).toBeTruthy();
     });
   },
 );
