@@ -3275,10 +3275,11 @@ export function parseJwtConfig(value: unknown): ProfileJwtConfig {
         value.jwks.jwksPath.length > 512 ||
         !value.jwks.jwksPath.startsWith("/") ||
         value.jwks.jwksPath.includes("..") ||
+        /[\s?#]/.test(value.jwks.jwksPath) ||
         hasControlCharacter(value.jwks.jwksPath)
       ) {
         throw new TypeError(
-          "jwt.jwks.jwksPath must be a non-empty path starting with '/' and not contain '..'",
+          "jwt.jwks.jwksPath must be a non-empty path starting with '/' without '..', whitespace, '?' or '#'",
         );
       }
       jwks.jwksPath = value.jwks.jwksPath;
@@ -3345,10 +3346,11 @@ export function parseJwtConfig(value: unknown): ProfileJwtConfig {
         if (
           !Number.isFinite(expiration) ||
           !Number.isInteger(expiration) ||
-          !Number.isSafeInteger(expiration)
+          !Number.isSafeInteger(expiration) ||
+          Math.abs(expiration) > 9_000_000_000_000
         ) {
           throw new TypeError(
-            "jwt.jwt.expirationTime number must be a safe integer",
+            "jwt.jwt.expirationTime number must be a safe integer within +/-9000000000000",
           );
         }
         jwtOptions.expirationTime = expiration;

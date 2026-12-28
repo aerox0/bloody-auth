@@ -550,6 +550,10 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.jwt).toMatch(/PS256/i);
     expect(matrix.claimBoundary.jwt).toMatch(/RS256/i);
     expect(matrix.claimBoundary.jwt).toMatch(/remoteUrl/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/matching pinned upstream/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/cross-host/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/large/i);
+    expect(matrix.claimBoundary.jwt).toMatch(/chunked/i);
     expect(matrix.claimBoundary.jwt).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.jwt).toMatch(/uncovered|withheld/i);
     expect(matrix.claimBoundary.jwt).toMatch(/no production|not.*production/i);
@@ -563,7 +567,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/exhausted/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/tryAgainIn/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/JWT/i);
-    expect(matrix.claimBoundary.disclosedGaps).toMatch(/remoteUrl/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/keyPairConfigs|lazy-mint/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/plugin\/client\/package exports/i);
     expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
     expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);

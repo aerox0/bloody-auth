@@ -130,6 +130,24 @@ export const jwtProfile: Profile = jwtProfileFor({
   options: cookieCacheSessionOptions,
 });
 
+export const jwtChunkedProfile: Profile = jwtProfileFor({
+  id: "jwt-chunked",
+  jwt: { sessionCookieCache: true, jwks: {}, jwt: {} },
+  options: {
+    ...cookieCacheSessionOptions,
+    user: {
+      additionalFields: {
+        bio: {
+          type: "string",
+          required: false,
+          input: true,
+          returned: true,
+        },
+      },
+    },
+  },
+});
+
 export const jwtDisabledProfile: Profile = jwtProfileFor({
   id: "jwt-disabled",
 });
@@ -160,13 +178,6 @@ export const jwtRs256Profile: Profile = jwtProfileFor({
   id: "jwt-rs256",
   jwt: {
     jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } },
-  },
-});
-
-export const jwtEddsaProfile: Profile = jwtProfileFor({
-  id: "jwt-eddsa",
-  jwt: {
-    jwks: { keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } },
   },
 });
 
