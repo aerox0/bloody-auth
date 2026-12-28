@@ -35,6 +35,7 @@ import {
   organizationMappedProfile,
   organizationMultiHookProfile,
   organizationMultiHookVetoProfile,
+  organizationMutationHooksNoTeamsProfile,
   organizationMutationHooksProfile,
   organizationNoCreateProfile,
   organizationOptionsProfile,
@@ -1264,11 +1265,14 @@ it("organization and team hook data mutations match pinned semantics", { timeout
       id?: string;
       email?: string;
       role?: string;
+      teamId?: string | null;
     };
+    expect(inviteBody.id).toBe(emits ? "hooked-invitation-id" : inviteBody.id);
     expect(inviteBody.email).toBe(
       emits ? "hooked-invitee@example.test" : "invitee@example.test",
     );
     expect(inviteBody.role).toBe(emits ? "admin" : "member");
+    expect(inviteBody.teamId).toBe(emits ? "hooked-team-id" : null);
     const inviteRows = await rowsFor(
       s,
       "invitation",
@@ -1278,6 +1282,7 @@ it("organization and team hook data mutations match pinned semantics", { timeout
       emits ? "hooked-invitee@example.test" : "invitee@example.test",
     );
     expect(inviteRows[0]!.role).toBe(emits ? "admin" : "member");
+    expect(inviteRows[0]!.teamId).toBe(emits ? "hooked-team-id" : null);
 
     const teamUpdated = await postJson(
       s.a,
@@ -1315,6 +1320,74 @@ it("organization and team hook data mutations match pinned semantics", { timeout
         ? JSON.parse(deletedBody.metadata)
         : deletedBody.metadata,
     ).toEqual(emits ? { updated: true } : { request: true });
+    if (emits) {
+      const trace = await waitForHookTrace(s, (candidate) =>
+        candidate.effects.hooks.some(
+          (hook) =>
+            hook.peer === "a" &&
+            hook.name === "organization.afterDeleteOrganization",
+        ),
+      );
+      const afterDelete = trace.effects.hooks.find(
+        (hook) =>
+          hook.peer === "a" &&
+          hook.name === "organization.afterDeleteOrganization",
+      );
+      const hookOrg = (afterDelete?.data as {
+        organization?: { id?: string; metadata?: unknown };
+      })?.organization;
+      expect(hookOrg?.id).toBe(organizationId);
+      expect(
+        typeof hookOrg?.metadata === "string"
+          ? JSON.parse(hookOrg.metadata)
+          : hookOrg?.metadata,
+      ).toEqual({ updated: true });
+    }
+  });
+
+  await runPair(organizationMutationHooksNoTeamsProfile, async (s) => {
+    await clearTables(s);
+    const origin = s.profile.origin;
+    const emits = sideEmitsEffects(s, s.a);
+    const owner = await signUpVerifiedUser(s, s.a, "mutation-no-teams-owner");
+    const created = await postJson(
+      s.a,
+      origin,
+      "/organization/create",
+      { name: "No Teams Org", slug: "no-teams-org" },
+      owner.cookie,
+    );
+    expect(created.status).toBe(200);
+    const organizationId = ((await created.json()) as { id: string }).id;
+    const invite = await postJson(
+      s.a,
+      origin,
+      "/organization/invite-member",
+      { organizationId, email: "invitee-no-teams@example.test", role: "member" },
+      owner.cookie,
+    );
+    expect(invite.status, await invite.clone().text()).toBe(200);
+    const inviteBody = (await invite.json()) as {
+      id?: string;
+      email?: string;
+      role?: string;
+      teamId?: unknown;
+    };
+    expect(inviteBody.id).toBe(
+      emits ? "hooked-invitation-no-teams" : inviteBody.id,
+    );
+    expect(inviteBody.email).toBe(
+      emits ? "hooked-no-teams@example.test" : "invitee-no-teams@example.test",
+    );
+    expect(inviteBody.role).toBe(emits ? "admin" : "member");
+    expect(inviteBody.teamId).toBeUndefined();
+    const inviteRows = await rowsFor(
+      s,
+      "invitation",
+      `"id" = '${String(inviteBody.id)}'`,
+    );
+    expect(inviteRows).toHaveLength(1);
+    expect("teamId" in inviteRows[0]!).toBe(false);
   });
 });
 

@@ -103,7 +103,7 @@ priv layer OrgTestHookServices: OrganizationServices {
         payload_json: str,
         effect_name: str,
         veto_value: Option<str>,
-        _data_json: Option<str>,
+        data_json: Option<str>,
     ) -> OrganizationHookResult {
         if effect_name == "org-veto-hook" {
             match veto_value {
@@ -114,6 +114,12 @@ priv layer OrgTestHookServices: OrganizationServices {
                     }
                 },
                 .None => (),
+            }
+        }
+        if effect_name == "org-data-hook" {
+            return OrganizationHookResult {
+                decision: .Continue,
+                data_json: data_json.clone(),
             }
         }
         OrganizationHookResult {
@@ -979,6 +985,65 @@ test "organization_role_parsing_effective_settings_and_hooks" {
     match after_ok {
         .Ok(_) => (),
         .Err(_) => assert false,
+    }
+}
+
+test "organization_hook_patch_merging_and_application" {
+    let base: Config = org_test_config()
+    let hooks: Vec<OrganizationHookEffect> = [
+        OrganizationHookEffect {
+            kind: "beforeCreateInvitation".clone(),
+            name: "org-data-hook".clone(),
+            veto_value: Option.None,
+            data_json: Option.Some("{\"role\":\"admin\",\"email\":\"hooked@example.test\"}".clone()),
+        },
+        OrganizationHookEffect {
+            kind: "beforeCreateInvitation".clone(),
+            name: "org-data-hook".clone(),
+            veto_value: Option.None,
+            data_json: Option.Some("{\"role\":\"member\",\"teamIds\":[\"team-1\"]}".clone()),
+        },
+    ]
+    let config: Config = Config {
+        organization: OrganizationSettings {
+            enabled: true,
+            hooks: hooks,
+            ..OrganizationSettings.default()
+        },
+        ..base
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), OrgTestHookServices } {
+        let patch: Option<str> = organization_before_hooks_patch(
+            config.clone(),
+            "beforeCreateInvitation".clone(),
+            "{\"invitation\":{\"role\":\"owner\"}}".clone(),
+        )?
+        let merged: str = match patch {
+            .Some(value) => value,
+            .None => {
+                assert false
+                "".clone()
+            },
+        }
+        assert merged.contains("\"email\":\"hooked@example.test\"")
+        assert merged.contains("\"role\":\"member\"")
+        assert merged.contains("\"teamIds\":[\"team-1\"]")
+        let applied: str = org_hook_apply_patch(
+            "{\"id\":\"inv-1\",\"role\":\"owner\",\"status\":\"pending\"}".clone(),
+            Option.Some("{\"role\":\"admin\",\"metadata\":{\"tier\":\"gold\"}}".clone()),
+            true,
+        )?
+        assert applied.contains("\"id\":\"inv-1\"")
+        assert applied.contains("\"status\":\"pending\"")
+        assert applied.contains("\"role\":\"admin\"")
+        assert applied.contains("\"metadata\":\"{\\\"tier\\\":\\\"gold\\\"}\"")
+        let raw_applied: str = org_hook_apply_patch(
+            "{\"id\":\"inv-2\",\"status\":\"pending\"}".clone(),
+            Option.Some("{\"metadata\":{\"tier\":\"silver\"}}".clone()),
+            false,
+        )?
+        assert raw_applied.contains("\"id\":\"inv-2\"")
+        assert raw_applied.contains("\"metadata\":{\"tier\":\"silver\"}")
     }
 }
 

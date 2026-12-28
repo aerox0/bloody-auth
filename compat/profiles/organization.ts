@@ -503,12 +503,46 @@ export const organizationMutationHooksProfile: Profile = organizationProfileFor(
       {
         hook: "organization.beforeCreateInvitation",
         name: "organization.beforeCreateInvitation",
-        data: { role: "admin", email: "hooked-invitee@example.test" },
+        data: {
+          id: "hooked-invitation-id",
+          role: "admin",
+          email: "hooked-invitee@example.test",
+          teamIds: ["hooked-team-id"],
+          teamId: "ignored-hook-team",
+        },
       },
       {
         hook: "organization.beforeUpdateTeam",
         name: "organization.beforeUpdateTeam",
         data: { name: "Hooked Updated Team" },
+      },
+      {
+        hook: "organization.afterDeleteOrganization",
+        name: "organization.afterDeleteOrganization",
+      },
+    ],
+  },
+});
+
+export const organizationMutationHooksNoTeamsProfile: Profile = organizationProfileFor({
+  id: "organization-mutation-hooks-no-teams",
+  env: ORGANIZATION_ENV,
+  organization: {
+    invitationEmail: {
+      template: ORGANIZATION_TEMPLATE,
+      effect: ORGANIZATION_EFFECT,
+    },
+    hooks: [
+      {
+        hook: "organization.beforeCreateInvitation",
+        name: "organization.beforeCreateInvitation",
+        data: {
+          id: "hooked-invitation-no-teams",
+          role: "admin",
+          email: "hooked-no-teams@example.test",
+          teamIds: ["ghost-team"],
+          teamId: "ghost-team",
+        },
       },
     ],
   },
