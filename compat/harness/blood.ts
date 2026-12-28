@@ -29,6 +29,7 @@ import {
   parsePasskeyConfig,
   parseSiweConfig,
   parseDeviceAuthorizationConfig,
+  parseOAuthProviderConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -785,6 +786,54 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "clientId",
     "scope",
   ],
+  oauthClient: [
+    "clientId",
+    "clientSecret",
+    "clientDiscoveryId",
+    "disabled",
+    "skipConsent",
+    "enableEndSession",
+    "subjectType",
+    "scopes",
+    "clientCredentialsScopes",
+    "userId",
+    "createdAt",
+    "updatedAt",
+    "name",
+    "uri",
+    "icon",
+    "contacts",
+    "tos",
+    "policy",
+    "softwareId",
+    "softwareVersion",
+    "softwareStatement",
+    "redirectUris",
+    "postLogoutRedirectUris",
+    "backchannelLogoutUri",
+    "backchannelLogoutSessionRequired",
+    "tokenEndpointAuthMethod",
+    "applicationType",
+    "jwks",
+    "jwksUri",
+    "grantTypes",
+    "responseTypes",
+    "requirePKCE",
+    "dpopBoundAccessTokens",
+    "referenceId",
+    "metadata",
+  ],
+  oauthConsent: [
+    "clientId",
+    "userId",
+    "referenceId",
+    "resources",
+    "requestedUserInfoClaims",
+    "scopes",
+    "createdAt",
+    "updatedAt",
+  ],
+  oauthClientAssertion: ["expiresAt"],
   apikey: [
     "configId",
     "name",
@@ -1522,6 +1571,30 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model: "deviceCode",
         table: deviceCodeSchema.modelName ?? "deviceCode",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  for (const model of [
+    "oauthClient",
+    "oauthConsent",
+    "oauthClientAssertion",
+  ] as const) {
+    const modelSchema = profile.oauthProvider?.schema?.[model];
+    if (!modelSchema) continue;
+    const fields =
+      modelSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            modelSchema.fields,
+            model,
+            `oauthProvider.schema.${model}.fields`,
+          );
+    if (modelSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model,
+        table: modelSchema.modelName ?? model,
         fields,
         additionalFields: [],
       });
@@ -2934,6 +3007,10 @@ function hostConfigToml(
     profile.deviceAuthorization !== undefined
       ? parseDeviceAuthorizationConfig(profile.deviceAuthorization)
       : undefined;
+  const oauthProviderConfig =
+    profile.oauthProvider !== undefined
+      ? parseOAuthProviderConfig(profile.oauthProvider)
+      : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3357,6 +3434,7 @@ function hostConfigToml(
     `passkey = ${passkeyConfig !== undefined ? "true" : "false"}`,
     `siwe = ${siweConfig !== undefined ? "true" : "false"}`,
     `device_authorization = ${deviceAuthorizationConfig !== undefined ? "true" : "false"}`,
+    `oauth_provider = ${oauthProviderConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -4142,6 +4220,166 @@ function hostConfigToml(
                 : [],
             )}`,
           );
+          return lines;
+        })()
+      : []),
+    ...(oauthProviderConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.oauth_provider]",
+            "enabled = true",
+            `login_page = ${tomlString(oauthProviderConfig.loginPage!)}`,
+            `consent_page = ${tomlString(oauthProviderConfig.consentPage!)}`,
+          ];
+          const pushArray = (key: string, value: string[] | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${JSON.stringify(value)}`);
+          };
+          const pushBool = (key: string, value: boolean | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${value ? "true" : "false"}`);
+          };
+          const pushStr = (key: string, value: string | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${tomlString(value)}`);
+          };
+          const pushNum = (key: string, value: number | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${value}`);
+          };
+          pushArray("scopes", oauthProviderConfig.scopes);
+          pushBool("require_openid", oauthProviderConfig.requireOpenId);
+          pushBool(
+            "allow_dynamic_client_registration",
+            oauthProviderConfig.allowDynamicClientRegistration,
+          );
+          pushBool(
+            "allow_unauthenticated_client_registration",
+            oauthProviderConfig.allowUnauthenticatedClientRegistration,
+          );
+          pushBool(
+            "allow_public_client_prelogin",
+            oauthProviderConfig.allowPublicClientPrelogin,
+          );
+          pushBool("disable_jwt_plugin", oauthProviderConfig.disableJwtPlugin);
+          pushArray("grant_types", oauthProviderConfig.grantTypes);
+          pushArray(
+            "allow_insecure_redirect_origins",
+            oauthProviderConfig.allowInsecureRedirectOrigins,
+          );
+          pushArray(
+            "validate_redirect_origins",
+            oauthProviderConfig.validateRedirectOrigins,
+          );
+          pushStr("pairwise_secret", oauthProviderConfig.pairwiseSecret);
+          pushArray(
+            "client_registration_default_scopes",
+            oauthProviderConfig.clientRegistrationDefaultScopes,
+          );
+          pushArray(
+            "client_registration_allowed_scopes",
+            oauthProviderConfig.clientRegistrationAllowedScopes,
+          );
+          pushBool(
+            "client_registration_require_pkce",
+            oauthProviderConfig.clientRegistrationRequirePKCE,
+          );
+          pushStr(
+            "client_registration_default_application_type",
+            oauthProviderConfig.clientRegistrationDefaultApplicationType,
+          );
+          pushNum(
+            "client_registration_client_secret_expiration",
+            oauthProviderConfig.clientRegistrationClientSecretExpiration,
+          );
+          pushStr(
+            "prefix_client_secret",
+            oauthProviderConfig.prefixClientSecret,
+          );
+          pushStr("store_client_secret", oauthProviderConfig.storeClientSecret);
+          pushArray(
+            "advertised_scopes_supported",
+            oauthProviderConfig.advertisedScopesSupported,
+          );
+          pushArray(
+            "advertised_claims_supported",
+            oauthProviderConfig.advertisedClaimsSupported,
+          );
+          pushArray(
+            "advertised_token_endpoint_auth_methods_supported",
+            oauthProviderConfig.advertisedTokenEndpointAuthMethodsSupported,
+          );
+          pushStr(
+            "client_reference_mode",
+            oauthProviderConfig.clientReferenceMode,
+          );
+          pushStr(
+            "client_reference_value",
+            oauthProviderConfig.clientReferenceValue,
+          );
+          if (oauthProviderConfig.clientPrivileges !== undefined) {
+            lines.push(
+              `client_privileges_json = ${tomlString(JSON.stringify(oauthProviderConfig.clientPrivileges))}`,
+            );
+          }
+          pushArray(
+            "trusted_client_ids",
+            oauthProviderConfig.trustedClientIds,
+          );
+          pushBool(
+            "allow_client_key_rotation",
+            oauthProviderConfig.allowClientKeyRotation,
+          );
+          pushNum(
+            "assertion_max_lifetime",
+            oauthProviderConfig.assertionMaxLifetime,
+          );
+          pushNum(
+            "assertion_clock_tolerance",
+            oauthProviderConfig.assertionClockTolerance,
+          );
+          pushNum("code_expires_in", oauthProviderConfig.codeExpiresIn);
+          if (oauthProviderConfig.signup !== undefined) {
+            pushStr("signup_page", oauthProviderConfig.signup.page);
+            pushBool(
+              "signup_should_redirect",
+              oauthProviderConfig.signup.shouldRedirect,
+            );
+            pushStr(
+              "signup_redirect_page",
+              oauthProviderConfig.signup.redirectPage,
+            );
+          }
+          if (oauthProviderConfig.selectAccount !== undefined) {
+            pushStr(
+              "select_account_page",
+              oauthProviderConfig.selectAccount.page,
+            );
+            pushBool(
+              "select_account_should_redirect",
+              oauthProviderConfig.selectAccount.shouldRedirect,
+            );
+          }
+          if (oauthProviderConfig.postLogin !== undefined) {
+            pushStr("post_login_page", oauthProviderConfig.postLogin.page);
+            if (oauthProviderConfig.postLogin.shouldRedirect !== undefined) {
+              lines.push(
+                `post_login_should_redirect = ${tomlString(
+                  typeof oauthProviderConfig.postLogin.shouldRedirect === "boolean"
+                    ? oauthProviderConfig.postLogin.shouldRedirect
+                      ? "always"
+                      : "never"
+                    : oauthProviderConfig.postLogin.shouldRedirect,
+                )}`,
+              );
+            }
+            pushStr(
+              "post_login_consent_reference_id",
+              oauthProviderConfig.postLogin.consentReferenceId,
+            );
+          }
+          if (oauthProviderConfig.initialAccessTokens !== undefined) {
+            lines.push(
+              `initial_access_tokens_json = ${tomlString(JSON.stringify(oauthProviderConfig.initialAccessTokens))}`,
+            );
+          }
           return lines;
         })()
       : []),

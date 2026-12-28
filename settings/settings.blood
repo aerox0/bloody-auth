@@ -553,6 +553,11 @@ priv fn parse_models(
             mut_models,
         )
     }
+    if features.oauth_provider {
+        mut_models = bloody_auth.apply_oauth_provider_model_entries(
+            mut_models,
+        )
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2965,6 +2970,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "passkey".clone(),
                 "siwe".clone(),
                 "device_authorization".clone(),
+                "oauth_provider".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -2997,6 +3003,11 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                     table.clone(),
                     "device_authorization",
                     defaults.device_authorization,
+                )?,
+                oauth_provider: opt_bool(
+                    table.clone(),
+                    "oauth_provider",
+                    defaults.oauth_provider,
                 )?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
@@ -5522,6 +5533,533 @@ priv fn parse_device_authorization(
     }
 }
 
+priv fn parse_oauth_provider_opt_array(
+    table: toml.Value,
+    key: str,
+) -> Option<Vec<str>> fails { HostError } {
+    match table.get(key.clone()) {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Array { items } => {
+                let out: Vec<str> = Vec.with_capacity<str>(items.len())
+                for item in items {
+                    match item {
+                        .Str { v } => out.push(v.clone()),
+                        _ => fail invalid_config(
+                            "${key} must be an array of strings",
+                        ),
+                    }
+                }
+                Option.Some(out)
+            },
+            _ => fail invalid_config("${key} must be an array of strings"),
+        },
+    }
+}
+
+priv fn parse_oauth_provider_privileges_json(
+    text: str,
+) -> (bool, Vec<str>, Vec<str>, bool) fails { HostError } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => fail invalid_config(
+            "oauth_provider client_privileges_json must be valid JSON",
+        ),
+    };
+    let mut_enabled: bool = false
+    let mut_emails: Vec<str> = Vec.new<str>()
+    let mut_roles: Vec<str> = Vec.new<str>()
+    let mut_configure: bool = true
+    match root {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let key: str = keys[i].clone()
+                if key == "enabled" {
+                    match values[i].clone() {
+                        .Bool { value } => mut_enabled = value,
+                        _ => fail invalid_config(
+                            "oauth_provider client_privileges_json enabled must be a boolean",
+                        ),
+                    }
+                } else if key == "allowedEmails" || key == "allowedRoles" {
+                    match values[i].clone() {
+                        .List { items } => {
+                            let item_index: u64 = 0u64
+                            while item_index < items.len() {
+                                match items[item_index].clone() {
+                                    .Str { value } => if key == "allowedEmails" {
+                                        mut_emails.push(value)
+                                    } else {
+                                        mut_roles.push(value)
+                                    },
+                                    _ => fail invalid_config(
+                                        "oauth_provider client_privileges_json lists must contain strings",
+                                    ),
+                                }
+                                item_index += 1u64
+                            }
+                        },
+                        _ => fail invalid_config(
+                            "oauth_provider client_privileges_json lists must be arrays",
+                        ),
+                    }
+                } else if key == "configureClientCredentialsScopes" {
+                    match values[i].clone() {
+                        .Bool { value } => mut_configure = value,
+                        _ => fail invalid_config(
+                            "oauth_provider client_privileges_json configureClientCredentialsScopes must be a boolean",
+                        ),
+                    }
+                } else {
+                    fail invalid_config(
+                        "oauth_provider client_privileges_json contains unsupported field ${key}",
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => fail invalid_config(
+            "oauth_provider client_privileges_json must be an object",
+        ),
+    }
+    (mut_enabled, mut_emails, mut_roles, mut_configure)
+}
+
+priv fn parse_oauth_provider_initial_tokens_json(
+    text: str,
+) -> Vec<bloody_auth.OAuthProviderInitialAccessToken> fails { HostError } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => fail invalid_config(
+            "oauth_provider initial_access_tokens_json must be valid JSON",
+        ),
+    };
+    let out: Vec<bloody_auth.OAuthProviderInitialAccessToken> =
+        Vec.new<bloody_auth.OAuthProviderInitialAccessToken>()
+    match root {
+        .List { items } => {
+            let item_index: u64 = 0u64
+            while item_index < items.len() {
+                match items[item_index].clone() {
+                    .Object { keys, values } => {
+                        let mut_token: Option<str> = Option.None
+                        let mut_reference: Option<str> = Option.None
+                        let i: u64 = 0u64
+                        while i < keys.len() && i < values.len() {
+                            let key: str = keys[i].clone()
+                            if key == "token" {
+                                match values[i].clone() {
+                                    .Str { value } => mut_token = Option.Some(value),
+                                    _ => fail invalid_config(
+                                        "oauth_provider initial access token must be a string",
+                                    ),
+                                }
+                            } else if key == "referenceId" {
+                                match values[i].clone() {
+                                    .Str { value } => mut_reference = Option.Some(value),
+                                    _ => fail invalid_config(
+                                        "oauth_provider initial access referenceId must be a string",
+                                    ),
+                                }
+                            } else {
+                                fail invalid_config(
+                                    "oauth_provider initial access token contains unsupported field ${key}",
+                                )
+                            }
+                            i += 1u64
+                        }
+                        let token: str = match mut_token {
+                            .Some(value) => if value.is_empty() {
+                                fail invalid_config(
+                                    "oauth_provider initial access token must be non-empty",
+                                )
+                            } else {
+                                value
+                            },
+                            .None => fail invalid_config(
+                                "oauth_provider initial access token requires token",
+                            ),
+                        };
+                        out.push(bloody_auth.OAuthProviderInitialAccessToken {
+                            token: token,
+                            reference_id: mut_reference,
+                        })
+                    },
+                    _ => fail invalid_config(
+                        "oauth_provider initial access tokens must be objects",
+                    ),
+                }
+                item_index += 1u64
+            }
+        },
+        _ => fail invalid_config(
+            "oauth_provider initial_access_tokens_json must be an array",
+        ),
+    }
+    out
+}
+
+priv fn parse_oauth_provider_redirect_mode(
+    text: str,
+) -> bloody_auth.OAuthProviderRedirectMode fails { HostError } {
+    if text == "never" {
+        .Never
+    } else if text == "always" {
+        .Always
+    } else if text == "when_no_active_organization" {
+        .WhenNoActiveOrganization
+    } else {
+        fail invalid_config(
+            "oauth_provider post_login_should_redirect must be never, always or when_no_active_organization",
+        )
+    }
+}
+
+priv fn parse_oauth_provider_reference_mode(
+    text: str,
+) -> bloody_auth.OAuthProviderReferenceMode fails { HostError } {
+    if text == "none" {
+        .None
+    } else if text == "active_organization" {
+        .ActiveOrganization
+    } else if text == "static" {
+        .Static
+    } else {
+        fail invalid_config(
+            "oauth_provider client_reference_mode must be none, active_organization or static",
+        )
+    }
+}
+
+priv fn parse_oauth_provider_settings(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.OAuthProviderSettings fails { HostError } {
+    let defaults: bloody_auth.OAuthProviderSettings =
+        bloody_auth.OAuthProviderSettings.default()
+    match table_field(auth, "oauth_provider")? {
+        .None => bloody_auth.OAuthProviderSettings {
+            enabled: features.oauth_provider,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "login_page".clone(),
+                "consent_page".clone(),
+                "scopes".clone(),
+                "require_openid".clone(),
+                "allow_dynamic_client_registration".clone(),
+                "allow_unauthenticated_client_registration".clone(),
+                "allow_public_client_prelogin".clone(),
+                "disable_jwt_plugin".clone(),
+                "grant_types".clone(),
+                "allow_insecure_redirect_origins".clone(),
+                "validate_redirect_origins".clone(),
+                "pairwise_secret".clone(),
+                "client_registration_default_scopes".clone(),
+                "client_registration_allowed_scopes".clone(),
+                "client_registration_require_pkce".clone(),
+                "client_registration_default_application_type".clone(),
+                "client_registration_client_secret_expiration".clone(),
+                "prefix_client_secret".clone(),
+                "store_client_secret".clone(),
+                "advertised_scopes_supported".clone(),
+                "advertised_claims_supported".clone(),
+                "advertised_token_endpoint_auth_methods_supported".clone(),
+                "client_reference_mode".clone(),
+                "client_reference_value".clone(),
+                "client_privileges_json".clone(),
+                "trusted_client_ids".clone(),
+                "allow_client_key_rotation".clone(),
+                "assertion_max_lifetime".clone(),
+                "assertion_clock_tolerance".clone(),
+                "code_expires_in".clone(),
+                "signup_page".clone(),
+                "signup_should_redirect".clone(),
+                "signup_redirect_page".clone(),
+                "select_account_page".clone(),
+                "select_account_should_redirect".clone(),
+                "post_login_page".clone(),
+                "post_login_should_redirect".clone(),
+                "post_login_consent_reference_id".clone(),
+                "initial_access_tokens_json".clone(),
+            ], "auth.oauth_provider")?
+            let store_explicit: bool = table.get("store_client_secret") is .Some(_)
+            let store_text: str = opt_str(
+                table.clone(),
+                "store_client_secret",
+                "hashed".clone(),
+            )?
+            let store: bloody_auth.OAuthProviderClientSecretStore =
+                if store_text == "hashed" {
+                    .Hashed
+                } else if store_text == "encrypted" {
+                    .Encrypted
+                } else {
+                    fail invalid_config(
+                        "oauth_provider store_client_secret must be hashed or encrypted",
+                    )
+                };
+            let (privileges_enabled, privileges_emails, privileges_roles, privileges_configure): (
+                bool,
+                Vec<str>,
+                Vec<str>,
+                bool,
+            ) = match table.get("client_privileges_json") {
+                .None => (
+                    false,
+                    Vec.new<str>(),
+                    Vec.new<str>(),
+                    true,
+                ),
+                .Some(value) => match value {
+                    .Str { v } => if v.is_empty() {
+                        (false, Vec.new<str>(), Vec.new<str>(), true)
+                    } else {
+                        parse_oauth_provider_privileges_json(v)?
+                    },
+                    _ => fail invalid_config(
+                        "client_privileges_json must be a string",
+                    ),
+                },
+            };
+            let initial_tokens: Vec<bloody_auth.OAuthProviderInitialAccessToken> =
+                match table.get("initial_access_tokens_json") {
+                    .None => Vec.new<bloody_auth.OAuthProviderInitialAccessToken>(),
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            Vec.new<bloody_auth.OAuthProviderInitialAccessToken>()
+                        } else {
+                            parse_oauth_provider_initial_tokens_json(v)?
+                        },
+                        _ => fail invalid_config(
+                            "initial_access_tokens_json must be a string",
+                        ),
+                    },
+                };
+            let application_type: str = opt_str(
+                table.clone(),
+                "client_registration_default_application_type",
+                defaults.client_registration_default_application_type.clone(),
+            )?;
+            if application_type != "web"
+                && application_type != "native"
+                && application_type != "infer"
+            {
+                fail invalid_config(
+                    "oauth_provider client_registration_default_application_type must be web, native or infer",
+                )
+            }
+            let post_login_mode: bloody_auth.OAuthProviderRedirectMode =
+                parse_oauth_provider_redirect_mode(opt_str(
+                    table.clone(),
+                    "post_login_should_redirect",
+                    "never".clone(),
+                )?)?
+            let consent_reference_id: str = opt_str(
+                table.clone(),
+                "post_login_consent_reference_id",
+                "none".clone(),
+            )?;
+            if consent_reference_id != "none"
+                && consent_reference_id != "active_organization"
+            {
+                fail invalid_config(
+                    "oauth_provider post_login_consent_reference_id must be none or active_organization",
+                )
+            }
+            let reference_mode: bloody_auth.OAuthProviderReferenceMode =
+                parse_oauth_provider_reference_mode(opt_str(
+                    table.clone(),
+                    "client_reference_mode",
+                    "none".clone(),
+                )?)?
+            bloody_auth.OAuthProviderSettings {
+                enabled: opt_bool(
+                    table.clone(),
+                    "enabled",
+                    features.oauth_provider,
+                )?,
+                login_page: opt_str(
+                    table.clone(),
+                    "login_page",
+                    defaults.login_page.clone(),
+                )?,
+                consent_page: opt_str(
+                    table.clone(),
+                    "consent_page",
+                    defaults.consent_page.clone(),
+                )?,
+                scopes: opt_str_array(
+                    table.clone(),
+                    "scopes",
+                    defaults.scopes.clone(),
+                )?,
+                require_openid: opt_bool(
+                    table.clone(),
+                    "require_openid",
+                    defaults.require_openid,
+                )?,
+                allow_dynamic_client_registration: opt_bool(
+                    table.clone(),
+                    "allow_dynamic_client_registration",
+                    defaults.allow_dynamic_client_registration,
+                )?,
+                allow_unauthenticated_client_registration: opt_bool(
+                    table.clone(),
+                    "allow_unauthenticated_client_registration",
+                    defaults.allow_unauthenticated_client_registration,
+                )?,
+                allow_public_client_prelogin: opt_bool(
+                    table.clone(),
+                    "allow_public_client_prelogin",
+                    defaults.allow_public_client_prelogin,
+                )?,
+                disable_jwt_plugin: opt_bool(
+                    table.clone(),
+                    "disable_jwt_plugin",
+                    defaults.disable_jwt_plugin,
+                )?,
+                grant_types: opt_str_array(
+                    table.clone(),
+                    "grant_types",
+                    defaults.grant_types.clone(),
+                )?,
+                allow_insecure_redirect_origins: opt_str_array(
+                    table.clone(),
+                    "allow_insecure_redirect_origins",
+                    defaults.allow_insecure_redirect_origins.clone(),
+                )?,
+                validate_redirect_origins: opt_str_array(
+                    table.clone(),
+                    "validate_redirect_origins",
+                    defaults.validate_redirect_origins.clone(),
+                )?,
+                pairwise_secret: opt_str_option(
+                    table.clone(),
+                    "pairwise_secret".clone(),
+                )?,
+                client_registration_default_scopes:
+                    parse_oauth_provider_opt_array(
+                        table.clone(),
+                        "client_registration_default_scopes".clone(),
+                    )?,
+                client_registration_allowed_scopes:
+                    parse_oauth_provider_opt_array(
+                        table.clone(),
+                        "client_registration_allowed_scopes".clone(),
+                    )?,
+                client_registration_require_pkce: opt_bool(
+                    table.clone(),
+                    "client_registration_require_pkce",
+                    defaults.client_registration_require_pkce,
+                )?,
+                client_registration_default_application_type: application_type,
+                client_registration_client_secret_expiration:
+                    opt_u64_option(
+                        table.clone(),
+                        "client_registration_client_secret_expiration",
+                    )?,
+                prefix_client_secret: opt_str_option(
+                    table.clone(),
+                    "prefix_client_secret".clone(),
+                )?,
+                store_client_secret: store,
+                store_client_secret_explicit: store_explicit,
+                advertised_scopes_supported: parse_oauth_provider_opt_array(
+                    table.clone(),
+                    "advertised_scopes_supported".clone(),
+                )?,
+                advertised_claims_supported: parse_oauth_provider_opt_array(
+                    table.clone(),
+                    "advertised_claims_supported".clone(),
+                )?,
+                advertised_token_endpoint_auth_methods_supported:
+                    parse_oauth_provider_opt_array(
+                        table.clone(),
+                        "advertised_token_endpoint_auth_methods_supported"
+                            .clone(),
+                    )?,
+                client_reference_mode: reference_mode,
+                client_reference_value: opt_str_option(
+                    table.clone(),
+                    "client_reference_value".clone(),
+                )?,
+                client_privileges_enabled: privileges_enabled,
+                client_privileges_allowed_emails: privileges_emails,
+                client_privileges_allowed_roles: privileges_roles,
+                client_privileges_configure_scopes: privileges_configure,
+                trusted_client_ids: opt_str_array(
+                    table.clone(),
+                    "trusted_client_ids",
+                    defaults.trusted_client_ids.clone(),
+                )?,
+                allow_client_key_rotation: opt_bool(
+                    table.clone(),
+                    "allow_client_key_rotation",
+                    defaults.allow_client_key_rotation,
+                )?,
+                assertion_max_lifetime_seconds: opt_u64(
+                    table.clone(),
+                    "assertion_max_lifetime",
+                    defaults.assertion_max_lifetime_seconds,
+                )?,
+                assertion_clock_tolerance_seconds: opt_u64(
+                    table.clone(),
+                    "assertion_clock_tolerance",
+                    defaults.assertion_clock_tolerance_seconds,
+                )?,
+                code_expires_in_seconds: opt_u64(
+                    table.clone(),
+                    "code_expires_in",
+                    defaults.code_expires_in_seconds,
+                )?,
+                signup_page: opt_str_option(
+                    table.clone(),
+                    "signup_page".clone(),
+                )?,
+                signup_should_redirect: opt_bool(
+                    table.clone(),
+                    "signup_should_redirect",
+                    defaults.signup_should_redirect,
+                )?,
+                signup_redirect_page: opt_str_option(
+                    table.clone(),
+                    "signup_redirect_page".clone(),
+                )?,
+                select_account_page: opt_str_option(
+                    table.clone(),
+                    "select_account_page".clone(),
+                )?,
+                select_account_should_redirect: opt_bool(
+                    table.clone(),
+                    "select_account_should_redirect",
+                    defaults.select_account_should_redirect,
+                )?,
+                post_login_page: opt_str_option(
+                    table.clone(),
+                    "post_login_page".clone(),
+                )?,
+                post_login_should_redirect: post_login_mode,
+                post_login_consent_reference_id: consent_reference_id,
+                initial_access_tokens: initial_tokens,
+            }
+        },
+    }
+}
+
 priv fn parse_multi_session(
     auth: toml.Value,
     features: bloody_auth.Features,
@@ -6840,6 +7378,7 @@ pub fn load_settings(
         "passkey".clone(),
         "siwe".clone(),
         "device_authorization".clone(),
+        "oauth_provider".clone(),
         "admin".clone(),
         "anonymous".clone(),
         "username".clone(),
@@ -6929,6 +7468,8 @@ pub fn load_settings(
         parse_siwe(auth.clone(), features.clone())?
     let device_authorization: bloody_auth.DeviceAuthorizationSettings =
         parse_device_authorization(auth.clone(), features.clone())?
+    let oauth_provider: bloody_auth.OAuthProviderSettings =
+        parse_oauth_provider_settings(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -7131,6 +7672,7 @@ pub fn load_settings(
         passkey: passkey,
         siwe: siwe,
         device_authorization: device_authorization,
+        oauth_provider: oauth_provider,
         admin: admin,
         anonymous: anonymous,
         username: username,

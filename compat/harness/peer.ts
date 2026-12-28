@@ -22,6 +22,7 @@ import {
   type ProfilePasskeyConfig,
   type ProfileSiweConfig,
   type ProfileDeviceAuthorizationConfig,
+  type ProfileOAuthProviderConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -891,6 +892,258 @@ function referenceDeviceAuthorizationPluginOptions(
       },
     };
   }
+  return options;
+}
+
+type ReferenceOAuthProviderFactory = (
+  options: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceOAuthProviderFactory(
+  _cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceOAuthProviderFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/oauth-provider/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    oauthProvider?: ReferenceOAuthProviderFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.oauthProvider ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.oauthProvider === "function"
+      ? (loaded.default.oauthProvider as ReferenceOAuthProviderFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference oauth-provider plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceOAuthProviderSchemaOption(
+  config: ProfileOAuthProviderConfig,
+): Record<string, unknown> | undefined {
+  if (!config.schema) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const model of [
+    "oauthClient",
+    "oauthConsent",
+    "oauthClientAssertion",
+  ] as const) {
+    const schema = config.schema[model];
+    if (!schema) continue;
+    out[model] = {
+      ...(schema.modelName !== undefined ? { modelName: schema.modelName } : {}),
+      ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function referenceOAuthProviderPluginOptions(
+  config: ProfileOAuthProviderConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    loginPage: config.loginPage,
+    consentPage: config.consentPage,
+  };
+  if (config.scopes !== undefined) options.scopes = [...config.scopes];
+  for (const key of [
+    "requireOpenId",
+    "allowDynamicClientRegistration",
+    "allowUnauthenticatedClientRegistration",
+    "allowPublicClientPrelogin",
+    "disableJwtPlugin",
+    "clientRegistrationRequirePKCE",
+    "allowClientKeyRotation",
+  ] as const) {
+    if (config[key] !== undefined) options[key] = config[key];
+  }
+  if (config.grantTypes !== undefined) options.grantTypes = [...config.grantTypes];
+  if (config.allowInsecureRedirectOrigins !== undefined) {
+    const origins = new Set(config.allowInsecureRedirectOrigins);
+    options.allowInsecureRedirectUri = (url: URL) => origins.has(url.origin);
+  }
+  if (config.validateRedirectOrigins !== undefined) {
+    const origins = new Set(config.validateRedirectOrigins);
+    options.validateRedirectUri = (
+      uri: string,
+      _registeredUris: readonly string[],
+      defaultResult: boolean,
+    ): boolean => {
+      if (defaultResult) return true;
+      if (uri.includes("#")) return false;
+      try {
+        const parsed = new URL(uri);
+        return (
+          parsed.protocol === "https:" &&
+          parsed.username === "" &&
+          parsed.password === "" &&
+          parsed.search === "" &&
+          parsed.hash === "" &&
+          origins.has(parsed.origin)
+        );
+      } catch {
+        return false;
+      }
+    };
+  }
+  if (config.pairwiseSecret !== undefined) {
+    options.pairwiseSecret = config.pairwiseSecret;
+  }
+  if (config.clientRegistrationDefaultScopes !== undefined) {
+    options.clientRegistrationDefaultScopes = [
+      ...config.clientRegistrationDefaultScopes,
+    ];
+  }
+  if (config.clientRegistrationAllowedScopes !== undefined) {
+    options.clientRegistrationAllowedScopes = [
+      ...config.clientRegistrationAllowedScopes,
+    ];
+  }
+  if (config.clientRegistrationDefaultApplicationType !== undefined) {
+    options.clientRegistrationDefaultApplicationType =
+      config.clientRegistrationDefaultApplicationType;
+  }
+  if (config.clientRegistrationClientSecretExpiration !== undefined) {
+    options.clientRegistrationClientSecretExpiration =
+      config.clientRegistrationClientSecretExpiration;
+  }
+  if (config.prefixClientSecret !== undefined) {
+    options.prefix = { clientSecret: config.prefixClientSecret };
+  }
+  if (config.storeClientSecret !== undefined) {
+    options.storeClientSecret = config.storeClientSecret;
+  }
+  const advertised: Record<string, unknown> = {};
+  if (config.advertisedScopesSupported !== undefined) {
+    advertised.scopes_supported = [...config.advertisedScopesSupported];
+  }
+  if (config.advertisedClaimsSupported !== undefined) {
+    advertised.claims_supported = [...config.advertisedClaimsSupported];
+  }
+  if (config.advertisedTokenEndpointAuthMethodsSupported !== undefined) {
+    advertised.token_endpoint_auth_methods_supported = [
+      ...config.advertisedTokenEndpointAuthMethodsSupported,
+    ];
+  }
+  if (Object.keys(advertised).length > 0) options.advertisedMetadata = advertised;
+  if (config.clientReferenceMode === "static") {
+    const value = config.clientReferenceValue!;
+    options.clientReference = () => value;
+  } else if (config.clientReferenceMode === "active_organization") {
+    options.clientReference = ({ session }: { session?: Record<string, unknown> }) => {
+      const active = session?.activeOrganizationId;
+      return typeof active === "string" && active.length > 0 ? active : undefined;
+    };
+  }
+  if (config.clientPrivileges !== undefined) {
+    const privileges = config.clientPrivileges;
+    if (privileges.enabled) {
+      const emails = privileges.allowedEmails ?? [];
+      const roles = privileges.allowedRoles ?? [];
+      const configureAllowed =
+        privileges.configureClientCredentialsScopes !== false;
+      options.clientPrivileges = ({
+        user,
+        action,
+      }: {
+        user?: Record<string, unknown>;
+        action: string;
+      }): boolean => {
+        if (
+          action === "configure-client-credentials-scopes" &&
+          !configureAllowed
+        ) {
+          return false;
+        }
+        const email = typeof user?.email === "string" ? user.email : "";
+        if (emails.length > 0 && !emails.includes(email)) return false;
+        if (roles.length > 0) {
+          const role = typeof user?.role === "string" ? user.role : "";
+          if (!roles.includes(role)) return false;
+        }
+        return true;
+      };
+    }
+  }
+  if (config.trustedClientIds !== undefined && config.trustedClientIds.length > 0) {
+    options.cachedTrustedClients = new Set(config.trustedClientIds);
+  }
+  if (config.assertionMaxLifetime !== undefined) {
+    options.assertionMaxLifetime = config.assertionMaxLifetime;
+  }
+  if (config.assertionClockTolerance !== undefined) {
+    options.assertionClockTolerance = config.assertionClockTolerance;
+  }
+  if (config.codeExpiresIn !== undefined) options.codeExpiresIn = config.codeExpiresIn;
+  if (config.signup !== undefined) {
+    const signup = config.signup;
+    options.signup = {
+      ...(signup.page !== undefined ? { page: signup.page } : {}),
+      ...(signup.shouldRedirect !== undefined
+        ? {
+            shouldRedirect: () =>
+              signup.shouldRedirect
+                ? (signup.redirectPage ?? true)
+                : false,
+          }
+        : {}),
+    };
+  }
+  if (config.selectAccount !== undefined) {
+    const selectAccount = config.selectAccount;
+    options.selectAccount = {
+      ...(selectAccount.page !== undefined ? { page: selectAccount.page } : {}),
+      shouldRedirect: () => selectAccount.shouldRedirect === true,
+    };
+  }
+  if (config.postLogin !== undefined) {
+    const postLogin = config.postLogin;
+    options.postLogin = {
+      page: postLogin.page,
+      shouldRedirect: ({
+        session,
+      }: {
+        session?: Record<string, unknown>;
+      }): boolean => {
+        if (postLogin.shouldRedirect === true) return true;
+        if (postLogin.shouldRedirect === false) return false;
+        if (postLogin.shouldRedirect === "when_no_active_organization") {
+          const active = session?.activeOrganizationId;
+          return typeof active !== "string" || active.length === 0;
+        }
+        return false;
+      },
+      consentReferenceId: ({
+        session,
+      }: {
+        session?: Record<string, unknown>;
+      }): string | undefined => {
+        if (postLogin.consentReferenceId !== "active_organization") {
+          return undefined;
+        }
+        const active = session?.activeOrganizationId;
+        return typeof active === "string" && active.length > 0 ? active : undefined;
+      },
+    };
+  }
+  if (config.initialAccessTokens !== undefined) {
+    const tokens = config.initialAccessTokens;
+    options.validateInitialAccessToken = ({
+      initialAccessToken,
+    }: {
+      initialAccessToken: string;
+    }): { referenceId?: string } | false => {
+      const found = tokens.find((entry) => entry.token === initialAccessToken);
+      if (!found) return false;
+      return found.referenceId !== undefined
+        ? { referenceId: found.referenceId }
+        : {};
+    };
+  }
+  const schema = referenceOAuthProviderSchemaOption(config);
+  if (schema !== undefined) options.schema = schema;
   return options;
 }
 
@@ -2454,6 +2707,16 @@ export async function migrateReference(
           ),
         ];
       }
+      if (config.oauthProvider !== undefined) {
+        const factory = await loadReferenceOAuthProviderFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceOAuthProviderPluginOptions(config.oauthProvider)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2539,6 +2802,9 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const deviceAuthorization = reference.deviceAuthorization
       ? { schema: reference.deviceAuthorization.schema }
       : undefined;
+    const oauthProvider = reference.oauthProvider
+      ? { schema: reference.oauthProvider.schema }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -2590,6 +2856,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       passkey,
       siwe,
       deviceAuthorization,
+      oauthProvider,
       organization,
       admin,
       anonymous,
@@ -7044,6 +7311,163 @@ async function runReferenceSiweDirect(
   }
 }
 
+async function runReferenceOAuthProviderDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("oauthProvider.facade.");
+  const prefix = isFacade
+    ? "oauthProvider.facade."
+    : "oauthProvider.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    adminCreateOAuthClient: "adminCreateOAuthClient",
+    adminUpdateOAuthClient: "adminUpdateOAuthClient",
+    createOAuthClient: "createOAuthClient",
+    deleteOAuthClient: "deleteOAuthClient",
+    deleteOAuthConsent: "deleteOAuthConsent",
+    getOAuthClient: "getOAuthClient",
+    getOAuthClientPublic: "getOAuthClientPublic",
+    getOAuthClientPublicPrelogin: "getOAuthClientPublicPrelogin",
+    getOAuthClients: "getOAuthClients",
+    getOAuthConsent: "getOAuthConsent",
+    getOAuthConsents: "getOAuthConsents",
+    getOAuthServerConfig: "getOAuthServerConfig",
+    getOpenIdConfig: "getOpenIdConfig",
+    oauth2Authorize: "oauth2Authorize",
+    oauth2Consent: "oauth2Consent",
+    oauth2Continue: "oauth2Continue",
+    registerOAuthClient: "registerOAuthClient",
+    rotateClientKeys: "rotateClientKeys",
+    rotateClientSecret: "rotateClientSecret",
+    updateOAuthClient: "updateOAuthClient",
+    updateOAuthConsent: "updateOAuthConsent",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown oauth-provider direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (hasHeaders) args.headers = headers;
+  const queryMethods = new Set([
+    "getOAuthClient",
+    "getOAuthClientPublic",
+    "getOAuthConsent",
+  ]);
+  const bodyMethods = new Set([
+    "adminCreateOAuthClient",
+    "adminUpdateOAuthClient",
+    "createOAuthClient",
+    "deleteOAuthClient",
+    "deleteOAuthConsent",
+    "getOAuthClientPublicPrelogin",
+    "oauth2Consent",
+    "oauth2Continue",
+    "registerOAuthClient",
+    "rotateClientKeys",
+    "rotateClientSecret",
+    "updateOAuthClient",
+    "updateOAuthConsent",
+  ]);
+  if (queryMethods.has(methodName)) {
+    const query = isRecord(input.query)
+      ? input.query
+      : isRecord(input.body)
+        ? input.body
+        : {};
+    args.query = { ...query };
+  } else if (bodyMethods.has(methodName)) {
+    args.body = isRecord(input.body) ? { ...input.body } : {};
+  } else if (methodName === "oauth2Authorize") {
+    if (isRecord(input.body)) args.body = { ...input.body };
+    if (isRecord(input.query)) args.query = { ...input.query };
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code =
+        typeof errorBody.code === "string"
+          ? errorBody.code
+          : typeof errorBody.error === "string"
+            ? errorBody.error
+            : "";
+      const message =
+        typeof errorBody.message === "string"
+          ? errorBody.message
+          : typeof errorBody.error_description === "string"
+            ? errorBody.error_description
+            : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code =
+      typeof errorBody.code === "string"
+        ? errorBody.code
+        : typeof errorBody.error === "string"
+          ? errorBody.error
+          : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof errorBody.error_description === "string"
+          ? errorBody.error_description
+          : typeof error.message === "string"
+            ? error.message
+            : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceDeviceAuthorizationDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -8850,6 +9274,20 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const oauthProviderConfig = workerConfig.profile.oauthProvider;
+          if (oauthProviderConfig) {
+            const oauthProviderFactory =
+              await loadReferenceOAuthProviderFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              oauthProviderFactory(
+                referenceOAuthProviderPluginOptions(oauthProviderConfig),
+              ),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -9486,6 +9924,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceDeviceAuthorizationDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("oauthProvider.facade.") ||
+              message.operation.startsWith("oauthProvider.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceOAuthProviderDirect(
               authApi,
               message.operation,
               message.input,

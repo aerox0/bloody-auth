@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = resolve(COMPAT_ROOT, "..");
-const BUILD_TIMEOUT_MS = 120_000;
+const BUILD_TIMEOUT_MS = 300_000;
 const LOCK_TIMEOUT_MS = 180_000;
 const STALE_LOCK_MS = 600_000;
 

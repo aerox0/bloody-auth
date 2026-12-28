@@ -117,6 +117,30 @@ const deviceAuthorizationCoveredOperations = new Set([
   "deviceDeny",
 ]);
 
+const oauthProviderCoveredOperations = new Set([
+  "adminCreateOAuthClient",
+  "adminUpdateOAuthClient",
+  "createOAuthClient",
+  "deleteOAuthClient",
+  "deleteOAuthConsent",
+  "getOAuthClient",
+  "getOAuthClientPublic",
+  "getOAuthClientPublicPrelogin",
+  "getOAuthClients",
+  "getOAuthConsent",
+  "getOAuthConsents",
+  "getOAuthServerConfig",
+  "getOpenIdConfig",
+  "oauth2Authorize",
+  "oauth2Consent",
+  "oauth2Continue",
+  "registerOAuthClient",
+  "rotateClientKeys",
+  "rotateClientSecret",
+  "updateOAuthClient",
+  "updateOAuthConsent",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -264,7 +288,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(169);
+    expect(coveredNonCore).toHaveLength(191);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -334,6 +358,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "device-authorization" &&
             row.mode === "http" &&
             deviceAuthorizationCoveredOperations.has(row.operation)) ||
+          (row.feature === "oauth-provider" &&
+            (row.mode === "http" || row.mode === "library") &&
+            oauthProviderCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -425,6 +452,11 @@ describe("versioned contract inventory", () => {
               deviceAuthorizationCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "oauth-provider" &&
+              (row.mode === "http" || row.mode === "library") &&
+              oauthProviderCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -475,6 +507,7 @@ describe("versioned contract inventory", () => {
         passkey?: string;
         siwe?: string;
         deviceAuthorization?: string;
+        oauthProvider?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -589,7 +622,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/202\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/224\/844 covered rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
     expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/getJwks\/getToken/i);
@@ -654,6 +687,23 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.deviceAuthorization).toMatch(/uncovered|withheld/i);
     expect(matrix.claimBoundary.deviceAuthorization).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.deviceAuthorization).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/Plan 05 Task 5\.7/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/22 oauth-provider/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/consent-switches-hosts|consent switches hosts/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/well-known|discovery/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/loopback|redirect/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/prompt|continue|stale/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/claims/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/consent CRUD|persisted consent/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/key rotation|jti/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/mapped\/UUID\/serial\/configured|schema CLI/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/typed fa[çc]ades|typed facades/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.scope).toMatch(/22 Plan 05 Task 5\.7 OAuth provider/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/OAuth provider Task 5\.7/i);
     expect(matrix.claimBoundary.scope).toMatch(/5 Plan 05 Task 5\.6 Device authorization/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/device-authorization|Device-authorization/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/EIP-1271/i);
@@ -721,8 +771,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/202\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/224\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/202\/844|197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -740,8 +790,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(202);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 202);
+    expect(matrix.summary.coveredRows).toBe(224);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 224);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -1299,6 +1349,39 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/JavaScript|JS/i);
       }
     }
+    const oauthProviderRows = matrix.rows.filter(
+      (row) => row.feature === "oauth-provider",
+    );
+    expect(oauthProviderRows.length).toBeGreaterThanOrEqual(22);
+    let oauthProviderCoveredCount = 0;
+    for (const row of oauthProviderRows) {
+      const covered =
+        (row.mode === "http" || row.mode === "library") &&
+        oauthProviderCoveredOperations.has(row.operation);
+      if (covered) {
+        oauthProviderCoveredCount += 1;
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("oauth_provider");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/oauth_provider.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.7/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.pairings, row.operation).toEqual([]);
+        expect(row.hosts, row.operation).toEqual([]);
+        expect(row.cases, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    expect(oauthProviderCoveredCount).toBe(22);
     const accessRows = matrix.rows.filter((row) => row.feature === "access");
     expect(accessRows).toHaveLength(2);
     expect(accessRows.every((row) => row.status === "uncovered")).toBe(true);

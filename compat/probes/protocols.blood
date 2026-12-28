@@ -18,6 +18,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("siwe.direct.")
         || operation.starts_with("deviceAuthorization.facade.")
         || operation.starts_with("deviceAuthorization.direct.")
+        || operation.starts_with("oauthProvider.facade.")
+        || operation.starts_with("oauthProvider.direct.")
 }
 
 priv fn protocols_input_error(
@@ -391,6 +393,15 @@ pub fn protocols_probe_execute(
     }
     if operation.starts_with("deviceAuthorization.".clone()) {
         return protocols_device_authorization_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("oauthProvider.".clone()) {
+        return protocols_oauth_provider_probe(
             auth,
             operation,
             input.clone(),
@@ -2034,4 +2045,428 @@ pub fn protocols_device_authorization_probe(
         .Ok(reply) => protocols_reply_envelope(reply, false),
         .Err(err) => protocols_error_envelope(err, false),
     }
+}
+
+priv fn protocols_oauth_query_json(
+    input: std.json.Value,
+    body_json: str,
+) -> str {
+    match protocols_field(input, "query".clone()) {
+        .Some(value) => match value {
+            .Object { .. } => value.encode(),
+            _ => body_json.clone(),
+        },
+        .None => body_json.clone(),
+    }
+}
+
+priv fn protocols_oauth_has_query(input: std.json.Value) -> bool {
+    match protocols_field(input, "query".clone()) {
+        .Some(.Object { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn protocols_oauth_has_body(input: std.json.Value) -> bool {
+    match protocols_field(input, "body".clone()) {
+        .Some(.Object { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn protocols_oauth_decode<T: std.Json>(
+    text: str,
+) -> Option<T> {
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    let parsed: Result<T, std.json.Bad> = try {
+        Result.Ok(std.json.decode_bytes<T>(bytes.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn protocols_oauth_probe_facade_fallback(
+    auth: bloody_auth.Auth,
+    ctx: bloody_auth.TrustedContext,
+    op_id: str,
+    payload: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, true),
+        .Err(err) => protocols_error_envelope(err, true),
+    }
+}
+
+pub fn protocols_oauth_provider_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let is_facade: bool = operation.starts_with("oauthProvider.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["oauthProvider.facade.".len..operation.len].clone()
+    } else if operation.starts_with("oauthProvider.direct.".clone()) {
+        operation["oauthProvider.direct.".len..operation.len].clone()
+    } else {
+        "".clone()
+    };
+    let mut_op_id: str = suffix.clone()
+    if suffix == "deleteOAuthClientConsent" {
+        mut_op_id = "deleteOAuthConsent".clone()
+    } else if suffix == "oauth2Authorize" {
+        mut_op_id = if protocols_oauth_has_query(input.clone()) {
+            "oauth2Authorize".clone()
+        } else if protocols_oauth_has_body(input.clone()) {
+            "oauth2AuthorizePost".clone()
+        } else {
+            "oauth2Authorize".clone()
+        }
+    }
+    let known: bool = mut_op_id == "adminCreateOAuthClient"
+        || mut_op_id == "adminUpdateOAuthClient"
+        || mut_op_id == "createOAuthClient"
+        || mut_op_id == "deleteOAuthClient"
+        || mut_op_id == "deleteOAuthConsent"
+        || mut_op_id == "getOAuthClient"
+        || mut_op_id == "getOAuthClientPublic"
+        || mut_op_id == "getOAuthClientPublicPrelogin"
+        || mut_op_id == "getOAuthClients"
+        || mut_op_id == "getOAuthConsent"
+        || mut_op_id == "getOAuthConsents"
+        || mut_op_id == "getOAuthServerConfig"
+        || mut_op_id == "getOpenIdConfig"
+        || mut_op_id == "oauth2Authorize"
+        || mut_op_id == "oauth2AuthorizePost"
+        || mut_op_id == "oauth2Consent"
+        || mut_op_id == "oauth2Continue"
+        || mut_op_id == "registerOAuthClient"
+        || mut_op_id == "rotateClientKeys"
+        || mut_op_id == "rotateClientSecret"
+        || mut_op_id == "updateOAuthClient"
+        || mut_op_id == "updateOAuthConsent";
+    if !known {
+        return Result.Err(protocols_input_error(
+            "unknown oauth-provider direct operation",
+        ))
+    }
+    let query_json: str = protocols_oauth_query_json(input.clone(), body_json.clone())
+    let query_payload: str = if protocols_oauth_has_query(input.clone()) {
+        query_json.clone()
+    } else {
+        body_json.clone()
+    }
+    if !is_facade {
+        let payload: str = if mut_op_id == "getOAuthClient"
+            || mut_op_id == "getOAuthClientPublic"
+            || mut_op_id == "getOAuthConsent"
+            || mut_op_id == "oauth2Authorize"
+        {
+            query_payload
+        } else if mut_op_id == "getOAuthClients"
+            || mut_op_id == "getOAuthConsents"
+            || mut_op_id == "getOAuthServerConfig"
+            || mut_op_id == "getOpenIdConfig"
+        {
+            "{}".clone()
+        } else {
+            body_json.clone()
+        };
+        let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.invoke(auth, ctx, mut_op_id, payload)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(reply) => protocols_reply_envelope(reply, false),
+            .Err(err) => protocols_error_envelope(err, false),
+        }
+    }
+    // Typed façade dispatch; on decode failure fall back to the operation so
+    // handler validation shapes remain identical to the reference API.
+    if mut_op_id == "adminCreateOAuthClient"
+        || mut_op_id == "createOAuthClient"
+        || mut_op_id == "registerOAuthClient"
+    {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderClientCreateInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "adminCreateOAuthClient" {
+                        bloody_auth.api_oauth_provider_admin_create_client(auth, ctx, typed)?
+                    } else if mut_op_id == "createOAuthClient" {
+                        bloody_auth.api_oauth_provider_create_client(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_register_client(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "adminUpdateOAuthClient" || mut_op_id == "updateOAuthClient" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderClientUpdateInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "adminUpdateOAuthClient" {
+                        bloody_auth.api_oauth_provider_admin_update_client(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_update_client(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "deleteOAuthClient" || mut_op_id == "rotateClientSecret" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderClientIdInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "deleteOAuthClient" {
+                        bloody_auth.api_oauth_provider_delete_client(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_rotate_client_secret(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "getOAuthClient" || mut_op_id == "getOAuthClientPublic" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderClientIdInput>(query_payload.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "getOAuthClient" {
+                        bloody_auth.api_oauth_provider_get_client(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_get_client_public(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, query_payload),
+        }
+    }
+    if mut_op_id == "getOAuthClientPublicPrelogin" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderPublicClientInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_get_client_public_prelogin(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "getOAuthClients"
+        || mut_op_id == "getOAuthConsents"
+        || mut_op_id == "getOAuthServerConfig"
+        || mut_op_id == "getOpenIdConfig"
+    {
+        let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+            let empty: bloody_auth.OAuthProviderEmptyInput = bloody_auth.OAuthProviderEmptyInput {}
+            let value: std.json.Value = if mut_op_id == "getOAuthClients" {
+                bloody_auth.api_oauth_provider_get_clients(auth, ctx, empty)?
+            } else if mut_op_id == "getOAuthConsents" {
+                bloody_auth.api_oauth_provider_get_consents(auth, ctx, empty)?
+            } else if mut_op_id == "getOAuthServerConfig" {
+                bloody_auth.api_oauth_provider_get_server_config(auth, ctx, empty)?
+            } else {
+                bloody_auth.api_oauth_provider_get_openid_config(auth, ctx, empty)?
+            };
+            Result.Ok(value)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => protocols_api_key_facade_value(value),
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    if mut_op_id == "getOAuthConsent" || mut_op_id == "deleteOAuthConsent" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderConsentIdInput>(
+            if mut_op_id == "getOAuthConsent" { query_payload } else { body_json.clone() },
+        ) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    let value: std.json.Value = if mut_op_id == "getOAuthConsent" {
+                        bloody_auth.api_oauth_provider_get_consent(auth, ctx, typed)?
+                    } else {
+                        bloody_auth.api_oauth_provider_delete_consent(auth, ctx, typed)?
+                    };
+                    Result.Ok(value)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => {
+                let payload: str = if mut_op_id == "getOAuthConsent" { query_payload } else { body_json };
+                return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, payload)
+            },
+        }
+    }
+    if mut_op_id == "updateOAuthConsent" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderConsentUpdateInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_update_consent(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "oauth2Consent" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderConsentInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_consent(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "oauth2Continue" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderContinueInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_continue(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "rotateClientKeys" {
+        match protocols_oauth_decode<bloody_auth.OAuthProviderRotateKeysInput>(body_json.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_rotate_client_keys(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, body_json),
+        }
+    }
+    if mut_op_id == "oauth2Authorize" || mut_op_id == "oauth2AuthorizePost" {
+        let source: str = if mut_op_id == "oauth2Authorize" {
+            query_payload
+        } else {
+            body_json.clone()
+        };
+        match protocols_oauth_decode<bloody_auth.OAuthProviderAuthorizeInput>(source.clone()) {
+            .Some(typed) => {
+                let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+                    Result.Ok(bloody_auth.api_oauth_provider_authorize(auth, ctx, typed)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                return match outcome {
+                    .Ok(value) => protocols_api_key_facade_value(value),
+                    .Err(err) => protocols_error_envelope(err, true),
+                }
+            },
+            .None => return protocols_oauth_probe_facade_fallback(auth, ctx, mut_op_id, source),
+        }
+    }
+    Result.Err(protocols_input_error("unknown oauth-provider direct operation"))
 }

@@ -414,6 +414,88 @@ export type ProfileDeviceAuthorizationConfig = {
   schema?: ProfileDeviceAuthorizationSchemaConfig;
 };
 
+export type ProfileOAuthProviderSchemaConfig = {
+  oauthClient?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  oauthConsent?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  oauthClientAssertion?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfileOAuthProviderPrivilegesConfig = {
+  enabled: boolean;
+  allowedEmails?: string[];
+  allowedRoles?: string[];
+  configureClientCredentialsScopes?: boolean;
+};
+
+export type ProfileOAuthProviderSignupConfig = {
+  page?: string;
+  shouldRedirect?: boolean;
+  redirectPage?: string;
+};
+
+export type ProfileOAuthProviderSelectAccountConfig = {
+  page?: string;
+  shouldRedirect?: boolean;
+};
+
+export type ProfileOAuthProviderPostLoginConfig = {
+  page: string;
+  shouldRedirect?: boolean | "when_no_active_organization";
+  consentReferenceId?: "none" | "active_organization";
+};
+
+export type ProfileOAuthProviderInitialAccessToken = {
+  token: string;
+  referenceId?: string;
+};
+
+export type ProfileOAuthProviderConfig = {
+  scopes?: string[];
+  requireOpenId?: boolean;
+  loginPage?: string;
+  consentPage?: string;
+  allowDynamicClientRegistration?: boolean;
+  allowUnauthenticatedClientRegistration?: boolean;
+  allowPublicClientPrelogin?: boolean;
+  disableJwtPlugin?: boolean;
+  grantTypes?: string[];
+  allowInsecureRedirectOrigins?: string[];
+  validateRedirectOrigins?: string[];
+  pairwiseSecret?: string;
+  clientRegistrationDefaultScopes?: string[];
+  clientRegistrationAllowedScopes?: string[];
+  clientRegistrationRequirePKCE?: boolean;
+  clientRegistrationDefaultApplicationType?: "web" | "native" | "infer";
+  clientRegistrationClientSecretExpiration?: number;
+  prefixClientSecret?: string;
+  storeClientSecret?: "hashed" | "encrypted";
+  advertisedScopesSupported?: string[];
+  advertisedClaimsSupported?: string[];
+  advertisedTokenEndpointAuthMethodsSupported?: string[];
+  clientReferenceMode?: "none" | "active_organization" | "static";
+  clientReferenceValue?: string;
+  clientPrivileges?: ProfileOAuthProviderPrivilegesConfig;
+  trustedClientIds?: string[];
+  allowClientKeyRotation?: boolean;
+  assertionMaxLifetime?: number;
+  assertionClockTolerance?: number;
+  codeExpiresIn?: number;
+  signup?: ProfileOAuthProviderSignupConfig;
+  selectAccount?: ProfileOAuthProviderSelectAccountConfig;
+  postLogin?: ProfileOAuthProviderPostLoginConfig;
+  initialAccessTokens?: ProfileOAuthProviderInitialAccessToken[];
+  schema?: ProfileOAuthProviderSchemaConfig;
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -919,6 +1001,7 @@ export type Profile = {
   passkey?: ProfilePasskeyConfig;
   siwe?: ProfileSiweConfig;
   deviceAuthorization?: ProfileDeviceAuthorizationConfig;
+  oauthProvider?: ProfileOAuthProviderConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -976,6 +1059,7 @@ const PROFILE_KEYS = new Set([
   "passkey",
   "siwe",
   "deviceAuthorization",
+  "oauthProvider",
   "twoFactor",
   "organization",
   "admin",
@@ -1014,6 +1098,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "passkey",
   "siwe",
   "deviceAuthorization",
+  "oauthProvider",
   "twoFactor",
   "organization",
   "admin",
@@ -4239,6 +4324,737 @@ export function parseDeviceAuthorizationConfig(
   }
   if (value.schema !== undefined) {
     config.schema = parseDeviceAuthorizationSchemaConfig(value.schema);
+  }
+  return config;
+}
+
+const OAUTH_PROVIDER_SCOPE_TOKEN = /^[\x21-\x7e]+$/;
+const OAUTH_PROVIDER_GRANT_TYPES = new Set([
+  "authorization_code",
+  "client_credentials",
+  "refresh_token",
+]);
+const OAUTH_PROVIDER_AUTH_METHODS = new Set([
+  "none",
+  "client_secret_basic",
+  "client_secret_post",
+  "private_key_jwt",
+]);
+
+function oauthProviderStringList(
+  value: unknown,
+  label: string,
+  maxItems: number,
+  maxLength: number,
+  options: { allowEmpty?: boolean; unique?: boolean; pattern?: RegExp } = {},
+): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of strings`);
+  }
+  if (value.length > maxItems) {
+    throw new TypeError(`${label} must have at most ${maxItems} entries`);
+  }
+  if (!options.allowEmpty && value.length === 0) {
+    throw new TypeError(`${label} must not be empty`);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of value.entries()) {
+    if (
+      typeof entry !== "string" ||
+      entry.length === 0 ||
+      entry.length > maxLength ||
+      hasControlCharacter(entry) ||
+      (options.pattern !== undefined && !options.pattern.test(entry))
+    ) {
+      throw new TypeError(`${label}[${index}] must be a bounded non-empty string`);
+    }
+    if (options.unique) {
+      if (seen.has(entry)) {
+        throw new TypeError(`${label}[${index}] must not be repeated`);
+      }
+      seen.add(entry);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function oauthProviderOriginList(
+  value: unknown,
+  label: string,
+  requireHttps: boolean,
+): string[] {
+  const list = oauthProviderStringList(value, label, 64, 2048);
+  for (const [index, entry] of list.entries()) {
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new TypeError(`${label}[${index}] must be an absolute origin`);
+    }
+    if (
+      (requireHttps && parsed.protocol !== "https:") ||
+      (!requireHttps && parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      entry !== parsed.origin
+    ) {
+      throw new TypeError(`${label}[${index}] must be an origin`);
+    }
+  }
+  return list;
+}
+
+function parseOAuthProviderSchemaConfig(
+  value: unknown,
+): ProfileOAuthProviderSchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("oauthProvider.schema must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set(["oauthClient", "oauthConsent", "oauthClientAssertion"]),
+    "oauthProvider.schema",
+  );
+  const schema: ProfileOAuthProviderSchemaConfig = {};
+  const parseModel = (
+    raw: unknown,
+    label: string,
+    allowedFields: readonly string[],
+  ): { modelName?: string; fields?: Record<string, string> } => {
+    if (!isPlainRecord(raw)) {
+      throw new TypeError(`${label} must be a plain object`);
+    }
+    assertKnownKeys(raw, new Set(["modelName", "fields"]), label);
+    const model: { modelName?: string; fields?: Record<string, string> } = {};
+    if (raw.modelName !== undefined) {
+      if (
+        typeof raw.modelName !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(raw.modelName)
+      ) {
+        throw new TypeError(`${label}.modelName must be a valid table name`);
+      }
+      model.modelName = raw.modelName;
+    }
+    if (raw.fields !== undefined) {
+      if (!isPlainRecord(raw.fields)) {
+        throw new TypeError(`${label}.fields must be a plain object`);
+      }
+      const allowed = new Set(allowedFields);
+      const fields: Record<string, string> = {};
+      for (const [canonical, column] of Object.entries(raw.fields)) {
+        if (!allowed.has(canonical)) {
+          throw new TypeError(
+            `${label}.fields.${canonical} is not a ${label.split(".").at(-1)} field`,
+          );
+        }
+        if (
+          typeof column !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+        ) {
+          throw new TypeError(
+            `${label}.fields.${canonical} must be a column name`,
+          );
+        }
+        fields[canonical] = column;
+      }
+      if (Object.keys(fields).length > 0) model.fields = fields;
+    }
+    return model;
+  };
+  if (value.oauthClient !== undefined) {
+    schema.oauthClient = parseModel(value.oauthClient, "oauthProvider.schema.oauthClient", [
+      "clientId",
+      "clientSecret",
+      "clientDiscoveryId",
+      "disabled",
+      "skipConsent",
+      "enableEndSession",
+      "subjectType",
+      "scopes",
+      "clientCredentialsScopes",
+      "userId",
+      "createdAt",
+      "updatedAt",
+      "name",
+      "uri",
+      "icon",
+      "contacts",
+      "tos",
+      "policy",
+      "softwareId",
+      "softwareVersion",
+      "softwareStatement",
+      "redirectUris",
+      "postLogoutRedirectUris",
+      "backchannelLogoutUri",
+      "backchannelLogoutSessionRequired",
+      "tokenEndpointAuthMethod",
+      "applicationType",
+      "jwks",
+      "jwksUri",
+      "grantTypes",
+      "responseTypes",
+      "requirePKCE",
+      "dpopBoundAccessTokens",
+      "referenceId",
+      "metadata",
+    ]);
+  }
+  if (value.oauthConsent !== undefined) {
+    schema.oauthConsent = parseModel(
+      value.oauthConsent,
+      "oauthProvider.schema.oauthConsent",
+      [
+        "clientId",
+        "userId",
+        "referenceId",
+        "resources",
+        "requestedUserInfoClaims",
+        "scopes",
+        "createdAt",
+        "updatedAt",
+      ],
+    );
+  }
+  if (value.oauthClientAssertion !== undefined) {
+    schema.oauthClientAssertion = parseModel(
+      value.oauthClientAssertion,
+      "oauthProvider.schema.oauthClientAssertion",
+      ["expiresAt"],
+    );
+  }
+  return schema;
+}
+
+export function parseOAuthProviderConfig(
+  value: unknown,
+): ProfileOAuthProviderConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oauthProvider must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "scopes",
+      "requireOpenId",
+      "loginPage",
+      "consentPage",
+      "allowDynamicClientRegistration",
+      "allowUnauthenticatedClientRegistration",
+      "allowPublicClientPrelogin",
+      "disableJwtPlugin",
+      "grantTypes",
+      "allowInsecureRedirectOrigins",
+      "validateRedirectOrigins",
+      "pairwiseSecret",
+      "clientRegistrationDefaultScopes",
+      "clientRegistrationAllowedScopes",
+      "clientRegistrationRequirePKCE",
+      "clientRegistrationDefaultApplicationType",
+      "clientRegistrationClientSecretExpiration",
+      "prefixClientSecret",
+      "storeClientSecret",
+      "advertisedScopesSupported",
+      "advertisedClaimsSupported",
+      "advertisedTokenEndpointAuthMethodsSupported",
+      "clientReferenceMode",
+      "clientReferenceValue",
+      "clientPrivileges",
+      "trustedClientIds",
+      "allowClientKeyRotation",
+      "assertionMaxLifetime",
+      "assertionClockTolerance",
+      "codeExpiresIn",
+      "signup",
+      "selectAccount",
+      "postLogin",
+      "initialAccessTokens",
+      "schema",
+    ]),
+    "oauthProvider",
+  );
+  rejectCallbackValue(value, "oauthProvider");
+  const config: ProfileOAuthProviderConfig = {};
+  const boolKey = (
+    key: keyof ProfileOAuthProviderConfig,
+    label: string,
+  ): void => {
+    const raw = value[key as string];
+    if (raw === undefined) return;
+    if (typeof raw !== "boolean") {
+      throw new TypeError(`oauthProvider.${label} must be a boolean`);
+    }
+    (config as Record<string, unknown>)[key as string] = raw;
+  };
+  if (value.loginPage === undefined) {
+    throw new TypeError("oauthProvider.loginPage is required");
+  }
+  if (value.consentPage === undefined) {
+    throw new TypeError("oauthProvider.consentPage is required");
+  }
+  config.loginPage = apiKeyBoundedString(
+    value.loginPage,
+    "oauthProvider.loginPage",
+    2048,
+  );
+  config.consentPage = apiKeyBoundedString(
+    value.consentPage,
+    "oauthProvider.consentPage",
+    2048,
+  );
+  if (value.scopes !== undefined) {
+    config.scopes = oauthProviderStringList(
+      value.scopes,
+      "oauthProvider.scopes",
+      64,
+      256,
+      { pattern: OAUTH_PROVIDER_SCOPE_TOKEN },
+    );
+  }
+  boolKey("requireOpenId", "requireOpenId");
+  boolKey("allowDynamicClientRegistration", "allowDynamicClientRegistration");
+  boolKey(
+    "allowUnauthenticatedClientRegistration",
+    "allowUnauthenticatedClientRegistration",
+  );
+  boolKey("allowPublicClientPrelogin", "allowPublicClientPrelogin");
+  boolKey("disableJwtPlugin", "disableJwtPlugin");
+  boolKey("clientRegistrationRequirePKCE", "clientRegistrationRequirePKCE");
+  boolKey("allowClientKeyRotation", "allowClientKeyRotation");
+  if (value.grantTypes !== undefined) {
+    const grantTypes = oauthProviderStringList(
+      value.grantTypes,
+      "oauthProvider.grantTypes",
+      16,
+      128,
+      { unique: true },
+    );
+    for (const [index, grantType] of grantTypes.entries()) {
+      if (!OAUTH_PROVIDER_GRANT_TYPES.has(grantType)) {
+        throw new TypeError(
+          `oauthProvider.grantTypes[${index}] is not supported`,
+        );
+      }
+    }
+    if (
+      grantTypes.includes("refresh_token") &&
+      !grantTypes.includes("authorization_code")
+    ) {
+      throw new TypeError(
+        "oauthProvider.grantTypes refresh_token requires authorization_code",
+      );
+    }
+    config.grantTypes = grantTypes;
+  }
+  if (value.allowInsecureRedirectOrigins !== undefined) {
+    config.allowInsecureRedirectOrigins = oauthProviderOriginList(
+      value.allowInsecureRedirectOrigins,
+      "oauthProvider.allowInsecureRedirectOrigins",
+      false,
+    );
+  }
+  if (value.validateRedirectOrigins !== undefined) {
+    config.validateRedirectOrigins = oauthProviderOriginList(
+      value.validateRedirectOrigins,
+      "oauthProvider.validateRedirectOrigins",
+      true,
+    );
+  }
+  if (value.pairwiseSecret !== undefined) {
+    if (
+      typeof value.pairwiseSecret !== "string" ||
+      value.pairwiseSecret.length < 32 ||
+      value.pairwiseSecret.length > 4096 ||
+      hasControlCharacter(value.pairwiseSecret)
+    ) {
+      throw new TypeError(
+        "oauthProvider.pairwiseSecret must be a string of at least 32 characters",
+      );
+    }
+    config.pairwiseSecret = value.pairwiseSecret;
+  }
+  for (const key of [
+    "clientRegistrationDefaultScopes",
+    "clientRegistrationAllowedScopes",
+  ] as const) {
+    if (value[key] !== undefined) {
+      config[key] = oauthProviderStringList(
+        value[key],
+        `oauthProvider.${key}`,
+        64,
+        256,
+        { pattern: OAUTH_PROVIDER_SCOPE_TOKEN },
+      );
+    }
+  }
+  if (value.clientRegistrationDefaultApplicationType !== undefined) {
+    const kind = value.clientRegistrationDefaultApplicationType;
+    if (kind !== "web" && kind !== "native" && kind !== "infer") {
+      throw new TypeError(
+        "oauthProvider.clientRegistrationDefaultApplicationType must be web, native or infer",
+      );
+    }
+    config.clientRegistrationDefaultApplicationType = kind;
+  }
+  if (value.clientRegistrationClientSecretExpiration !== undefined) {
+    config.clientRegistrationClientSecretExpiration = apiKeyInteger(
+      value.clientRegistrationClientSecretExpiration,
+      "oauthProvider.clientRegistrationClientSecretExpiration",
+      1,
+      315_576_000,
+    );
+  }
+  if (value.prefixClientSecret !== undefined) {
+    config.prefixClientSecret = apiKeyBoundedString(
+      value.prefixClientSecret,
+      "oauthProvider.prefixClientSecret",
+      128,
+    );
+  }
+  if (value.storeClientSecret !== undefined) {
+    if (
+      value.storeClientSecret !== "hashed" &&
+      value.storeClientSecret !== "encrypted"
+    ) {
+      throw new TypeError(
+        "oauthProvider.storeClientSecret must be hashed or encrypted",
+      );
+    }
+    const disableJwt = value.disableJwtPlugin === true;
+    if (disableJwt && value.storeClientSecret === "hashed") {
+      throw new TypeError(
+        "oauthProvider.storeClientSecret hashed requires the jwt plugin",
+      );
+    }
+    if (!disableJwt && value.storeClientSecret === "encrypted") {
+      throw new TypeError(
+        "oauthProvider.storeClientSecret encrypted requires disableJwtPlugin",
+      );
+    }
+    config.storeClientSecret = value.storeClientSecret;
+  }
+  for (const key of [
+    "advertisedScopesSupported",
+    "advertisedClaimsSupported",
+    "advertisedTokenEndpointAuthMethodsSupported",
+  ] as const) {
+    if (value[key] !== undefined) {
+      const list = oauthProviderStringList(
+        value[key],
+        `oauthProvider.${key}`,
+        64,
+        256,
+        { unique: key === "advertisedTokenEndpointAuthMethodsSupported" },
+      );
+      if (key === "advertisedTokenEndpointAuthMethodsSupported") {
+        for (const [index, method] of list.entries()) {
+          if (!OAUTH_PROVIDER_AUTH_METHODS.has(method)) {
+            throw new TypeError(
+              `oauthProvider.${key}[${index}] is not a supported token endpoint auth method`,
+            );
+          }
+        }
+      }
+      config[key] = list;
+    }
+  }
+  const effectiveScopes = config.scopes ?? [
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+  ];
+  if (config.requireOpenId === true && !effectiveScopes.includes("openid")) {
+    throw new TypeError("oauthProvider.requireOpenId requires openid in scopes");
+  }
+  if (config.advertisedScopesSupported !== undefined) {
+    for (const scope of config.advertisedScopesSupported) {
+      if (!effectiveScopes.includes(scope)) {
+        throw new TypeError(
+          `oauthProvider.advertisedScopesSupported ${scope} not found in scopes`,
+        );
+      }
+    }
+  }
+  if (value.clientReferenceMode !== undefined) {
+    const mode = value.clientReferenceMode;
+    if (
+      mode !== "none" &&
+      mode !== "active_organization" &&
+      mode !== "static"
+    ) {
+      throw new TypeError(
+        "oauthProvider.clientReferenceMode must be none, active_organization or static",
+      );
+    }
+    config.clientReferenceMode = mode;
+  }
+  if (value.clientReferenceValue !== undefined) {
+    if (config.clientReferenceMode !== "static") {
+      throw new TypeError(
+        "oauthProvider.clientReferenceValue requires clientReferenceMode static",
+      );
+    }
+    config.clientReferenceValue = apiKeyBoundedString(
+      value.clientReferenceValue,
+      "oauthProvider.clientReferenceValue",
+      256,
+    );
+  }
+  if (config.clientReferenceMode === "static" && !config.clientReferenceValue) {
+    throw new TypeError(
+      "oauthProvider.clientReferenceValue is required for static mode",
+    );
+  }
+  if (value.clientPrivileges !== undefined) {
+    if (!isPlainRecord(value.clientPrivileges)) {
+      throw new TypeError("oauthProvider.clientPrivileges must be a plain object");
+    }
+    assertKnownKeys(
+      value.clientPrivileges,
+      new Set([
+        "enabled",
+        "allowedEmails",
+        "allowedRoles",
+        "configureClientCredentialsScopes",
+      ]),
+      "oauthProvider.clientPrivileges",
+    );
+    rejectCallbackValue(
+      value.clientPrivileges,
+      "oauthProvider.clientPrivileges",
+    );
+    if (typeof value.clientPrivileges.enabled !== "boolean") {
+      throw new TypeError(
+        "oauthProvider.clientPrivileges.enabled must be a boolean",
+      );
+    }
+    const privileges: ProfileOAuthProviderPrivilegesConfig = {
+      enabled: value.clientPrivileges.enabled,
+    };
+    if (value.clientPrivileges.allowedEmails !== undefined) {
+      privileges.allowedEmails = oauthProviderStringList(
+        value.clientPrivileges.allowedEmails,
+        "oauthProvider.clientPrivileges.allowedEmails",
+        64,
+        320,
+        { unique: true },
+      );
+    }
+    if (value.clientPrivileges.allowedRoles !== undefined) {
+      privileges.allowedRoles = oauthProviderStringList(
+        value.clientPrivileges.allowedRoles,
+        "oauthProvider.clientPrivileges.allowedRoles",
+        32,
+        128,
+        { unique: true },
+      );
+    }
+    if (value.clientPrivileges.configureClientCredentialsScopes !== undefined) {
+      if (
+        typeof value.clientPrivileges.configureClientCredentialsScopes !==
+        "boolean"
+      ) {
+        throw new TypeError(
+          "oauthProvider.clientPrivileges.configureClientCredentialsScopes must be a boolean",
+        );
+      }
+      privileges.configureClientCredentialsScopes =
+        value.clientPrivileges.configureClientCredentialsScopes;
+    }
+    config.clientPrivileges = privileges;
+  }
+  if (value.trustedClientIds !== undefined) {
+    config.trustedClientIds = oauthProviderStringList(
+      value.trustedClientIds,
+      "oauthProvider.trustedClientIds",
+      64,
+      256,
+      { unique: true },
+    );
+  }
+  if (value.assertionMaxLifetime !== undefined) {
+    config.assertionMaxLifetime = apiKeyInteger(
+      value.assertionMaxLifetime,
+      "oauthProvider.assertionMaxLifetime",
+      1,
+      86400,
+    );
+  }
+  if (value.assertionClockTolerance !== undefined) {
+    config.assertionClockTolerance = apiKeyInteger(
+      value.assertionClockTolerance,
+      "oauthProvider.assertionClockTolerance",
+      0,
+      60,
+    );
+  }
+  if (value.codeExpiresIn !== undefined) {
+    config.codeExpiresIn = apiKeyInteger(
+      value.codeExpiresIn,
+      "oauthProvider.codeExpiresIn",
+      1,
+      315_576_000,
+    );
+  }
+  if (value.signup !== undefined) {
+    if (!isPlainRecord(value.signup)) {
+      throw new TypeError("oauthProvider.signup must be a plain object");
+    }
+    assertKnownKeys(
+      value.signup,
+      new Set(["page", "shouldRedirect", "redirectPage"]),
+      "oauthProvider.signup",
+    );
+    rejectCallbackValue(value.signup, "oauthProvider.signup");
+    const signup: ProfileOAuthProviderSignupConfig = {};
+    if (value.signup.page !== undefined) {
+      signup.page = apiKeyBoundedString(
+        value.signup.page,
+        "oauthProvider.signup.page",
+        2048,
+      );
+    }
+    if (value.signup.shouldRedirect !== undefined) {
+      if (typeof value.signup.shouldRedirect !== "boolean") {
+        throw new TypeError("oauthProvider.signup.shouldRedirect must be a boolean");
+      }
+      signup.shouldRedirect = value.signup.shouldRedirect;
+    }
+    if (value.signup.redirectPage !== undefined) {
+      signup.redirectPage = apiKeyBoundedString(
+        value.signup.redirectPage,
+        "oauthProvider.signup.redirectPage",
+        2048,
+      );
+    }
+    config.signup = signup;
+  }
+  if (value.selectAccount !== undefined) {
+    if (!isPlainRecord(value.selectAccount)) {
+      throw new TypeError("oauthProvider.selectAccount must be a plain object");
+    }
+    assertKnownKeys(
+      value.selectAccount,
+      new Set(["page", "shouldRedirect"]),
+      "oauthProvider.selectAccount",
+    );
+    rejectCallbackValue(value.selectAccount, "oauthProvider.selectAccount");
+    const selectAccount: ProfileOAuthProviderSelectAccountConfig = {};
+    if (value.selectAccount.page !== undefined) {
+      selectAccount.page = apiKeyBoundedString(
+        value.selectAccount.page,
+        "oauthProvider.selectAccount.page",
+        2048,
+      );
+    }
+    if (value.selectAccount.shouldRedirect !== undefined) {
+      if (typeof value.selectAccount.shouldRedirect !== "boolean") {
+        throw new TypeError(
+          "oauthProvider.selectAccount.shouldRedirect must be a boolean",
+        );
+      }
+      selectAccount.shouldRedirect = value.selectAccount.shouldRedirect;
+    }
+    config.selectAccount = selectAccount;
+  }
+  if (value.postLogin !== undefined) {
+    if (!isPlainRecord(value.postLogin)) {
+      throw new TypeError("oauthProvider.postLogin must be a plain object");
+    }
+    assertKnownKeys(
+      value.postLogin,
+      new Set(["page", "shouldRedirect", "consentReferenceId"]),
+      "oauthProvider.postLogin",
+    );
+    rejectCallbackValue(value.postLogin, "oauthProvider.postLogin");
+    if (value.postLogin.page === undefined) {
+      throw new TypeError("oauthProvider.postLogin.page is required");
+    }
+    const postLogin: ProfileOAuthProviderPostLoginConfig = {
+      page: apiKeyBoundedString(
+        value.postLogin.page,
+        "oauthProvider.postLogin.page",
+        2048,
+      ),
+    };
+    if (value.postLogin.shouldRedirect !== undefined) {
+      if (
+        typeof value.postLogin.shouldRedirect !== "boolean" &&
+        value.postLogin.shouldRedirect !== "when_no_active_organization"
+      ) {
+        throw new TypeError(
+          "oauthProvider.postLogin.shouldRedirect must be a boolean or when_no_active_organization",
+        );
+      }
+      postLogin.shouldRedirect = value.postLogin.shouldRedirect;
+    }
+    if (value.postLogin.consentReferenceId !== undefined) {
+      if (
+        value.postLogin.consentReferenceId !== "none" &&
+        value.postLogin.consentReferenceId !== "active_organization"
+      ) {
+        throw new TypeError(
+          "oauthProvider.postLogin.consentReferenceId must be none or active_organization",
+        );
+      }
+      postLogin.consentReferenceId = value.postLogin.consentReferenceId;
+    }
+    config.postLogin = postLogin;
+  }
+  if (value.initialAccessTokens !== undefined) {
+    if (
+      !Array.isArray(value.initialAccessTokens) ||
+      value.initialAccessTokens.length > 64
+    ) {
+      throw new TypeError(
+        "oauthProvider.initialAccessTokens must be an array of at most 64 entries",
+      );
+    }
+    const tokens: ProfileOAuthProviderInitialAccessToken[] = [];
+    const seen = new Set<string>();
+    for (const [index, raw] of value.initialAccessTokens.entries()) {
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(
+          `oauthProvider.initialAccessTokens[${index}] must be a plain object`,
+        );
+      }
+      assertKnownKeys(
+        raw,
+        new Set(["token", "referenceId"]),
+        `oauthProvider.initialAccessTokens[${index}]`,
+      );
+      rejectCallbackValue(raw, `oauthProvider.initialAccessTokens[${index}]`);
+      const token = apiKeyBoundedString(
+        raw.token,
+        `oauthProvider.initialAccessTokens[${index}].token`,
+        1024,
+      );
+      if (seen.has(token)) {
+        throw new TypeError(
+          `oauthProvider.initialAccessTokens[${index}].token must not be repeated`,
+        );
+      }
+      seen.add(token);
+      const entry: ProfileOAuthProviderInitialAccessToken = { token };
+      if (raw.referenceId !== undefined) {
+        entry.referenceId = apiKeyBoundedString(
+          raw.referenceId,
+          `oauthProvider.initialAccessTokens[${index}].referenceId`,
+          256,
+        );
+      }
+      tokens.push(entry);
+    }
+    config.initialAccessTokens = tokens;
+  }
+  if (value.schema !== undefined) {
+    config.schema = parseOAuthProviderSchemaConfig(value.schema);
   }
   return config;
 }
@@ -9039,6 +9855,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
       profile.deviceAuthorization,
     );
   }
+  if (profile.oauthProvider !== undefined) {
+    reference.oauthProvider = parseOAuthProviderConfig(profile.oauthProvider);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -9116,6 +9935,9 @@ export function validateReferenceProfile(
   if (value.siwe !== undefined) parseSiweConfig(value.siwe);
   if (value.deviceAuthorization !== undefined) {
     parseDeviceAuthorizationConfig(value.deviceAuthorization);
+  }
+  if (value.oauthProvider !== undefined) {
+    parseOAuthProviderConfig(value.oauthProvider);
   }
   const twoFactor =
     value.twoFactor !== undefined
