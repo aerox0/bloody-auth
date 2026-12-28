@@ -536,6 +536,9 @@ priv fn parse_models(
         }
         mut_models = bloody_auth.apply_two_factor_model_entries(parsed, two_factor_table)
     }
+    if features.api_key {
+        mut_models = bloody_auth.apply_api_key_model_entries(mut_models)
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2943,6 +2946,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "oauth_proxy".clone(),
                 "bearer".clone(),
                 "one_time_token".clone(),
+                "api_key".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -2967,6 +2971,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 oauth_proxy: opt_bool(table.clone(), "oauth_proxy", defaults.oauth_proxy)?,
                 bearer: opt_bool(table.clone(), "bearer", defaults.bearer)?,
                 one_time_token: opt_bool(table.clone(), "one_time_token", defaults.one_time_token)?,
+                api_key: opt_bool(table.clone(), "api_key", defaults.api_key)?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
                 username: opt_bool(table.clone(), "username", defaults.username)?,
@@ -4155,6 +4160,429 @@ priv fn parse_one_time_token(
                     "set_ott_header_on_new_session",
                     defaults.set_ott_header_on_new_session,
                 )?,
+            }
+        },
+    }
+}
+
+priv fn parse_api_key_headers(
+    table: toml.Value,
+    key: str,
+    fallback: Vec<str>,
+) -> Vec<str> fails { HostError } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(value) => match value {
+            .Str { v } => {
+                let out: Vec<str> = Vec.new<str>()
+                out.push(v.clone())
+                out
+            },
+            .Array { items } => {
+                let out: Vec<str> = Vec.new<str>()
+                for item in items {
+                    match item {
+                        .Str { v } => out.push(v.clone()),
+                        _ => fail invalid_config("${key} must be a string or array of strings"),
+                    }
+                }
+                out
+            },
+            _ => fail invalid_config("${key} must be a string or array of strings"),
+        },
+    }
+}
+
+priv fn parse_api_key_storage(text: str) -> bloody_auth.ApiKeyStorageMode fails { HostError } {
+    if text == "database" {
+        .Database
+    } else if text == "secondary-storage" {
+        fail invalid_config("api-key secondary storage is not supported")
+    } else {
+        fail invalid_config("unknown api-key storage mode")
+    }
+}
+
+priv fn parse_api_key_references(text: str) -> bloody_auth.ApiKeyReferences fails { HostError } {
+    if text == "user" {
+        .User
+    } else if text == "organization" {
+        .Organization
+    } else {
+        fail invalid_config("unknown api-key references type")
+    }
+}
+
+priv fn parse_api_key_generator_kind(text: str) -> bloody_auth.ApiKeyGeneratorKind fails { HostError } {
+    if text == "default" {
+        .Default
+    } else if text == "fixed" {
+        .Fixed
+    } else if text == "prefix" {
+        .Prefix
+    } else if text == "suffix" {
+        .Suffix
+    } else {
+        fail invalid_config("unknown api-key key generator kind")
+    }
+}
+
+priv fn parse_api_key_default_permissions(
+    text: str,
+) -> Option<Vec<bloody_auth.AccessStatement>> fails { HostError } {
+    if text.is_empty() {
+        return Option.None
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => fail invalid_config("default_permissions_json must be valid JSON")
+    };
+    let root: std.json.Value = match parsed {
+        .Ok(value) => value,
+        .Err(_) => fail invalid_config("default_permissions_json must be valid JSON"),
+    };
+    match root {
+        .Object { keys, values } => {
+            let out: Vec<bloody_auth.AccessStatement> = Vec.new<bloody_auth.AccessStatement>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let actions: Vec<str> = Vec.new<str>()
+                match values[i].clone() {
+                    .List { items } => {
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            match items[j].clone() {
+                                .Str { value } => actions.push(value),
+                                _ => fail invalid_config(
+                                    "default_permissions_json must be an object of string arrays",
+                                ),
+                            }
+                            j += 1u64
+                        }
+                    },
+                    _ => fail invalid_config(
+                        "default_permissions_json must be an object of string arrays",
+                    ),
+                }
+                out.push(bloody_auth.AccessStatement {
+                    resource: keys[i].clone(),
+                    actions: actions,
+                })
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => fail invalid_config(
+            "default_permissions_json must be an object of string arrays",
+        ),
+    }
+}
+
+priv fn parse_api_key_configuration(
+    table: toml.Value,
+    require_config_id: bool,
+    allow_enabled: bool,
+) -> bloody_auth.ApiKeyConfiguration fails { HostError } {
+    let defaults: bloody_auth.ApiKeyConfiguration =
+        bloody_auth.ApiKeyConfiguration.default()
+    let mut_allowed: Vec<str> = [
+        "config_id".clone(),
+        "api_key_headers".clone(),
+        "disable_key_hashing".clone(),
+        "starting_characters_should_store".clone(),
+        "starting_characters_length".clone(),
+        "default_key_length".clone(),
+        "default_prefix".clone(),
+        "maximum_prefix_length".clone(),
+        "minimum_prefix_length".clone(),
+        "require_name".clone(),
+        "maximum_name_length".clone(),
+        "minimum_name_length".clone(),
+        "enable_metadata".clone(),
+        "key_expiration_default_expires_in".clone(),
+        "key_expiration_disable_custom_expires_time".clone(),
+        "key_expiration_max_expires_in".clone(),
+        "key_expiration_min_expires_in".clone(),
+        "rate_limit_enabled".clone(),
+        "rate_limit_time_window".clone(),
+        "rate_limit_max_requests".clone(),
+        "enable_session_for_api_keys".clone(),
+        "default_permissions_json".clone(),
+        "key_generator_kind".clone(),
+        "key_generator_value".clone(),
+        "storage".clone(),
+        "fallback_to_database".clone(),
+        "defer_updates".clone(),
+        "references".clone(),
+    ]
+    if allow_enabled {
+        mut_allowed.push("enabled".clone())
+    }
+    check_keys(table.clone(), mut_allowed, "auth.api_key")?
+    let config_id: Option<str> = match table.get("config_id") {
+        .None => {
+            if require_config_id {
+                fail invalid_config("api-key configuration requires config_id")
+            }
+            Option.None
+        },
+        .Some(value) => match value {
+            .Str { v } => if v.is_empty() {
+                fail invalid_config("api-key config_id must be non-empty")
+            } else {
+                Option.Some(v.clone())
+            },
+            _ => fail invalid_config("config_id must be a string"),
+        },
+    };
+    let default_prefix: Option<str> = match table.get("default_prefix") {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Str { v } => Option.Some(v.clone()),
+            _ => fail invalid_config("default_prefix must be a string"),
+        },
+    };
+    let key_expiration_default_expires_in: Option<u64> =
+        opt_u64_option(table.clone(), "key_expiration_default_expires_in")?
+    let default_permissions_json: str = opt_str(
+        table.clone(),
+        "default_permissions_json",
+        "".clone(),
+    )?
+    let default_permissions: Option<Vec<bloody_auth.AccessStatement>> =
+        parse_api_key_default_permissions(default_permissions_json)?
+    let storage: bloody_auth.ApiKeyStorageMode = parse_api_key_storage(
+        opt_str(table.clone(), "storage", "database".clone())?,
+    )?
+    let references: bloody_auth.ApiKeyReferences = parse_api_key_references(
+        opt_str(table.clone(), "references", "user".clone())?,
+    )?
+    let key_generator_kind: bloody_auth.ApiKeyGeneratorKind =
+        parse_api_key_generator_kind(opt_str(
+            table.clone(),
+            "key_generator_kind",
+            "default".clone(),
+        )?)?
+    bloody_auth.ApiKeyConfiguration {
+        config_id: config_id,
+        api_key_headers: parse_api_key_headers(
+            table.clone(),
+            "api_key_headers",
+            defaults.api_key_headers.clone(),
+        )?,
+        disable_key_hashing: opt_bool(table.clone(), "disable_key_hashing", false)?,
+        starting_characters_should_store: opt_bool(
+            table.clone(),
+            "starting_characters_should_store",
+            true,
+        )?,
+        starting_characters_length: opt_u64(
+            table.clone(),
+            "starting_characters_length",
+            defaults.starting_characters_length,
+        )?,
+        default_key_length: opt_u64(
+            table.clone(),
+            "default_key_length",
+            defaults.default_key_length,
+        )?,
+        default_prefix: default_prefix,
+        maximum_prefix_length: opt_u64(
+            table.clone(),
+            "maximum_prefix_length",
+            defaults.maximum_prefix_length,
+        )?,
+        minimum_prefix_length: opt_u64(
+            table.clone(),
+            "minimum_prefix_length",
+            defaults.minimum_prefix_length,
+        )?,
+        require_name: opt_bool(table.clone(), "require_name", false)?,
+        maximum_name_length: opt_u64(
+            table.clone(),
+            "maximum_name_length",
+            defaults.maximum_name_length,
+        )?,
+        minimum_name_length: opt_u64(
+            table.clone(),
+            "minimum_name_length",
+            defaults.minimum_name_length,
+        )?,
+        enable_metadata: opt_bool(table.clone(), "enable_metadata", false)?,
+        key_expiration_default_expires_in: key_expiration_default_expires_in,
+        key_expiration_disable_custom_expires_time: opt_bool(
+            table.clone(),
+            "key_expiration_disable_custom_expires_time",
+            false,
+        )?,
+        key_expiration_max_expires_in: opt_u64(
+            table.clone(),
+            "key_expiration_max_expires_in",
+            defaults.key_expiration_max_expires_in,
+        )?,
+        key_expiration_min_expires_in: opt_u64(
+            table.clone(),
+            "key_expiration_min_expires_in",
+            defaults.key_expiration_min_expires_in,
+        )?,
+        rate_limit_enabled: opt_bool(table.clone(), "rate_limit_enabled", true)?,
+        rate_limit_time_window: opt_u64(
+            table.clone(),
+            "rate_limit_time_window",
+            defaults.rate_limit_time_window,
+        )?,
+        rate_limit_max_requests: opt_u64(
+            table.clone(),
+            "rate_limit_max_requests",
+            defaults.rate_limit_max_requests,
+        )?,
+        enable_session_for_api_keys: opt_bool(
+            table.clone(),
+            "enable_session_for_api_keys",
+            false,
+        )?,
+        default_permissions: default_permissions,
+        key_generator_kind: key_generator_kind,
+        key_generator_value: opt_str(
+            table.clone(),
+            "key_generator_value",
+            "".clone(),
+        )?,
+        storage: storage,
+        fallback_to_database: opt_bool(table.clone(), "fallback_to_database", false)?,
+        defer_updates: opt_bool(table, "defer_updates", false)?,
+        references: references,
+    }
+}
+
+priv fn parse_api_key(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.ApiKeySettings fails { HostError } {
+    match table_field(auth, "api_key")? {
+        .None => {
+            let configurations: Vec<bloody_auth.ApiKeyConfiguration> =
+                Vec.new<bloody_auth.ApiKeyConfiguration>()
+            if features.api_key {
+                configurations.push(bloody_auth.ApiKeyConfiguration.default())
+            }
+            bloody_auth.ApiKeySettings {
+                enabled: features.api_key,
+                configurations: configurations,
+            }
+        },
+        .Some(table) => {
+            let mut_allowed: Vec<str> = [
+                "enabled".clone(),
+                "configs".clone(),
+                "config_id".clone(),
+                "api_key_headers".clone(),
+                "disable_key_hashing".clone(),
+                "starting_characters_should_store".clone(),
+                "starting_characters_length".clone(),
+                "default_key_length".clone(),
+                "default_prefix".clone(),
+                "maximum_prefix_length".clone(),
+                "minimum_prefix_length".clone(),
+                "require_name".clone(),
+                "maximum_name_length".clone(),
+                "minimum_name_length".clone(),
+                "enable_metadata".clone(),
+                "key_expiration_default_expires_in".clone(),
+                "key_expiration_disable_custom_expires_time".clone(),
+                "key_expiration_max_expires_in".clone(),
+                "key_expiration_min_expires_in".clone(),
+                "rate_limit_enabled".clone(),
+                "rate_limit_time_window".clone(),
+                "rate_limit_max_requests".clone(),
+                "enable_session_for_api_keys".clone(),
+                "default_permissions_json".clone(),
+                "key_generator_kind".clone(),
+                "key_generator_value".clone(),
+                "storage".clone(),
+                "fallback_to_database".clone(),
+                "defer_updates".clone(),
+                "references".clone(),
+            ]
+            check_keys(table.clone(), mut_allowed, "auth.api_key")?
+            let enabled: bool = opt_bool(table.clone(), "enabled", features.api_key)?
+            if table.get("configs") is Option.Some { .. } {
+                for key in [
+                    "config_id".clone(),
+                    "api_key_headers".clone(),
+                    "disable_key_hashing".clone(),
+                    "starting_characters_should_store".clone(),
+                    "starting_characters_length".clone(),
+                    "default_key_length".clone(),
+                    "default_prefix".clone(),
+                    "maximum_prefix_length".clone(),
+                    "minimum_prefix_length".clone(),
+                    "require_name".clone(),
+                    "maximum_name_length".clone(),
+                    "minimum_name_length".clone(),
+                    "enable_metadata".clone(),
+                    "key_expiration_default_expires_in".clone(),
+                    "key_expiration_disable_custom_expires_time".clone(),
+                    "key_expiration_max_expires_in".clone(),
+                    "key_expiration_min_expires_in".clone(),
+                    "rate_limit_enabled".clone(),
+                    "rate_limit_time_window".clone(),
+                    "rate_limit_max_requests".clone(),
+                    "enable_session_for_api_keys".clone(),
+                    "default_permissions_json".clone(),
+                    "key_generator_kind".clone(),
+                    "key_generator_value".clone(),
+                    "storage".clone(),
+                    "fallback_to_database".clone(),
+                    "defer_updates".clone(),
+                    "references".clone(),
+                ] {
+                    if table.get(key) is Option.Some { .. } {
+                        fail invalid_config(
+                            "auth.api_key cannot mix configurations with single-configuration options",
+                        )
+                    }
+                }
+                let configurations: Vec<bloody_auth.ApiKeyConfiguration> =
+                    match table.get("configs") {
+                        .Some(value) => match value {
+                            .Array { items } => {
+                                let out: Vec<bloody_auth.ApiKeyConfiguration> =
+                                    Vec.new<bloody_auth.ApiKeyConfiguration>()
+                                for item in items {
+                                    match item {
+                                        .Table { .. } => out.push(
+                                            parse_api_key_configuration(item, true, false)?,
+                                        ),
+                                        _ => fail invalid_config(
+                                            "auth.api_key.configs entries must be tables",
+                                        ),
+                                    }
+                                }
+                                out
+                            },
+                            _ => fail invalid_config(
+                                "auth.api_key.configs must be an array of tables",
+                            ),
+                        },
+                        .None => Vec.new<bloody_auth.ApiKeyConfiguration>(),
+                    }
+                return bloody_auth.ApiKeySettings {
+                    enabled: enabled,
+                    configurations: configurations,
+                }
+            }
+            let configuration: bloody_auth.ApiKeyConfiguration =
+                parse_api_key_configuration(table, false, true)?
+            let configurations: Vec<bloody_auth.ApiKeyConfiguration> =
+                Vec.new<bloody_auth.ApiKeyConfiguration>()
+            if enabled || configuration != bloody_auth.ApiKeyConfiguration.default() {
+                configurations.push(configuration)
+            }
+            bloody_auth.ApiKeySettings {
+                enabled: enabled,
+                configurations: configurations,
             }
         },
     }
@@ -5473,6 +5901,7 @@ pub fn load_settings(
         "oauth_proxy".clone(),
         "bearer".clone(),
         "one_time_token".clone(),
+        "api_key".clone(),
         "admin".clone(),
         "anonymous".clone(),
         "username".clone(),
@@ -5552,6 +5981,8 @@ pub fn load_settings(
         parse_bearer(auth.clone(), features.clone())?
     let one_time_token: bloody_auth.OneTimeTokenSettings =
         parse_one_time_token(auth.clone(), features.clone())?
+    let api_key: bloody_auth.ApiKeySettings =
+        parse_api_key(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -5749,6 +6180,7 @@ pub fn load_settings(
         oauth_proxy: oauth_proxy,
         bearer: bearer,
         one_time_token: one_time_token,
+        api_key: api_key,
         admin: admin,
         anonymous: anonymous,
         username: username,

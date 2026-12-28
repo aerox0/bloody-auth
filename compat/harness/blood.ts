@@ -24,6 +24,8 @@ import {
   parseOAuthProxyConfig,
   parseBearerConfig,
   parseOneTimeTokenConfig,
+  parseApiKeyConfig,
+  type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
   parseAdminConfig,
@@ -747,6 +749,29 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   rateLimit: ["key", "count", "lastRequest"],
+  apikey: [
+    "configId",
+    "name",
+    "start",
+    "referenceId",
+    "prefix",
+    "key",
+    "refillInterval",
+    "refillAmount",
+    "lastRefillAt",
+    "enabled",
+    "rateLimitEnabled",
+    "rateLimitTimeWindow",
+    "rateLimitMax",
+    "requestCount",
+    "remaining",
+    "lastRequest",
+    "expiresAt",
+    "createdAt",
+    "updatedAt",
+    "permissions",
+    "metadata",
+  ],
   twoFactor: [
     "secret",
     "backupCodes",
@@ -1367,6 +1392,25 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         table: modelSchema.modelName ?? model,
         fields,
         additionalFields,
+      });
+    }
+  }
+  const apiKeySchema = profile.apiKey?.schema?.apikey;
+  if (apiKeySchema) {
+    const fields =
+      apiKeySchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            apiKeySchema.fields,
+            "apikey",
+            "apiKey.schema.apikey.fields",
+          );
+    if (apiKeySchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "apikey",
+        table: apiKeySchema.modelName ?? "apikey",
+        fields,
+        additionalFields: [],
       });
     }
   }
@@ -2625,6 +2669,63 @@ function profileHasAdditionalFields(profile: Profile): boolean {
   return false;
 }
 
+function apiKeyConfigTomlLines(
+  config: ProfileApiKeyConfiguration,
+): string[] {
+  const lines: string[] = [];
+  if (config.configId !== undefined) {
+    lines.push(`config_id = ${tomlString(config.configId)}`);
+  }
+  lines.push(
+    `api_key_headers = ${JSON.stringify(config.apiKeyHeaders ?? "x-api-key")}`,
+    `disable_key_hashing = ${config.disableKeyHashing ? "true" : "false"}`,
+    `starting_characters_should_store = ${(config.startingCharactersConfig?.shouldStore ?? true) ? "true" : "false"}`,
+    `starting_characters_length = ${config.startingCharactersConfig?.charactersLength ?? 6}`,
+    `default_key_length = ${config.defaultKeyLength ?? 64}`,
+  );
+  if (config.defaultPrefix !== undefined) {
+    lines.push(`default_prefix = ${tomlString(config.defaultPrefix)}`);
+  }
+  lines.push(
+    `maximum_prefix_length = ${config.maximumPrefixLength ?? 32}`,
+    `minimum_prefix_length = ${config.minimumPrefixLength ?? 1}`,
+    `require_name = ${config.requireName ? "true" : "false"}`,
+    `maximum_name_length = ${config.maximumNameLength ?? 32}`,
+    `minimum_name_length = ${config.minimumNameLength ?? 1}`,
+    `enable_metadata = ${config.enableMetadata ? "true" : "false"}`,
+  );
+  if (
+    config.keyExpiration?.defaultExpiresIn !== undefined &&
+    config.keyExpiration.defaultExpiresIn !== null
+  ) {
+    lines.push(
+      `key_expiration_default_expires_in = ${config.keyExpiration.defaultExpiresIn}`,
+    );
+  }
+  lines.push(
+    `key_expiration_disable_custom_expires_time = ${config.keyExpiration?.disableCustomExpiresTime ? "true" : "false"}`,
+    `key_expiration_max_expires_in = ${config.keyExpiration?.maxExpiresIn ?? 365}`,
+    `key_expiration_min_expires_in = ${config.keyExpiration?.minExpiresIn ?? 1}`,
+    `rate_limit_enabled = ${(config.rateLimit?.enabled ?? true) ? "true" : "false"}`,
+    `rate_limit_time_window = ${config.rateLimit?.timeWindow ?? 86400000}`,
+    `rate_limit_max_requests = ${config.rateLimit?.maxRequests ?? 10}`,
+    `enable_session_for_api_keys = ${config.enableSessionForAPIKeys ? "true" : "false"}`,
+  );
+  if (config.permissions?.defaultPermissions !== undefined) {
+    lines.push(
+      `default_permissions_json = ${tomlString(JSON.stringify(config.permissions.defaultPermissions))}`,
+    );
+  }
+  if (config.keyGenerator !== undefined) {
+    lines.push(
+      `key_generator_kind = ${tomlString(config.keyGenerator.kind)}`,
+      `key_generator_value = ${tomlString(config.keyGenerator.value ?? "")}`,
+    );
+  }
+  lines.push(`references = ${tomlString(config.references ?? "user")}`);
+  return lines;
+}
+
 function hostConfigToml(
   profile: Profile,
   includeProbeFixtures = true,
@@ -2706,6 +2807,8 @@ function hostConfigToml(
     profile.oneTimeToken !== undefined
       ? parseOneTimeTokenConfig(profile.oneTimeToken)
       : undefined;
+  const apiKeyConfig =
+    profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3124,6 +3227,7 @@ function hostConfigToml(
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
     `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
+    `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3628,6 +3732,25 @@ function hostConfigToml(
           `generate_kind = ${tomlString(oneTimeTokenConfig.generateToken?.kind ?? "default")}`,
           `generate_value = ${tomlString(oneTimeTokenConfig.generateToken?.value ?? "")}`,
           `set_ott_header_on_new_session = ${oneTimeTokenConfig.setOttHeaderOnNewSession ? "true" : "false"}`,
+        ]
+      : []),
+    ...(apiKeyConfig !== undefined
+      ? [
+          "",
+          "[auth.api_key]",
+          "enabled = true",
+          ...(apiKeyConfig.configurations !== undefined &&
+          apiKeyConfig.configurations.length > 0
+            ? apiKeyConfig.configurations.flatMap((configuration) => [
+                "",
+                "[[auth.api_key.configs]]",
+                ...apiKeyConfigTomlLines(configuration),
+              ])
+            : apiKeyConfigTomlLines(
+                apiKeyConfig.configurations !== undefined
+                  ? {}
+                  : apiKeyConfig,
+              )),
         ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined

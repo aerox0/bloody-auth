@@ -17,6 +17,8 @@ import {
   type ProfileMagicLinkConfig,
   type ProfileBearerConfig,
   type ProfileOneTimeTokenConfig,
+  type ProfileApiKeyConfig,
+  type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
   type ProfileLastLoginMethodConfig,
@@ -383,6 +385,141 @@ function referenceOneTimeTokenPluginOptions(
     }
   }
   return options;
+}
+
+type ReferenceApiKeyFactory = (
+  configurations?: unknown,
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceApiKeyFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceApiKeyFactory> {
+  const entry = resolve(
+    dirname(cloneRequire.resolve("better-auth")),
+    "../../api-key/dist/index.mjs",
+  );
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    apiKey?: ReferenceApiKeyFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.apiKey ??
+    (isRecord(loaded.default) && typeof loaded.default.apiKey === "function"
+      ? (loaded.default.apiKey as ReferenceApiKeyFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference api-key plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceApiKeyRandomString(length: number): string {
+  const alphabet =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const maxValid = Math.floor(256 / alphabet.length) * alphabet.length;
+  let out = "";
+  while (out.length < length) {
+    for (const byte of randomBytes(Math.max(length * 2, 8))) {
+      if (byte >= maxValid) continue;
+      out += alphabet[byte % alphabet.length];
+      if (out.length >= length) break;
+    }
+  }
+  return out;
+}
+
+function referenceApiKeyConfigurationOptions(
+  config: ProfileApiKeyConfiguration,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.configId !== undefined) options.configId = config.configId;
+  if (config.apiKeyHeaders !== undefined) {
+    options.apiKeyHeaders = config.apiKeyHeaders;
+  }
+  if (config.disableKeyHashing !== undefined) {
+    options.disableKeyHashing = config.disableKeyHashing;
+  }
+  if (config.startingCharactersConfig !== undefined) {
+    options.startingCharactersConfig = config.startingCharactersConfig;
+  }
+  if (config.defaultKeyLength !== undefined) {
+    options.defaultKeyLength = config.defaultKeyLength;
+  }
+  if (config.defaultPrefix !== undefined) {
+    options.defaultPrefix = config.defaultPrefix;
+  }
+  if (config.maximumPrefixLength !== undefined) {
+    options.maximumPrefixLength = config.maximumPrefixLength;
+  }
+  if (config.minimumPrefixLength !== undefined) {
+    options.minimumPrefixLength = config.minimumPrefixLength;
+  }
+  if (config.requireName !== undefined) options.requireName = config.requireName;
+  if (config.maximumNameLength !== undefined) {
+    options.maximumNameLength = config.maximumNameLength;
+  }
+  if (config.minimumNameLength !== undefined) {
+    options.minimumNameLength = config.minimumNameLength;
+  }
+  if (config.enableMetadata !== undefined) {
+    options.enableMetadata = config.enableMetadata;
+  }
+  if (config.keyExpiration !== undefined) {
+    options.keyExpiration = config.keyExpiration;
+  }
+  if (config.rateLimit !== undefined) options.rateLimit = config.rateLimit;
+  if (config.enableSessionForAPIKeys !== undefined) {
+    options.enableSessionForAPIKeys = config.enableSessionForAPIKeys;
+  }
+  if (config.permissions?.defaultPermissions !== undefined) {
+    options.permissions = {
+      defaultPermissions: config.permissions.defaultPermissions,
+    };
+  }
+  if (config.references !== undefined) options.references = config.references;
+  if (config.keyGenerator !== undefined && config.keyGenerator.kind !== "default") {
+    const generator = config.keyGenerator;
+    const value = generator.value ?? "";
+    if (generator.kind === "fixed") {
+      options.customKeyGenerator = () => value;
+    } else if (generator.kind === "prefix") {
+      options.customKeyGenerator = ({ length }: { length: number }) =>
+        `${value}${referenceApiKeyRandomString(length)}`;
+    } else {
+      options.customKeyGenerator = ({ length }: { length: number }) =>
+        `${referenceApiKeyRandomString(length)}${value}`;
+    }
+  }
+  return options;
+}
+
+function referenceApiKeySchemaOption(
+  config: ProfileApiKeyConfig,
+): Record<string, unknown> | undefined {
+  const schema = config.schema?.apikey;
+  if (!schema) return undefined;
+  return {
+    apikey: {
+      ...(schema.modelName !== undefined ? { modelName: schema.modelName } : {}),
+      ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+    },
+  };
+}
+
+function referenceApiKeyPluginArgs(
+  config: ProfileApiKeyConfig,
+): [unknown, Record<string, unknown> | undefined] {
+  const schema = referenceApiKeySchemaOption(config);
+  if (config.configurations !== undefined) {
+    const configurations = config.configurations.map((entry) =>
+      referenceApiKeyConfigurationOptions(entry),
+    );
+    return [configurations, schema ? { schema } : undefined];
+  }
+  const options = referenceApiKeyConfigurationOptions(config);
+  if (schema) options.schema = schema;
+  return [options, undefined];
 }
 
 type ReferenceCaptchaFactory = (
@@ -1800,6 +1937,17 @@ export async function migrateReference(
           factory(referenceOneTimeTokenPluginOptions(config.oneTimeToken)),
         ];
       }
+      if (config.apiKey !== undefined) {
+        const factory = await loadReferenceApiKeyFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        const args = referenceApiKeyPluginArgs(config.apiKey);
+        options.plugins = [
+          ...existingPlugins,
+          factory(...args),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -1872,6 +2020,9 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
           schema: reference.twoFactor.schema,
         }
       : undefined;
+    const apiKey = reference.apiKey
+      ? { schema: reference.apiKey.schema }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -1918,6 +2069,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       generateId: idMode,
       plugins: options.plugins,
       twoFactor,
+      apiKey,
       organization,
       admin,
       anonymous,
@@ -5958,6 +6110,115 @@ async function runReferenceOneTimeTokenDirect(
   }
 }
 
+async function runReferenceApiKeyDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("apiKey.facade.");
+  const prefix = isFacade ? "apiKey.facade." : "apiKey.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    createApiKey: "createApiKey",
+    create: "createApiKey",
+    verifyApiKey: "verifyApiKey",
+    verify: "verifyApiKey",
+    getApiKey: "getApiKey",
+    get: "getApiKey",
+    listApiKeys: "listApiKeys",
+    list: "listApiKeys",
+    updateApiKey: "updateApiKey",
+    update: "updateApiKey",
+    deleteApiKey: "deleteApiKey",
+    delete: "deleteApiKey",
+    deleteAllExpiredApiKeys: "deleteAllExpiredApiKeys",
+    deleteAllExpired: "deleteAllExpiredApiKeys",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown api-key direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (hasHeaders) args.headers = headers;
+  if (methodName === "getApiKey" || methodName === "listApiKeys") {
+    const query = isRecord(input.query)
+      ? input.query
+      : isRecord(input.body)
+        ? input.body
+        : {};
+    args.query = query;
+  } else if (methodName !== "deleteAllExpiredApiKeys") {
+    args.body = isRecord(input.body) ? input.body : {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -7572,6 +7833,18 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const apiKeyConfig = workerConfig.profile.apiKey;
+          if (apiKeyConfig) {
+            const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            const args = referenceApiKeyPluginArgs(apiKeyConfig);
+            options.plugins = [
+              ...existingPlugins,
+              apiKeyFactory(...args),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -8126,6 +8399,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceOneTimeTokenDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("apiKey.facade.") ||
+              message.operation.startsWith("apiKey.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceApiKeyDirect(
               authApi,
               message.operation,
               message.input,

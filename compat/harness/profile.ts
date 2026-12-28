@@ -231,6 +231,62 @@ export type ProfileOneTimeTokenConfig = {
   generateToken?: ProfileOneTimeTokenTokenConfig;
 };
 
+export type ProfileApiKeyStartingCharactersConfig = {
+  shouldStore?: boolean;
+  charactersLength?: number;
+};
+
+export type ProfileApiKeyExpirationConfig = {
+  defaultExpiresIn?: number | null;
+  disableCustomExpiresTime?: boolean;
+  maxExpiresIn?: number;
+  minExpiresIn?: number;
+};
+
+export type ProfileApiKeyRateLimitConfig = {
+  enabled?: boolean;
+  timeWindow?: number;
+  maxRequests?: number;
+};
+
+export type ProfileApiKeyGeneratorConfig = {
+  kind: "default" | "fixed" | "prefix" | "suffix";
+  value?: string;
+};
+
+export type ProfileApiKeyConfiguration = {
+  configId?: string;
+  apiKeyHeaders?: string | string[];
+  disableKeyHashing?: boolean;
+  startingCharactersConfig?: ProfileApiKeyStartingCharactersConfig;
+  defaultKeyLength?: number;
+  defaultPrefix?: string;
+  maximumPrefixLength?: number;
+  minimumPrefixLength?: number;
+  requireName?: boolean;
+  maximumNameLength?: number;
+  minimumNameLength?: number;
+  enableMetadata?: boolean;
+  keyExpiration?: ProfileApiKeyExpirationConfig;
+  rateLimit?: ProfileApiKeyRateLimitConfig;
+  enableSessionForAPIKeys?: boolean;
+  permissions?: { defaultPermissions?: Record<string, string[]> };
+  keyGenerator?: ProfileApiKeyGeneratorConfig;
+  references?: "user" | "organization";
+};
+
+export type ProfileApiKeySchemaConfig = {
+  apikey?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfileApiKeyConfig = ProfileApiKeyConfiguration & {
+  configurations?: ProfileApiKeyConfiguration[];
+  schema?: ProfileApiKeySchemaConfig;
+};
+
 export type ProfileOAuthProxyConfig = {
   enabled?: boolean;
   currentURL?: string;
@@ -714,6 +770,7 @@ export type Profile = {
   oauthProxy?: ProfileOAuthProxyConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
+  apiKey?: ProfileApiKeyConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -765,6 +822,7 @@ const PROFILE_KEYS = new Set([
   "oauthProxy",
   "bearer",
   "oneTimeToken",
+  "apiKey",
   "twoFactor",
   "organization",
   "admin",
@@ -798,6 +856,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauthProxy",
   "bearer",
   "oneTimeToken",
+  "apiKey",
   "twoFactor",
   "organization",
   "admin",
@@ -2386,6 +2445,553 @@ export function parseOneTimeTokenConfig(
     };
   }
   return config;
+}
+
+export const PROFILE_API_KEY_FIELDS = [
+  "configId",
+  "name",
+  "start",
+  "referenceId",
+  "prefix",
+  "key",
+  "refillInterval",
+  "refillAmount",
+  "lastRefillAt",
+  "enabled",
+  "rateLimitEnabled",
+  "rateLimitTimeWindow",
+  "rateLimitMax",
+  "requestCount",
+  "remaining",
+  "lastRequest",
+  "expiresAt",
+  "createdAt",
+  "updatedAt",
+  "permissions",
+  "metadata",
+] as const;
+
+const API_KEY_CONFIG_KEYS = [
+  "configId",
+  "apiKeyHeaders",
+  "disableKeyHashing",
+  "startingCharactersConfig",
+  "defaultKeyLength",
+  "defaultPrefix",
+  "maximumPrefixLength",
+  "minimumPrefixLength",
+  "requireName",
+  "maximumNameLength",
+  "minimumNameLength",
+  "enableMetadata",
+  "keyExpiration",
+  "rateLimit",
+  "enableSessionForAPIKeys",
+  "permissions",
+  "keyGenerator",
+  "references",
+  "storage",
+  "fallbackToDatabase",
+  "deferUpdates",
+  "customStorage",
+  "customAPIKeyGetter",
+  "customAPIKeyValidator",
+  "customKeyGenerator",
+] as const;
+
+const API_KEY_SINGLE_KEYS = new Set<string>([
+  ...API_KEY_CONFIG_KEYS,
+  "configurations",
+  "schema",
+]);
+
+const API_KEY_COLUMN_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+
+function apiKeyBoundedString(
+  value: unknown,
+  label: string,
+  maxLength: number,
+  allowEmpty = false,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length > maxLength ||
+    (!allowEmpty && value.length === 0) ||
+    hasControlCharacter(value)
+  ) {
+    throw new TypeError(`${label} must be a bounded string`);
+  }
+  return value;
+}
+
+function apiKeyInteger(
+  value: unknown,
+  label: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new TypeError(`${label} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function parseApiKeyPermissionsRecord(
+  value: unknown,
+  label: string,
+): Record<string, string[]> {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  const out: Record<string, string[]> = {};
+  for (const [resource, rawActions] of Object.entries(value)) {
+    if (
+      resource.length === 0 ||
+      resource.length > 128 ||
+      hasControlCharacter(resource)
+    ) {
+      throw new TypeError(`${label} resource names must be bounded strings`);
+    }
+    if (!Array.isArray(rawActions)) {
+      throw new TypeError(`${label}.${resource} must be an array of strings`);
+    }
+    const actions: string[] = [];
+    for (const action of rawActions) {
+      if (
+        typeof action !== "string" ||
+        action.length === 0 ||
+        action.length > 128 ||
+        hasControlCharacter(action)
+      ) {
+        throw new TypeError(`${label}.${resource} actions must be bounded strings`);
+      }
+      actions.push(action);
+    }
+    out[resource] = actions;
+  }
+  return out;
+}
+
+function parseApiKeyConfiguration(
+  value: unknown,
+  label: string,
+  requireConfigId: boolean,
+): ProfileApiKeyConfiguration {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(value, new Set<string>(API_KEY_CONFIG_KEYS), label);
+  rejectCallbackValue(value, label);
+  for (const forbidden of [
+    "customAPIKeyGetter",
+    "customAPIKeyValidator",
+    "customStorage",
+  ] as const) {
+    if (value[forbidden] !== undefined) {
+      throw new TypeError(
+        `${label}.${forbidden} callbacks are not supported; use typed profile fixtures`,
+      );
+    }
+  }
+  if (value.storage !== undefined) {
+    if (value.storage !== "database") {
+      throw new TypeError(
+        `${label}.storage secondary-storage is not supported; only database storage is supported`,
+      );
+    }
+  }
+  for (const flag of ["fallbackToDatabase", "deferUpdates"] as const) {
+    if (value[flag] !== undefined) {
+      if (typeof value[flag] !== "boolean") {
+        throw new TypeError(`${label}.${flag} must be a boolean`);
+      }
+      if (value[flag] === true) {
+        throw new TypeError(`${label}.${flag} is not supported`);
+      }
+    }
+  }
+  const config: ProfileApiKeyConfiguration = {};
+  if (value.configId !== undefined) {
+    if (
+      typeof value.configId !== "string" ||
+      value.configId.length === 0 ||
+      value.configId.length > 128 ||
+      !/^[A-Za-z0-9_.-]+$/.test(value.configId)
+    ) {
+      throw new TypeError(`${label}.configId must be a bounded identifier`);
+    }
+    config.configId = value.configId;
+  } else if (requireConfigId) {
+    throw new TypeError(
+      `${label}.configId is required for each api-key configuration`,
+    );
+  }
+  if (value.apiKeyHeaders !== undefined) {
+    if (typeof value.apiKeyHeaders === "string") {
+      config.apiKeyHeaders = apiKeyBoundedString(
+        value.apiKeyHeaders,
+        `${label}.apiKeyHeaders`,
+        256,
+      );
+    } else if (Array.isArray(value.apiKeyHeaders)) {
+      if (value.apiKeyHeaders.length === 0 || value.apiKeyHeaders.length > 16) {
+        throw new TypeError(`${label}.apiKeyHeaders must be a non-empty array`);
+      }
+      config.apiKeyHeaders = value.apiKeyHeaders.map((entry, index) =>
+        apiKeyBoundedString(
+          entry,
+          `${label}.apiKeyHeaders[${index}]`,
+          256,
+        ),
+      );
+    } else {
+      throw new TypeError(`${label}.apiKeyHeaders must be a string or array`);
+    }
+  }
+  for (const key of [
+    "disableKeyHashing",
+    "requireName",
+    "enableMetadata",
+    "enableSessionForAPIKeys",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`${label}.${key} must be a boolean`);
+      }
+      config[key] = value[key] as boolean;
+    }
+  }
+  if (value.defaultKeyLength !== undefined) {
+    config.defaultKeyLength = apiKeyInteger(
+      value.defaultKeyLength,
+      `${label}.defaultKeyLength`,
+      1,
+      4096,
+    );
+  }
+  if (value.defaultPrefix !== undefined) {
+    config.defaultPrefix = apiKeyBoundedString(
+      value.defaultPrefix,
+      `${label}.defaultPrefix`,
+      1024,
+      true,
+    );
+  }
+  for (const key of ["maximumPrefixLength", "maximumNameLength"] as const) {
+    if (value[key] !== undefined) {
+      config[key] = apiKeyInteger(value[key], `${label}.${key}`, 0, 1024);
+    }
+  }
+  for (const key of ["minimumPrefixLength", "minimumNameLength"] as const) {
+    if (value[key] !== undefined) {
+      config[key] = apiKeyInteger(value[key], `${label}.${key}`, 0, 1024);
+    }
+  }
+  if (value.startingCharactersConfig !== undefined) {
+    if (!isPlainRecord(value.startingCharactersConfig)) {
+      throw new TypeError(
+        `${label}.startingCharactersConfig must be a plain object`,
+      );
+    }
+    assertKnownKeys(
+      value.startingCharactersConfig,
+      new Set(["shouldStore", "charactersLength"]),
+      `${label}.startingCharactersConfig`,
+    );
+    const starting: ProfileApiKeyStartingCharactersConfig = {};
+    if (value.startingCharactersConfig.shouldStore !== undefined) {
+      if (typeof value.startingCharactersConfig.shouldStore !== "boolean") {
+        throw new TypeError(
+          `${label}.startingCharactersConfig.shouldStore must be a boolean`,
+        );
+      }
+      starting.shouldStore = value.startingCharactersConfig.shouldStore;
+    }
+    if (value.startingCharactersConfig.charactersLength !== undefined) {
+      starting.charactersLength = apiKeyInteger(
+        value.startingCharactersConfig.charactersLength,
+        `${label}.startingCharactersConfig.charactersLength`,
+        0,
+        4096,
+      );
+    }
+    config.startingCharactersConfig = starting;
+  }
+  if (value.keyExpiration !== undefined) {
+    if (!isPlainRecord(value.keyExpiration)) {
+      throw new TypeError(`${label}.keyExpiration must be a plain object`);
+    }
+    assertKnownKeys(
+      value.keyExpiration,
+      new Set([
+        "defaultExpiresIn",
+        "disableCustomExpiresTime",
+        "maxExpiresIn",
+        "minExpiresIn",
+      ]),
+      `${label}.keyExpiration`,
+    );
+    const expiration: ProfileApiKeyExpirationConfig = {};
+    if (value.keyExpiration.defaultExpiresIn !== undefined) {
+      if (value.keyExpiration.defaultExpiresIn === null) {
+        expiration.defaultExpiresIn = null;
+      } else {
+        expiration.defaultExpiresIn = apiKeyInteger(
+          value.keyExpiration.defaultExpiresIn,
+          `${label}.keyExpiration.defaultExpiresIn`,
+          1,
+          315_576_000,
+        );
+      }
+    }
+    if (value.keyExpiration.disableCustomExpiresTime !== undefined) {
+      if (typeof value.keyExpiration.disableCustomExpiresTime !== "boolean") {
+        throw new TypeError(
+          `${label}.keyExpiration.disableCustomExpiresTime must be a boolean`,
+        );
+      }
+      expiration.disableCustomExpiresTime =
+        value.keyExpiration.disableCustomExpiresTime;
+    }
+    for (const key of ["maxExpiresIn", "minExpiresIn"] as const) {
+      if (value.keyExpiration[key] !== undefined) {
+        expiration[key] = apiKeyInteger(
+          value.keyExpiration[key],
+          `${label}.keyExpiration.${key}`,
+          1,
+          36500,
+        );
+      }
+    }
+    config.keyExpiration = expiration;
+  }
+  if (value.rateLimit !== undefined) {
+    if (!isPlainRecord(value.rateLimit)) {
+      throw new TypeError(`${label}.rateLimit must be a plain object`);
+    }
+    assertKnownKeys(
+      value.rateLimit,
+      new Set(["enabled", "timeWindow", "maxRequests"]),
+      `${label}.rateLimit`,
+    );
+    const rateLimit: ProfileApiKeyRateLimitConfig = {};
+    if (value.rateLimit.enabled !== undefined) {
+      if (typeof value.rateLimit.enabled !== "boolean") {
+        throw new TypeError(`${label}.rateLimit.enabled must be a boolean`);
+      }
+      rateLimit.enabled = value.rateLimit.enabled;
+    }
+    if (value.rateLimit.timeWindow !== undefined) {
+      rateLimit.timeWindow = apiKeyInteger(
+        value.rateLimit.timeWindow,
+        `${label}.rateLimit.timeWindow`,
+        1,
+        315_576_000_000,
+      );
+    }
+    if (value.rateLimit.maxRequests !== undefined) {
+      rateLimit.maxRequests = apiKeyInteger(
+        value.rateLimit.maxRequests,
+        `${label}.rateLimit.maxRequests`,
+        0,
+        1_000_000,
+      );
+    }
+    config.rateLimit = rateLimit;
+  }
+  if (value.permissions !== undefined) {
+    if (!isPlainRecord(value.permissions)) {
+      throw new TypeError(`${label}.permissions must be a plain object`);
+    }
+    assertKnownKeys(
+      value.permissions,
+      new Set(["defaultPermissions"]),
+      `${label}.permissions`,
+    );
+    if (value.permissions.defaultPermissions !== undefined) {
+      config.permissions = {
+        defaultPermissions: parseApiKeyPermissionsRecord(
+          value.permissions.defaultPermissions,
+          `${label}.permissions.defaultPermissions`,
+        ),
+      };
+    }
+  }
+  if (
+    value.keyGenerator !== undefined &&
+    value.customKeyGenerator !== undefined
+  ) {
+    throw new TypeError(
+      `${label} cannot set both keyGenerator and customKeyGenerator`,
+    );
+  }
+  const generatorSpec =
+    value.keyGenerator !== undefined
+      ? value.keyGenerator
+      : value.customKeyGenerator;
+  if (generatorSpec !== undefined) {
+    if (!isPlainRecord(generatorSpec)) {
+      throw new TypeError(
+        `${label}.keyGenerator must be a plain object typed generator; arbitrary customKeyGenerator callbacks are not supported`,
+      );
+    }
+    assertKnownKeys(
+      generatorSpec,
+      new Set(["kind", "value"]),
+      `${label}.keyGenerator`,
+    );
+    const kind = generatorSpec.kind;
+    if (
+      kind !== "default" &&
+      kind !== "fixed" &&
+      kind !== "prefix" &&
+      kind !== "suffix"
+    ) {
+      throw new TypeError(`${label}.keyGenerator.kind is not supported`);
+    }
+    let generatorValue: string | undefined;
+    if (generatorSpec.value !== undefined) {
+      generatorValue = profileOptionText(
+        generatorSpec.value,
+        `${label}.keyGenerator.value`,
+        1024,
+      );
+    }
+    if (kind === "default") {
+      if (generatorValue !== undefined && generatorValue.length > 0) {
+        throw new TypeError(
+          `${label}.keyGenerator.value must be empty for default kind`,
+        );
+      }
+    } else if (generatorValue === undefined || generatorValue.length === 0) {
+      throw new TypeError(
+        `${label}.keyGenerator.value is required for this kind`,
+      );
+    }
+    config.keyGenerator = {
+      kind,
+      ...(generatorValue !== undefined ? { value: generatorValue } : {}),
+    };
+  }
+  if (value.references !== undefined) {
+    if (value.references !== "user" && value.references !== "organization") {
+      throw new TypeError(`${label}.references must be user or organization`);
+    }
+    config.references = value.references;
+  }
+  return config;
+}
+
+function parseApiKeySchemaConfig(value: unknown): ProfileApiKeySchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("apiKey.schema must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["apikey"]), "apiKey.schema");
+  if (value.apikey === undefined) return {};
+  if (!isPlainRecord(value.apikey)) {
+    throw new TypeError("apiKey.schema.apikey must be a plain object");
+  }
+  assertKnownKeys(
+    value.apikey,
+    new Set(["modelName", "fields"]),
+    "apiKey.schema.apikey",
+  );
+  const schema: ProfileApiKeySchemaConfig = { apikey: {} };
+  if (value.apikey.modelName !== undefined) {
+    if (
+      typeof value.apikey.modelName !== "string" ||
+      !API_KEY_COLUMN_NAME.test(value.apikey.modelName)
+    ) {
+      throw new TypeError(
+        "apiKey.schema.apikey.modelName must be a valid table name",
+      );
+    }
+    schema.apikey!.modelName = value.apikey.modelName;
+  }
+  if (value.apikey.fields !== undefined) {
+    if (!isPlainRecord(value.apikey.fields)) {
+      throw new TypeError("apiKey.schema.apikey.fields must be a plain object");
+    }
+    const fields: Record<string, string> = {};
+    for (const [canonical, column] of Object.entries(value.apikey.fields)) {
+      if (
+        !(PROFILE_API_KEY_FIELDS as readonly string[]).includes(canonical)
+      ) {
+        throw new TypeError(
+          `apiKey.schema.apikey.fields.${canonical} is not an api-key field`,
+        );
+      }
+      if (
+        typeof column !== "string" ||
+        !API_KEY_COLUMN_NAME.test(column)
+      ) {
+        throw new TypeError(
+          `apiKey.schema.apikey.fields.${canonical} must be a column name`,
+        );
+      }
+      fields[canonical] = column;
+    }
+    if (Object.keys(fields).length > 0) {
+      schema.apikey!.fields = fields;
+    }
+  }
+  return schema;
+}
+
+export function parseApiKeyConfig(value: unknown): ProfileApiKeyConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile apiKey must be a plain object");
+  }
+  assertKnownKeys(value, API_KEY_SINGLE_KEYS, "apiKey");
+  rejectCallbackValue(value, "apiKey");
+  const schema =
+    value.schema !== undefined
+      ? parseApiKeySchemaConfig(value.schema)
+      : undefined;
+  if (value.configurations !== undefined) {
+    for (const key of Object.keys(value)) {
+      if (key !== "configurations" && key !== "schema") {
+        throw new TypeError(
+          `apiKey cannot mix configurations with single-configuration option ${key}`,
+        );
+      }
+    }
+    if (!Array.isArray(value.configurations)) {
+      throw new TypeError("apiKey.configurations must be an array");
+    }
+    const configurations = value.configurations.map((entry, index) =>
+      parseApiKeyConfiguration(
+        entry,
+        `apiKey.configurations[${index}]`,
+        true,
+      ),
+    );
+    const ids = configurations.map((entry) => entry.configId!);
+    if (new Set(ids).size !== ids.length) {
+      throw new TypeError(
+        "apiKey.configId must be unique for each api-key configuration",
+      );
+    }
+    return {
+      configurations,
+      ...(schema !== undefined ? { schema } : {}),
+    };
+  }
+  const singleValue: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key !== "schema") singleValue[key] = entry;
+  }
+  const single = parseApiKeyConfiguration(singleValue, "apiKey", false);
+  return {
+    ...single,
+    ...(schema !== undefined ? { schema } : {}),
+  };
 }
 
 const OAUTH_PROXY_URL_PLACEHOLDERS = /\{(?:origin|port|host)\}/g;
@@ -6915,6 +7521,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oneTimeToken !== undefined) {
     reference.oneTimeToken = parseOneTimeTokenConfig(profile.oneTimeToken);
   }
+  if (profile.apiKey !== undefined) {
+    reference.apiKey = parseApiKeyConfig(profile.apiKey);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -6986,6 +7595,7 @@ export function validateReferenceProfile(
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);
   }
+  if (value.apiKey !== undefined) parseApiKeyConfig(value.apiKey);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

@@ -76,6 +76,16 @@ const oneTimeTokenCoveredOperations = new Set([
   "verifyOneTimeToken",
 ]);
 
+const apiKeyCoveredOperations = new Set([
+  "createApiKey",
+  "deleteApiKey",
+  "getApiKey",
+  "listApiKeys",
+  "updateApiKey",
+  "deleteAllExpiredApiKeys",
+  "verifyApiKey",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -184,6 +194,7 @@ describe("versioned contract inventory", () => {
       "getVerificationOTP",
       "signJWT",
       "verifyJWT",
+      "verifyApiKey",
     ]) {
       expect(operations).toContain(operation);
     }
@@ -222,7 +233,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(143);
+    expect(coveredNonCore).toHaveLength(150);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -277,6 +288,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "one-time-token" &&
             row.mode === "http" &&
             oneTimeTokenCoveredOperations.has(row.operation)) ||
+          (row.feature === "api-key" &&
+            (row.mode === "http" || row.mode === "library") &&
+            apiKeyCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -343,6 +357,11 @@ describe("versioned contract inventory", () => {
               oneTimeTokenCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "api-key" &&
+              (row.mode === "http" || row.mode === "library") &&
+              apiKeyCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -388,6 +407,7 @@ describe("versioned contract inventory", () => {
         magicLink?: string;
         bearer?: string;
         oneTimeToken?: string;
+        apiKey?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -486,6 +506,13 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.oneTimeToken).toMatch(/uncovered|withheld/i);
     expect(matrix.claimBoundary.oneTimeToken).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.oneTimeToken).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/Plan 05 Task 5\.2/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/7 api-key/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/last-allowance|last allowance/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/organization_handle/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
     expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);
     expect(matrix.claimBoundary.sessions).toMatch(/last-login-method/i);
@@ -537,8 +564,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/176\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/183\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -556,8 +583,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(176);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 176);
+    expect(matrix.summary.coveredRows).toBe(183);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 183);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -877,6 +904,33 @@ describe("versioned contract inventory", () => {
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/uncovered/i);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.1/);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
+      }
+    }
+    const apiKeyRows = matrix.rows.filter((row) => row.feature === "api-key");
+    expect(apiKeyRows).toHaveLength(17);
+    for (const row of apiKeyRows) {
+      if (
+        (row.mode === "http" || row.mode === "library") &&
+        apiKeyCoveredOperations.has(row.operation)
+      ) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("api_key");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/api_key.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.2/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.2/);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
       }
     }

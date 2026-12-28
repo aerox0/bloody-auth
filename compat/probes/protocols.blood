@@ -8,6 +8,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("bearer.direct.")
         || operation.starts_with("oneTimeToken.facade.")
         || operation.starts_with("oneTimeToken.direct.")
+        || operation.starts_with("apiKey.facade.")
+        || operation.starts_with("apiKey.direct.")
 }
 
 priv fn protocols_input_error(
@@ -325,6 +327,15 @@ pub fn protocols_probe_execute(
             .Err(err) => protocols_error_envelope(err, is_facade),
         }
     }
+    if operation.starts_with("apiKey.".clone()) {
+        return protocols_api_key_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
     let suffix: str =
         if operation.starts_with("oneTimeToken.facade.".clone()) {
             operation["oneTimeToken.facade.".len..operation.len].clone()
@@ -403,5 +414,230 @@ pub fn protocols_probe_execute(
     match outcome {
         .Ok(reply) => protocols_reply_envelope(reply, is_facade),
         .Err(err) => protocols_error_envelope(err, is_facade),
+    }
+}
+
+priv fn protocols_api_key_query_json(
+    input: std.json.Value,
+    body_json: str,
+) -> str {
+    match protocols_field(input, "query".clone()) {
+        .Some(value) => match value {
+            .Object { .. } => value.encode(),
+            _ => body_json.clone(),
+        },
+        .None => body_json.clone(),
+    }
+}
+
+priv fn protocols_api_key_parse_typed<T: std.Json>(
+    text: str,
+) -> Result<T, Result<std.json.Value, bloody_auth_server.IpcError>> {
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    let parsed: Result<T, std.json.Bad> = try {
+        Result.Ok(std.json.decode_bytes<T>(bytes.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match parsed {
+        .Ok(value) => Result.Ok(value),
+        .Err(_) => Result.Err(protocols_facade_validation_error(
+            "Invalid input: expected object".clone(),
+        )),
+    }
+}
+
+priv fn protocols_api_key_facade_value<T: std.Json>(
+    value: T,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = "{\"ok\":true,\"status\":200,\"value\":${std.json.encode(value)}}"
+    protocols_parse_json(text)
+}
+
+pub fn protocols_api_key_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let is_facade: bool = operation.starts_with("apiKey.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["apiKey.facade.".len..operation.len].clone()
+    } else if operation.starts_with("apiKey.direct.".clone()) {
+        operation["apiKey.direct.".len..operation.len].clone()
+    } else {
+        "".clone()
+    };
+    let op_id: str = if suffix == "createApiKey" || suffix == "create" {
+        "createApiKey".clone()
+    } else if suffix == "verifyApiKey" || suffix == "verify" {
+        "verifyApiKey".clone()
+    } else if suffix == "getApiKey" || suffix == "get" {
+        "getApiKey".clone()
+    } else if suffix == "listApiKeys" || suffix == "list" {
+        "listApiKeys".clone()
+    } else if suffix == "updateApiKey" || suffix == "update" {
+        "updateApiKey".clone()
+    } else if suffix == "deleteApiKey" || suffix == "delete" {
+        "deleteApiKey".clone()
+    } else if suffix == "deleteAllExpiredApiKeys" || suffix == "deleteAllExpired" {
+        "deleteAllExpiredApiKeys".clone()
+    } else {
+        return Result.Err(protocols_input_error(
+            "unknown api-key direct operation",
+        ))
+    };
+    if is_facade {
+        if op_id == "createApiKey" {
+            let typed_result: Result<bloody_auth.ApiKeyCreateInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyCreateInput>(body_json)
+            let typed_input: bloody_auth.ApiKeyCreateInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyRecord, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_create(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "getApiKey" {
+            let query_json: str = protocols_api_key_query_json(input, body_json)
+            let typed_result: Result<bloody_auth.ApiKeyGetInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyGetInput>(query_json)
+            let typed_input: bloody_auth.ApiKeyGetInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyRecord, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_get(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "listApiKeys" {
+            let query_json: str = protocols_api_key_query_json(input, body_json)
+            let typed_result: Result<bloody_auth.ApiKeyListInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyListInput>(query_json)
+            let typed_input: bloody_auth.ApiKeyListInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyListOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_list(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "updateApiKey" {
+            let typed_result: Result<bloody_auth.ApiKeyUpdateInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyUpdateInput>(body_json)
+            let typed_input: bloody_auth.ApiKeyUpdateInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyRecord, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_update(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "deleteApiKey" {
+            let typed_result: Result<bloody_auth.ApiKeyDeleteInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyDeleteInput>(body_json)
+            let typed_input: bloody_auth.ApiKeyDeleteInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyDeleteOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_delete(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "verifyApiKey" {
+            let typed_result: Result<bloody_auth.ApiKeyVerifyInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ApiKeyVerifyInput>(body_json)
+            let typed_input: bloody_auth.ApiKeyVerifyInput = match typed_result {
+                .Ok(value) => value,
+                .Err(reply) => return reply,
+            };
+            let outcome: Result<bloody_auth.ApiKeyVerifyOutput, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.api_api_key_verify(auth, ctx, typed_input)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        let outcome: Result<bloody_auth.ApiKeyDeleteAllExpiredOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_api_key_delete_all_expired(
+                auth,
+                ctx,
+                bloody_auth.ApiKeyDeleteAllExpiredInput {},
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => protocols_api_key_facade_value(value),
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let payload: str = if op_id == "getApiKey" || op_id == "listApiKeys" {
+        protocols_api_key_query_json(input, body_json)
+    } else if op_id == "deleteAllExpiredApiKeys" {
+        "{}".clone()
+    } else {
+        body_json
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, false),
+        .Err(err) => protocols_error_envelope(err, false),
     }
 }
