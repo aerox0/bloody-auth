@@ -226,8 +226,62 @@ export const oauthProviderEncryptedSecretProfile: Profile =
   oauthProviderProfileFor({
     id: "oauth_provider-encrypted-secret",
     oauthProvider: defaultOAuthProvider({
+      disableJwtPlugin: true,
       storeClientSecret: "encrypted",
       prefixClientSecret: "cs_",
+    }),
+  });
+
+export const oauthProviderPrefixProfile: Profile = oauthProviderProfileFor({
+  id: "oauth_provider-prefix",
+  oauthProvider: defaultOAuthProvider({
+    prefixClientSecret: "cs_",
+  }),
+  jwt: defaultJwt,
+});
+
+export const oauthProviderSelectAccountProfile: Profile =
+  oauthProviderProfileFor({
+    id: "oauth_provider-select-account",
+    oauthProvider: defaultOAuthProvider({
+      selectAccount: {
+        page: "/select-account",
+        shouldRedirect: true,
+      },
+    }),
+    jwt: defaultJwt,
+  });
+
+export const oauthProviderSelectAccountFallbackProfile: Profile =
+  oauthProviderProfileFor({
+    id: "oauth_provider-select-account-fallback",
+    oauthProvider: defaultOAuthProvider({
+      selectAccount: {
+        shouldRedirect: true,
+      },
+    }),
+    jwt: defaultJwt,
+  });
+
+export const oauthProviderClockToleranceProfile: Profile =
+  oauthProviderProfileFor({
+    id: "oauth_provider-clock-tolerance",
+    oauthProvider: defaultOAuthProvider({
+      allowClientKeyRotation: true,
+      assertionClockTolerance: 120,
+    }),
+    jwt: defaultJwt,
+  });
+
+export const oauthProviderPostLoginGateProfile: Profile =
+  oauthProviderProfileFor({
+    id: "oauth_provider-post-login-gate",
+    oauthProvider: defaultOAuthProvider({
+      postLogin: {
+        page: "/select-organization",
+        shouldRedirect: "when_no_active_organization",
+        consentReferenceId: "none",
+      },
     }),
     jwt: defaultJwt,
   });

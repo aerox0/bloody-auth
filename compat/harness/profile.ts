@@ -4891,7 +4891,7 @@ export function parseOAuthProviderConfig(
       value.assertionClockTolerance,
       "oauthProvider.assertionClockTolerance",
       0,
-      60,
+      315_576_000,
     );
   }
   if (value.codeExpiresIn !== undefined) {

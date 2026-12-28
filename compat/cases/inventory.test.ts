@@ -704,6 +704,9 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.oauthProvider).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/22 Plan 05 Task 5\.7 OAuth provider/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/OAuth provider Task 5\.7/i);
+    expect(matrix.claimBoundary.oauthProvider).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.disclosedGaps).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/OAuth-provider|OAuth provider/i);
     expect(matrix.claimBoundary.scope).toMatch(/5 Plan 05 Task 5\.6 Device authorization/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/device-authorization|Device-authorization/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/EIP-1271/i);
@@ -1371,6 +1374,7 @@ describe("versioned contract inventory", () => {
         expect(row.hosts, row.operation).toEqual(allHosts);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.7/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
+        expect(row.notes, row.operation).not.toMatch(/later Plan|later protocol|deferred to later/i);
       } else {
         expect(row.status, row.operation).toBe("uncovered");
         expect(row.results, row.operation).toBe("not-run");

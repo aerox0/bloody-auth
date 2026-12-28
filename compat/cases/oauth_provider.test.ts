@@ -2,12 +2,15 @@ import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "
 import { expect, it } from "vitest";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import { referenceProfile } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  oauthProviderClockToleranceProfile,
   oauthProviderConfiguredProfile,
+  oauthProviderEncryptedSecretProfile,
   oauthProviderInitialTokenProfile,
   oauthProviderDisableJwtProfile,
   oauthProviderDisabledProfile,
@@ -17,8 +20,13 @@ import {
   oauthProviderMappedProfile,
   oauthProviderNoOpenIdProfile,
   oauthProviderPairwiseProfile,
+  oauthProviderPostLoginGateProfile,
+  oauthProviderPostLoginProfile,
+  oauthProviderPrefixProfile,
   oauthProviderProfile,
   oauthProviderPrivilegesProfile,
+  oauthProviderSelectAccountFallbackProfile,
+  oauthProviderSelectAccountProfile,
   oauthProviderSerialProfile,
   oauthProviderValidateRedirectProfile,
 } from "../profiles/oauth_provider.js";
@@ -295,7 +303,58 @@ scenario("oauth_provider flows", async (s) => {
   };
   expect(publicClient.client_secret).toBeUndefined();
 
+  // Dynamic registration filters requested grants to the mutually supported set.
+  const filteredGrants = await postJson(s.a, origin, "/oauth2/register", {
+    redirect_uris: [redirectUri],
+    grant_types: ["authorization_code", "urn:example:unsupported"],
+  });
+  expect(filteredGrants.status, await filteredGrants.clone().text()).toBe(201);
+  const filteredClient = (await filteredGrants.json()) as {
+    grant_types: string[];
+    response_types: string[];
+  };
+  expect(filteredClient.grant_types).toEqual(["authorization_code"]);
+  expect(filteredClient.response_types).toEqual(["code"]);
+  const unsupportedOnly = await postJson(s.a, origin, "/oauth2/register", {
+    redirect_uris: [redirectUri],
+    grant_types: ["urn:example:unsupported"],
+  });
+  expect(unsupportedOnly.status).toBe(400);
+  expect(await unsupportedOnly.json()).toMatchObject({
+    error: "invalid_client_metadata",
+  });
+  const anonClientCredentials = await postJson(s.a, origin, "/oauth2/register", {
+    redirect_uris: [redirectUri],
+    grant_types: ["client_credentials", "urn:example:unsupported"],
+  });
+  expect(anonClientCredentials.status).toBe(400);
+  expect(await anonClientCredentials.json()).toMatchObject({
+    error: "invalid_client_metadata",
+    error_description:
+      "client_credentials grant requires authenticated registration",
+  });
+
   const user = await signUp(s.b, origin, "flows");
+  const authedClientCredentials = await postJson(
+    s.a,
+    origin,
+    "/oauth2/register",
+    {
+      redirect_uris: [redirectUri],
+      grant_types: ["client_credentials", "urn:example:unsupported"],
+    },
+    { cookie: user.cookie },
+  );
+  expect(
+    authedClientCredentials.status,
+    await authedClientCredentials.clone().text(),
+  ).toBe(201);
+  const authedCcClient = (await authedClientCredentials.json()) as {
+    grant_types: string[];
+    response_types?: string[];
+  };
+  expect(authedCcClient.grant_types).toEqual(["client_credentials"]);
+  expect(authedCcClient.response_types).toBeUndefined();
 
   // Authorize error paths: tampered query, excess scope, untrusted redirect,
   // prompt=none without login, stale max_age.
@@ -709,6 +768,21 @@ scenario("oauth_provider flows", async (s) => {
   )) as { ok: boolean; status: number; value: any };
   expect(metadataFacade).toMatchObject({ ok: true, status: 200 });
   expect(metadataFacade.value.token_endpoint).toBe(`${base}/oauth2/token`);
+  const openIdDirect = (await s.a.direct(
+    "oauthProvider.direct.getOpenIdConfig",
+    {},
+  )) as { ok: boolean; status: number; value: any };
+  expect(openIdDirect).toMatchObject({ ok: true, status: 200 });
+  expect(openIdDirect.value.end_session_endpoint).toBe(
+    `${base}/oauth2/end-session`,
+  );
+  expect(openIdDirect.value.claims_supported).toContain("email");
+  const openIdFacade = (await s.a.direct(
+    "oauthProvider.facade.getOpenIdConfig",
+    {},
+  )) as { ok: boolean; status: number; value: any };
+  expect(openIdFacade).toMatchObject({ ok: true, status: 200 });
+  expect(openIdFacade.value.userinfo_endpoint).toBe(`${base}/oauth2/userinfo`);
   const registerFacade = (await s.a.direct(
     "oauthProvider.facade.registerOAuthClient",
     { body: { redirect_uris: [redirectUri], client_name: "Facade Client" } },
@@ -787,6 +861,73 @@ scenario("oauth_provider flows", async (s) => {
     code: "access_denied",
   });
 
+  const bloodSide =
+    s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+  if (bloodSide !== null) {
+    const summary = (await bloodSide.direct("registry.inventory", {})) as {
+      features: string[];
+      operations: Array<{
+        id: string;
+        method: string;
+        path: string;
+        visibility: string;
+        policy: string;
+      }>;
+      public_types: string[];
+    };
+    expect(summary.features).toContain("oauth_provider");
+    const oauthOps = summary.operations.filter((op) =>
+      [
+        "adminCreateOAuthClient",
+        "adminUpdateOAuthClient",
+        "createOAuthClient",
+        "deleteOAuthClient",
+        "deleteOAuthConsent",
+        "getOAuthClient",
+        "getOAuthClientPublic",
+        "getOAuthClientPublicPrelogin",
+        "getOAuthClients",
+        "getOAuthConsent",
+        "getOAuthConsents",
+        "getOAuthServerConfig",
+        "getOpenIdConfig",
+        "oauth2Authorize",
+        "oauth2AuthorizePost",
+        "oauth2Consent",
+        "oauth2Continue",
+        "registerOAuthClient",
+        "rotateClientKeys",
+        "rotateClientSecret",
+        "updateOAuthClient",
+        "updateOAuthConsent",
+      ].includes(op.id),
+    );
+    expect(oauthOps).toHaveLength(22);
+    const byId = new Map(oauthOps.map((op) => [op.id, op]));
+    expect(byId.get("oauth2Authorize")).toMatchObject({
+      method: "GET",
+      path: "/oauth2/authorize",
+      visibility: "public",
+    });
+    expect(byId.get("oauth2AuthorizePost")).toMatchObject({
+      method: "POST",
+      path: "/oauth2/authorize",
+      visibility: "public",
+    });
+    for (const privateId of [
+      "adminCreateOAuthClient",
+      "adminUpdateOAuthClient",
+      "getOAuthServerConfig",
+      "getOpenIdConfig",
+    ]) {
+      expect(byId.get(privateId)?.visibility).toBe("private");
+      expect(byId.get(privateId)?.policy).toBe("trusted");
+    }
+    expect(summary.public_types).toContain("OAuthProviderRedirectOutput");
+    expect(summary.public_types).toContain("OAuthProviderClientOutput");
+    expect(summary.public_types).toContain("OAuthProviderConsentOutput");
+  }
+
   // Private probe operations are never mounted on public HTTP.
   for (const operation of [
     "oauthProvider.facade.adminCreateOAuthClient",
@@ -856,6 +997,139 @@ it(
       const clientId = created.value.client_id as string;
       const audience = `${base}/oauth2/client/rotate-keys`;
       const now = Math.floor(Date.now() / 1000);
+      const futureNbfAssertion = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: clientId,
+          sub: clientId,
+          aud: audience,
+          iat: now,
+          nbf: now + 5,
+          exp: now + 60,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const futureNbf = (await s.a.direct(
+        "oauthProvider.direct.rotateClientKeys",
+        {
+          body: {
+            client_assertion: futureNbfAssertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys: [newJwk] },
+          },
+        },
+      )) as {
+        ok: boolean;
+        status: number;
+        code: string;
+        message: string;
+        headers?: Array<[string, string]>;
+      };
+      expect(futureNbf).toMatchObject({
+        ok: false,
+        status: 401,
+        code: "invalid_client",
+        message: "client assertion signature verification failed",
+      });
+      expect(
+        futureNbf.headers?.some(([name]) => name === "www-authenticate"),
+      ).toBe(true);
+      const malformedNbfAssertion = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: clientId,
+          sub: clientId,
+          aud: audience,
+          iat: now,
+          nbf: "soon",
+          exp: now + 60,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const malformedNbf = (await s.a.direct(
+        "oauthProvider.direct.rotateClientKeys",
+        {
+          body: {
+            client_assertion: malformedNbfAssertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys: [newJwk] },
+          },
+        },
+      )) as { ok: boolean; status: number; code: string };
+      expect(malformedNbf).toMatchObject({
+        ok: false,
+        status: 401,
+        code: "invalid_client",
+      });
+      const expiredAssertion = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: clientId,
+          sub: clientId,
+          aud: audience,
+          iat: now - 120,
+          exp: now - 30,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const expired = (await s.a.direct(
+        "oauthProvider.direct.rotateClientKeys",
+        {
+          body: {
+            client_assertion: expiredAssertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys: [newJwk] },
+          },
+        },
+      )) as { ok: boolean; status: number; code: string };
+      expect(expired).toMatchObject({
+        ok: false,
+        status: 401,
+        code: "invalid_client",
+      });
+      const missingExpAssertion = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: clientId,
+          sub: clientId,
+          aud: audience,
+          iat: now,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const missingExp = (await s.a.direct(
+        "oauthProvider.direct.rotateClientKeys",
+        {
+          body: {
+            client_assertion: missingExpAssertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys: [newJwk] },
+          },
+        },
+      )) as {
+        ok: boolean;
+        status: number;
+        code: string;
+        message: string;
+        headers?: Array<[string, string]>;
+      };
+      expect(missingExp).toMatchObject({
+        ok: false,
+        status: 400,
+        code: "invalid_client",
+        message: "client assertion must include exp claim",
+      });
+      expect(
+        missingExp.headers?.some(([name]) => name === "www-authenticate"),
+      ).toBe(false);
       const assertionOne = signClientAssertion(
         oldPair.privateKey,
         { alg: "EdDSA", kid: "old-key", typ: "JWT" },
@@ -864,6 +1138,7 @@ it(
           sub: clientId,
           aud: audience,
           iat: now,
+          nbf: now - 5,
           exp: now + 60,
           jti: randomBytes(12).toString("hex"),
         },
@@ -964,6 +1239,117 @@ it(
       expect(stale.headers?.some(([name]) => name === "www-authenticate")).toBe(
         true,
       );
+      const facadeAssertion = signClientAssertion(
+        newPair.privateKey,
+        { alg: "EdDSA", kid: "new-key", typ: "JWT" },
+        {
+          iss: clientId,
+          sub: clientId,
+          aud: audience,
+          iat: now,
+          exp: now + 60,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const facadeRotate = (await s.a.direct(
+        "oauthProvider.facade.rotateClientKeys",
+        {
+          body: {
+            client_assertion: facadeAssertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys: [oldJwk, newJwk] },
+          },
+        },
+      )) as { ok: boolean; status: number; value: any };
+      expect(facadeRotate, JSON.stringify(facadeRotate)).toMatchObject({
+        ok: true,
+        status: 200,
+      });
+      expect(facadeRotate.value.jwks.keys).toHaveLength(2);
+
+      // Concurrent rotation across hosts: hold the row lock so both writers
+      // verify against the old JWKS and reach the CAS UPDATE, then release;
+      // one CAS wins and the stale writer receives 409.
+      const raceCreated = (await s.a.direct(
+        "oauthProvider.direct.adminCreateOAuthClient",
+        {
+          cookie: user.cookie,
+          body: {
+            redirect_uris: [redirectUri],
+            token_endpoint_auth_method: "private_key_jwt",
+            jwks: { keys: [oldJwk] },
+          },
+        },
+      )) as { ok: boolean; status: number; value: any };
+      expect(raceCreated).toMatchObject({ ok: true, status: 201 });
+      const raceClientId = raceCreated.value.client_id as string;
+      const raceAssertionA = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: raceClientId,
+          sub: raceClientId,
+          aud: audience,
+          iat: now,
+          exp: now + 60,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const raceAssertionB = signClientAssertion(
+        oldPair.privateKey,
+        { alg: "EdDSA", kid: "old-key", typ: "JWT" },
+        {
+          iss: raceClientId,
+          sub: raceClientId,
+          aud: audience,
+          iat: now,
+          exp: now + 60,
+          jti: randomBytes(12).toString("hex"),
+        },
+      );
+      const raceBodyA = {
+        client_assertion: raceAssertionA,
+        client_assertion_type:
+          "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        jwks: { keys: [newJwk] },
+      };
+      const raceBodyB = {
+        client_assertion: raceAssertionB,
+        client_assertion_type:
+          "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        jwks: { keys: [newJwk] },
+      };
+      const lockClient = await s.db.connect();
+      let raceA: unknown = null;
+      let raceB: unknown = null;
+      try {
+        await lockClient.query("BEGIN");
+        await lockClient.query(
+          'SELECT 1 FROM "oauthClient" WHERE "clientId" = $1 FOR UPDATE',
+          [raceClientId],
+        );
+        const pending = Promise.all([
+          s.a.direct("oauthProvider.direct.rotateClientKeys", {
+            body: raceBodyA,
+          }),
+          s.b.direct("oauthProvider.direct.rotateClientKeys", {
+            body: raceBodyB,
+          }),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await lockClient.query("COMMIT");
+        [raceA, raceB] = await pending;
+      } finally {
+        await lockClient.query("ROLLBACK").catch(() => {});
+        lockClient.release();
+      }
+      const raceStatuses = [
+        (raceA as { status: number }).status,
+        (raceB as { status: number }).status,
+      ].sort((left, right) => left - right);
+      expect(raceStatuses[0], JSON.stringify([raceA, raceB])).toBe(200);
+      expect(raceStatuses[1], JSON.stringify([raceA, raceB])).toBe(409);
     });
   },
 );
@@ -1328,6 +1714,11 @@ it(
         expect(registration.status, await registration.clone().text()).toBe(201);
         const client = (await registration.json()) as { client_id: string };
         const user = await signUp(s.b, origin, `profile-${label}`);
+        if (label === "mapped") {
+          expect(user.id).toMatch(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+          );
+        }
         const verifier = randomBytes(32).toString("base64url");
         const challenge = createHash("sha256").update(verifier).digest("base64url");
         const query = new URLSearchParams({
@@ -1831,6 +2222,126 @@ scenario("oauth_provider authorize prompts claims and continue", async (s) => {
   expect(staleUrl.pathname).toBe("/login");
   expect(staleUrl.searchParams.get("sig")).toBeTruthy();
 
+  // POST /oauth2/authorize with a form body, stored passthrough params,
+  // prompt=consent forcing re-consent, and query-mode resource errors.
+  const extraRedirect = "https://rp.example.test/extra";
+  const extraRegistration = await postJson(s.a, origin, "/oauth2/register", {
+    redirect_uris: [extraRedirect],
+    client_name: "Extra Client",
+  });
+  expect(extraRegistration.status).toBe(201);
+  const extraClient = (await extraRegistration.json()) as { client_id: string };
+  const postAuthorizeBody = new URLSearchParams({
+    client_id: extraClient.client_id,
+    redirect_uri: extraRedirect,
+    response_type: "code",
+    scope: "openid",
+    state: "post-authorize",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    custom_param: "tenant-a",
+    response_mode: "query",
+  });
+  const postAuthorize = await s.a.request("/oauth2/authorize", {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: user.cookie,
+    },
+    body: postAuthorizeBody.toString(),
+  });
+  const postConsentUrl = parseRedirect(
+    postAuthorize,
+    await postAuthorize.clone().text(),
+    origin,
+  );
+  expect(postConsentUrl.pathname).toBe("/consent");
+  expect(postConsentUrl.searchParams.get("custom_param")).toBe("tenant-a");
+  expect(postConsentUrl.searchParams.get("response_mode")).toBe("query");
+  const postConsent = await postJson(
+    s.a,
+    origin,
+    "/oauth2/consent",
+    { accept: true, oauth_query: postConsentUrl.searchParams.toString() },
+    { cookie: user.cookie },
+  );
+  expect(postConsent.status, await postConsent.clone().text()).toBe(200);
+  const postCallback = new URL(((await postConsent.json()) as { url: string }).url);
+  const postCode = postCallback.searchParams.get("code")!;
+  const postRows = await s.db.query(
+    'SELECT "value" FROM "verification" WHERE "identifier" = $1',
+    [createHash("sha256").update(postCode).digest("base64url")],
+  );
+  expect(postRows.rows).toHaveLength(1);
+  const postStored = JSON.parse(String(postRows.rows[0].value)) as {
+    query: Record<string, unknown>;
+  };
+  expect(postStored.query.custom_param).toBe("tenant-a");
+  expect(postStored.query.response_mode).toBe("query");
+
+  const forcedConsentQuery = new URLSearchParams({
+    client_id: extraClient.client_id,
+    redirect_uri: extraRedirect,
+    response_type: "code",
+    scope: "openid",
+    state: "forced-consent",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    prompt: "consent",
+  });
+  const forcedConsentAuthorize = await getWithCookie(
+    s.a,
+    `/oauth2/authorize?${forcedConsentQuery}`,
+    user.cookie,
+  );
+  const forcedConsentUrl = parseRedirect(
+    forcedConsentAuthorize,
+    await forcedConsentAuthorize.clone().text(),
+    origin,
+  );
+  expect(forcedConsentUrl.pathname).toBe("/consent");
+  expect(forcedConsentUrl.searchParams.get("prompt")).toBe("consent");
+  const forcedConsentAccept = await postJson(
+    s.a,
+    origin,
+    "/oauth2/consent",
+    { accept: true, oauth_query: forcedConsentUrl.searchParams.toString() },
+    { cookie: user.cookie },
+  );
+  expect(
+    forcedConsentAccept.status,
+    await forcedConsentAccept.clone().text(),
+  ).toBe(200);
+  const forcedCallback = new URL(
+    ((await forcedConsentAccept.json()) as { url: string }).url,
+  );
+  expect(forcedCallback.searchParams.has("code")).toBe(true);
+
+  const resourceErrorQuery = new URLSearchParams({
+    client_id: extraClient.client_id,
+    redirect_uri: extraRedirect,
+    response_type: "code",
+    scope: "openid",
+    state: "resource-error",
+    response_mode: "fragment",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    resource: "https://missing.example.test/resource",
+  });
+  const resourceErrorResponse = await getWithCookie(
+    s.a,
+    `/oauth2/authorize?${resourceErrorQuery}`,
+    user.cookie,
+  );
+  const resourceErrorUrl = parseRedirect(
+    resourceErrorResponse,
+    await resourceErrorResponse.clone().text(),
+    origin,
+  );
+  expect(resourceErrorUrl.searchParams.get("error")).toBe("invalid_target");
+  expect(resourceErrorUrl.hash).toBe("");
+
   // Unauthenticated authorize redirects to login with a signed query; sign-in
   // carrying oauth_query resumes authorization through the after hook.
   const loginEmail = `login-${randomBytes(6).toString("hex")}@example.test`;
@@ -2009,5 +2520,806 @@ it(
         }
       });
     }
+  },
+);
+
+it(
+  "oauth_provider client assertion clock tolerance",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthProviderClockToleranceProfile, async (s) => {
+      const origin = s.profile.origin;
+      const base = `${origin}/api/auth`;
+      const redirectUri = "https://rp.example.test/callback";
+      const user = await signUp(s.b, origin, "clock-tolerance");
+      const keyPair = generateKeyPairSync("ed25519");
+      const newPair = generateKeyPairSync("ed25519");
+      const oldJwk = ed25519Jwk(keyPair.publicKey, "tolerance-key");
+      const newJwk = ed25519Jwk(newPair.publicKey, "tolerance-new-key");
+      const created = (await s.a.direct(
+        "oauthProvider.direct.adminCreateOAuthClient",
+        {
+          cookie: user.cookie,
+          body: {
+            redirect_uris: [redirectUri],
+            token_endpoint_auth_method: "private_key_jwt",
+            jwks: { keys: [oldJwk] },
+          },
+        },
+      )) as { ok: boolean; status: number; value: any };
+      expect(created).toMatchObject({ ok: true, status: 201 });
+      const clientId = created.value.client_id as string;
+      const audience = `${base}/oauth2/client/rotate-keys`;
+      const now = Math.floor(Date.now() / 1000);
+      const rotate = (payload: Record<string, unknown>, keys: any[]) => {
+        const assertion = signClientAssertion(
+          keyPair.privateKey,
+          { alg: "EdDSA", kid: "tolerance-key", typ: "JWT" },
+          {
+            iss: clientId,
+            sub: clientId,
+            aud: audience,
+            iat: now,
+            ...payload,
+          },
+        );
+        return s.a.direct("oauthProvider.direct.rotateClientKeys", {
+          body: {
+            client_assertion: assertion,
+            client_assertion_type:
+              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            jwks: { keys },
+          },
+        }) as Promise<{ ok: boolean; status: number; code?: string }>;
+      };
+      const clampedFuture = await rotate(
+        { nbf: now + 100, exp: now + 160, jti: randomBytes(12).toString("hex") },
+        [oldJwk, newJwk],
+      );
+      expect(clampedFuture).toMatchObject({ ok: false, status: 401 });
+      const withinTolerance = await rotate(
+        { nbf: now + 30, exp: now + 160, jti: randomBytes(12).toString("hex") },
+        [oldJwk, newJwk],
+      );
+      expect(withinTolerance).toMatchObject({ ok: true, status: 200 });
+      const expWithinTolerance = await rotate(
+        { exp: now - 30, jti: randomBytes(12).toString("hex") },
+        [oldJwk, newJwk],
+      );
+      expect(expWithinTolerance).toMatchObject({ ok: true, status: 200 });
+      const expOutsideTolerance = await rotate(
+        { exp: now - 90, jti: randomBytes(12).toString("hex") },
+        [oldJwk, newJwk],
+      );
+      expect(expOutsideTolerance).toMatchObject({ ok: false, status: 401 });
+    });
+  },
+);
+
+it(
+  "oauth_provider prefix encrypted select account and post login profiles",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthProviderPrefixProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/callback";
+      const user = await signUp(s.b, origin, "prefix");
+      const registration = await postJson(
+        s.a,
+        origin,
+        "/oauth2/register",
+        { redirect_uris: [redirectUri] },
+        { cookie: user.cookie },
+      );
+      expect(registration.status, await registration.clone().text()).toBe(201);
+      const client = (await registration.json()) as {
+        client_id: string;
+        client_secret: string;
+      };
+      expect(client.client_secret.startsWith("cs_")).toBe(true);
+      const raw = client.client_secret.slice(3);
+      const rows = await s.db.query(
+        'SELECT "clientSecret" FROM "oauthClient" WHERE "clientId" = $1',
+        [client.client_id],
+      );
+      expect(rows.rows[0].clientSecret).toBe(
+        createHash("sha256").update(raw).digest("base64url"),
+      );
+      const rotated = await postJson(
+        s.a,
+        origin,
+        "/oauth2/client/rotate-secret",
+        { client_id: client.client_id },
+        { cookie: user.cookie },
+      );
+      expect(rotated.status, await rotated.clone().text()).toBe(200);
+      const rotatedBody = (await rotated.json()) as { client_secret: string };
+      expect(rotatedBody.client_secret.startsWith("cs_")).toBe(true);
+      expect(rotatedBody.client_secret).not.toBe(client.client_secret);
+      const rotatedRows = await s.db.query(
+        'SELECT "clientSecret" FROM "oauthClient" WHERE "clientId" = $1',
+        [client.client_id],
+      );
+      expect(rotatedRows.rows[0].clientSecret).toBe(
+        createHash("sha256")
+          .update(rotatedBody.client_secret.slice(3))
+          .digest("base64url"),
+      );
+    });
+
+    await runPair(oauthProviderEncryptedSecretProfile, async (s) => {
+      const origin = s.profile.origin;
+      const metadata = await getJson(
+        s.a,
+        "~/.well-known/oauth-authorization-server/api/auth",
+      );
+      expect(metadata.status).toBe(200);
+      expect(((await metadata.json()) as any).jwks_uri).toBeUndefined();
+      const user = await signUp(s.b, origin, "encrypted");
+      const registration = await postJson(
+        s.a,
+        origin,
+        "/oauth2/register",
+        { redirect_uris: ["https://rp.example.test/callback"] },
+        { cookie: user.cookie },
+      );
+      expect(registration.status, await registration.clone().text()).toBe(201);
+      const client = (await registration.json()) as {
+        client_id: string;
+        client_secret: string;
+      };
+      expect(client.client_secret.startsWith("cs_")).toBe(true);
+      const raw = client.client_secret.slice(3);
+      const rows = await s.db.query(
+        'SELECT "clientSecret" FROM "oauthClient" WHERE "clientId" = $1',
+        [client.client_id],
+      );
+      expect(rows.rows[0].clientSecret).not.toBe(raw);
+      expect(rows.rows[0].clientSecret).not.toBe(
+        createHash("sha256").update(raw).digest("base64url"),
+      );
+      const rotated = await postJson(
+        s.a,
+        origin,
+        "/oauth2/client/rotate-secret",
+        { client_id: client.client_id },
+        { cookie: user.cookie },
+      );
+      expect(rotated.status, await rotated.clone().text()).toBe(200);
+      const rotatedBody = (await rotated.json()) as { client_secret: string };
+      expect(rotatedBody.client_secret.startsWith("cs_")).toBe(true);
+      const rotatedRows = await s.db.query(
+        'SELECT "clientSecret" FROM "oauthClient" WHERE "clientId" = $1',
+        [client.client_id],
+      );
+      expect(rotatedRows.rows[0].clientSecret).not.toBe(
+        rotatedBody.client_secret.slice(3),
+      );
+      expect(rotatedRows.rows[0].clientSecret).not.toBe(
+        rows.rows[0].clientSecret,
+      );
+    });
+
+    await runPair(oauthProviderSelectAccountProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/callback";
+      const registration = await postJson(s.a, origin, "/oauth2/register", {
+        redirect_uris: [redirectUri],
+      });
+      expect(registration.status).toBe(201);
+      const client = (await registration.json()) as { client_id: string };
+      const user = await signUp(s.b, origin, "select-account");
+      const verifier = randomBytes(32).toString("base64url");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const query = new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: "openid",
+        state: "select-account-state",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      });
+      const authorize = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${query}`,
+        user.cookie,
+      );
+      const selection = parseRedirect(
+        authorize,
+        await authorize.clone().text(),
+        origin,
+      );
+      expect(selection.pathname).toBe("/select-account");
+      expect(selection.searchParams.get("sig")).toBeTruthy();
+      const continued = await postJson(
+        s.a,
+        origin,
+        "/oauth2/continue",
+        { selected: true, oauth_query: selection.searchParams.toString() },
+        { cookie: user.cookie },
+      );
+      expect(continued.status, await continued.clone().text()).toBe(200);
+      const continuedBody = (await continued.json()) as {
+        redirect: boolean;
+        url: string;
+      };
+      const consentUrl = new URL(continuedBody.url, origin);
+      expect(consentUrl.pathname).toBe("/consent");
+      expect(consentUrl.searchParams.get("sig")).toBeTruthy();
+      const consent = await postJson(
+        s.a,
+        origin,
+        "/oauth2/consent",
+        { accept: true, oauth_query: consentUrl.searchParams.toString() },
+        { cookie: user.cookie },
+      );
+      expect(consent.status, await consent.clone().text()).toBe(200);
+      const callback = new URL(((await consent.json()) as { url: string }).url);
+      expect(callback.searchParams.has("code")).toBe(true);
+      expect(callback.searchParams.get("state")).toBe("select-account-state");
+    });
+
+    await runPair(oauthProviderSelectAccountFallbackProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/callback";
+      const registration = await postJson(s.a, origin, "/oauth2/register", {
+        redirect_uris: [redirectUri],
+      });
+      expect(registration.status).toBe(201);
+      const client = (await registration.json()) as { client_id: string };
+      const user = await signUp(s.b, origin, "select-fallback");
+      const verifier = randomBytes(32).toString("base64url");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const query = new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: "openid",
+        state: "select-fallback-state",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      });
+      const authorize = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${query}`,
+        user.cookie,
+      );
+      const fallback = parseRedirect(
+        authorize,
+        await authorize.clone().text(),
+        origin,
+      );
+      expect(fallback.pathname).toBe("/login");
+      expect(fallback.searchParams.get("sig")).toBeTruthy();
+      const promptNone = new URLSearchParams(query);
+      promptNone.set("prompt", "none");
+      const noneResponse = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${promptNone}`,
+        user.cookie,
+      );
+      const noneUrl = parseRedirect(
+        noneResponse,
+        await noneResponse.clone().text(),
+        origin,
+      );
+      expect(noneUrl.searchParams.get("error")).toBe(
+        "account_selection_required",
+      );
+      expect(noneUrl.searchParams.get("state")).toBe("select-fallback-state");
+    });
+
+    await runPair(oauthProviderPostLoginProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/callback";
+      const registration = await postJson(s.a, origin, "/oauth2/register", {
+        redirect_uris: [redirectUri],
+      });
+      expect(registration.status).toBe(201);
+      const client = (await registration.json()) as { client_id: string };
+      const user = await signUp(s.b, origin, "post-login");
+      const verifier = randomBytes(32).toString("base64url");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const query = new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: "openid",
+        state: "post-login-state",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      });
+      const authorize = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${query}`,
+        user.cookie,
+      );
+      const selection = parseRedirect(
+        authorize,
+        await authorize.clone().text(),
+        origin,
+      );
+      expect(selection.pathname).toBe("/select-account");
+      const continued = await postJson(
+        s.a,
+        origin,
+        "/oauth2/continue",
+        { selected: true, oauth_query: selection.searchParams.toString() },
+        { cookie: user.cookie },
+      );
+      expect(continued.status, await continued.clone().text()).toBe(200);
+      const setup = new URL(
+        ((await continued.json()) as { url: string }).url,
+        origin,
+      );
+      expect(setup.pathname).toBe("/setup");
+      expect(setup.searchParams.get("sig")).toBeTruthy();
+    });
+
+    await runPair(oauthProviderPostLoginGateProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://rp.example.test/callback";
+      const registration = await postJson(s.a, origin, "/oauth2/register", {
+        redirect_uris: [redirectUri],
+      });
+      expect(registration.status).toBe(201);
+      const client = (await registration.json()) as { client_id: string };
+      const user = await signUp(s.b, origin, "post-login-gate");
+      const verifier = randomBytes(32).toString("base64url");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const query = new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: "openid",
+        state: "post-login-gate-state",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      });
+      const authorize = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${query}`,
+        user.cookie,
+      );
+      const gate = parseRedirect(
+        authorize,
+        await authorize.clone().text(),
+        origin,
+      );
+      expect(gate.pathname).toBe("/select-organization");
+      expect(gate.searchParams.get("sig")).toBeTruthy();
+      const continued = await postJson(
+        s.a,
+        origin,
+        "/oauth2/continue",
+        { postLogin: true, oauth_query: gate.searchParams.toString() },
+        { cookie: user.cookie },
+      );
+      expect(continued.status, await continued.clone().text()).toBe(200);
+      const stillGate = new URL(
+        ((await continued.json()) as { url: string }).url,
+        origin,
+      );
+      expect(stillGate.pathname).toBe("/select-organization");
+      const promptNone = new URLSearchParams(query);
+      promptNone.set("prompt", "none");
+      const noneResponse = await getWithCookie(
+        s.a,
+        `/oauth2/authorize?${promptNone}`,
+        user.cookie,
+      );
+      const noneUrl = parseRedirect(
+        noneResponse,
+        await noneResponse.clone().text(),
+        origin,
+      );
+      expect(noneUrl.searchParams.get("error")).toBe("interaction_required");
+    });
+  },
+);
+
+scenario("oauth_provider facade coverage", async (s) => {
+  const origin = s.profile.origin;
+  const base = `${origin}/api/auth`;
+  const redirectUri = "https://rp.example.test/facade";
+  const user = await signUp(s.b, origin, "facade");
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const direct = (operation: string, input: object) =>
+    s.a.direct(`oauthProvider.facade.${operation}`, input) as Promise<{
+      ok: boolean;
+      status: number;
+      value?: any;
+      code?: string;
+    }>;
+
+  const registered = await direct("registerOAuthClient", {
+    body: { redirect_uris: [redirectUri], client_name: "Facade Registered" },
+  });
+  expect(registered, JSON.stringify(registered)).toMatchObject({
+    ok: true,
+    status: 200,
+  });
+  const registeredClient = registered.value as {
+    client_id: string;
+    client_secret: string;
+  };
+  expect(registeredClient.client_id).toBeTruthy();
+
+  const adminCreated = await direct("adminCreateOAuthClient", {
+    cookie: user.cookie,
+    body: { redirect_uris: [redirectUri], client_name: "Facade Admin" },
+  });
+  expect(adminCreated).toMatchObject({ ok: true, status: 200 });
+  const adminClient = adminCreated.value as { client_id: string };
+
+  const adminUpdated = await direct("adminUpdateOAuthClient", {
+    cookie: user.cookie,
+    body: {
+      client_id: adminClient.client_id,
+      update: { client_name: "Facade Admin Updated" },
+    },
+  });
+  expect(adminUpdated).toMatchObject({ ok: true, status: 200 });
+  expect(adminUpdated.value.client_name).toBe("Facade Admin Updated");
+
+  const created = await direct("createOAuthClient", {
+    cookie: user.cookie,
+    body: { redirect_uris: [redirectUri], client_name: "Facade Created" },
+  });
+  expect(created).toMatchObject({ ok: true, status: 200 });
+  const ownedClient = created.value as { client_id: string };
+
+  const fetched = await direct("getOAuthClient", {
+    cookie: user.cookie,
+    query: { client_id: adminClient.client_id },
+  });
+  expect(fetched).toMatchObject({ ok: true, status: 200 });
+  expect(fetched.value.client_secret).toBeUndefined();
+
+  const publicFetched = await direct("getOAuthClientPublic", {
+    cookie: user.cookie,
+    query: { client_id: adminClient.client_id },
+  });
+  expect(publicFetched).toMatchObject({ ok: true, status: 200 });
+  expect(publicFetched.value.client_id).toBe(adminClient.client_id);
+
+  const clients = await direct("getOAuthClients", { cookie: user.cookie });
+  expect(clients).toMatchObject({ ok: true, status: 200 });
+  expect(
+    (clients.value as any[]).some(
+      (entry) => entry.client_id === adminClient.client_id,
+    ),
+  ).toBe(true);
+
+  const updated = await direct("updateOAuthClient", {
+    cookie: user.cookie,
+    body: {
+      client_id: ownedClient.client_id,
+      update: { client_name: "Facade Updated" },
+    },
+  });
+  expect(updated).toMatchObject({ ok: true, status: 200 });
+  expect(updated.value.client_name).toBe("Facade Updated");
+
+  const rotated = await direct("rotateClientSecret", {
+    cookie: user.cookie,
+    body: { client_id: ownedClient.client_id },
+  });
+  expect(rotated).toMatchObject({ ok: true, status: 200 });
+  expect(rotated.value.client_secret).toBeTruthy();
+  expect(rotated.value.client_secret).not.toBe(created.value.client_secret);
+
+  const serverConfig = await direct("getOAuthServerConfig", {});
+  expect(serverConfig).toMatchObject({ ok: true, status: 200 });
+  expect(serverConfig.value.issuer).toBe(base);
+  const openidConfig = await direct("getOpenIdConfig", {});
+  expect(openidConfig).toMatchObject({ ok: true, status: 200 });
+  expect(openidConfig.value.end_session_endpoint).toBe(
+    `${base}/oauth2/end-session`,
+  );
+
+  const authorizeInput = {
+    query: {
+      client_id: adminClient.client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid",
+      state: "facade-authorize",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    },
+    cookie: user.cookie,
+    headers: { accept: "application/json" },
+  };
+  const authorized = await direct("oauth2Authorize", authorizeInput);
+  expect(authorized, JSON.stringify(authorized)).toMatchObject({
+    ok: true,
+    status: 200,
+  });
+  const authorizeUrl = new URL(authorized.value.url, origin);
+  expect(authorizeUrl.pathname).toBe("/consent");
+  const signedConsentQuery = authorizeUrl.searchParams.toString();
+
+  const publicPrelogin = await direct("getOAuthClientPublicPrelogin", {
+    body: {
+      client_id: adminClient.client_id,
+      oauth_query: signedConsentQuery,
+    },
+  });
+  expect(publicPrelogin, JSON.stringify(publicPrelogin)).toMatchObject({
+    ok: true,
+    status: 200,
+  });
+  expect(publicPrelogin.value.client_id).toBe(adminClient.client_id);
+
+  const consent = await direct("oauth2Consent", {
+    cookie: user.cookie,
+    body: { accept: true, oauth_query: signedConsentQuery },
+  });
+  expect(consent, JSON.stringify(consent)).toMatchObject({
+    ok: true,
+    status: 200,
+  });
+  const consentCallback = new URL(consent.value.url);
+  expect(consentCallback.searchParams.has("code")).toBe(true);
+
+  const consents = await direct("getOAuthConsents", { cookie: user.cookie });
+  expect(consents).toMatchObject({ ok: true, status: 200 });
+  const consentRow = (consents.value as any[]).find(
+    (entry) => entry.clientId === adminClient.client_id,
+  );
+  expect(consentRow).toBeTruthy();
+  const fetchedConsent = await direct("getOAuthConsent", {
+    cookie: user.cookie,
+    query: { id: consentRow.id },
+  });
+  expect(fetchedConsent).toMatchObject({ ok: true, status: 200 });
+  expect(fetchedConsent.value.id).toBe(consentRow.id);
+  const updatedConsent = await direct("updateOAuthConsent", {
+    cookie: user.cookie,
+    body: { id: consentRow.id, update: { scopes: ["openid", "profile"] } },
+  });
+  expect(updatedConsent).toMatchObject({ ok: true, status: 200 });
+  expect(updatedConsent.value.scopes).toEqual(["openid", "profile"]);
+  const deletedConsent = await direct("deleteOAuthConsent", {
+    cookie: user.cookie,
+    body: { id: consentRow.id },
+  });
+  expect(deletedConsent).toMatchObject({ ok: true, status: 200 });
+
+  const secondAuthorize = await direct("oauth2Authorize", {
+    query: {
+      client_id: ownedClient.client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid",
+      state: "facade-alias",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    },
+    cookie: user.cookie,
+    headers: { accept: "application/json" },
+  });
+  expect(secondAuthorize).toMatchObject({ ok: true, status: 200 });
+  const secondConsent = await direct("oauth2Consent", {
+    cookie: user.cookie,
+    body: {
+      accept: true,
+      oauth_query: new URL(secondAuthorize.value.url, origin).searchParams.toString(),
+    },
+  });
+  expect(secondConsent).toMatchObject({ ok: true, status: 200 });
+  const secondConsents = await direct("getOAuthConsents", {
+    cookie: user.cookie,
+  });
+  const secondConsentRow = (secondConsents.value as any[]).find(
+    (entry) => entry.clientId === ownedClient.client_id,
+  );
+  const bloodSide =
+    s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+  if (bloodSide !== null) {
+    const aliasDeleted = (await bloodSide.direct(
+      "oauthProvider.facade.deleteOAuthClientConsent",
+      { cookie: user.cookie, body: { id: secondConsentRow.id } },
+    )) as { ok: boolean; status: number };
+    expect(aliasDeleted).toMatchObject({ ok: true, status: 200 });
+  }
+
+  const createQuery = new URLSearchParams({
+    client_id: adminClient.client_id,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    scope: "openid email",
+    state: "facade-continue",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    prompt: "create",
+  });
+  const createAuthorize = await getWithCookie(
+    s.a,
+    `/oauth2/authorize?${createQuery}`,
+    user.cookie,
+  );
+  const createUrl = parseRedirect(
+    createAuthorize,
+    await createAuthorize.clone().text(),
+    origin,
+  );
+  expect(createUrl.pathname).toBe("/login");
+  const continued = await direct("oauth2Continue", {
+    cookie: user.cookie,
+    body: {
+      created: true,
+      oauth_query: createUrl.searchParams.toString(),
+    },
+  });
+  expect(continued, JSON.stringify(continued)).toMatchObject({
+    ok: true,
+    status: 200,
+  });
+  expect(new URL(continued.value.url, origin).pathname).toBe("/consent");
+
+  const disabledRotateKeys = await direct("rotateClientKeys", {
+    body: {
+      client_assertion: "not-a-jwt",
+      client_assertion_type:
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+      jwks: { keys: [{}] },
+    },
+  });
+  expect(disabledRotateKeys).toMatchObject({
+    ok: false,
+    status: 403,
+    code: "access_denied",
+  });
+
+  const deleted = await direct("deleteOAuthClient", {
+    cookie: user.cookie,
+    body: { client_id: ownedClient.client_id },
+  });
+  expect(deleted).toMatchObject({ ok: true, status: 200 });
+});
+
+it(
+  "oauth_provider config profile validation and redaction",
+  { timeout: 900_000 },
+  async () => {
+    const baseOAuth = oauthProviderProfile.oauthProvider!;
+    const invalidConfigs: Array<{ config: Record<string, unknown>; match: RegExp }> = [
+      {
+        config: {
+          ...baseOAuth,
+          disableJwtPlugin: true,
+          storeClientSecret: "hashed",
+        },
+        match: /hashed requires the jwt plugin/,
+      },
+      {
+        config: {
+          ...baseOAuth,
+          disableJwtPlugin: false,
+          storeClientSecret: "encrypted",
+        },
+        match: /encrypted requires disableJwtPlugin/,
+      },
+      {
+        config: {
+          ...baseOAuth,
+          advertisedTokenEndpointAuthMethodsSupported: ["not-supported"],
+        },
+        match: /not a supported token endpoint auth method/,
+      },
+      {
+        config: {
+          ...baseOAuth,
+          initialAccessTokens: [
+            { token: "duplicate-token" },
+            { token: "duplicate-token" },
+          ],
+        },
+        match: /must not be repeated/,
+      },
+      {
+        config: { ...baseOAuth, requireOpenId: true, scopes: ["profile"] },
+        match: /requires openid in scopes/,
+      },
+      {
+        config: {
+          ...baseOAuth,
+          validateRedirectOrigins: ["http://insecure.example.test"],
+        },
+        match: /must be an origin/,
+      },
+    ];
+    for (const entry of invalidConfigs) {
+      expect(() =>
+        referenceProfile({
+          ...oauthProviderProfile,
+          id: "oauth_provider-invalid-profile",
+          oauthProvider: entry.config as typeof baseOAuth,
+        }),
+      ).toThrow(entry.match);
+    }
+    const shortPairwise = "short-pairwise-marker";
+    let pairwiseError = "";
+    try {
+      referenceProfile({
+        ...oauthProviderProfile,
+        id: "oauth_provider-short-pairwise",
+        oauthProvider: {
+          ...baseOAuth,
+          pairwiseSecret: shortPairwise,
+        },
+      });
+    } catch (error) {
+      pairwiseError = String(error);
+    }
+    expect(pairwiseError).toMatch(/pairwiseSecret/);
+    expect(pairwiseError).not.toContain(shortPairwise);
+    expect(() =>
+      referenceProfile({
+        ...oauthProviderProfile,
+        id: "oauth_provider-clock-tolerance-valid",
+        oauthProvider: { ...baseOAuth, assertionClockTolerance: 120 },
+      }),
+    ).not.toThrow();
+
+    const schemaTool = await ensureSchemaTool();
+    await runPair(oauthProviderProfile, async (s) => {
+      const runCheck = async (profile: typeof oauthProviderProfile) => {
+        const dir = await mkdtemp("/tmp/opencode/oauth-invalid-");
+        const configPath = join(dir, "config.toml");
+        await writeFile(configPath, renderBloodHostConfig(profile), "utf8");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          BETTER_AUTH_URL: profile.origin,
+          BETTER_AUTH_SECRET: profile.keys.secret,
+          DATABASE_URL: s.db.options.connectionString ?? "",
+        };
+        delete env.BETTER_AUTH_SECRETS;
+        try {
+          const result = spawnSync(schemaTool, ["check", configPath], {
+            cwd: join(process.cwd(), ".."),
+            env,
+            encoding: "utf8",
+            timeout: 30_000,
+          });
+          return {
+            status: result.status,
+            output: `${result.stdout ?? ""}\n${result.stderr ?? ""}`,
+          };
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      };
+      const pairwiseMarker = "redaction-pairwise-marker-0123456789abcdef";
+      const { jwt: _jwt, ...withoutJwt } = oauthProviderProfile;
+      const missingJwtProfile = {
+        ...withoutJwt,
+        id: "oauth_provider-missing-jwt",
+        oauthProvider: {
+          ...baseOAuth,
+          pairwiseSecret: pairwiseMarker,
+        },
+      } as typeof oauthProviderProfile;
+      const missingJwt = await runCheck(missingJwtProfile);
+      expect(missingJwt.status, missingJwt.output).not.toBe(0);
+      expect(missingJwt.output).not.toContain(oauthProviderProfile.keys.secret);
+      expect(missingJwt.output).not.toContain(pairwiseMarker);
+      const badIssuerProfile = {
+        ...oauthProviderProfile,
+        id: "oauth_provider-bad-issuer",
+        jwt: {
+          jwks: {},
+          jwt: { issuer: "not-a-valid-url" },
+        },
+      } as typeof oauthProviderProfile;
+      const badIssuer = await runCheck(badIssuerProfile);
+      expect(badIssuer.status, badIssuer.output).not.toBe(0);
+      expect(badIssuer.output).not.toContain(oauthProviderProfile.keys.secret);
+      expect(badIssuer.output).not.toContain("not-a-valid-url");
+    });
   },
 );

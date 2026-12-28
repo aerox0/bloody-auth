@@ -35,6 +35,7 @@ priv struct OAuthAuthQuery {
     pub claims: Option<std.json.Value>,
     pub dpop_jkt: Option<str>,
     pub resource: Vec<str>,
+    pub extra_params: Vec<OAuthParam>,
 }
 
 priv fn oauthp_oauth_error_reply(status: u16, code: str, description: str) -> Reply {
@@ -328,6 +329,7 @@ priv fn oauthp_validate_authorize_query(
         claims: Option.None,
         dpop_jkt: Option.None,
         resource: Vec.new<str>(),
+        extra_params: Vec.new<OAuthParam>(),
     };
     // response_type
     let response_values: Vec<str> = oauthp_params_get_all(params.clone(), "response_type".clone())
@@ -595,6 +597,38 @@ priv fn oauthp_validate_authorize_query(
         }
         mut_query.resource.push(item)
         mut_i += 1u64
+    }
+    // Preserve unknown/passthrough parameters (response_mode, future extension
+    // and PAR parameters) for storage, signing and forwarding.
+    let known: Vec<str> = Vec.new<str>()
+    for name in [
+        "response_type".clone(),
+        "request".clone(),
+        "request_uri".clone(),
+        "redirect_uri".clone(),
+        "scope".clone(),
+        "state".clone(),
+        "client_id".clone(),
+        "prompt".clone(),
+        "display".clone(),
+        "ui_locales".clone(),
+        "max_age".clone(),
+        "acr_values".clone(),
+        "login_hint".clone(),
+        "id_token_hint".clone(),
+        "code_challenge".clone(),
+        "code_challenge_method".clone(),
+        "nonce".clone(),
+        "claims".clone(),
+        "dpop_jkt".clone(),
+        "resource".clone(),
+    ] {
+        known.push(name.clone())
+    }
+    for param in params.clone() {
+        if !known.contains(param.name.clone()) {
+            mut_query.extra_params.push(param.clone())
+        }
     }
     Result.Ok(mut_query)
 }
@@ -3479,6 +3513,9 @@ priv fn oauthp_query_to_params(query: OAuthAuthQuery) -> Vec<OAuthParam> {
     for resource in query.resource {
         out.push(OAuthParam { name: "resource".clone(), value: resource.clone() })
     }
+    for extra in query.extra_params {
+        out.push(extra.clone())
+    }
     out
 }
 
@@ -3565,6 +3602,20 @@ priv fn oauthp_authorize_query_json(query: OAuthAuthQuery) -> str {
         mut_first = json_object_entry(mut out, mut_first, "resource".clone(), json_quote(query.resource[0u64].clone()))
     } else if query.resource.len() > 1u64 {
         mut_first = json_object_entry(mut out, mut_first, "resource".clone(), oauthp_encode_string_array(query.resource))
+    }
+    let extra_names: Vec<str> = Vec.new<str>()
+    for param in query.extra_params.clone() {
+        if !extra_names.contains(param.name.clone()) {
+            extra_names.push(param.name.clone())
+        }
+    }
+    for name in extra_names {
+        let matching: Vec<str> = oauthp_params_get_all(query.extra_params.clone(), name.clone())
+        if matching.len() == 1u64 {
+            mut_first = json_object_entry(mut out, mut_first, name, json_quote(matching[0u64].clone()))
+        } else {
+            mut_first = json_object_entry(mut out, mut_first, name, oauthp_encode_string_array(matching))
+        }
     }
     out.push("}")
     let _ = mut_first
@@ -4300,14 +4351,28 @@ priv fn oauthp_authorize_core(
     if mut_query.resource.len() > 0u64 {
         match oauthp_validate_authorize_resources(config.clone(), mut_query.resource.clone()) {
             .Ok(()) => (),
-            .Err(err) => return oauthp_authorize_error_redirect(
-                call,
-                config,
-                mut_params,
-                err.code,
-                err.description,
-                force_json,
-            ),
+            .Err(err) => {
+                let state_value: Option<str> = oauthp_params_get(mut_params.clone(), "state".clone())
+                let redirect_raw: str = mut_query.redirect_uri.clone().unwrap_or("".clone())
+                let client_raw: str = mut_query.client_id.clone()
+                let trusted: Option<str> = oauthp_resolve_trusted_redirect(
+                    config.clone(),
+                    client_raw,
+                    redirect_raw,
+                );
+                let url: str = match trusted {
+                    .Some(uri) => oauthp_format_error_url(
+                        uri,
+                        err.code.clone(),
+                        err.description.clone(),
+                        state_value,
+                        Option.Some(oauthp_issuer(config.clone())),
+                        "query".clone(),
+                    ),
+                    .None => oauthp_error_url(config.clone(), err.code.clone(), err.description.clone()),
+                };
+                return oauthp_handle_redirect_forced(call, url, force_json)
+            },
         }
     }
     let pkce_required: Option<str> = oauthp_pkce_requirement(
@@ -4430,10 +4495,7 @@ priv fn oauthp_authorize_core(
             force_json,
         )
     }
-    if settings.is_authorize
-        && config.oauth_provider.select_account_page.clone() is Option.Some { .. }
-        && config.oauth_provider.select_account_should_redirect
-    {
+    if settings.is_authorize && config.oauth_provider.select_account_should_redirect {
         if prompt_none {
             return oauthp_authorize_error_redirect(
                 call,
@@ -5191,6 +5253,21 @@ priv fn oauthp_feature_error_specs() -> Vec<ErrorSpec> {
         status: 400u16,
         message: "Validation Error".clone(),
     })
+    for spec in [
+        ErrorSpec { code: "invalid_grant".clone(), status: 400u16, message: "Invalid grant".clone() },
+        ErrorSpec { code: "unauthorized_client".clone(), status: 400u16, message: "Unauthorized client".clone() },
+        ErrorSpec { code: "unsupported_response_type".clone(), status: 400u16, message: "Unsupported response type".clone() },
+        ErrorSpec { code: "invalid_scope".clone(), status: 400u16, message: "Invalid scope".clone() },
+        ErrorSpec { code: "invalid_redirect_uri".clone(), status: 400u16, message: "Invalid redirect URI".clone() },
+        ErrorSpec { code: "invalid_client_metadata".clone(), status: 400u16, message: "Invalid client metadata".clone() },
+        ErrorSpec { code: "invalid_target".clone(), status: 400u16, message: "Invalid target".clone() },
+        ErrorSpec { code: "invalid_token".clone(), status: 401u16, message: "Invalid token".clone() },
+        ErrorSpec { code: "invalid_signature".clone(), status: 400u16, message: "Invalid signature".clone() },
+        ErrorSpec { code: "not_found".clone(), status: 404u16, message: "Not found".clone() },
+        ErrorSpec { code: "access_denied".clone(), status: 400u16, message: "Access denied".clone() },
+    ] {
+        out.push(spec.clone())
+    }
     out
 }
 
