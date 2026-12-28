@@ -28,6 +28,7 @@ import {
   parseJwtConfig,
   parsePasskeyConfig,
   parseSiweConfig,
+  parseDeviceAuthorizationConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -773,6 +774,17 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "aaguid",
   ],
   walletAddress: ["userId", "address", "chainId", "isPrimary", "createdAt"],
+  deviceCode: [
+    "deviceCode",
+    "userCode",
+    "userId",
+    "expiresAt",
+    "status",
+    "lastPolledAt",
+    "pollingInterval",
+    "clientId",
+    "scope",
+  ],
   apikey: [
     "configId",
     "name",
@@ -1490,6 +1502,26 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model: "walletAddress",
         table: siweSchema.modelName ?? "walletAddress",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const deviceCodeSchema =
+    profile.deviceAuthorization?.schema?.deviceCode;
+  if (deviceCodeSchema) {
+    const fields =
+      deviceCodeSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            deviceCodeSchema.fields,
+            "deviceCode",
+            "deviceAuthorization.schema.deviceCode.fields",
+          );
+    if (deviceCodeSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "deviceCode",
+        table: deviceCodeSchema.modelName ?? "deviceCode",
         fields,
         additionalFields: [],
       });
@@ -2898,6 +2930,10 @@ function hostConfigToml(
       : undefined;
   const siweConfig =
     profile.siwe !== undefined ? parseSiweConfig(profile.siwe) : undefined;
+  const deviceAuthorizationConfig =
+    profile.deviceAuthorization !== undefined
+      ? parseDeviceAuthorizationConfig(profile.deviceAuthorization)
+      : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3320,6 +3356,7 @@ function hostConfigToml(
     `jwt = ${jwtConfig !== undefined ? "true" : "false"}`,
     `passkey = ${passkeyConfig !== undefined ? "true" : "false"}`,
     `siwe = ${siweConfig !== undefined ? "true" : "false"}`,
+    `device_authorization = ${deviceAuthorizationConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -4027,6 +4064,84 @@ function hostConfigToml(
               `ens_lookup_json = ${tomlString(JSON.stringify(siweConfig.ensLookup))}`,
             );
           }
+          return lines;
+        })()
+      : []),
+    ...(deviceAuthorizationConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.device_authorization]",
+            "enabled = true",
+          ];
+          if (deviceAuthorizationConfig.expiresIn !== undefined) {
+            lines.push(
+              `expires_in = ${tomlString(deviceAuthorizationConfig.expiresIn)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.interval !== undefined) {
+            lines.push(
+              `interval = ${tomlString(deviceAuthorizationConfig.interval)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.deviceCodeLength !== undefined) {
+            lines.push(
+              `device_code_length = ${deviceAuthorizationConfig.deviceCodeLength}`,
+            );
+          }
+          if (deviceAuthorizationConfig.userCodeLength !== undefined) {
+            lines.push(
+              `user_code_length = ${deviceAuthorizationConfig.userCodeLength}`,
+            );
+          }
+          if (deviceAuthorizationConfig.generateDeviceCode !== undefined) {
+            const generator = deviceAuthorizationConfig.generateDeviceCode;
+            lines.push(
+              `generate_device_code_kind = ${tomlString(generator.kind)}`,
+            );
+            if (generator.kind === "fixed") {
+              lines.push(
+                `generate_device_code_value = ${tomlString(generator.value)}`,
+              );
+            } else if (generator.kind === "sequence") {
+              lines.push(
+                `generate_device_code_values = ${JSON.stringify(generator.values)}`,
+              );
+            }
+          }
+          if (deviceAuthorizationConfig.generateUserCode !== undefined) {
+            const generator = deviceAuthorizationConfig.generateUserCode;
+            lines.push(
+              `generate_user_code_kind = ${tomlString(generator.kind)}`,
+            );
+            if (generator.kind === "fixed") {
+              lines.push(
+                `generate_user_code_value = ${tomlString(generator.value)}`,
+              );
+            } else if (generator.kind === "sequence") {
+              lines.push(
+                `generate_user_code_values = ${JSON.stringify(generator.values)}`,
+              );
+            }
+          }
+          if (deviceAuthorizationConfig.clients !== undefined) {
+            lines.push(
+              `clients = ${JSON.stringify(deviceAuthorizationConfig.clients)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.verificationUri !== undefined) {
+            lines.push(
+              `verification_uri = ${tomlString(deviceAuthorizationConfig.verificationUri)}`,
+            );
+          }
+          lines.push(
+            `on_device_auth_request_effects = ${JSON.stringify(
+              includeProbeFixtures &&
+                deviceAuthorizationConfig.onDeviceAuthRequest !== undefined
+                ? [deviceAuthorizationConfig.onDeviceAuthRequest]
+                : [],
+            )}`,
+          );
           return lines;
         })()
       : []),

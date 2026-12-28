@@ -68,6 +68,13 @@ pub const SIWE_NONCE_MIN_LENGTH: u64 = 8u64
 pub const SIWE_NONCE_MAX_LENGTH: u64 = 250u64
 pub const SIWE_DEFAULT_NONCE_LENGTH: u64 = 17u64
 pub const SIWE_EMAIL_CLAIM_TTL_SECONDS: u64 = 60u64
+pub const DEFAULT_DEVICE_AUTHORIZATION_TABLE: str = "deviceCode"
+pub const DEVICE_AUTHORIZATION_DEFAULT_EXPIRES_IN_MS: i64 = 1_800_000i64
+pub const DEVICE_AUTHORIZATION_DEFAULT_INTERVAL_MS: i64 = 5000i64
+pub const DEVICE_AUTHORIZATION_DEFAULT_DEVICE_CODE_LENGTH: u64 = 40u64
+pub const DEVICE_AUTHORIZATION_DEFAULT_USER_CODE_LENGTH: u64 = 8u64
+pub const DEVICE_AUTHORIZATION_CODE_MAX_LENGTH: u64 = 191u64
+pub const DEVICE_AUTHORIZATION_MAX_DURATION_MS: i64 = 315_576_000_000i64
 pub const PASSKEY_CHALLENGE_MAX_AGE_SECONDS: u64 = 300u64
 pub const PASSKEY_DEFAULT_TIMEOUT_MS: u64 = 60000u64
 pub const DEFAULT_JWKS_TABLE: str = "jwks"
@@ -874,6 +881,7 @@ pub struct Features {
     pub jwt: bool = false,
     pub passkey: bool = false,
     pub siwe: bool = false,
+    pub device_authorization: bool = false,
     pub admin: bool = false,
     pub anonymous: bool = false,
     pub username: bool = false,
@@ -1325,6 +1333,175 @@ pub fn SiweSettings.default() -> SiweSettings {
         nonce_value: "".clone(),
         ens_records: Vec.new<SiweEnsRecord>(),
     }
+}
+
+/// Typed declarative replacements for the device-authorization plugin's
+/// `generateDeviceCode` / `generateUserCode` callbacks.
+@derive(Copy, Eq)
+pub enum DeviceAuthorizationGeneratorKind {
+    Default,
+    Fixed,
+    Sequence,
+}
+
+/// Matched `device-authorization` v1.7.31 plugin options. Upstream
+/// `validateClient`, `generateDeviceCode`, `generateUserCode` and
+/// `onDeviceAuthRequest` callbacks map to a typed client allowlist, bounded
+/// declarative generators and probe-only effect names.
+@derive(Eq)
+pub struct DeviceAuthorizationSettings {
+    pub enabled: bool,
+    pub expires_in_ms: i64,
+    pub interval_ms: i64,
+    pub device_code_length: u64,
+    pub user_code_length: u64,
+    pub device_code_kind: DeviceAuthorizationGeneratorKind,
+    pub device_code_value: str,
+    pub device_code_values: Vec<str>,
+    pub user_code_kind: DeviceAuthorizationGeneratorKind,
+    pub user_code_value: str,
+    pub user_code_values: Vec<str>,
+    pub clients: Option<Vec<str>>,
+    pub verification_uri: Option<str>,
+    pub on_request_effects: Vec<str>,
+}
+
+pub fn DeviceAuthorizationSettings.default() -> DeviceAuthorizationSettings {
+    DeviceAuthorizationSettings {
+        enabled: false,
+        expires_in_ms: DEVICE_AUTHORIZATION_DEFAULT_EXPIRES_IN_MS,
+        interval_ms: DEVICE_AUTHORIZATION_DEFAULT_INTERVAL_MS,
+        device_code_length: DEVICE_AUTHORIZATION_DEFAULT_DEVICE_CODE_LENGTH,
+        user_code_length: DEVICE_AUTHORIZATION_DEFAULT_USER_CODE_LENGTH,
+        device_code_kind: .Default,
+        device_code_value: "".clone(),
+        device_code_values: Vec.new<str>(),
+        user_code_kind: .Default,
+        user_code_value: "".clone(),
+        user_code_values: Vec.new<str>(),
+        clients: Option.None,
+        verification_uri: Option.None,
+        on_request_effects: Vec.new<str>(),
+    }
+}
+
+/// Parse the pinned Better Auth `TimeString` formats used by the
+/// device-authorization `expiresIn` and `interval` options. Positive bounded
+/// durations only; sign/ago forms are rejected by returning None.
+pub fn device_authorization_parse_time_ms(text: str) -> Option<i64> {
+    if text.is_empty() || text.len > 128u64 {
+        return Option.None
+    }
+    let trimmed: str = text.trim().clone()
+    let index: u64 = 0u64
+    if index < trimmed.len {
+        let first: u8 = trimmed.byte(index)
+        if first == 43u8 || first == 45u8 {
+            if first == 45u8 {
+                return Option.None
+            }
+            index += 1u64
+            if index < trimmed.len && trimmed.byte(index) == 32u8 {
+                index += 1u64
+            }
+        }
+    }
+    let number_start: u64 = index
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    while index < trimmed.len {
+        let b: u8 = trimmed.byte(index)
+        if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else if b == 46u8 {
+            if digits == 0u64 || dots > 0u64 {
+                return Option.None
+            }
+            dots += 1u64
+        } else {
+            break
+        }
+        index += 1u64
+    }
+    if digits == 0u64 || index == number_start {
+        return Option.None
+    }
+    if index < trimmed.len && trimmed.byte(index) == 46u8 {
+        return Option.None
+    }
+    let number_text: str = trimmed[number_start..index].clone()
+    while index < trimmed.len && trimmed.byte(index) == 32u8 {
+        index += 1u64
+    }
+    let unit_start: u64 = index
+    while index < trimmed.len {
+        let b: u8 = trimmed.byte(index)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha {
+            break
+        }
+        index += 1u64
+    }
+    if index == unit_start {
+        return Option.None
+    }
+    let unit: str = credential_ascii_lower(
+        trimmed[unit_start..index].clone(),
+    )
+    let remainder: str = trimmed[index..trimmed.len].trim().clone()
+    if !remainder.is_empty() {
+        let lower_remainder: str =
+            credential_ascii_lower(remainder.clone())
+        if lower_remainder != "ago" && lower_remainder != "from now" {
+            return Option.None
+        }
+        return Option.None
+    }
+    let unit_ms: f64 = if unit == "y" || unit == "yr" || unit == "yrs"
+        || unit == "year" || unit == "years"
+    {
+        31_557_600_000.0
+    } else if unit == "mo" || unit == "month" || unit == "months" {
+        2_592_000_000.0
+    } else if unit == "w" || unit == "week" || unit == "weeks" {
+        604_800_000.0
+    } else if unit == "d" || unit == "day" || unit == "days" {
+        86_400_000.0
+    } else if unit == "h" || unit == "hr" || unit == "hrs"
+        || unit == "hour" || unit == "hours"
+    {
+        3_600_000.0
+    } else if unit == "m" || unit == "min" || unit == "mins"
+        || unit == "minute" || unit == "minutes"
+    {
+        60_000.0
+    } else if unit == "s" || unit == "sec" || unit == "secs"
+        || unit == "second" || unit == "seconds"
+    {
+        1_000.0
+    } else {
+        return Option.None
+    };
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(number_text)?)
+    } catch {
+        _ => Option.None,
+    };
+    let number: f64 = match parsed {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let result: f64 = number * unit_ms
+    if !result.is_finite() || result < 1.0
+        || result > DEVICE_AUTHORIZATION_MAX_DURATION_MS.to_f64()
+    {
+        return Option.None
+    }
+    let floored: i64 = result.to_i64()
+    if floored < 1i64 {
+        return Option.None
+    }
+    Option.Some(floored)
 }
 
 pub fn passkey_supported_algorithm_ids() -> Vec<i64> {
@@ -3436,6 +3613,51 @@ pub fn apply_siwe_models(config: Config) -> Config {
     }
 }
 
+pub fn device_authorization_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "deviceCode".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware deviceCode model contribution while preserving any
+/// configured `deviceCode` table/field mappings.
+pub fn apply_device_authorization_model_entries(
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "deviceCode" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(
+            device_authorization_model_config(
+                DEFAULT_DEVICE_AUTHORIZATION_TABLE.clone(),
+            ),
+        )
+    }
+    out
+}
+
+/// Apply the config-aware deviceCode model mappings when enabled.
+pub fn apply_device_authorization_models(config: Config) -> Config {
+    if !config.features.device_authorization {
+        return config.clone()
+    }
+    Config {
+        models: apply_device_authorization_model_entries(
+            config.models.clone(),
+        ),
+        ..config.clone()
+    }
+}
+
 /// Request-local copy of the browser policy and limit settings. It never
 /// carries keys, cookies or other secrets.
 @derive(Eq)
@@ -3570,6 +3792,7 @@ pub struct Config {
     pub jwt: JwtSettings = JwtSettings.default(),
     pub passkey: PasskeySettings = PasskeySettings.default(),
     pub siwe: SiweSettings = SiweSettings.default(),
+    pub device_authorization: DeviceAuthorizationSettings = DeviceAuthorizationSettings.default(),
     pub admin: AdminSettings = AdminSettings.default(),
     pub anonymous: AnonymousSettings = AnonymousSettings.default(),
     pub username: UsernameSettings = UsernameSettings.default(),
@@ -3668,6 +3891,7 @@ pub fn Config.default() -> Config {
         jwt: JwtSettings.default(),
         passkey: PasskeySettings.default(),
         siwe: SiweSettings.default(),
+        device_authorization: DeviceAuthorizationSettings.default(),
         admin: AdminSettings.default(),
         anonymous: AnonymousSettings.default(),
         username: UsernameSettings.default(),
@@ -8101,6 +8325,114 @@ priv fn validate_siwe(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_device_authorization_generator(
+    kind: DeviceAuthorizationGeneratorKind,
+    value: str,
+    values: Vec<str>,
+) -> bool {
+    match kind {
+        .Default => value.is_empty() && values.len() == 0u64,
+        .Fixed => {
+            values.len() == 0u64 && !value.is_empty() && value.len <= 4096u64
+        },
+        .Sequence => {
+            if !value.is_empty() || values.len() == 0u64
+                || values.len() > 64u64
+            {
+                return false
+            }
+            for entry in values {
+                if entry.len > 4096u64 {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn validate_device_authorization(config: Config) -> () fails { AuthError } {
+    let settings: DeviceAuthorizationSettings = config.device_authorization
+    if config.features.device_authorization != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "deviceCode" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings != DeviceAuthorizationSettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    if settings.expires_in_ms < 1i64
+        || settings.expires_in_ms > DEVICE_AUTHORIZATION_MAX_DURATION_MS
+    {
+        fail invalid_config()
+    }
+    if settings.interval_ms < 1i64
+        || settings.interval_ms > DEVICE_AUTHORIZATION_MAX_DURATION_MS
+    {
+        fail invalid_config()
+    }
+    if settings.device_code_length == 0u64
+        || settings.device_code_length > DEVICE_AUTHORIZATION_CODE_MAX_LENGTH
+        || settings.user_code_length == 0u64
+        || settings.user_code_length > DEVICE_AUTHORIZATION_CODE_MAX_LENGTH
+    {
+        fail invalid_config()
+    }
+    if !valid_device_authorization_generator(
+        settings.device_code_kind,
+        settings.device_code_value.clone(),
+        settings.device_code_values.clone(),
+    ) || !valid_device_authorization_generator(
+        settings.user_code_kind,
+        settings.user_code_value.clone(),
+        settings.user_code_values.clone(),
+    ) {
+        fail invalid_config()
+    }
+    match settings.clients.clone() {
+        .None => (),
+        .Some(clients) => {
+            if clients.len() > 64u64 {
+                fail invalid_config()
+            }
+            let seen: Vec<str> = Vec.new<str>()
+            for client in clients {
+                if client.is_empty()
+                    || client.len > 256u64
+                    || delivery_has_control(client.clone(), false)
+                    || seen.contains(client.clone())
+                {
+                    fail invalid_config()
+                }
+                seen.push(client.clone())
+            }
+        },
+    }
+    match settings.verification_uri.clone() {
+        .None => (),
+        .Some(uri) => if uri.len > 2048u64
+            || delivery_has_control(uri, false)
+        {
+            fail invalid_config()
+        },
+    }
+    if !valid_effect_names(settings.on_request_effects.clone()) {
+        fail invalid_config()
+    }
+}
+
 /// Validate a matched deployment configuration before any request is served.
 /// Error codes and messages never include configured secrets or origins.
 pub fn validate_config(config: Config) -> () fails { AuthError } {
@@ -8161,6 +8493,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_jwt(config.clone())?
     validate_passkey(config.clone())?
     validate_siwe(config.clone())?
+    validate_device_authorization(config.clone())?
     validate_captcha(config.clone())?
     validate_haveibeenpwned(config.clone())?
 }

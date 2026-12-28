@@ -109,6 +109,14 @@ const siweCoveredOperations = new Set([
   "verifySiweMessage",
 ]);
 
+const deviceAuthorizationCoveredOperations = new Set([
+  "deviceCode",
+  "deviceToken",
+  "deviceVerify",
+  "deviceApprove",
+  "deviceDeny",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -256,7 +264,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(164);
+    expect(coveredNonCore).toHaveLength(169);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -323,6 +331,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "siwe" &&
             row.mode === "http" &&
             siweCoveredOperations.has(row.operation)) ||
+          (row.feature === "device-authorization" &&
+            row.mode === "http" &&
+            deviceAuthorizationCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -409,6 +420,11 @@ describe("versioned contract inventory", () => {
               siweCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "device-authorization" &&
+              row.mode === "http" &&
+              deviceAuthorizationCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -458,6 +474,7 @@ describe("versioned contract inventory", () => {
         jwt?: string;
         passkey?: string;
         siwe?: string;
+        deviceAuthorization?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -572,7 +589,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/197\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/202\/844 covered rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
     expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
     expect(matrix.claimBoundary.jwt).toMatch(/getJwks\/getToken/i);
@@ -623,6 +640,22 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.siwe).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.siwe).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/3 Plan 05 Task 5\.5 SIWE/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/Plan 05 Task 5\.6/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/5 device-authorization/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/poll-then-approve|RFC 8628/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/single-use|atomic/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/single winner|race/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/normalization|user-code/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/slow_down|throttl/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/revocation|cookie-cache/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/schema CLI|mapped\/UUID\/serial\/configured/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/typed façades|typed facades/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.deviceAuthorization).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.scope).toMatch(/5 Plan 05 Task 5\.6 Device authorization/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/device-authorization|Device-authorization/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/EIP-1271/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/Passkey vendor trust-anchor|passkey vendor/i);
     expect(matrix.claimBoundary.joseAlgorithms).toMatch(/EdDSA|Ed25519/i);
@@ -688,8 +721,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/197\/844 covered rows/i);
-    expect(matrix.claimBoundary.checks).not.toMatch(/194\/844|187\/844|183\/844|176\/844|174\/844/);
+    expect(matrix.claimBoundary.checks).toMatch(/202\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).not.toMatch(/197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
       true,
@@ -707,8 +740,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(197);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 197);
+    expect(matrix.summary.coveredRows).toBe(202);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 202);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -1232,6 +1265,38 @@ describe("versioned contract inventory", () => {
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/uncovered/i);
+      }
+    }
+    const deviceAuthorizationRows = matrix.rows.filter(
+      (row) => row.feature === "device-authorization",
+    );
+    expect(deviceAuthorizationRows).toHaveLength(9);
+    for (const row of deviceAuthorizationRows) {
+      if (
+        row.mode === "http" &&
+        deviceAuthorizationCoveredOperations.has(row.operation)
+      ) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("device_authorization");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/device_authorization.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.6/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.pairings, row.operation).toEqual([]);
+        expect(row.hosts, row.operation).toEqual([]);
+        expect(row.cases, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.6/);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/JavaScript|JS/i);
       }
     }
     const accessRows = matrix.rows.filter((row) => row.feature === "access");

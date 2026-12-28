@@ -1,0 +1,2449 @@
+namespace bloody_auth
+
+// Device authorization feature implementing the pinned Better Auth v1.7.31
+// `device-authorization` plugin: POST /device/code, POST /device/token,
+// GET /device, POST /device/approve and POST /device/deny with conditional
+// deviceCode schema, declarative generators, user-code normalization,
+// client allowlist validation, polling throttling, authoritative session
+// ownership checks, denial/expiry handling and atomic single-use redemption.
+
+pub const DEVICE_AUTH_GRANT_TYPE: str =
+    "urn:ietf:params:oauth:grant-type:device_code"
+pub const DEVICE_AUTH_DEFAULT_CHARSET: str =
+    "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+pub const DEVICE_AUTH_MAX_GENERATION_ATTEMPTS: u64 = 3u64
+
+pub const DEVICE_ERR_INVALID_DEVICE_CODE: str = "Invalid device code"
+pub const DEVICE_ERR_EXPIRED_DEVICE_CODE: str = "Device code has expired"
+pub const DEVICE_ERR_EXPIRED_USER_CODE: str = "User code has expired"
+pub const DEVICE_ERR_AUTHORIZATION_PENDING: str = "Authorization pending"
+pub const DEVICE_ERR_ACCESS_DENIED: str = "Access denied"
+pub const DEVICE_ERR_INVALID_USER_CODE: str = "Invalid user code"
+pub const DEVICE_ERR_ALREADY_PROCESSED: str = "Device code already processed"
+pub const DEVICE_ERR_NOT_CLAIMED: str =
+    "Device code has not been claimed by a verifying session; call `GET /device` with the `user_code` while signed in before approving or denying"
+pub const DEVICE_ERR_POLLING_TOO_FREQUENTLY: str = "Polling too frequently"
+pub const DEVICE_ERR_USER_NOT_FOUND: str = "User not found"
+pub const DEVICE_ERR_FAILED_CREATE_SESSION: str = "Failed to create session"
+pub const DEVICE_ERR_INVALID_STATUS: str = "Invalid device code status"
+pub const DEVICE_ERR_AUTHENTICATION_REQUIRED: str = "Authentication required"
+
+@derive(sql.Row, Eq)
+pub struct DeviceCodeRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "deviceCode") pub device_code: str,
+    @sql.Row(column: "userCode") pub user_code: str,
+    @sql.Row(column: "userId") pub user_id: Option<str>,
+    @sql.Row(column: "expiresAt") pub expires_at: str,
+    @sql.Row(column: "status") pub status: str,
+    @sql.Row(column: "lastPolledAt") pub last_polled_at: Option<str>,
+    @sql.Row(column: "pollingInterval") pub polling_interval: Option<i64>,
+    @sql.Row(column: "clientId") pub client_id: Option<str>,
+    @sql.Row(column: "scope") pub scope: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct DeviceCountRow {
+    count: i64,
+}
+
+@derive(std.Json, Eq)
+priv struct DeviceOAuthErrorBody {
+    pub error: str,
+    pub error_description: str,
+}
+
+@derive(std.Json, Eq)
+priv struct DeviceCodeResponse {
+    pub device_code: str,
+    pub user_code: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: str,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+@derive(std.Json, Eq)
+priv struct DeviceTokenResponse {
+    pub access_token: str,
+    pub token_type: str,
+    pub expires_in: i64,
+    pub scope: str,
+}
+
+@derive(std.Json, Eq)
+priv struct DeviceSuccessResponse {
+    pub success: bool,
+}
+
+@derive(Eq)
+priv struct DeviceCodeRequest {
+    pub client_id: Option<str>,
+    pub user_id: Option<str>,
+    pub scope: Option<str>,
+}
+
+@derive(Eq)
+priv struct DeviceTokenRequest {
+    pub device_code: str,
+    pub client_id: str,
+}
+
+priv fn device_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else if status == 401u16 || status == 403u16 {
+        .Unsupported
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn device_oauth_error_reply(
+    status: u16,
+    error_code: str,
+    description: str,
+) -> Reply {
+    Reply.json(
+        status,
+        DeviceOAuthErrorBody {
+            error: error_code.clone(),
+            error_description: description.clone(),
+        },
+    )
+}
+
+priv fn device_auth_error_reply(err: AuthError) -> Reply {
+    device_oauth_error_reply(err.status, err.code, err.message)
+}
+
+priv fn device_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn device_extract_json_body(root: std.json.Value) -> ParsedBody {
+    match root {
+        .Object { keys, values } => {
+            let entries: Vec<BodyFieldEntry> = Vec.new<BodyFieldEntry>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                entries.push(BodyFieldEntry {
+                    name: keys[i].clone(),
+                    field: body_field_from_json(values[i].clone()),
+                })
+                i += 1u64
+            }
+            ParsedBody {
+                is_object: true,
+                root_kind: "object".clone(),
+                entries: entries,
+            }
+        },
+        other => ParsedBody {
+            is_object: false,
+            root_kind: field_kind(body_field_from_json(other)),
+            entries: Vec.new<BodyFieldEntry>(),
+        },
+    }
+}
+
+priv fn device_extract_form_body(body: str) -> ParsedBody {
+    let entries: Vec<BodyFieldEntry> = Vec.new<BodyFieldEntry>()
+    let parts: Vec<str> = body.split("&")
+    for part in parts {
+        if !part.is_empty() {
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key: str = decode_form(pair[0u64].clone())
+            let value_raw: str = if pair.len() > 1u64 {
+                pair[1u64].clone()
+            } else {
+                "".clone()
+            };
+            entries.push(BodyFieldEntry {
+                name: key,
+                field: .Text { value: decode_form(value_raw) },
+            })
+        }
+    }
+    ParsedBody {
+        is_object: true,
+        root_kind: "object".clone(),
+        entries: entries,
+    }
+}
+
+priv fn device_parse_body(call: Call) -> Result<ParsedBody, Reply> {
+    let has_body: bool = call.body_len > 0u64 || !call.input.is_empty()
+    if !has_body {
+        return Result.Ok(ParsedBody {
+            is_object: false,
+            root_kind: "undefined".clone(),
+            entries: Vec.new<BodyFieldEntry>(),
+        })
+    }
+    let raw_type: str = call.content_type ?? ""
+    let media: str = media_type(raw_type.clone())
+    if media == "application/json" {
+        match device_json_parse(call.input.clone()) {
+            .Some(root) => Result.Ok(device_extract_json_body(root)),
+            .None => Result.Err(credential_error(
+                400u16,
+                "BAD_REQUEST".clone(),
+                "Invalid JSON in request body".clone(),
+            )),
+        }
+    } else if media == "application/x-www-form-urlencoded" {
+        Result.Ok(device_extract_form_body(call.input.clone()))
+    } else {
+        let allowed: str = "application/json"
+        if raw_type.trim().is_empty() {
+            Result.Err(credential_error(
+                415u16,
+                "UNSUPPORTED_MEDIA_TYPE".clone(),
+                "Content-Type is required. Allowed types: ${allowed}".clone(),
+            ))
+        } else {
+            Result.Err(credential_error(
+                415u16,
+                "UNSUPPORTED_MEDIA_TYPE".clone(),
+                "Content-Type \"${raw_type}\" is not allowed. Allowed types: ${allowed}".clone(),
+            ))
+        }
+    }
+}
+
+priv fn device_body_object_error(parsed: ParsedBody) -> Reply {
+    let message: str =
+        "[body] Invalid input: expected object, received ${parsed.root_kind}"
+    device_oauth_error_reply(400u16, "invalid_request".clone(), message)
+}
+
+priv fn device_validate_code_body(
+    parsed: ParsedBody,
+) -> Result<DeviceCodeRequest, Reply> {
+    if !parsed.is_object {
+        return Result.Err(device_body_object_error(parsed))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let mut_client: Option<str> = Option.None
+    match parsed.field("client_id".clone()) {
+        .Text { value } => mut_client = Option.Some(value),
+        other => errors.push(
+            "[body.client_id] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    let mut_user_id: Option<str> = Option.None
+    match parsed.field("user_id".clone()) {
+        .Missing => (),
+        .Text { value } => mut_user_id = Option.Some(value),
+        other => errors.push(
+            "[body.user_id] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    let mut_scope: Option<str> = Option.None
+    match parsed.field("scope".clone()) {
+        .Missing => (),
+        .Text { value } => mut_scope = Option.Some(value),
+        other => errors.push(
+            "[body.scope] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(device_oauth_error_reply(
+            400u16,
+            "invalid_request".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok(DeviceCodeRequest {
+        client_id: mut_client,
+        user_id: mut_user_id,
+        scope: mut_scope,
+    })
+}
+
+priv fn device_normalize_code_request(
+    call: Call,
+    request: DeviceCodeRequest,
+) -> Result<DeviceCodeRequest, Reply> {
+    let mut_client: Option<str> = request.client_id.clone()
+    let mut_user_id: Option<str> = request.user_id.clone()
+    let mut_scope: Option<str> = request.scope.clone()
+    match mut_client.clone() {
+        .Some(value) => if value.is_empty() {
+            mut_client = Option.None
+        },
+        .None => (),
+    }
+    match mut_user_id.clone() {
+        .Some(value) => if value.is_empty() {
+            mut_user_id = Option.None
+        },
+        .None => (),
+    }
+    match mut_scope.clone() {
+        .Some(value) => if value.is_empty() {
+            mut_scope = Option.None
+        },
+        .None => (),
+    }
+    let raw_type: str = call.content_type ?? ""
+    let media: str = media_type(raw_type)
+    if media != "application/x-www-form-urlencoded" {
+        return Result.Ok(DeviceCodeRequest {
+            client_id: mut_client,
+            user_id: mut_user_id,
+            scope: mut_scope,
+        })
+    }
+    let fields: Vec<str> = [
+        "client_id".clone(),
+        "user_id".clone(),
+        "scope".clone(),
+    ]
+    for field_name in fields {
+        let effective: Vec<str> = Vec.new<str>()
+        let parts: Vec<str> = call.input.clone().split("&")
+        for part in parts {
+            if part.is_empty() {
+                continue
+            }
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key: str = decode_form(pair[0u64].clone())
+            if key != field_name {
+                continue
+            }
+            let value_raw: str = if pair.len() > 1u64 {
+                pair[1u64].clone()
+            } else {
+                "".clone()
+            };
+            let value: str = decode_form(value_raw)
+            if value.len > 0u64 {
+                effective.push(value)
+            }
+        }
+        if effective.len() > 1u64 {
+            return Result.Err(device_oauth_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                "${field_name} must not be repeated".clone(),
+            ))
+        }
+        let normalized_value: Option<str> = if effective.len() == 1u64 {
+            Option.Some(effective[0u64].clone())
+        } else {
+            Option.None
+        };
+        if field_name == "client_id" {
+            mut_client = normalized_value
+        } else if field_name == "user_id" {
+            mut_user_id = normalized_value
+        } else {
+            mut_scope = normalized_value
+        }
+    }
+    Result.Ok(DeviceCodeRequest {
+        client_id: mut_client,
+        user_id: mut_user_id,
+        scope: mut_scope,
+    })
+}
+
+priv fn device_validate_token_body(
+    parsed: ParsedBody,
+) -> Result<DeviceTokenRequest, Reply> {
+    if !parsed.is_object {
+        let message: str =
+            "[body] Invalid input: expected object, received ${parsed.root_kind}"
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            message,
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    match parsed.field("grant_type".clone()) {
+        .Text { value } => if value != DEVICE_AUTH_GRANT_TYPE {
+            errors.push(
+                "[body.grant_type] Invalid input: expected \"${DEVICE_AUTH_GRANT_TYPE}\"".clone(),
+            )
+        },
+        _ => errors.push(
+            "[body.grant_type] Invalid input: expected \"${DEVICE_AUTH_GRANT_TYPE}\"".clone(),
+        ),
+    }
+    let mut_device_code: str = ""
+    match parsed.field("device_code".clone()) {
+        .Text { value } => mut_device_code = value,
+        other => errors.push(
+            "[body.device_code] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    let mut_client_id: str = ""
+    match parsed.field("client_id".clone()) {
+        .Text { value } => mut_client_id = value,
+        other => errors.push(
+            "[body.client_id] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        ),
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok(DeviceTokenRequest {
+        device_code: mut_device_code,
+        client_id: mut_client_id,
+    })
+}
+
+priv fn device_validate_user_code_body(
+    parsed: ParsedBody,
+) -> Result<str, Reply> {
+    if !parsed.is_object {
+        let message: str =
+            "[body] Invalid input: expected object, received ${parsed.root_kind}"
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            message,
+        ))
+    }
+    match parsed.field("userCode".clone()) {
+        .Text { value } => Result.Ok(value),
+        other => Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.userCode] Invalid input: expected string, received ${field_kind(other)}".clone(),
+        )),
+    }
+}
+
+priv fn device_validate_query_user_code(call: Call) -> Result<str, Reply> {
+    let query: str = call.query.clone()
+    let found: bool = false
+    let repeated: bool = false
+    let value: str = ""
+    if !query.is_empty() {
+        let parts: Vec<str> = query.split("&")
+        for part in parts {
+            if part.is_empty() {
+                continue
+            }
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let key: str = decode_form(pair[0u64].clone())
+            if key == "user_code" {
+                if found {
+                    repeated = true
+                } else {
+                    found = true
+                    let raw: str = if pair.len() > 1u64 {
+                        pair[1u64].clone()
+                    } else {
+                        "".clone()
+                    };
+                    value = decode_form(raw)
+                }
+            }
+        }
+    }
+    if found {
+        if repeated {
+            return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[query.user_code] Invalid input: expected string, received array".clone(),
+            ))
+        }
+        return Result.Ok(value)
+    }
+    if call.context.trusted && !call.input.is_empty() {
+        match device_json_parse(call.input.clone()) {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if keys[i] == "user_code" {
+                        match values[i].clone() {
+                            .Str { value: text } => return Result.Ok(text),
+                            other => {
+                                let kind: str = field_kind(
+                                    body_field_from_json(other),
+                                )
+                                return Result.Err(credential_error(
+                                    400u16,
+                                    "VALIDATION_ERROR".clone(),
+                                    "[query.user_code] Invalid input: expected string, received ${kind}".clone(),
+                                ))
+                            },
+                        }
+                    }
+                    i += 1u64
+                }
+            },
+            .Some(other) => {
+                let kind: str = field_kind(body_field_from_json(other))
+                return Result.Err(credential_error(
+                    400u16,
+                    "VALIDATION_ERROR".clone(),
+                    "[query] Invalid input: expected object, received ${kind}".clone(),
+                ))
+            },
+            .None => (),
+        }
+    }
+    Result.Err(credential_error(
+        400u16,
+        "VALIDATION_ERROR".clone(),
+        "[query.user_code] Invalid input: expected string, received undefined".clone(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Code generation, normalization and storage helpers
+// ---------------------------------------------------------------------------
+
+pub fn device_authorization_normalize_user_code(user_code: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < user_code.len {
+        let b: u8 = user_code.byte(i)
+        let upper: bool = b >= 65u8 && b <= 90u8
+        let lower: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if upper {
+            std.text.push_byte(mut out, b)
+        } else if lower {
+            std.text.push_byte(mut out, b - 32u8)
+        } else if digit {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn device_authorization_default_user_code_pattern_valid(code: str) -> bool {
+    if code.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < code.len {
+        let raw: u8 = code.byte(i)
+        let b: u8 = if raw >= 97u8 && raw <= 122u8 {
+            raw - 32u8
+        } else {
+            raw
+        };
+        let alpha: bool = b >= 65u8 && b <= 90u8 && b != 73u8 && b != 79u8
+        let digit: bool = b >= 50u8 && b <= 57u8
+        if !alpha && !digit {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn device_authorization_code_point_length(code: str) -> u64 {
+    let count: u64 = 0u64
+    for cp in code.chars() {
+        let _ = cp
+        count += 1u64
+    }
+    count
+}
+
+pub fn device_authorization_validate_generated_code(
+    code: str,
+    label: str,
+) -> Result<str, AuthError> {
+    if device_authorization_code_point_length(code.clone())
+        > DEVICE_AUTHORIZATION_CODE_MAX_LENGTH
+    {
+        return Result.Err(device_error(
+            400u16,
+            "invalid_request".clone(),
+            "Generated ${label} code must be at most ${DEVICE_AUTHORIZATION_CODE_MAX_LENGTH} characters".clone(),
+        ))
+    }
+    Result.Ok(code.clone())
+}
+
+priv fn device_code_table(config: Config) -> str {
+    qualified_table(config.clone(), "deviceCode".clone())
+}
+
+priv fn device_code_select(config: Config) -> str {
+    canonical_select_list(config.clone(), "deviceCode".clone())
+}
+
+priv fn device_code_column(
+    config: Config,
+    canonical: str,
+    fallback: str,
+) -> str {
+    match model_column(config, "deviceCode".clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn device_storage_error() -> AuthError {
+    device_error(
+        500u16,
+        "server_error".clone(),
+        "Internal Server Error".clone(),
+    )
+}
+
+priv fn device_count_rows(config: Config) -> Result<i64, AuthError> needs { sql.Db } {
+    let statement: str =
+        "SELECT COUNT(*)::bigint AS count FROM ${device_code_table(config.clone())}"
+    let result: Result<Option<DeviceCountRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<DeviceCountRow>(statement, [])?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(.Some(row)) => Result.Ok(row.count),
+        .Ok(.None) => Result.Ok(0i64),
+        .Err(_) => Result.Err(device_storage_error()),
+    }
+}
+
+pub fn device_authorization_generate_code(
+    config: Config,
+    is_device: bool,
+    attempt: u64,
+) -> Result<str, AuthError> needs { sql.Db, std.sys.Random } {
+    let settings: DeviceAuthorizationSettings = config.device_authorization
+    let kind: DeviceAuthorizationGeneratorKind = if is_device {
+        settings.device_code_kind
+    } else {
+        settings.user_code_kind
+    };
+    let value: str = if is_device {
+        settings.device_code_value.clone()
+    } else {
+        settings.user_code_value.clone()
+    };
+    let values: Vec<str> = if is_device {
+        settings.device_code_values.clone()
+    } else {
+        settings.user_code_values.clone()
+    };
+    let length: u64 = if is_device {
+        settings.device_code_length
+    } else {
+        settings.user_code_length
+    };
+    match kind {
+        .Fixed => Result.Ok(value),
+        .Sequence => {
+            let count_result: Result<i64, AuthError> =
+                device_count_rows(config.clone())
+            let count: i64 = match count_result {
+                .Ok(value) => value,
+                .Err(err) => return Result.Err(err),
+            };
+            let base: u64 = if count < 0i64 { 0u64 } else { count.to_u64() }
+            let index: u64 = std.u64.saturating_add(base, attempt)
+            let clamped: u64 = if index >= values.len() {
+                values.len() - 1u64
+            } else {
+                index
+            };
+            Result.Ok(values[clamped].clone())
+        },
+        .Default => {
+            if is_device {
+                let random_result: Result<str, AuthError> = try {
+                    Result.Ok(new_random_alphanumeric(length)?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                random_result
+            } else {
+                let charset: str = DEVICE_AUTH_DEFAULT_CHARSET.clone()
+                let charset_len: u64 = charset.len
+                let out: str = ""
+                while out.len < length {
+                    let chunk: Vec<u8> = try {
+                        std.sys.Random.bytes(64u64)?
+                    } catch {
+                        _ => return Result.Err(device_storage_error())
+                    };
+                    if chunk.len() == 0u64 {
+                        return Result.Err(device_storage_error())
+                    }
+                    for b in chunk {
+                        if out.len >= length {
+                            break
+                        }
+                        let idx: u64 = b.to_u64() % charset_len
+                        std.text.push_byte(mut out, charset.byte(idx))
+                    }
+                }
+                Result.Ok(out)
+            }
+        },
+    }
+}
+
+pub fn device_authorization_find_by_device_code(
+    config: Config,
+    device_code: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let col: str = device_code_column(
+        config.clone(),
+        "deviceCode".clone(),
+        "deviceCode".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "deviceCode".clone(),
+        "deviceCode".clone(),
+        device_code,
+    )?
+    let statement: str =
+        "SELECT ${device_code_select(config.clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<DeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<DeviceCodeRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+priv fn device_find_user_code_exact(
+    config: Config,
+    user_code: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let col: str = device_code_column(
+        config.clone(),
+        "userCode".clone(),
+        "userCode".clone(),
+    )
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "deviceCode".clone(),
+        "userCode".clone(),
+        user_code.clone(),
+    )?
+    let statement: str =
+        "SELECT ${device_code_select(config.clone())} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<DeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<DeviceCodeRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(.Some(row)) => if row.user_code == user_code {
+            Option.Some(row)
+        } else {
+            Option.None
+        },
+        .Ok(.None) => Option.None,
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+pub fn device_authorization_find_by_user_code(
+    config: Config,
+    user_code: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let exact: Option<DeviceCodeRow> =
+        device_find_user_code_exact(config.clone(), user_code.clone())?
+    match exact {
+        .Some(row) => return Option.Some(row),
+        .None => (),
+    }
+    let normalized: str =
+        device_authorization_normalize_user_code(user_code.clone())
+    if normalized == user_code
+        || !device_authorization_default_user_code_pattern_valid(
+            normalized.clone(),
+        )
+    {
+        return Option.None
+    }
+    let normalized_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+        Result.Ok(device_find_user_code_exact(
+            config.clone(),
+            normalized,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match normalized_result {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn device_find_by_id(
+    config: Config,
+    id: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let id_col: str =
+        device_code_column(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val =
+        bind_field_text(config.clone(), "deviceCode".clone(), "id".clone(), id)?
+    let statement: str =
+        "SELECT ${device_code_select(config.clone())} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<DeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<DeviceCodeRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+pub fn device_authorization_delete_by_id(
+    config: Config,
+    id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let id_col: str =
+        device_code_column(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val =
+        bind_field_text(config.clone(), "deviceCode".clone(), "id".clone(), id)?
+    let statement: str =
+        "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+priv fn device_update_fields(
+    config: Config,
+    id: str,
+    update_json: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val =
+        bind_field_text(config.clone(), "deviceCode".clone(), "id".clone(), id)?
+    let (statement, params): (str, Vec<sql.Val>) = build_update(
+        config.clone(),
+        "deviceCode".clone(),
+        update_json,
+        "id".clone(),
+        id_bind,
+    )?;
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, params.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+pub fn device_authorization_claim_pending(
+    config: Config,
+    id: str,
+    user_id: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let id_col: str =
+        device_code_column(config.clone(), "id".clone(), "id".clone())
+    let status_col: str = device_code_column(
+        config.clone(),
+        "status".clone(),
+        "status".clone(),
+    )
+    let user_col: str = device_code_column(
+        config.clone(),
+        "userId".clone(),
+        "userId".clone(),
+    )
+    let id_bind: sql.Val =
+        bind_field_text(config.clone(), "deviceCode".clone(), "id".clone(), id)?
+    let user_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "deviceCode".clone(),
+        "userId".clone(),
+        user_id,
+    )?
+    let statement: str =
+        "UPDATE ${table} SET ${quote_ident(user_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(status_col)} = 'pending' AND ${quote_ident(user_col)} IS NULL RETURNING ${device_code_select(config.clone())}"
+    let result: Result<Option<DeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<DeviceCodeRow>(
+            statement,
+            [user_bind, id_bind],
+        )?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+pub fn device_authorization_consume_approved(
+    config: Config,
+    id: str,
+    client_id: str,
+) -> Option<DeviceCodeRow> needs { sql.Db } fails { AuthError } {
+    let table: str = device_code_table(config.clone())
+    let id_col: str =
+        device_code_column(config.clone(), "id".clone(), "id".clone())
+    let status_col: str = device_code_column(
+        config.clone(),
+        "status".clone(),
+        "status".clone(),
+    )
+    let client_col: str = device_code_column(
+        config.clone(),
+        "clientId".clone(),
+        "clientId".clone(),
+    )
+    let id_bind: sql.Val =
+        bind_field_text(config.clone(), "deviceCode".clone(), "id".clone(), id)?
+    let client_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "deviceCode".clone(),
+        "clientId".clone(),
+        client_id,
+    )?
+    let statement: str =
+        "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(client_col)} = ? AND ${quote_ident(status_col)} = 'approved' RETURNING ${device_code_select(config.clone())}"
+    let result: Result<Option<DeviceCodeRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<DeviceCodeRow>(
+            statement,
+            [id_bind, client_bind],
+        )?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail device_storage_error(),
+    }
+}
+
+/// Shared RFC 8628 polling/claim state machine used by `/device/token` and
+/// available to later token issuers (OAuth device grant). Applies client
+/// mismatch, polling interval throttling, expiry deletion, pending/denied
+/// handling, user lookup before the destructive claim and atomic approved-row
+/// consumption.
+pub fn device_authorization_redeem_poll(
+    config: Config,
+    device_code: str,
+    client_id: str,
+) -> Result<(DeviceCodeRow, User), AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+} {
+    let record_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+        Result.Ok(device_authorization_find_by_device_code(
+            config.clone(),
+            device_code.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let record: DeviceCodeRow = match record_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return Result.Err(device_error(
+                400u16,
+                "invalid_grant".clone(),
+                DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
+            ))
+        },
+        .Err(err) => return Result.Err(err),
+    };
+    match record.client_id.clone() {
+        .Some(owner_client) => if owner_client != client_id {
+            return Result.Err(device_error(
+                400u16,
+                "invalid_grant".clone(),
+                "Client ID mismatch".clone(),
+            ))
+        },
+        .None => (),
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match record.last_polled_at.clone() {
+        .Some(last_text) => match record.polling_interval.clone() {
+            .Some(interval_ms) => if interval_ms > 0i64 {
+                match session_timestamp_ms(last_text) {
+                    .Some(last_ms) => if now_ms - last_ms < interval_ms {
+                        return Result.Err(device_error(
+                            400u16,
+                            "slow_down".clone(),
+                            DEVICE_ERR_POLLING_TOO_FREQUENTLY.clone(),
+                        ))
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let now_text: str = format_iso_millis(std.sys.Clock.wall())
+    let update_result: Result<(), AuthError> = try {
+        Result.Ok(device_update_fields(
+            config.clone(),
+            record.id.clone(),
+            "{\"lastPolledAt\":${json_quote(now_text.clone())}}".clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match update_result {
+        .Ok(()) => (),
+        .Err(err) => return Result.Err(err),
+    }
+    let expires_ms: Option<i64> =
+        session_timestamp_ms(record.expires_at.clone())
+    let expired: bool = match expires_ms {
+        .Some(value) => value < now_ms,
+        .None => false,
+    };
+    if expired {
+        let delete_result: Result<(), AuthError> = try {
+            Result.Ok(device_authorization_delete_by_id(
+                config.clone(),
+                record.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match delete_result {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
+        return Result.Err(device_error(
+            400u16,
+            "expired_token".clone(),
+            DEVICE_ERR_EXPIRED_DEVICE_CODE.clone(),
+        ))
+    }
+    if record.status == "pending" {
+        return Result.Err(device_error(
+            400u16,
+            "authorization_pending".clone(),
+            DEVICE_ERR_AUTHORIZATION_PENDING.clone(),
+        ))
+    }
+    if record.status == "denied" {
+        let delete_result: Result<(), AuthError> = try {
+            Result.Ok(device_authorization_delete_by_id(
+                config.clone(),
+                record.id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match delete_result {
+            .Ok(()) => (),
+            .Err(err) => return Result.Err(err),
+        }
+        return Result.Err(device_error(
+            400u16,
+            "access_denied".clone(),
+            DEVICE_ERR_ACCESS_DENIED.clone(),
+        ))
+    }
+    let user_id: str = match record.user_id.clone() {
+        .Some(value) => if record.status == "approved" && !value.is_empty() {
+            value
+        } else {
+            return Result.Err(device_error(
+                500u16,
+                "server_error".clone(),
+                DEVICE_ERR_INVALID_STATUS.clone(),
+            ))
+        },
+        .None => {
+            return Result.Err(device_error(
+                500u16,
+                "server_error".clone(),
+                DEVICE_ERR_INVALID_STATUS.clone(),
+            ))
+        },
+    };
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return Result.Err(device_error(
+                500u16,
+                "server_error".clone(),
+                DEVICE_ERR_USER_NOT_FOUND.clone(),
+            ))
+        },
+        .Err(err) => return Result.Err(err),
+    };
+    let claimed_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+        Result.Ok(device_authorization_consume_approved(
+            config.clone(),
+            record.id.clone(),
+            client_id,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let claimed: Option<DeviceCodeRow> = match claimed_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    match claimed {
+        .Some(code) => match code.user_id.clone() {
+            .Some(_) => Result.Ok((code, user)),
+            .None => Result.Err(device_error(
+                400u16,
+                "invalid_grant".clone(),
+                DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
+            )),
+        },
+        .None => Result.Err(device_error(
+            400u16,
+            "invalid_grant".clone(),
+            DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
+        )),
+    }
+}
+
+priv fn device_opt_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_quote(text),
+        .None => "null".clone(),
+    }
+}
+
+priv fn device_opt_i64_json(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => std.text.show(number),
+        .None => "null".clone(),
+    }
+}
+
+/// Insert one device code row. Returns Ok(true) when inserted, Ok(false) on a
+/// unique violation (caller retries), or an AuthError for other failures.
+priv fn device_insert_row(
+    config: Config,
+    device_code: str,
+    user_code: str,
+    user_id: Option<str>,
+    expires_at: str,
+    polling_interval: i64,
+    client_id: str,
+    scope: Option<str>,
+) -> bool needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> =
+        explicit_insert_id(config.clone(), "deviceCode".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    if include_id {
+        mut_first = json_object_entry(
+            mut out,
+            mut_first,
+            "id".clone(),
+            json_quote(id_text.clone()),
+        )
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "deviceCode".clone(),
+        json_quote(device_code.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "userCode".clone(),
+        json_quote(user_code.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "userId".clone(),
+        device_opt_json(user_id.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "expiresAt".clone(),
+        json_quote(expires_at.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "status".clone(),
+        json_quote("pending".clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "lastPolledAt".clone(),
+        "null".clone(),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "pollingInterval".clone(),
+        device_opt_i64_json(Option.Some(polling_interval)),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "clientId".clone(),
+        json_quote(client_id.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "scope".clone(),
+        device_opt_json(scope.clone()),
+    )
+    out.push("}")
+    let _ = mut_first
+    let create_json: str =
+        project_create_row(out, "deviceCode".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "deviceCode".clone(),
+        create_json,
+        include_id,
+    )?
+    match explicit_id {
+        .Some(_) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match result {
+                .Ok(changes) => if changes == 1i64 {
+                    true
+                } else {
+                    fail device_storage_error()
+                },
+                .Err(sql.Error.UniqueViolation) => false,
+                .Err(_) => fail device_storage_error(),
+            }
+        },
+        .None => {
+            let id_col: str = device_code_column(
+                config.clone(),
+                "id".clone(),
+                "id".clone(),
+            )
+            let returning: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<IdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<IdRow>(
+                    returning,
+                    params.view_of(),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match result {
+                .Ok(.Some(_)) => true,
+                .Ok(.None) => fail device_storage_error(),
+                .Err(sql.Error.UniqueViolation) => false,
+                .Err(_) => fail device_storage_error(),
+            }
+        },
+    }
+}
+
+priv fn device_build_verification_uris(
+    config: Config,
+    user_code: str,
+) -> Result<(str, str), AuthError> {
+    let configured: Option<str> = config.device_authorization.verification_uri.clone()
+    let uri: str = match configured {
+        .Some(value) => if value.is_empty() {
+            "/device".clone()
+        } else {
+            value
+        },
+        .None => "/device".clone(),
+    };
+    let parsed_absolute: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(uri.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let resolved: Option<std.url.Url> = match parsed_absolute {
+        .Some(value) => Option.Some(value),
+        .None => {
+            try {
+                Option.Some(std.url.resolve(
+                    config.origin.clone(),
+                    uri.clone(),
+                )?)
+            } catch {
+                _ => Option.None,
+            }
+        },
+    };
+    let url: std.url.Url = match resolved {
+        .Some(value) => value,
+        .None => {
+            return Result.Err(device_error(
+                500u16,
+                "server_error".clone(),
+                "Invalid verification URI".clone(),
+            ))
+        },
+    };
+    let verification_uri: str = url.href()
+    let complete: str =
+        reset_set_query_param(verification_uri.clone(), "user_code".clone(), user_code)
+    Result.Ok((verification_uri, complete))
+}
+
+priv fn device_client_allowed(config: Config, client_id: str) -> bool {
+    match config.device_authorization.clients.clone() {
+        .None => true,
+        .Some(clients) => clients.contains(client_id),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+
+pub fn device_authorization_code(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let parsed: ParsedBody = match device_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let request: DeviceCodeRequest = match device_validate_code_body(parsed) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let normalized: DeviceCodeRequest =
+        match device_normalize_code_request(call.clone(), request) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let client_id: str = match normalized.client_id.clone() {
+        .Some(value) => value,
+        .None => {
+            return device_oauth_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                "client_id is required".clone(),
+            )
+        },
+    };
+    if !device_client_allowed(config.clone(), client_id.clone()) {
+        return device_oauth_error_reply(
+            400u16,
+            "invalid_client".clone(),
+            "Invalid client ID".clone(),
+        )
+    }
+    let effects: Vec<str> = config.device_authorization.on_request_effects.clone()
+    if effects.len() > 0u64 {
+        let payload: str = match normalized.scope.clone() {
+            .Some(scope) => "{\"clientId\":${json_quote(client_id.clone())},\"scope\":${json_quote(scope)}}".clone(),
+            .None => "{\"clientId\":${json_quote(client_id.clone())}}".clone(),
+        };
+        for effect_name in effects {
+            EmailServices.effect(effect_name.clone(), payload.clone())
+        }
+    }
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let expires_ts: std.time.Timestamp = try {
+        std.time.add(
+            now_ts,
+            std.time.millis(config.device_authorization.expires_in_ms),
+        )?
+    } catch {
+        _ => {
+            return device_oauth_error_reply(
+                500u16,
+                "server_error".clone(),
+                "Invalid device code lifetime".clone(),
+            )
+        },
+    };
+    let expires_at: str = format_iso_millis(expires_ts)
+    let mut_inserted: bool = false
+    let mut_device_code: str = ""
+    let mut_user_code: str = ""
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < DEVICE_AUTH_MAX_GENERATION_ATTEMPTS {
+        let generated_device: Result<str, AuthError> =
+            device_authorization_generate_code(config.clone(), true, mut_attempt)
+        let device_code: str = match generated_device {
+            .Ok(value) => match device_authorization_validate_generated_code(
+                value,
+                "device".clone(),
+            ) {
+                .Ok(checked) => checked,
+                .Err(err) => return device_auth_error_reply(err),
+            },
+            .Err(err) => return device_auth_error_reply(err),
+        };
+        let generated_user: Result<str, AuthError> =
+            device_authorization_generate_code(config.clone(), false, mut_attempt)
+        let user_code: str = match generated_user {
+            .Ok(value) => match device_authorization_validate_generated_code(
+                value,
+                "user".clone(),
+            ) {
+                .Ok(checked) => checked,
+                .Err(err) => return device_auth_error_reply(err),
+            },
+            .Err(err) => return device_auth_error_reply(err),
+        };
+        let inserted: Result<bool, AuthError> = try {
+            Result.Ok(device_insert_row(
+                config.clone(),
+                device_code.clone(),
+                user_code.clone(),
+                normalized.user_id.clone(),
+                expires_at.clone(),
+                config.device_authorization.interval_ms,
+                client_id.clone(),
+                normalized.scope.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match inserted {
+            .Ok(true) => {
+                mut_inserted = true
+                mut_device_code = device_code
+                mut_user_code = user_code
+                break
+            },
+            .Ok(false) => (),
+            .Err(err) => return device_auth_error_reply(err),
+        }
+        mut_attempt += 1u64
+    }
+    if !mut_inserted {
+        return device_oauth_error_reply(
+            500u16,
+            "server_error".clone(),
+            "Failed to generate a unique device code".clone(),
+        )
+    }
+    let uris: Result<(str, str), AuthError> =
+        device_build_verification_uris(config.clone(), mut_user_code.clone())
+    let (verification_uri, verification_uri_complete): (str, str) =
+        match uris {
+            .Ok(value) => value,
+            .Err(err) => return device_auth_error_reply(err),
+        };
+    let expires_in: i64 = config.device_authorization.expires_in_ms / 1000i64
+    let interval: i64 = config.device_authorization.interval_ms / 1000i64
+    let reply: Reply = Reply.json(
+        200u16,
+        DeviceCodeResponse {
+            device_code: mut_device_code,
+            user_code: mut_user_code,
+            verification_uri: verification_uri,
+            verification_uri_complete: verification_uri_complete,
+            expires_in: expires_in,
+            interval: interval,
+        },
+    )
+    reply
+        .with_added_header("Cache-Control".clone(), "no-store".clone())
+        .with_added_header("Pragma".clone(), "no-cache".clone())
+}
+
+pub fn device_authorization_token(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let parsed: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let request: DeviceTokenRequest =
+        match device_validate_token_body(parsed) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    if !device_client_allowed(config.clone(), request.client_id.clone()) {
+        return device_oauth_error_reply(
+            400u16,
+            "invalid_client".clone(),
+            "Invalid client ID".clone(),
+        )
+    }
+    let redeemed: Result<(DeviceCodeRow, User), AuthError> =
+        device_authorization_redeem_poll(
+            config.clone(),
+            request.device_code.clone(),
+            request.client_id.clone(),
+        )
+    let (claimed_code, user): (DeviceCodeRow, User) = match redeemed {
+        .Ok(value) => value,
+        .Err(err) => return device_auth_error_reply(err),
+    };
+    let session_result: Result<Session, AuthError> = try {
+        Result.Ok(issue_session(user.id.clone(), call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return device_oauth_error_reply(
+                500u16,
+                "server_error".clone(),
+                DEVICE_ERR_FAILED_CREATE_SESSION.clone(),
+            )
+        },
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let expires_ms: Option<i64> =
+        session_timestamp_ms(session.expires_at.clone())
+    let expires_in: i64 = match expires_ms {
+        .Some(value) => {
+            let delta: i64 = value - now_ms
+            if delta <= 0i64 {
+                0i64
+            } else {
+                delta / 1000i64
+            }
+        },
+        .None => 0i64,
+    };
+    let scope: str = match claimed_code.scope.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let reply: Reply = Reply.json(
+        200u16,
+        DeviceTokenResponse {
+            access_token: session.token.clone(),
+            token_type: "Bearer".clone(),
+            expires_in: expires_in,
+            scope: scope,
+        },
+    )
+    let with_headers: Reply = reply
+        .with_added_header("Cache-Control".clone(), "no-store".clone())
+        .with_added_header("Pragma".clone(), "no-cache".clone())
+    if config.features.one_time_token && config.one_time_token.enabled
+        && config.one_time_token.set_ott_header_on_new_session
+    {
+        let generated: Result<Option<str>, AuthError> =
+            one_time_token_generate_for_session(
+                config.clone(),
+                session.token.clone(),
+            )
+        match generated {
+            .Ok(.Some(token)) => {
+                return bearer_attach_exposed_header(
+                    with_headers,
+                    "set-ott".clone(),
+                    token,
+                )
+            },
+            .Ok(.None) => return with_headers,
+            .Err(err) => return error_reply(err),
+        }
+    }
+    with_headers
+}
+
+pub fn device_authorization_verify(call: Call) -> Reply needs {
+    sql.Db,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let user_code: str = match device_validate_query_user_code(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let record_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+        Result.Ok(device_authorization_find_by_user_code(
+            config.clone(),
+            user_code.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let mut_record: Option<DeviceCodeRow> = match record_result {
+        .Ok(value) => value,
+        .Err(err) => return device_auth_error_reply(err),
+    };
+    let mut_record: DeviceCodeRow = match mut_record {
+        .Some(value) => value,
+        .None => {
+            return device_oauth_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                DEVICE_ERR_INVALID_USER_CODE.clone(),
+            )
+        },
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match session_timestamp_ms(mut_record.expires_at.clone()) {
+        .Some(expires_ms) => if expires_ms < now_ms {
+            return device_oauth_error_reply(
+                400u16,
+                "expired_token".clone(),
+                DEVICE_ERR_EXPIRED_USER_CODE.clone(),
+            )
+        },
+        .None => (),
+    }
+    let resolved: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Session)
+    let session_opt: Option<SessionContext> = resolved.0
+    let session_headers: Vec<Header> = resolved.1
+    let mut_session_user_id: Option<str> = Option.None
+    match session_opt.clone() {
+        .Some(context) => mut_session_user_id =
+            Option.Some(context.user.id.clone()),
+        .None => (),
+    }
+    if mut_session_user_id is Option.Some { .. }
+        && mut_record.user_id is Option.None
+        && mut_record.status == "pending"
+    {
+        let claim_user: str = match mut_session_user_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        let claimed: Result<Option<DeviceCodeRow>, AuthError> = try {
+            Result.Ok(device_authorization_claim_pending(
+                config.clone(),
+                mut_record.id.clone(),
+                claim_user.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match claimed {
+            .Ok(.Some(claimed_row)) => {
+                mut_record.user_id = claimed_row.user_id
+                mut_record.status = claimed_row.status
+            },
+            .Ok(.None) => {
+                let current_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+                    Result.Ok(device_find_by_id(
+                        config.clone(),
+                        mut_record.id.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                };
+                match current_result {
+                    .Ok(.Some(current)) => {
+                        mut_record.user_id = current.user_id
+                        mut_record.status = current.status
+                    },
+                    .Ok(.None) => {
+                        return device_prepend_headers(
+                            device_oauth_error_reply(
+                                400u16,
+                                "invalid_request".clone(),
+                                DEVICE_ERR_INVALID_USER_CODE.clone(),
+                            ),
+                            session_headers,
+                        )
+                    },
+                    .Err(err) => {
+                        return device_prepend_headers(
+                            device_auth_error_reply(err),
+                            session_headers,
+                        )
+                    },
+                }
+            },
+            .Err(err) => {
+                return device_prepend_headers(
+                    device_auth_error_reply(err),
+                    session_headers,
+                )
+            },
+        }
+    }
+    let can_review: bool = match (
+        mut_session_user_id.clone(),
+        mut_record.user_id.clone(),
+    ) {
+        (.Some(session_user), .Some(owner)) => session_user == owner,
+        _ => false,
+    };
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "user_code".clone(),
+        json_quote(user_code.clone()),
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "status".clone(),
+        json_quote(mut_record.status.clone()),
+    )
+    if can_review {
+        match mut_record.client_id.clone() {
+            .Some(value) => {
+                mut_first = json_object_entry(
+                    mut out,
+                    mut_first,
+                    "client_id".clone(),
+                    json_quote(value),
+                )
+            },
+            .None => (),
+        }
+        match mut_record.scope.clone() {
+            .Some(value) => {
+                mut_first = json_object_entry(
+                    mut out,
+                    mut_first,
+                    "scope".clone(),
+                    json_quote(value),
+                )
+            },
+            .None => (),
+        }
+    }
+    out.push("}")
+    let _ = mut_first
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    device_prepend_headers(reply, session_headers)
+}
+
+priv fn device_prepend_headers(
+    move reply: Reply,
+    headers: Vec<Header>,
+) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+priv fn device_decide(call: Call, approve: bool) -> Reply needs {
+    sql.Db,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let config: Config = call.config.clone()
+    let parsed: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let user_code: str = match device_validate_user_code_body(parsed) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Session)
+    let session_opt: Option<SessionContext> = resolved.0
+    let session_headers: Vec<Header> = resolved.1
+    let session: SessionContext = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return device_prepend_headers(
+                device_oauth_error_reply(
+                    401u16,
+                    "unauthorized".clone(),
+                    DEVICE_ERR_AUTHENTICATION_REQUIRED.clone(),
+                ),
+                session_headers,
+            )
+        },
+    };
+    let record_result: Result<Option<DeviceCodeRow>, AuthError> = try {
+        Result.Ok(device_authorization_find_by_user_code(
+            config.clone(),
+            user_code.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let record: DeviceCodeRow = match record_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return device_prepend_headers(
+                device_oauth_error_reply(
+                    400u16,
+                    "invalid_request".clone(),
+                    DEVICE_ERR_INVALID_USER_CODE.clone(),
+                ),
+                session_headers,
+            )
+        },
+        .Err(err) => {
+            return device_prepend_headers(
+                device_auth_error_reply(err),
+                session_headers,
+            )
+        },
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match session_timestamp_ms(record.expires_at.clone()) {
+        .Some(expires_ms) => if expires_ms < now_ms {
+            return device_prepend_headers(
+                device_oauth_error_reply(
+                    400u16,
+                    "expired_token".clone(),
+                    DEVICE_ERR_EXPIRED_USER_CODE.clone(),
+                ),
+                session_headers,
+            )
+        },
+        .None => (),
+    }
+    if record.status != "pending" {
+        return device_prepend_headers(
+            device_oauth_error_reply(
+                400u16,
+                "invalid_request".clone(),
+                DEVICE_ERR_ALREADY_PROCESSED.clone(),
+            ),
+            session_headers,
+        )
+    }
+    let owner: str = match record.user_id.clone() {
+        .Some(value) => value,
+        .None => {
+            return device_prepend_headers(
+                device_oauth_error_reply(
+                    400u16,
+                    "invalid_request".clone(),
+                    DEVICE_ERR_NOT_CLAIMED.clone(),
+                ),
+                session_headers,
+            )
+        },
+    };
+    if owner != session.user.id {
+        let verb: str = if approve { "approve" } else { "deny" };
+        return device_prepend_headers(
+            device_oauth_error_reply(
+                403u16,
+                "access_denied".clone(),
+                "You are not authorized to ${verb} this device authorization".clone(),
+            ),
+            session_headers,
+        )
+    }
+    let new_status: str = if approve {
+        "approved".clone()
+    } else {
+        "denied".clone()
+    };
+    let update_json: str =
+        "{\"status\":${json_quote(new_status)},\"userId\":${json_quote(session.user.id.clone())}}".clone()
+    let updated: Result<(), AuthError> = try {
+        Result.Ok(device_update_fields(
+            config.clone(),
+            record.id.clone(),
+            update_json,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match updated {
+        .Ok(()) => (),
+        .Err(err) => {
+            return device_prepend_headers(
+                device_auth_error_reply(err),
+                session_headers,
+            )
+        },
+    }
+    let reply: Reply =
+        Reply.json(200u16, DeviceSuccessResponse { success: true })
+    device_prepend_headers(reply, session_headers)
+}
+
+pub fn device_authorization_approve(call: Call) -> Reply needs {
+    sql.Db,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    device_decide(call, true)
+}
+
+pub fn device_authorization_deny(call: Call) -> Reply needs {
+    sql.Db,
+    CacheSigner,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    device_decide(call, false)
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and handler contract
+// ---------------------------------------------------------------------------
+
+pub fn device_authorization_operation(op_id: str) -> bool {
+    op_id == "deviceCode"
+        || op_id == "deviceToken"
+        || op_id == "deviceVerify"
+        || op_id == "deviceApprove"
+        || op_id == "deviceDeny"
+}
+
+pub fn device_authorization_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if op_id == "deviceCode" {
+        device_authorization_code(call)
+    } else if op_id == "deviceToken" {
+        device_authorization_token(call)
+    } else if op_id == "deviceVerify" {
+        device_authorization_verify(call)
+    } else if op_id == "deviceApprove" {
+        device_authorization_approve(call)
+    } else if op_id == "deviceDeny" {
+        device_authorization_deny(call)
+    } else {
+        error_reply(device_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+}
+
+pub fn device_authorization_handle(call: Call) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/device/code" {
+        "deviceCode".clone()
+    } else if relative == "/device/token" {
+        "deviceToken".clone()
+    } else if relative == "/device" {
+        "deviceVerify".clone()
+    } else if relative == "/device/approve" {
+        "deviceApprove".clone()
+    } else if relative == "/device/deny" {
+        "deviceDeny".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(device_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+    device_authorization_handle_op(op_id, call)
+}
+
+priv fn device_schema_type(field_type: FieldType) -> str {
+    match field_type {
+        .String | .Uuid | .Json | .StringArray | .NumberArray => "text".clone(),
+        .Integer | .BigInt => "integer".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "timestamp with time zone".clone(),
+    }
+}
+
+priv fn device_error_spec(code: str, status: u16, message: str) -> ErrorSpec {
+    ErrorSpec {
+        code: code.clone(),
+        status: status,
+        message: message.clone(),
+    }
+}
+
+pub fn device_authorization_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.device_authorization
+        || !config.device_authorization.enabled
+    {
+        fail device_error(
+            400u16,
+            "invalid_feature".clone(),
+            "device_authorization feature is not enabled".clone(),
+        )
+    }
+    let code_errors: Vec<ErrorSpec> = [
+        device_error_spec(
+            "invalid_request".clone(),
+            400u16,
+            "Invalid request".clone(),
+        ),
+        device_error_spec(
+            "invalid_client".clone(),
+            400u16,
+            "Invalid client ID".clone(),
+        ),
+        device_error_spec(
+            "server_error".clone(),
+            500u16,
+            "Internal Server Error".clone(),
+        ),
+    ]
+    let token_errors: Vec<ErrorSpec> = [
+        device_error_spec(
+            "authorization_pending".clone(),
+            400u16,
+            DEVICE_ERR_AUTHORIZATION_PENDING.clone(),
+        ),
+        device_error_spec(
+            "slow_down".clone(),
+            400u16,
+            DEVICE_ERR_POLLING_TOO_FREQUENTLY.clone(),
+        ),
+        device_error_spec(
+            "expired_token".clone(),
+            400u16,
+            DEVICE_ERR_EXPIRED_DEVICE_CODE.clone(),
+        ),
+        device_error_spec(
+            "access_denied".clone(),
+            400u16,
+            DEVICE_ERR_ACCESS_DENIED.clone(),
+        ),
+        device_error_spec(
+            "invalid_request".clone(),
+            400u16,
+            "Invalid request".clone(),
+        ),
+        device_error_spec(
+            "invalid_client".clone(),
+            400u16,
+            "Invalid client ID".clone(),
+        ),
+        device_error_spec(
+            "invalid_grant".clone(),
+            400u16,
+            DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
+        ),
+        device_error_spec(
+            "server_error".clone(),
+            500u16,
+            "Internal Server Error".clone(),
+        ),
+        device_error_spec(
+            "VALIDATION_ERROR".clone(),
+            400u16,
+            "Validation Error".clone(),
+        ),
+    ]
+    let verify_errors: Vec<ErrorSpec> = [
+        device_error_spec(
+            "invalid_request".clone(),
+            400u16,
+            "Invalid request".clone(),
+        ),
+        device_error_spec(
+            "expired_token".clone(),
+            400u16,
+            DEVICE_ERR_EXPIRED_DEVICE_CODE.clone(),
+        ),
+        device_error_spec(
+            "server_error".clone(),
+            500u16,
+            "Internal Server Error".clone(),
+        ),
+        device_error_spec(
+            "VALIDATION_ERROR".clone(),
+            400u16,
+            "Validation Error".clone(),
+        ),
+    ]
+    let decide_errors: Vec<ErrorSpec> = [
+        device_error_spec(
+            "invalid_request".clone(),
+            400u16,
+            "Invalid request".clone(),
+        ),
+        device_error_spec(
+            "expired_token".clone(),
+            400u16,
+            DEVICE_ERR_EXPIRED_DEVICE_CODE.clone(),
+        ),
+        device_error_spec(
+            "unauthorized".clone(),
+            401u16,
+            DEVICE_ERR_AUTHENTICATION_REQUIRED.clone(),
+        ),
+        device_error_spec(
+            "access_denied".clone(),
+            403u16,
+            "You are not authorized to approve this device authorization".clone(),
+        ),
+        device_error_spec(
+            "server_error".clone(),
+            500u16,
+            "Internal Server Error".clone(),
+        ),
+        device_error_spec(
+            "VALIDATION_ERROR".clone(),
+            400u16,
+            "Validation Error".clone(),
+        ),
+    ]
+    let window_seconds_raw: i64 =
+        config.device_authorization.expires_in_ms / 1000i64
+    let window_seconds: u64 = if window_seconds_raw < 1i64 {
+        1u64
+    } else {
+        window_seconds_raw.to_u64()
+    };
+    let code_op: Operation = Operation {
+        id: "deviceCode".clone(),
+        method: .Post,
+        path: "/device/code".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "DeviceCodeInput".clone(),
+        output_type: "DeviceCodeOutput".clone(),
+        handler: .Builtin,
+        errors: code_errors,
+        ..Operation.default("deviceCode", .Post, "/device/code")
+    }
+    let token_op: Operation = Operation {
+        id: "deviceToken".clone(),
+        method: .Post,
+        path: "/device/token".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "DeviceTokenInput".clone(),
+        output_type: "DeviceTokenOutput".clone(),
+        handler: .Builtin,
+        errors: token_errors,
+        ..Operation.default("deviceToken", .Post, "/device/token")
+    }
+    let verify_op: Operation = Operation {
+        id: "deviceVerify".clone(),
+        method: .Get,
+        path: "/device".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "DeviceVerifyInput".clone(),
+        output_type: "DeviceVerifyOutput".clone(),
+        handler: .Builtin,
+        errors: verify_errors,
+        limit: Option.Some(LimitMetadata {
+            method: .Get,
+            path: "/device".clone(),
+            max_body_bytes: Option.None,
+            max_header_bytes: Option.None,
+            rate_limit_max_requests: Option.Some(5u64),
+            rate_limit_window_seconds: Option.Some(window_seconds),
+        }),
+        ..Operation.default("deviceVerify", .Get, "/device")
+    }
+    let approve_op: Operation = Operation {
+        id: "deviceApprove".clone(),
+        method: .Post,
+        path: "/device/approve".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "DeviceApproveInput".clone(),
+        output_type: "DeviceApproveOutput".clone(),
+        handler: .Builtin,
+        errors: decide_errors.clone(),
+        ..Operation.default("deviceApprove", .Post, "/device/approve")
+    }
+    let deny_op: Operation = Operation {
+        id: "deviceDeny".clone(),
+        method: .Post,
+        path: "/device/deny".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "DeviceDenyInput".clone(),
+        output_type: "DeviceDenyOutput".clone(),
+        handler: .Builtin,
+        errors: decide_errors,
+        ..Operation.default("deviceDeny", .Post, "/device/deny")
+    }
+    let types: Vec<PublicType> = [
+        PublicType {
+            name: "DeviceCodeInput".clone(),
+            fields: [
+                PublicField {
+                    name: "client_id".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "user_id".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                },
+                PublicField {
+                    name: "scope".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceCodeOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "device_code".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "user_code".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "verification_uri".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "verification_uri_complete".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "expires_in".clone(),
+                    type_name: "number".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "interval".clone(),
+                    type_name: "number".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceTokenInput".clone(),
+            fields: [
+                PublicField {
+                    name: "grant_type".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "device_code".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "client_id".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceTokenOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "access_token".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "token_type".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "expires_in".clone(),
+                    type_name: "number".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "scope".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceVerifyInput".clone(),
+            fields: [
+                PublicField {
+                    name: "user_code".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceVerifyOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "user_code".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "status".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+                PublicField {
+                    name: "client_id".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                },
+                PublicField {
+                    name: "scope".clone(),
+                    type_name: "str".clone(),
+                    optional: true,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceApproveInput".clone(),
+            fields: [
+                PublicField {
+                    name: "userCode".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceApproveOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "success".clone(),
+                    type_name: "bool".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceDenyInput".clone(),
+            fields: [
+                PublicField {
+                    name: "userCode".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                },
+            ],
+        },
+        PublicType {
+            name: "DeviceDenyOutput".clone(),
+            fields: [
+                PublicField {
+                    name: "success".clone(),
+                    type_name: "bool".clone(),
+                    optional: false,
+                },
+            ],
+        },
+    ]
+    let resolved: ResolvedModel =
+        match resolved_model(config.clone(), "deviceCode".clone()) {
+            .Some(value) => value,
+            .None => fail device_error(
+                400u16,
+                "invalid_feature".clone(),
+                "deviceCode model is unavailable".clone(),
+            ),
+        };
+    let schema_fields: Vec<SchemaField> = Vec.new<SchemaField>()
+    for field in resolved.fields.clone() {
+        schema_fields.push(SchemaField {
+            name: field.column.clone(),
+            data_type: device_schema_type(field.field_type),
+            nullable: field.nullable,
+        })
+    }
+    let schema_exts: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: resolved.table.clone(),
+            fields: schema_fields,
+        },
+    ]
+    Feature {
+        name: "device_authorization".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: schema_exts,
+        public_types: types,
+        operations: [code_op, token_op, verify_op, approve_op, deny_op],
+        ..Feature.new("device_authorization")
+    }
+}

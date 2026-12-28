@@ -389,6 +389,31 @@ export type ProfileSiweConfig = {
   schema?: ProfileSiweSchemaConfig;
 };
 
+export type ProfileDeviceAuthorizationGenerator =
+  | { kind: "default" }
+  | { kind: "fixed"; value: string }
+  | { kind: "sequence"; values: string[] };
+
+export type ProfileDeviceAuthorizationSchemaConfig = {
+  deviceCode?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfileDeviceAuthorizationConfig = {
+  expiresIn?: string;
+  interval?: string;
+  deviceCodeLength?: number;
+  userCodeLength?: number;
+  generateDeviceCode?: ProfileDeviceAuthorizationGenerator;
+  generateUserCode?: ProfileDeviceAuthorizationGenerator;
+  clients?: string[];
+  verificationUri?: string;
+  onDeviceAuthRequest?: string;
+  schema?: ProfileDeviceAuthorizationSchemaConfig;
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -893,6 +918,7 @@ export type Profile = {
   jwt?: ProfileJwtConfig;
   passkey?: ProfilePasskeyConfig;
   siwe?: ProfileSiweConfig;
+  deviceAuthorization?: ProfileDeviceAuthorizationConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -949,6 +975,7 @@ const PROFILE_KEYS = new Set([
   "jwt",
   "passkey",
   "siwe",
+  "deviceAuthorization",
   "twoFactor",
   "organization",
   "admin",
@@ -986,6 +1013,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "jwt",
   "passkey",
   "siwe",
+  "deviceAuthorization",
   "twoFactor",
   "organization",
   "admin",
@@ -3933,6 +3961,284 @@ export function parseSiweConfig(value: unknown): ProfileSiweConfig {
   }
   if (value.schema !== undefined) {
     config.schema = parseSiweSchemaConfig(value.schema);
+  }
+  return config;
+}
+
+const DEVICE_AUTHORIZATION_TIME_REGEX =
+  /^(\+|\-)? ?(\d+|\d+\.\d+) ?(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)(?: (ago|from now))?$/i;
+const DEVICE_AUTHORIZATION_MAX_MS = 315_576_000_000;
+
+function deviceAuthorizationTimeString(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 128) {
+    throw new TypeError(`${label} must be a valid time string`);
+  }
+  const match = DEVICE_AUTHORIZATION_TIME_REGEX.exec(value);
+  if (!match || (match[4] && match[1])) {
+    throw new TypeError(`${label} must be a valid time string`);
+  }
+  const amount = Number.parseFloat(match[2]!);
+  const unit = match[3]!.toLowerCase();
+  const unitMs =
+    unit.startsWith("y") ? 31_557_600_000 :
+    unit.startsWith("mo") ? 2_592_000_000 :
+    unit.startsWith("w") ? 604_800_000 :
+    unit.startsWith("d") ? 86_400_000 :
+    unit.startsWith("h") ? 3_600_000 :
+    unit.startsWith("m") ? 60_000 :
+    1_000;
+  const result =
+    match[1] === "-" || match[4] === "ago"
+      ? -amount * unitMs
+      : amount * unitMs;
+  if (
+    !Number.isFinite(result) ||
+    result < 1 ||
+    result > DEVICE_AUTHORIZATION_MAX_MS ||
+    Math.floor(result) < 1
+  ) {
+    throw new TypeError(`${label} must be a positive bounded time string`);
+  }
+  return value;
+}
+
+function parseDeviceAuthorizationGenerator(
+  value: unknown,
+  label: string,
+): ProfileDeviceAuthorizationGenerator {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  rejectCallbackValue(value, label);
+  assertKnownKeys(value, new Set(["kind", "value", "values"]), label);
+  if (value.kind === "default") {
+    if (value.value !== undefined || value.values !== undefined) {
+      throw new TypeError(`${label} value is not allowed for default`);
+    }
+    return { kind: "default" };
+  }
+  if (value.kind === "fixed") {
+    if (
+      typeof value.value !== "string" ||
+      value.value.length === 0 ||
+      value.value.length > 4096 ||
+      value.values !== undefined
+    ) {
+      throw new TypeError(`${label}.value must be a bounded non-empty string`);
+    }
+    return { kind: "fixed", value: value.value };
+  }
+  if (value.kind === "sequence") {
+    if (
+      !Array.isArray(value.values) ||
+      value.values.length === 0 ||
+      value.values.length > 64 ||
+      value.value !== undefined
+    ) {
+      throw new TypeError(`${label}.values must be a non-empty bounded array`);
+    }
+    const values: string[] = [];
+    for (const [index, entry] of value.values.entries()) {
+      if (typeof entry !== "string" || entry.length > 4096) {
+        throw new TypeError(
+          `${label}.values[${index}] must be a bounded string`,
+        );
+      }
+      values.push(entry);
+    }
+    return { kind: "sequence", values };
+  }
+  throw new TypeError(`${label}.kind must be default, fixed or sequence`);
+}
+
+function parseDeviceAuthorizationSchemaConfig(
+  value: unknown,
+): ProfileDeviceAuthorizationSchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("deviceAuthorization.schema must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["deviceCode"]), "deviceAuthorization.schema");
+  const schema: ProfileDeviceAuthorizationSchemaConfig = {};
+  if (value.deviceCode !== undefined) {
+    if (!isPlainRecord(value.deviceCode)) {
+      throw new TypeError(
+        "deviceAuthorization.schema.deviceCode must be a plain object",
+      );
+    }
+    assertKnownKeys(
+      value.deviceCode,
+      new Set(["modelName", "fields"]),
+      "deviceAuthorization.schema.deviceCode",
+    );
+    const model: NonNullable<
+      ProfileDeviceAuthorizationSchemaConfig["deviceCode"]
+    > = {};
+    if (value.deviceCode.modelName !== undefined) {
+      if (
+        typeof value.deviceCode.modelName !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value.deviceCode.modelName)
+      ) {
+        throw new TypeError(
+          "deviceAuthorization.schema.deviceCode.modelName must be a valid table name",
+        );
+      }
+      model.modelName = value.deviceCode.modelName;
+    }
+    if (value.deviceCode.fields !== undefined) {
+      if (!isPlainRecord(value.deviceCode.fields)) {
+        throw new TypeError(
+          "deviceAuthorization.schema.deviceCode.fields must be a plain object",
+        );
+      }
+      const allowed = new Set([
+        "deviceCode",
+        "userCode",
+        "userId",
+        "expiresAt",
+        "status",
+        "lastPolledAt",
+        "pollingInterval",
+        "clientId",
+        "scope",
+      ]);
+      const fields: Record<string, string> = {};
+      for (const [canonical, column] of Object.entries(
+        value.deviceCode.fields,
+      )) {
+        if (!allowed.has(canonical)) {
+          throw new TypeError(
+            `deviceAuthorization.schema.deviceCode.fields.${canonical} is not a deviceCode field`,
+          );
+        }
+        if (
+          typeof column !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+        ) {
+          throw new TypeError(
+            `deviceAuthorization.schema.deviceCode.fields.${canonical} must be a column name`,
+          );
+        }
+        fields[canonical] = column;
+      }
+      if (Object.keys(fields).length > 0) model.fields = fields;
+    }
+    schema.deviceCode = model;
+  }
+  return schema;
+}
+
+export function parseDeviceAuthorizationConfig(
+  value: unknown,
+): ProfileDeviceAuthorizationConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile deviceAuthorization must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "expiresIn",
+      "interval",
+      "deviceCodeLength",
+      "userCodeLength",
+      "generateDeviceCode",
+      "generateUserCode",
+      "clients",
+      "verificationUri",
+      "onDeviceAuthRequest",
+      "schema",
+    ]),
+    "deviceAuthorization",
+  );
+  rejectCallbackValue(value, "deviceAuthorization");
+  const config: ProfileDeviceAuthorizationConfig = {};
+  if (value.expiresIn !== undefined) {
+    config.expiresIn = deviceAuthorizationTimeString(
+      value.expiresIn,
+      "deviceAuthorization.expiresIn",
+    );
+  }
+  if (value.interval !== undefined) {
+    config.interval = deviceAuthorizationTimeString(
+      value.interval,
+      "deviceAuthorization.interval",
+    );
+  }
+  for (const key of ["deviceCodeLength", "userCodeLength"] as const) {
+    if (value[key] !== undefined) {
+      if (
+        typeof value[key] !== "number" ||
+        !Number.isInteger(value[key]) ||
+        value[key] < 1 ||
+        value[key] > 191
+      ) {
+        throw new TypeError(
+          `deviceAuthorization.${key} must be an integer from 1 to 191`,
+        );
+      }
+      config[key] = value[key] as number;
+    }
+  }
+  if (value.generateDeviceCode !== undefined) {
+    config.generateDeviceCode = parseDeviceAuthorizationGenerator(
+      value.generateDeviceCode,
+      "deviceAuthorization.generateDeviceCode",
+    );
+  }
+  if (value.generateUserCode !== undefined) {
+    config.generateUserCode = parseDeviceAuthorizationGenerator(
+      value.generateUserCode,
+      "deviceAuthorization.generateUserCode",
+    );
+  }
+  if (value.clients !== undefined) {
+    if (!Array.isArray(value.clients) || value.clients.length > 64) {
+      throw new TypeError(
+        "deviceAuthorization.clients must be an array of at most 64 clients",
+      );
+    }
+    const clients: string[] = [];
+    const seen = new Set<string>();
+    for (const [index, entry] of value.clients.entries()) {
+      if (
+        typeof entry !== "string" ||
+        entry.length === 0 ||
+        entry.length > 256 ||
+        hasControlCharacter(entry)
+      ) {
+        throw new TypeError(
+          `deviceAuthorization.clients[${index}] must be a bounded non-empty string`,
+        );
+      }
+      if (seen.has(entry)) {
+        throw new TypeError(
+          `deviceAuthorization.clients[${index}] must not be repeated`,
+        );
+      }
+      seen.add(entry);
+      clients.push(entry);
+    }
+    config.clients = clients;
+  }
+  if (value.verificationUri !== undefined) {
+    if (
+      typeof value.verificationUri !== "string" ||
+      value.verificationUri.length > 2048 ||
+      hasControlCharacter(value.verificationUri)
+    ) {
+      throw new TypeError(
+        "deviceAuthorization.verificationUri must be a bounded string",
+      );
+    }
+    config.verificationUri = value.verificationUri;
+  }
+  if (value.onDeviceAuthRequest !== undefined) {
+    config.onDeviceAuthRequest = profileBoundedName(
+      value.onDeviceAuthRequest,
+      "deviceAuthorization.onDeviceAuthRequest",
+    );
+  }
+  if (value.schema !== undefined) {
+    config.schema = parseDeviceAuthorizationSchemaConfig(value.schema);
   }
   return config;
 }
@@ -8728,6 +9034,11 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.siwe !== undefined) {
     reference.siwe = parseSiweConfig(profile.siwe);
   }
+  if (profile.deviceAuthorization !== undefined) {
+    reference.deviceAuthorization = parseDeviceAuthorizationConfig(
+      profile.deviceAuthorization,
+    );
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -8803,6 +9114,9 @@ export function validateReferenceProfile(
   if (value.jwt !== undefined) parseJwtConfig(value.jwt);
   if (value.passkey !== undefined) parsePasskeyConfig(value.passkey);
   if (value.siwe !== undefined) parseSiweConfig(value.siwe);
+  if (value.deviceAuthorization !== undefined) {
+    parseDeviceAuthorizationConfig(value.deviceAuthorization);
+  }
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

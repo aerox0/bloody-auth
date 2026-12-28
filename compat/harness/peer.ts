@@ -21,6 +21,7 @@ import {
   type ProfileJwtConfig,
   type ProfilePasskeyConfig,
   type ProfileSiweConfig,
+  type ProfileDeviceAuthorizationConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -779,6 +780,110 @@ function referenceSiwePluginOptions(
     const schema = config.schema.walletAddress;
     options.schema = {
       walletAddress: {
+        ...(schema.modelName !== undefined
+          ? { modelName: schema.modelName }
+          : {}),
+        ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+      },
+    };
+  }
+  return options;
+}
+
+type ReferenceDeviceAuthorizationFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceDeviceAuthorizationFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceDeviceAuthorizationFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    deviceAuthorization?: ReferenceDeviceAuthorizationFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.deviceAuthorization ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.deviceAuthorization === "function"
+      ? (loaded.default.deviceAuthorization as ReferenceDeviceAuthorizationFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference device-authorization plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceDeviceAuthorizationGenerator(
+  generator: NonNullable<
+    ProfileDeviceAuthorizationConfig["generateDeviceCode"]
+  >,
+): () => string {
+  if (generator.kind === "fixed") {
+    return () => generator.value;
+  }
+  if (generator.kind === "sequence") {
+    let index = 0;
+    return () => {
+      const value =
+        generator.values[Math.min(index, generator.values.length - 1)] ?? "";
+      index += 1;
+      return value;
+    };
+  }
+  return () => "";
+}
+
+function referenceDeviceAuthorizationPluginOptions(
+  config: ProfileDeviceAuthorizationConfig,
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.expiresIn !== undefined) options.expiresIn = config.expiresIn;
+  if (config.interval !== undefined) options.interval = config.interval;
+  if (config.deviceCodeLength !== undefined) {
+    options.deviceCodeLength = config.deviceCodeLength;
+  }
+  if (config.userCodeLength !== undefined) {
+    options.userCodeLength = config.userCodeLength;
+  }
+  if (config.generateDeviceCode !== undefined) {
+    options.generateDeviceCode = referenceDeviceAuthorizationGenerator(
+      config.generateDeviceCode,
+    );
+  }
+  if (config.generateUserCode !== undefined) {
+    options.generateUserCode = referenceDeviceAuthorizationGenerator(
+      config.generateUserCode,
+    );
+  }
+  if (config.clients !== undefined) {
+    const clients = new Set(config.clients);
+    options.validateClient = async (clientId: string) => clients.has(clientId);
+  }
+  if (config.verificationUri !== undefined) {
+    options.verificationUri = config.verificationUri;
+  }
+  if (config.onDeviceAuthRequest !== undefined && emitEffect !== undefined) {
+    const effectName = config.onDeviceAuthRequest;
+    options.onDeviceAuthRequest = async (
+      clientId: string,
+      scope: string | undefined,
+    ) => {
+      emitEffect({
+        kind: "hook",
+        name: effectName,
+        data: {
+          clientId,
+          ...(scope !== undefined ? { scope } : {}),
+        },
+      });
+    };
+  }
+  if (config.schema?.deviceCode !== undefined) {
+    const schema = config.schema.deviceCode;
+    options.schema = {
+      deviceCode: {
         ...(schema.modelName !== undefined
           ? { modelName: schema.modelName }
           : {}),
@@ -2333,6 +2438,22 @@ export async function migrateReference(
           factory(referenceSiwePluginOptions(config.siwe)),
         ];
       }
+      if (config.deviceAuthorization !== undefined) {
+        const factory = await loadReferenceDeviceAuthorizationFactory(
+          cloneRequire,
+        );
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(
+            referenceDeviceAuthorizationPluginOptions(
+              config.deviceAuthorization,
+            ),
+          ),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2415,6 +2536,9 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const siwe = reference.siwe
       ? { schema: reference.siwe.schema }
       : undefined;
+    const deviceAuthorization = reference.deviceAuthorization
+      ? { schema: reference.deviceAuthorization.schema }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -2465,6 +2589,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       jwt,
       passkey,
       siwe,
+      deviceAuthorization,
       organization,
       admin,
       anonymous,
@@ -6919,6 +7044,135 @@ async function runReferenceSiweDirect(
   }
 }
 
+async function runReferenceDeviceAuthorizationDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("deviceAuthorization.facade.");
+  const prefix = isFacade
+    ? "deviceAuthorization.facade."
+    : "deviceAuthorization.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    deviceCode: "deviceCode",
+    deviceAuthorization: "deviceCode",
+    code: "deviceCode",
+    deviceToken: "deviceToken",
+    token: "deviceToken",
+    deviceVerify: "deviceVerify",
+    verify: "deviceVerify",
+    deviceApprove: "deviceApprove",
+    approve: "deviceApprove",
+    deviceDeny: "deviceDeny",
+    deny: "deviceDeny",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(
+      `Unknown device-authorization direct operation: ${operation}`,
+    );
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (
+    hasHeaders ||
+    methodName === "deviceApprove" ||
+    methodName === "deviceDeny"
+  ) {
+    args.headers = headers;
+  }
+  if (methodName === "deviceVerify") {
+    if (isRecord(input.query)) args.query = { ...input.query };
+    else if (isRecord(input.body)) args.query = { ...input.body };
+    else args.query = {};
+  } else {
+    args.body = isRecord(input.body) ? { ...input.body } : {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code =
+        typeof errorBody.code === "string"
+          ? errorBody.code
+          : typeof errorBody.error === "string"
+            ? errorBody.error
+            : "";
+      const message =
+        typeof errorBody.message === "string"
+          ? errorBody.message
+          : typeof errorBody.error_description === "string"
+            ? errorBody.error_description
+            : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code =
+      typeof errorBody.code === "string"
+        ? errorBody.code
+        : typeof errorBody.error === "string"
+          ? errorBody.error
+          : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof errorBody.error_description === "string"
+          ? errorBody.error_description
+          : typeof error.message === "string"
+            ? error.message
+            : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -8578,6 +8832,24 @@ async function runReferenceWorker(): Promise<void> {
               siweFactory(referenceSiwePluginOptions(siweConfig)),
             ];
           }
+          const deviceAuthorizationConfig =
+            workerConfig.profile.deviceAuthorization;
+          if (deviceAuthorizationConfig) {
+            const deviceAuthorizationFactory =
+              await loadReferenceDeviceAuthorizationFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              deviceAuthorizationFactory(
+                referenceDeviceAuthorizationPluginOptions(
+                  deviceAuthorizationConfig,
+                  (effect) => send({ type: "effect", effect }),
+                ),
+              ),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -8781,6 +9053,12 @@ async function runReferenceWorker(): Promise<void> {
               tableNames.add(
                 activeProfile.siwe.schema?.walletAddress?.modelName ??
                   "walletAddress",
+              );
+            }
+            if (activeProfile?.deviceAuthorization !== undefined) {
+              tableNames.add(
+                activeProfile.deviceAuthorization.schema?.deviceCode
+                  ?.modelName ?? "deviceCode",
               );
             }
             if (activeProfile?.organization !== undefined) {
@@ -9195,6 +9473,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceSiweDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("deviceAuthorization.facade.") ||
+              message.operation.startsWith("deviceAuthorization.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceDeviceAuthorizationDirect(
               authApi,
               message.operation,
               message.input,
