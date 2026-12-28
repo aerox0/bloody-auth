@@ -456,7 +456,6 @@ export const codesUpdateHooksProfile: Profile = codesProfileFor({
       {
         hook: "verification.update.before",
         name: "verification.update.before",
-        vetoValue: "never-match-update-hook",
         data: { expiresAt: "2035-01-01T00:00:00.000Z" },
       },
       {

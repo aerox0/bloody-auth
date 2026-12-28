@@ -6183,14 +6183,15 @@ async function runReferenceWorker(): Promise<void> {
               );
               if (updateBefore.length > 0) {
                 updateHooks.before = async (data: unknown) => {
-                  let current: Record<string, unknown> = isRecord(data)
+                  const original: Record<string, unknown> = isRecord(data)
                     ? { ...data }
                     : {};
+                  let actual: Record<string, unknown> = { ...original };
                   for (const fixture of updateBefore) {
                     if (
-                      !("vetoValue" in fixture) ||
-                      fixture.vetoValue === undefined ||
-                      organizationDataContains(current, fixture.vetoValue)
+                      "vetoValue" in fixture &&
+                      fixture.vetoValue !== undefined &&
+                      organizationDataContains(original, fixture.vetoValue)
                     ) {
                       return false;
                     }
@@ -6199,14 +6200,14 @@ async function runReferenceWorker(): Promise<void> {
                       effect: {
                         kind: "hook",
                         name: fixture.name,
-                        data: verificationHookData(current),
+                        data: verificationHookData(original),
                       },
                     });
                     if ("data" in fixture && isRecord(fixture.data)) {
-                      current = { ...current, ...fixture.data };
+                      actual = { ...actual, ...fixture.data };
                     }
                   }
-                  return { data: current };
+                  return { data: actual };
                 };
               }
               const updateAfter = verificationFixtures.filter(
