@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type {
   Profile,
+  ProfileAdminConfig,
   ProfileDeviceAuthorizationConfig,
   ProfileJwtConfig,
   ProfileOAuthProviderConfig,
@@ -46,6 +47,7 @@ function oauthResourceProfileFor(input: {
   oauthProvider?: ProfileOAuthProviderConfig;
   jwt?: ProfileJwtConfig;
   deviceAuthorization?: ProfileDeviceAuthorizationConfig;
+  admin?: ProfileAdminConfig;
   base?: Profile;
   options?: Record<string, unknown>;
 }): Profile {
@@ -114,6 +116,7 @@ function oauthResourceProfileFor(input: {
     ...(input.deviceAuthorization !== undefined
       ? { deviceAuthorization: input.deviceAuthorization }
       : {}),
+    ...(input.admin !== undefined ? { admin: input.admin } : {}),
     fixture: () => {
       const suffix = randomBytes(8).toString("hex");
       return {
@@ -306,6 +309,43 @@ export const oauthResourceDeviceProfile: Profile = oauthResourceProfileFor({
     interval: "1s",
     oauthProviderDeviceGrant: true,
   },
+  jwt: defaultJwt,
+});
+
+export const oauthResourcePinsProfile: Profile = oauthResourceProfileFor({
+  id: "oauth_resource-pins",
+  oauthProvider: defaultOAuthProvider({
+    resourcePrivileges: {
+      enabled: true,
+      allowedRoles: ["resource-admin"],
+      actions: ["create", "read", "list", "link"],
+    },
+  }),
+  jwt: {
+    jwks: {
+      keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+      keyPairConfigs: [{ alg: "ES256" }, { alg: "RS256", modulusLength: 2048 }],
+    },
+    jwt: {},
+  },
+  admin: {
+    defaultRole: "resource-admin",
+  },
+});
+
+export const oauthResourceRootSlashProfile: Profile = oauthResourceProfileFor({
+  id: "oauth_resource-root-slash",
+  oauthProvider: defaultOAuthProvider({
+    resources: ["{origin}/"],
+  }),
+  jwt: defaultJwt,
+});
+
+export const oauthResourceRefreshReuseProfile: Profile = oauthResourceProfileFor({
+  id: "oauth_resource-refresh-reuse",
+  oauthProvider: defaultOAuthProvider({
+    refreshTokenReuseInterval: 1,
+  }),
   jwt: defaultJwt,
 });
 

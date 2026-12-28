@@ -14,8 +14,11 @@ import {
   oauthResourceDisableJwtProfile,
   oauthResourceDisabledProfile,
   oauthResourceMappedProfile,
+  oauthResourcePinsProfile,
   oauthResourcePrivilegesProfile,
   oauthResourceProfile,
+  oauthResourceRefreshReuseProfile,
+  oauthResourceRootSlashProfile,
   oauthResourceSeededProfile,
   oauthResourceSeedMergeProfile,
   oauthResourceSeedOverwriteProfile,
@@ -91,6 +94,7 @@ async function signUp(
   origin: string,
   label: string,
   emailOverride?: string,
+  extra: Record<string, unknown> = {},
 ): Promise<{ id: string; email: string; password: string; cookie: string }> {
   const email = emailOverride ?? uniqueEmail(label);
   const password = syntheticPassword();
@@ -98,6 +102,7 @@ async function signUp(
     name: `Resource ${label}`,
     email,
     password,
+    ...extra,
   });
   expect(response.status, await response.clone().text()).toBe(200);
   const body = (await response.json()) as { user: { id: string } };
@@ -509,6 +514,12 @@ scenario("oauth_resource", async (s) => {
   expect(limitedChallenge).toContain(
     'error_description="access token is missing required scope: write:data"',
   );
+  const limitedBody = (await limited.clone().json()) as Record<string, unknown>;
+  expect(limitedBody).toMatchObject({
+    error: "insufficient_scope",
+    error_description: "access token is missing required scope: write:data",
+  });
+  expect(limitedBody).not.toHaveProperty("scope");
   expect(limited.headers.get("access-control-expose-headers")).toBe(
     "WWW-Authenticate",
   );
@@ -546,6 +557,62 @@ scenario("oauth_resource", async (s) => {
     resource: resourceC,
   });
   expect(metaC.body.dpop_signing_alg_values_supported).toContain("EdDSA");
+
+  const parityResource = "https://api-meta-parity.example.test";
+  const parityMeta = (await s.a.direct("oauthResource.metadata", {
+    resource: parityResource,
+    overrides: {
+      resource: "https://ignored-override.example.test",
+      resource_name: "Parity API",
+      authorization_servers: [
+        "https://as-one.example.test",
+        "https://as-two.example.test",
+      ],
+      scopes_supported: ["read:data", "external:read"],
+    },
+    externalScopes: ["external:read"],
+  })) as {
+    status: number;
+    body: string;
+    headers: Array<[string, string]>;
+  };
+  expect(parityMeta.status).toBe(200);
+  expect(JSON.parse(parityMeta.body)).toMatchObject({
+    resource: parityResource,
+    resource_name: "Parity API",
+    authorization_servers: [
+      "https://as-one.example.test",
+      "https://as-two.example.test",
+    ],
+    scopes_supported: ["read:data", "external:read"],
+  });
+  expect((parityMeta.body.match(/"resource"/g) ?? []).length).toBe(1);
+  const openidMeta = (await s.b.direct("oauthResource.metadata", {
+    resource: parityResource,
+    overrides: { scopes_supported: ["openid"] },
+  })) as { status: number; body: string };
+  expect(openidMeta.status).toBe(400);
+  expect(JSON.parse(openidMeta.body)).toMatchObject({
+    error: "invalid_request",
+    error_description: "Only the Auth Server should utilize the openid scope",
+  });
+  const unsupportedMeta = (await s.a.direct("oauthResource.metadata", {
+    resource: parityResource,
+    overrides: { scopes_supported: ["not:configured"] },
+  })) as { status: number; body: string };
+  expect(unsupportedMeta.status).toBe(400);
+  expect(JSON.parse(unsupportedMeta.body).error_description).toContain(
+    "Unsupported scope not:configured",
+  );
+  const externalSingleServer = (await s.b.direct("oauthResource.metadata", {
+    resource: parityResource,
+    overrides: { scopes_supported: ["read:data"] },
+    externalScopes: ["read:data"],
+  })) as { status: number; body: string };
+  expect(externalSingleServer.status).toBe(400);
+  expect(JSON.parse(externalSingleServer.body).error_description).toBe(
+    "external scopes should not be provided with one authorization server",
+  );
 
   const missingCredentials = await submitResource(s, s.a, {
     resource: resourceA,
@@ -633,6 +700,8 @@ scenario("oauth_resource", async (s) => {
     const side = bloodSide;
     const rootResource = origin;
     const pathResource = `${origin}/protected-api`;
+    const slashResource = `${origin}/protected-slash/`;
+    const queryHostResource = `${origin}/protected-query?tenant=b`;
     const richResource = `${origin}/protected-rich`;
     expect(
       (await adminCreateResource(side, user.cookie, { identifier: rootResource }))
@@ -643,12 +712,32 @@ scenario("oauth_resource", async (s) => {
         .ok,
     ).toBe(true);
     expect(
+      (await adminCreateResource(side, user.cookie, { identifier: slashResource }))
+        .ok,
+    ).toBe(true);
+    expect(
+      (
+        await adminCreateResource(side, user.cookie, {
+          identifier: queryHostResource,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
       (
         await adminCreateResource(side, user.cookie, {
           identifier: richResource,
           allowedScopes: ["read:data"],
           dpopBoundAccessTokensRequired: true,
-          metadata: { resource_name: "Rich API", custom_extension: "kept" },
+          metadata: {
+            resource_name: "Rich API",
+            custom_extension: "kept",
+            resource: "https://spoofed.example.test",
+            authorization_servers: ["https://spoofed-as.example.test"],
+            bearer_methods_supported: ["body"],
+            dpop_signing_alg_values_supported: ["none"],
+            scopes_supported: ["fake"],
+            dpop_bound_access_tokens_required: false,
+          },
         })
       ).ok,
     ).toBe(true);
@@ -657,13 +746,29 @@ scenario("oauth_resource", async (s) => {
       { method: "GET", credentials: "omit" },
     );
     expect(richMeta.status).toBe(200);
-    expect(await richMeta.json()).toMatchObject({
+    const richMetaText = await richMeta.clone().text();
+    expect(JSON.parse(richMetaText)).toMatchObject({
       resource: richResource,
       resource_name: "Rich API",
       custom_extension: "kept",
+      authorization_servers: [base],
+      bearer_methods_supported: ["header"],
       dpop_bound_access_tokens_required: true,
       scopes_supported: ["read:data"],
     });
+    expect(JSON.parse(richMetaText).dpop_signing_alg_values_supported).toContain(
+      "EdDSA",
+    );
+    for (const key of [
+      "resource",
+      "authorization_servers",
+      "bearer_methods_supported",
+      "dpop_signing_alg_values_supported",
+      "scopes_supported",
+      "dpop_bound_access_tokens_required",
+    ]) {
+      expect(richMetaText.split(`"${key}"`).length - 1, key).toBe(1);
+    }
     const rootMeta = await side.request("~/.well-known/oauth-protected-resource", {
       method: "GET",
       credentials: "omit",
@@ -684,6 +789,35 @@ scenario("oauth_resource", async (s) => {
       resource: pathResource,
       authorization_servers: [base],
     });
+    for (const [resource, advertisedPath] of [
+      [rootResource, "/.well-known/oauth-protected-resource"],
+      [pathResource, "/.well-known/oauth-protected-resource/protected-api"],
+      [
+        slashResource,
+        "/.well-known/oauth-protected-resource/protected-slash",
+      ],
+      [
+        queryHostResource,
+        "/.well-known/oauth-protected-resource/protected-query?tenant=b",
+      ],
+    ] as const) {
+      const challenge = await submitResource(s, side, {
+        resource,
+        scopes: [],
+        url: `${origin}/metadata-check`,
+      });
+      expect(challenge.status, resource).toBe(401);
+      expect(
+        challenge.headers.get("www-authenticate"),
+        resource,
+      ).toContain(`resource_metadata="${origin}${advertisedPath}"`);
+      const advertised = await side.request(`~${advertisedPath}`, {
+        method: "GET",
+        credentials: "omit",
+      });
+      expect(advertised.status, `${resource} ${advertisedPath}`).toBe(200);
+      expect(await advertised.json(), resource).toMatchObject({ resource });
+    }
     const headMeta = await side.request(
       "~/.well-known/oauth-protected-resource/protected-api",
       { method: "HEAD", credentials: "omit" },
@@ -838,6 +972,21 @@ scenario("oauth_resource", async (s) => {
   );
   expect(badUpdate.ok).toBe(false);
   expect(badUpdate.status).toBe(400);
+  const nullNameCreate = await adminCreateResource(s.a, user.cookie, {
+    identifier: "https://api-null-name.example.test",
+    name: null,
+  });
+  expect(nullNameCreate).toMatchObject({ ok: false, status: 400 });
+  const nullNameUpdate = await direct(
+    s.a,
+    "oauthProvider.direct.adminUpdateOAuthResource",
+    {
+      cookie: user.cookie,
+      params: { identifier: resourceB },
+      body: { name: null },
+    },
+  );
+  expect(nullNameUpdate).toMatchObject({ ok: false, status: 400 });
 
   const listed = await direct(
     s.a,
@@ -1366,6 +1515,52 @@ scenario("oauth_resource", async (s) => {
     "htu does not match the request URL",
   );
 
+  const missingAthProof = await dpopProof(
+    dpopKeys.privateKey,
+    dpopKeys.publicJwk,
+    "GET",
+    `${resourceDpop}/allowed`,
+  );
+  const missingAth = await submitResource(s, s.b, {
+    resource: resourceDpop,
+    scopes: ["read:data"],
+    url: `${resourceDpop}/allowed`,
+    headers: {
+      authorization: `DPoP ${dpopTokens.access_token}`,
+      dpop: missingAthProof,
+    },
+  });
+  expect(missingAth.status).toBe(401);
+  expect(missingAth.headers.get("www-authenticate")).toContain(
+    'DPoP error="invalid_dpop_proof"',
+  );
+  expect(missingAth.headers.get("www-authenticate")).toContain(
+    "must include an ath claim",
+  );
+  const wrongAthProof = await dpopProof(
+    dpopKeys.privateKey,
+    dpopKeys.publicJwk,
+    "GET",
+    `${resourceDpop}/allowed`,
+    "not-the-access-token",
+  );
+  const wrongAth = await submitResource(s, s.a, {
+    resource: resourceDpop,
+    scopes: ["read:data"],
+    url: `${resourceDpop}/allowed`,
+    headers: {
+      authorization: `DPoP ${dpopTokens.access_token}`,
+      dpop: wrongAthProof,
+    },
+  });
+  expect(wrongAth.status).toBe(401);
+  expect(wrongAth.headers.get("www-authenticate")).toContain(
+    'DPoP error="invalid_dpop_proof"',
+  );
+  expect(wrongAth.headers.get("www-authenticate")).toContain(
+    "ath does not match the access token",
+  );
+
   const allowedDpop = await submitResource(s, s.a, {
     resource: resourceDpop,
     scopes: ["read:data"],
@@ -1413,6 +1608,18 @@ scenario("oauth_resource", async (s) => {
   );
   expect(limitedDpop.headers.get("www-authenticate")).toContain(
     'scope="write:data"',
+  );
+  const limitedNoProof = await submitResource(s, s.a, {
+    resource: resourceDpop,
+    scopes: ["write:data"],
+    url: `${resourceDpop}/limited`,
+    headers: {
+      authorization: `DPoP ${dpopTokens.access_token}`,
+    },
+  });
+  expect(limitedNoProof.status).toBe(403);
+  expect(limitedNoProof.headers.get("www-authenticate")).toContain(
+    'DPoP error="insufficient_scope"',
   );
 
   // private_key_jwt client authentication binds the same resource audience.
@@ -1463,6 +1670,93 @@ scenario("oauth_resource", async (s) => {
     resource: resourceA,
   });
   expect(wrongAudienceAssertion.status).toBe(401);
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const wrongIssuerSign = (await s.a.direct("jwt.direct.signJWT", {
+    body: {
+      payload: {
+        sub: client.client_id,
+        iss: "https://wrong-issuer.example.test",
+        aud: resourceA,
+        client_id: client.client_id,
+        azp: client.client_id,
+        scope: "read:data",
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      },
+    },
+  })) as { ok: boolean; value?: { token?: string } };
+  expect(wrongIssuerSign.ok).toBe(true);
+  expect(wrongIssuerSign.value?.token).toBeTruthy();
+  const wrongIssuer = await submitResource(s, s.b, {
+    resource: resourceA,
+    scopes: ["read:data"],
+    url: `${resourceA}/wrong-issuer`,
+    headers: {
+      authorization: `Bearer ${wrongIssuerSign.value!.token}`,
+    },
+  });
+  expect(wrongIssuer.status).toBe(401);
+  expect(wrongIssuer.headers.get("www-authenticate")).toContain(
+    'error="invalid_token"',
+  );
+  const noAzpSign = (await s.a.direct("jwt.direct.signJWT", {
+    body: {
+      payload: {
+        sub: client.client_id,
+        iss: base,
+        aud: resourceA,
+        client_id: client.client_id,
+        scope: "read:data",
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      },
+    },
+  })) as { ok: boolean; value?: { token?: string } };
+  expect(noAzpSign.ok).toBe(true);
+  const noAzp = await submitResource(s, s.b, {
+    resource: resourceA,
+    scopes: ["read:data"],
+    url: `${resourceA}/no-azp`,
+    headers: {
+      authorization: `Bearer ${noAzpSign.value!.token}`,
+    },
+  });
+  expect(noAzp.status, await noAzp.clone().text()).toBe(200);
+  expect(await noAzp.json()).toMatchObject({
+    client_id: client.client_id,
+    scope: "read:data",
+  });
+  const malformedAudSign = (await s.b.direct("jwt.direct.signJWT", {
+    body: {
+      payload: {
+        sub: client.client_id,
+        iss: base,
+        aud: [resourceA, 42],
+        client_id: client.client_id,
+        azp: client.client_id,
+        scope: "read:data",
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      },
+    },
+  })) as { ok: boolean; value?: { token?: string } };
+  expect(malformedAudSign.ok).toBe(true);
+  const malformedAud = await submitResource(s, s.a, {
+    resource: resourceA,
+    scopes: ["read:data"],
+    url: `${resourceA}/malformed-aud`,
+    headers: {
+      authorization: `Bearer ${malformedAudSign.value!.token}`,
+    },
+  });
+  expect(malformedAud.status, await malformedAud.clone().text()).toBe(200);
+  const malformedIntrospect = await introspect(s.b, {
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    token: malformedAudSign.value!.token!,
+  });
+  expect(malformedIntrospect.body).toEqual({ active: false });
 });
 
 it(
@@ -1647,7 +1941,7 @@ it(
 );
 
 it(
-  "oauth_resource privileges and ownership gates",
+  "oauth_resource privileges gates",
   { timeout: 900_000 },
   async () => {
     await runPair(oauthResourcePrivilegesProfile, async (s) => {
@@ -2566,6 +2860,7 @@ it(
             path: string;
             visibility: string;
             policy: string;
+            errors?: string[];
           }>;
           public_types: string[];
           errors?: Array<{ code: string; status: number }>;
@@ -2603,6 +2898,18 @@ it(
             visibility: "private",
             policy: "trusted",
           });
+          expect(op?.errors, id).toEqual(
+            expect.arrayContaining([
+              "invalid_request",
+              "invalid_target",
+              "invalid_scope",
+              "invalid_token",
+              "insufficient_scope",
+              "not_found",
+              "UNAUTHORIZED",
+              "VALIDATION_ERROR",
+            ]),
+          );
         }
         expect(
           summary.operations.some(
@@ -2621,6 +2928,285 @@ it(
           ]),
         );
       }
+    });
+  },
+);
+
+it(
+  "oauth_resource signing pins conflicts and role privileges",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthResourcePinsProfile, async (s) => {
+      const origin = s.profile.origin;
+      const roleAdmin = await signUp(s.a, origin, "pin-role-admin");
+      const viewerSignup = await signUp(s.b, origin, "pin-role-viewer");
+      await s.db.query(
+        'UPDATE "user" SET "role" = $1 WHERE "id" = $2',
+        ["viewer", viewerSignup.id],
+      );
+      const viewer = await signIn(
+        s.b,
+        origin,
+        viewerSignup.email,
+        viewerSignup.password,
+      );
+      const algResource = "https://api-pin-alg.example.test";
+      const kidResource = "https://api-pin-kid.example.test";
+      const rsResource = "https://api-pin-rs.example.test";
+      const defaultResource = "https://api-pin-default.example.test";
+      const defaultKidResource = "https://api-pin-default-kid.example.test";
+
+      expect(
+        await adminCreateResource(s.a, roleAdmin.cookie, {
+          identifier: algResource,
+          signingAlgorithm: "ES256",
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+      expect(
+        await adminCreateResource(s.b, viewer.cookie, {
+          identifier: "https://api-pin-denied.example.test",
+        }),
+      ).toMatchObject({ ok: false, status: 401 });
+      expect(
+        await direct(s.a, "oauthProvider.direct.adminListOAuthResources", {
+          cookie: viewer.cookie,
+        }),
+      ).toMatchObject({ ok: false, status: 401 });
+
+      const now = Math.floor(Date.now() / 1000);
+      const minted = (await s.a.direct("jwt.direct.signJWT", {
+        body: {
+          payload: { sub: "pin-key", iat: now, exp: now + 300 },
+          overrideOptions: { jwks: { keyPairConfig: { alg: "ES256" } } },
+        },
+      })) as { ok: boolean; value?: { token?: string } };
+      expect(minted.ok).toBe(true);
+      expect(minted.value?.token).toBeTruthy();
+      const esKid = String(jose.decodeProtectedHeader(minted.value!.token!).kid);
+      expect(jose.decodeProtectedHeader(minted.value!.token!).alg).toBe("ES256");
+
+      expect(
+        await adminCreateResource(s.b, roleAdmin.cookie, {
+          identifier: kidResource,
+          signingKeyId: esKid,
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+      expect(
+        await adminCreateResource(s.a, roleAdmin.cookie, {
+          identifier: rsResource,
+          signingAlgorithm: "RS256",
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+      expect(
+        await adminCreateResource(s.b, roleAdmin.cookie, {
+          identifier: defaultResource,
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+
+      const clientResult = await adminCreateClient(s.a, roleAdmin.cookie, {
+        client_name: "Pin Client",
+        grant_types: ["client_credentials"],
+        client_credentials_scopes: ["read:data", "write:data"],
+        token_endpoint_auth_method: "client_secret_post",
+      });
+      expect(clientResult).toMatchObject({ ok: true, status: 201 });
+      const client = clientResult.value as {
+        client_id: string;
+        client_secret: string;
+      };
+      for (const resource of [
+        algResource,
+        kidResource,
+        rsResource,
+        defaultResource,
+      ]) {
+        expect(
+          await adminLink(s.b, roleAdmin.cookie, resource, client.client_id),
+        ).toMatchObject({ ok: true, status: 200 });
+      }
+
+      const issue = (resource: string, extraResources: string[] = []) =>
+        exchangeToken(
+          s.a,
+          {
+            grant_type: "client_credentials",
+            client_id: client.client_id,
+            client_secret: client.client_secret,
+            scope: "read:data",
+            resource,
+          },
+          extraResources,
+        );
+      const defaultToken = await issue(defaultResource);
+      expect(defaultToken.status, await defaultToken.clone().text()).toBe(200);
+      const defaultBody = (await defaultToken.json()) as { access_token: string };
+      const defaultHeader = jose.decodeProtectedHeader(defaultBody.access_token);
+      expect(defaultHeader.alg).toBe("EdDSA");
+      const defaultKid = String(defaultHeader.kid);
+      expect(defaultKid).toBeTruthy();
+      expect(
+        await adminCreateResource(s.a, roleAdmin.cookie, {
+          identifier: defaultKidResource,
+          signingKeyId: defaultKid,
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+      expect(
+        await adminLink(s.b, roleAdmin.cookie, defaultKidResource, client.client_id),
+      ).toMatchObject({ ok: true, status: 200 });
+
+      const algToken = await issue(algResource);
+      expect(algToken.status, await algToken.clone().text()).toBe(200);
+      const algBody = (await algToken.json()) as { access_token: string };
+      expect(jose.decodeProtectedHeader(algBody.access_token).alg).toBe("ES256");
+
+      const kidToken = await issue(kidResource);
+      expect(kidToken.status, await kidToken.clone().text()).toBe(200);
+      const kidBody = (await kidToken.json()) as { access_token: string };
+      const kidHeader = jose.decodeProtectedHeader(kidBody.access_token);
+      expect(kidHeader.alg).toBe("ES256");
+      expect(kidHeader.kid).toBe(esKid);
+
+      const conflictingAlgs = await issue(algResource, [rsResource]);
+      expect(conflictingAlgs.status).toBe(400);
+      const conflictingAlgsBody = (await conflictingAlgs.json()) as {
+        error: string;
+        error_description: string;
+      };
+      expect(conflictingAlgsBody.error).toBe("invalid_request");
+      expect(conflictingAlgsBody.error_description).toContain(
+        "conflicting signingAlgorithm pins",
+      );
+
+      const conflictingKids = await issue(kidResource, [defaultKidResource]);
+      expect(conflictingKids.status).toBe(400);
+      const conflictingKidsBody = (await conflictingKids.json()) as {
+        error: string;
+        error_description: string;
+      };
+      expect(conflictingKidsBody.error).toBe("invalid_request");
+      expect(conflictingKidsBody.error_description).toContain(
+        "conflicting signingKeyId pins",
+      );
+    });
+  },
+);
+
+it(
+  "oauth_resource root slash metadata and refresh reuse policy skip",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(oauthResourceRootSlashProfile, async (s) => {
+      const origin = s.profile.origin;
+      const resource = `${origin}/`;
+      const directMeta = await fetchMetadata(s.a, resource);
+      expect(directMeta.status).toBe(200);
+      expect(directMeta.body).toMatchObject({ resource });
+      const bloodSide =
+        s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+      if (bloodSide !== null) {
+        const rootMeta = await bloodSide.request(
+          "~/.well-known/oauth-protected-resource",
+          { method: "GET", credentials: "omit" },
+        );
+        expect(rootMeta.status).toBe(200);
+        expect(await rootMeta.json()).toMatchObject({ resource });
+        const challenge = await submitResource(s, bloodSide, {
+          resource,
+          scopes: [],
+          url: `${origin}/root-check`,
+        });
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get("www-authenticate")).toContain(
+          `resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+        );
+      }
+    });
+
+    await runPair(oauthResourceRefreshReuseProfile, async (s) => {
+      const origin = s.profile.origin;
+      const user = await signUp(s.a, origin, "reuse-policy");
+      const resource = "https://api-reuse.example.test";
+      expect(
+        await adminCreateResource(s.a, user.cookie, {
+          identifier: resource,
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+      const redirectUri = "https://rp.example.test/callback";
+      const clientResult = await adminCreateClient(s.b, user.cookie, {
+        client_name: "Reuse Client",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+        grant_types: ["authorization_code", "refresh_token"],
+        skip_consent: true,
+      });
+      expect(clientResult).toMatchObject({ ok: true, status: 201 });
+      const client = clientResult.value as {
+        client_id: string;
+        client_secret: string;
+      };
+      expect(
+        await adminLink(s.a, user.cookie, resource, client.client_id),
+      ).toMatchObject({ ok: true, status: 200 });
+      const verifier = randomBytes(32).toString("base64url");
+      const code = await authorizeCode(s, {
+        clientId: client.client_id,
+        redirectUri,
+        cookie: user.cookie,
+        verifier,
+        scope: "openid offline_access read:data",
+        state: "reuse-policy",
+        resources: [resource],
+      });
+      expect(code.code, code.redirectUrl.toString()).toBeTruthy();
+      const first = await exchangeToken(s.a, {
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        code: code.code!,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      });
+      expect(first.status, await first.clone().text()).toBe(200);
+      const firstTokens = (await first.json()) as { refresh_token: string };
+      expect(firstTokens.refresh_token).toBeTruthy();
+      const rotated = await exchangeToken(s.b, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        refresh_token: firstTokens.refresh_token,
+      });
+      expect(rotated.status, await rotated.clone().text()).toBe(200);
+      const rotatedTokens = (await rotated.json()) as { refresh_token: string };
+      expect(rotatedTokens.refresh_token).toBeTruthy();
+      const deleted = await direct(
+        s.a,
+        "oauthProvider.direct.adminDeleteOAuthResource",
+        {
+          cookie: user.cookie,
+          params: { identifier: resource },
+        },
+      );
+      expect(deleted).toMatchObject({ ok: true, status: 200 });
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const replay = await exchangeToken(s.a, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        refresh_token: firstTokens.refresh_token,
+      });
+      expect(replay.status, await replay.clone().text()).toBe(400);
+      expect(await replay.json()).toMatchObject({
+        error: "invalid_grant",
+        error_description: "invalid refresh token",
+      });
+      const child = await exchangeToken(s.b, {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        refresh_token: rotatedTokens.refresh_token,
+      });
+      expect(child.status).toBe(400);
+      expect(await child.json()).toMatchObject({ error: "invalid_grant" });
     });
   },
 );
@@ -2688,6 +3274,36 @@ it(
       [
         "bad privilege action",
         { resourcePrivileges: { enabled: true, actions: ["approve"] } },
+      ],
+      [
+        "bad resource scope",
+        {
+          resources: [
+            {
+              identifier: "https://api.example.test",
+              allowedScopes: ["read data"],
+            },
+          ],
+        },
+      ],
+      [
+        "duplicate privilege role",
+        {
+          resourcePrivileges: {
+            enabled: true,
+            allowedRoles: ["admin", "admin"],
+          },
+        },
+      ],
+      [
+        "duplicate registration resource",
+        {
+          resources: ["https://api.example.test"],
+          clientRegistrationDefaultResources: [
+            "https://api.example.test",
+            "https://api.example.test",
+          ],
+        },
       ],
       [
         "non-boolean enforce",
@@ -2788,6 +3404,54 @@ it(
                 },
               ]),
             )}`,
+          ),
+        },
+        {
+          label: "invalid resource scope token",
+          toml: replaceLine(
+            seededToml,
+            "resources_json = ",
+            `resources_json = ${JSON.stringify(
+              JSON.stringify([
+                {
+                  identifier: "https://api.example.test",
+                  allowedScopes: ["read data"],
+                },
+              ]),
+            )}`,
+          ),
+        },
+        {
+          label: "control character resource identifier",
+          toml: replaceLine(
+            seededToml,
+            "resources_json = ",
+            `resources_json = ${JSON.stringify(
+              JSON.stringify([
+                { identifier: "https://api.example.test/\u0001" },
+              ]),
+            )}`,
+          ),
+        },
+        {
+          label: "duplicate privilege role",
+          toml: replaceLine(
+            seededToml,
+            "resource_privileges_json = ",
+            `resource_privileges_json = ${JSON.stringify(
+              JSON.stringify({
+                enabled: true,
+                allowedRoles: ["admin", "admin"],
+              }),
+            )}`,
+          ),
+        },
+        {
+          label: "duplicate registration default resource",
+          toml: replaceLine(
+            seededToml,
+            "client_registration_default_resources = ",
+            `client_registration_default_resources = ["https://api-seeded.example.test", "https://api-seeded.example.test"]`,
           ),
         },
         {
