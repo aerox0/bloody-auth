@@ -123,6 +123,7 @@ function redirectsProfileFor(input: {
   id: string;
   oauthPopup?: boolean;
   oauthProxy?: Profile["oauthProxy"];
+  bearer?: Profile["bearer"];
   storeStateStrategy?: "database" | "cookie";
   trustedOrigins?: string[];
 }): Profile {
@@ -136,6 +137,7 @@ function redirectsProfileFor(input: {
     oauth: redirectsOAuth(),
     ...(input.oauthPopup === true ? { oauthPopup: {} } : {}),
     ...(input.oauthProxy !== undefined ? { oauthProxy: input.oauthProxy } : {}),
+    ...(input.bearer !== undefined ? { bearer: input.bearer } : {}),
     fixture: () => {
       const suffix = randomBytes(8).toString("hex");
       return {
@@ -168,6 +170,12 @@ export const redirectsDisabledProfile: Profile = redirectsProfileFor({
 export const redirectsPopupOnlyProfile: Profile = redirectsProfileFor({
   id: "redirects-popup-only",
   oauthPopup: true,
+});
+
+export const redirectsPopupBearerProfile: Profile = redirectsProfileFor({
+  id: "redirects-popup-bearer",
+  oauthPopup: true,
+  bearer: {},
 });
 
 export const redirectsProxyOnlyProfile: Profile = redirectsProfileFor({

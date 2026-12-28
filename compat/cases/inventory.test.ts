@@ -71,6 +71,11 @@ const magicLinkCoveredOperations = new Set([
   "signInMagicLink",
 ]);
 
+const oneTimeTokenCoveredOperations = new Set([
+  "generateOneTimeToken",
+  "verifyOneTimeToken",
+]);
+
 const multiSessionCoveredOperations = new Set([
   "listDeviceSessions",
   "revokeDeviceSession",
@@ -217,7 +222,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(141);
+    expect(coveredNonCore).toHaveLength(143);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -269,6 +274,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "magic-link" &&
             row.mode === "http" &&
             magicLinkCoveredOperations.has(row.operation)) ||
+          (row.feature === "one-time-token" &&
+            row.mode === "http" &&
+            oneTimeTokenCoveredOperations.has(row.operation)) ||
           (row.feature === "multi-session" &&
             row.mode === "http" &&
             multiSessionCoveredOperations.has(row.operation)) ||
@@ -330,6 +338,11 @@ describe("versioned contract inventory", () => {
               magicLinkCoveredOperations.has(row.operation)
             ) &&
             !(
+              row.feature === "one-time-token" &&
+              row.mode === "http" &&
+              oneTimeTokenCoveredOperations.has(row.operation)
+            ) &&
+            !(
               row.feature === "multi-session" &&
               row.mode === "http" &&
               multiSessionCoveredOperations.has(row.operation)
@@ -373,6 +386,8 @@ describe("versioned contract inventory", () => {
         accounts?: string;
         codes?: string;
         magicLink?: string;
+        bearer?: string;
+        oneTimeToken?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -407,7 +422,7 @@ describe("versioned contract inventory", () => {
       }>;
     };
     expect(matrix.schema).toBe(1);
-    expect(matrix.plan).toBe("2026-12-23-04-identity-and-access");
+    expect(matrix.plan).toBe("2026-12-23-05-protocols");
     expect(matrix.betterAuth).toEqual({
       version: x.version,
       commit: x.commit,
@@ -457,6 +472,20 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.magicLink).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.magicLink).toMatch(/withheld|rejected/i);
     expect(matrix.claimBoundary.magicLink).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/Plan 05 Task 5\.1/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/hook/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/mixed-case|case-insensitive/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/set-auth-token/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.bearer).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/Plan 05 Task 5\.1/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/2 one-time-token/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/single-winner|single winner/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/verification/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.oneTimeToken).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.sessions).toMatch(/6 session\/projection/i);
     expect(matrix.claimBoundary.sessions).toMatch(/multi-session/i);
     expect(matrix.claimBoundary.sessions).toMatch(/last-login-method/i);
@@ -481,7 +510,9 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.organization).toMatch(/organization_before_hooks_patch/i);
     expect(matrix.claimBoundary.redirects).toMatch(/link-session DB lookup errors propagate/i);
     expect(matrix.claimBoundary.redirects).toMatch(/state-generation failures retain/i);
-    expect(matrix.claimBoundary.redirects).toMatch(/manual OAuthPopupSettings\.bearer_plugin_enabled/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/real bearer feature/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/legacy manual OAuthPopupSettings\.bearer_plugin_enabled/i);
+    expect(matrix.claimBoundary.redirects).toMatch(/hasPlugin\("bearer"\)|hasPlugin/i);
     expect(matrix.claimBoundary.redirects).toMatch(/stderr/i);
     expect(matrix.claimBoundary.sessionAuthority).not.toMatch(/Plan 0|tracked to/i);
     expect(matrix.claimBoundary.joseAlgorithms).not.toMatch(/Plan 0|blocked until/i);
@@ -520,8 +551,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(174);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 174);
+    expect(matrix.summary.coveredRows).toBe(176);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 176);
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -544,13 +575,13 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(["03", "04"]).toContain(entry?.planGate);
+        expect(["03", "04", "05"]).toContain(entry?.planGate);
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
-        expect(entry?.notes).toMatch(/Plan 0[34]/);
+        expect(entry?.notes).toMatch(/Plan 0[345]/);
       } else {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);
@@ -818,6 +849,39 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
+    const oneTimeTokenRows = matrix.rows.filter(
+      (row) => row.feature === "one-time-token",
+    );
+    expect(oneTimeTokenRows).toHaveLength(4);
+    for (const row of oneTimeTokenRows) {
+      if (row.mode === "http" && oneTimeTokenCoveredOperations.has(row.operation)) {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("one_time_token");
+        expect(row.cases, row.operation).toContain(
+          "compat/cases/one_time_token.test.ts",
+        );
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.1/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.1/);
+        expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
+      }
+    }
+    const bearerRows = matrix.rows.filter((row) => row.feature === "bearer");
+    expect(bearerRows).toHaveLength(1);
+    expect(bearerRows[0]!.status).toBe("uncovered");
+    expect(bearerRows[0]!.results).toBe("not-run");
+    expect(bearerRows[0]!.notes).toMatch(/Plan 05 Task 5\.1/);
+    expect(bearerRows[0]!.notes).toMatch(/hook/i);
+    expect(bearerRows[0]!.notes).toMatch(/uncovered/i);
     const multiSessionRows = matrix.rows.filter(
       (row) => row.feature === "multi-session",
     );

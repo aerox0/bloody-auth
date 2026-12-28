@@ -1,0 +1,298 @@
+namespace bloody_auth_probe
+
+/// Probe-only direct operations for Plan 05 protocols. Called through the
+/// probe host's private stdin `ProbeDirect` implementation; never mounted on
+/// any public HTTP listener.
+pub fn protocols_probe_handles(operation: str) -> bool {
+    operation.starts_with("bearer.facade.")
+        || operation.starts_with("bearer.direct.")
+        || operation.starts_with("oneTimeToken.facade.")
+        || operation.starts_with("oneTimeToken.direct.")
+}
+
+priv fn protocols_input_error(
+    message: str,
+) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: "Error".clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn protocols_field(
+    obj: std.json.Value,
+    key: str,
+) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn protocols_optional_str(
+    obj: std.json.Value,
+    key: str,
+) -> Result<Option<str>, bloody_auth_server.IpcError> {
+    match protocols_field(obj, key) {
+        .None => Result.Ok(Option.None),
+        .Some(value) => match value {
+            .Null => Result.Ok(Option.None),
+            .Str { value } => Result.Ok(Option.Some(value)),
+            _ => Result.Err(protocols_input_error(
+                "protocol field ${key} must be a string or null",
+            )),
+        },
+    }
+}
+
+priv fn protocols_context(
+    input: std.json.Value,
+) -> Result<(bloody_auth.TrustedContext, str), bloody_auth_server.IpcError> {
+    let cookie: Option<str> = protocols_optional_str(input.clone(), "cookie".clone())?
+    let base_ctx: bloody_auth.TrustedContext = match cookie {
+        .Some(wire) => if wire.is_empty() {
+            bloody_auth.TrustedContext.library()
+        } else {
+            bloody_auth.TrustedContext.library().with_cookie(wire)
+        },
+        .None => bloody_auth.TrustedContext.library(),
+    };
+    let headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+    let mut_cookie_override: Option<str> = Option.None
+    match protocols_field(input.clone(), "headers".clone()) {
+        .None | .Some(.Null) => (),
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let header_value: str = match values[i].clone() {
+                    .Str { value } => value,
+                    _ => {
+                        return Result.Err(protocols_input_error(
+                            "protocol headers values must be strings",
+                        ))
+                    },
+                };
+                if bloody_auth.credential_ascii_lower(keys[i].clone()) == "cookie" {
+                    mut_cookie_override = Option.Some(header_value.clone())
+                }
+                headers.push(bloody_auth.Header {
+                    name: keys[i].clone(),
+                    value: header_value,
+                })
+                i += 1u64
+            }
+        },
+        .Some(_) => {
+            return Result.Err(protocols_input_error(
+                "protocol headers must be an object",
+            ))
+        },
+    }
+    let ctx: bloody_auth.TrustedContext = match mut_cookie_override {
+        .Some(value) => bloody_auth.TrustedContext {
+            cookie: Option.Some(value),
+            headers: headers.clone(),
+            ..base_ctx.clone()
+        },
+        .None => bloody_auth.TrustedContext {
+            headers: headers.clone(),
+            ..base_ctx.clone()
+        },
+    };
+    let body_json: str = match protocols_field(input, "body".clone()) {
+        .Some(value) => match value {
+            .Object { .. } => value.encode(),
+            _ => "{}".clone(),
+        },
+        .None => "{}".clone(),
+    };
+    Result.Ok((ctx, body_json))
+}
+
+priv fn protocols_headers_json(
+    headers: Vec<bloody_auth.Header>,
+) -> str {
+    let out: str = "["
+    let first: bool = true
+    for header in headers {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("[")
+        out.push(bloody_auth.json_quote(
+            bloody_auth.credential_ascii_lower(header.name.clone()),
+        ))
+        out.push(",")
+        out.push(bloody_auth.json_quote(header.value.clone()))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn protocols_parse_json(
+    text: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(protocols_input_error("invalid protocol JSON")),
+    }
+}
+
+priv fn protocols_reply_envelope(
+    reply: bloody_auth.Reply,
+    is_facade: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? "".clone()
+    let trimmed: str = body_text.trim().clone()
+    if reply.status >= 400u16 {
+        let code: str = ""
+        let message: str = ""
+        if !trimmed.is_empty() {
+            match protocols_parse_json(trimmed) {
+                .Ok(.Object { keys, values }) => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        if keys[i] == "code" {
+                            match values[i].clone() {
+                                .Str { value } => code = value,
+                                _ => (),
+                            }
+                        } else if keys[i] == "message" {
+                            match values[i].clone() {
+                                .Str { value } => message = value,
+                                _ => (),
+                            }
+                        }
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        }
+        if is_facade {
+            let text: str = "{\"ok\":false,\"status\":${reply.status},\"code\":${bloody_auth.json_quote(code)},\"message\":${bloody_auth.json_quote(message)}}"
+            return protocols_parse_json(text)
+        }
+        let text: str = "{\"ok\":false,\"status\":${reply.status},\"code\":${bloody_auth.json_quote(code)},\"message\":${bloody_auth.json_quote(message)},\"headers\":${protocols_headers_json(reply.headers.clone())}}"
+        return protocols_parse_json(text)
+    }
+    let value_text: str = if trimmed.is_empty() {
+        "null".clone()
+    } else {
+        trimmed
+    };
+    if is_facade {
+        let text: str = "{\"ok\":true,\"status\":200,\"value\":${value_text}}"
+        return protocols_parse_json(text)
+    }
+    let text: str = "{\"ok\":true,\"status\":${reply.status},\"value\":${value_text},\"headers\":${protocols_headers_json(reply.headers.clone())}}"
+    protocols_parse_json(text)
+}
+
+priv fn protocols_error_envelope(
+    err: bloody_auth.AuthError,
+    is_facade: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    if is_facade {
+        let text: str = "{\"ok\":false,\"status\":${err.status},\"code\":${bloody_auth.json_quote(err.code.clone())},\"message\":${bloody_auth.json_quote(err.message.clone())}}"
+        return protocols_parse_json(text)
+    }
+    let text: str = "{\"ok\":false,\"status\":${err.status},\"code\":${bloody_auth.json_quote(err.code.clone())},\"message\":${bloody_auth.json_quote(err.message.clone())},\"headers\":[]}"
+    protocols_parse_json(text)
+}
+
+pub fn protocols_probe_execute(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let parsed_context: Result<
+        (bloody_auth.TrustedContext, str),
+        bloody_auth_server.IpcError,
+    > = protocols_context(input.clone())
+    let (ctx, body_json): (bloody_auth.TrustedContext, str) =
+        match parsed_context {
+            .Ok(value) => value,
+            .Err(err) => return Result.Err(err),
+        };
+    let is_facade: bool = operation.contains(".facade.".clone())
+    if operation.starts_with("bearer.".clone()) {
+        let suffix: str = if operation.starts_with("bearer.facade.".clone()) {
+            operation["bearer.facade.".len..operation.len].clone()
+        } else {
+            operation["bearer.direct.".len..operation.len].clone()
+        };
+        let op_id: str = if suffix == "getSession" || suffix == "get" {
+            "session.get".clone()
+        } else if suffix == "listSessions" || suffix == "list" {
+            "session.list".clone()
+        } else {
+            return Result.Err(protocols_input_error(
+                "unknown bearer direct operation",
+            ))
+        };
+        let payload: str = "{}".clone()
+        let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(reply) => protocols_reply_envelope(reply, is_facade),
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    let suffix: str =
+        if operation.starts_with("oneTimeToken.facade.".clone()) {
+            operation["oneTimeToken.facade.".len..operation.len].clone()
+        } else {
+            operation["oneTimeToken.direct.".len..operation.len].clone()
+        };
+    let op_id: str = if suffix == "generateOneTimeToken" || suffix == "generate" {
+        "generateOneTimeToken".clone()
+    } else if suffix == "verifyOneTimeToken" || suffix == "verify" {
+        "verifyOneTimeToken".clone()
+    } else {
+        return Result.Err(protocols_input_error(
+            "unknown one-time-token direct operation",
+        ))
+    };
+    let payload: str = if op_id == "verifyOneTimeToken" {
+        body_json
+    } else {
+        "{}".clone()
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, is_facade),
+        .Err(err) => protocols_error_envelope(err, is_facade),
+    }
+}

@@ -15,6 +15,8 @@ import {
   type ProfileTwoFactorConfig,
   type ProfileEmailOtpConfig,
   type ProfileMagicLinkConfig,
+  type ProfileBearerConfig,
+  type ProfileOneTimeTokenConfig,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
   type ProfileLastLoginMethodConfig,
@@ -267,6 +269,120 @@ async function loadReferenceMagicLinkFactory(
     throw new Error("Reference magic-link plugin is unavailable");
   }
   return factory;
+}
+
+type ReferenceBearerFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceBearerFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceBearerFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/bearer");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    bearer?: ReferenceBearerFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.bearer ??
+    (isRecord(loaded.default) && typeof loaded.default.bearer === "function"
+      ? (loaded.default.bearer as ReferenceBearerFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference bearer plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceBearerPluginOptions(
+  config: ProfileBearerConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.requireSignature !== undefined) {
+    options.requireSignature = config.requireSignature;
+  }
+  return options;
+}
+
+type ReferenceOneTimeTokenFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceOneTimeTokenFactory(
+  cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferenceOneTimeTokenFactory> {
+  const entry = cloneRequire.resolve("better-auth/plugins/one-time-token");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    oneTimeToken?: ReferenceOneTimeTokenFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.oneTimeToken ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.oneTimeToken === "function"
+      ? (loaded.default.oneTimeToken as ReferenceOneTimeTokenFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference one-time-token plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceRandomTokenString(length: number): string {
+  const alphabet =
+    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+  const maxValid = Math.floor(256 / alphabet.length) * alphabet.length;
+  let out = "";
+  while (out.length < length) {
+    for (const byte of randomBytes(Math.max(length * 2, 8))) {
+      if (byte >= maxValid) continue;
+      out += alphabet[byte % alphabet.length];
+      if (out.length >= length) break;
+    }
+  }
+  return out;
+}
+
+function referenceOneTimeTokenPluginOptions(
+  config: ProfileOneTimeTokenConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.expiresIn !== undefined) options.expiresIn = config.expiresIn;
+  if (config.disableClientRequest !== undefined) {
+    options.disableClientRequest = config.disableClientRequest;
+  }
+  if (config.disableSetSessionCookie !== undefined) {
+    options.disableSetSessionCookie = config.disableSetSessionCookie;
+  }
+  if (config.setOttHeaderOnNewSession !== undefined) {
+    options.setOttHeaderOnNewSession = config.setOttHeaderOnNewSession;
+  }
+  if (config.storeToken !== undefined) {
+    if (config.storeToken === "custom_hash") {
+      options.storeToken = {
+        type: "custom-hasher",
+        hash: async (token: string) =>
+          createHash("sha256").update(token).digest("hex"),
+      };
+    } else {
+      options.storeToken = config.storeToken;
+    }
+  }
+  if (
+    config.generateToken !== undefined &&
+    config.generateToken.kind !== "default"
+  ) {
+    const generator = config.generateToken;
+    const value = generator.value ?? "";
+    if (generator.kind === "fixed") {
+      options.generateToken = () => value;
+    } else if (generator.kind === "suffix") {
+      options.generateToken = () => `${referenceRandomTokenString(32)}${value}`;
+    } else {
+      options.generateToken = () => `${value}${referenceRandomTokenString(32)}`;
+    }
+  }
+  return options;
 }
 
 type ReferenceCaptchaFactory = (
@@ -1662,6 +1778,26 @@ export async function migrateReference(
           factory(
             await referenceAdminPluginOptions(config.admin, cloneRequire),
           ),
+        ];
+      }
+      if (config.bearer !== undefined) {
+        const factory = await loadReferenceBearerFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceBearerPluginOptions(config.bearer)),
+        ];
+      }
+      if (config.oneTimeToken !== undefined) {
+        const factory = await loadReferenceOneTimeTokenFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceOneTimeTokenPluginOptions(config.oneTimeToken)),
         ];
       }
       await getMigrations(options).then((migrations) =>
@@ -5640,6 +5776,188 @@ function referenceLastLoginMethodDescription(
   };
 }
 
+async function runReferenceBearerDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("bearer.facade.");
+  const prefix = isFacade ? "bearer.facade." : "bearer.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    getSession: "getSession",
+    get: "getSession",
+    listSessions: "listSessions",
+    list: "listSessions",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown bearer direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query)
+    ? input.query
+    : isRecord(input.body)
+      ? input.body
+      : {};
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (Object.keys(query).length > 0) args.query = query;
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+async function runReferenceOneTimeTokenDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("oneTimeToken.facade.");
+  const prefix = isFacade
+    ? "oneTimeToken.facade."
+    : "oneTimeToken.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    generateOneTimeToken: "generateOneTimeToken",
+    generate: "generateOneTimeToken",
+    verifyOneTimeToken: "verifyOneTimeToken",
+    verify: "verifyOneTimeToken",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown one-time-token direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const body = isRecord(input.body) ? input.body : {};
+  const args: Record<string, unknown> =
+    methodName === "generateOneTimeToken"
+      ? { headers, asResponse: true }
+      : { body, headers, asResponse: true };
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -7229,6 +7547,31 @@ async function runReferenceWorker(): Promise<void> {
               hibpModule.factory(pluginOptions),
             ];
           }
+          const bearerConfig = workerConfig.profile.bearer;
+          if (bearerConfig) {
+            const bearerFactory = await loadReferenceBearerFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              bearerFactory(referenceBearerPluginOptions(bearerConfig)),
+            ];
+          }
+          const oneTimeTokenConfig = workerConfig.profile.oneTimeToken;
+          if (oneTimeTokenConfig) {
+            const oneTimeTokenFactory =
+              await loadReferenceOneTimeTokenFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              oneTimeTokenFactory(
+                referenceOneTimeTokenPluginOptions(oneTimeTokenConfig),
+              ),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -7761,6 +8104,32 @@ async function runReferenceWorker(): Promise<void> {
               status: 200,
               value: referenceLastLoginMethodDescription(activeProfile),
             };
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("bearer.facade.") ||
+              message.operation.startsWith("bearer.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceBearerDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("oneTimeToken.facade.") ||
+              message.operation.startsWith("oneTimeToken.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceOneTimeTokenDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
           } else if (
             typeof message.operation === "string" &&
             (message.operation.startsWith("magicLink.facade.") ||

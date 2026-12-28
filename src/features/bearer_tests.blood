@@ -1,0 +1,264 @@
+namespace bloody_auth
+
+priv const BEARER_TEST_SECRET: str = "synthetic-bearer-test-secret-0123456789"
+
+priv fn bearer_test_config() -> Config {
+    Config {
+        keys: KeyRing.single(BEARER_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: BEARER_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            bearer: true,
+            ..Features.default()
+        },
+        bearer: BearerSettings {
+            enabled: true,
+            require_signature: false,
+        },
+        ..Config.default()
+    }
+}
+
+priv fn bearer_test_call(config: Config, headers: Vec<Header>, cookie: Option<str>) -> Call {
+    Call {
+        input: "".clone(),
+        principal: .None,
+        policy: .Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: http.Method.Get,
+        path: "/api/auth/get-session".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: cookie.clone(),
+        user_agent: .None,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: RequestPolicy.from_config(
+            config.clone(),
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        headers: headers.clone(),
+    }
+}
+
+test "bearer_decoding_and_signature_verification" {
+    let config: Config = bearer_test_config()
+    let raw: str = "synthetic-bearer-session-token"
+    let signed_encoded: str = sign_cookie(raw.clone(), BEARER_TEST_SECRET.clone())
+    let signed_decoded: str = bearer_try_decode(signed_encoded.clone())
+    assert (bearer_decoded_token(config.clone(), signed_decoded.clone()) ?? "bad".clone()) == signed_decoded
+    assert (bearer_decoded_token(
+        config.clone(),
+        encode_cookie_value(signed_decoded.clone()),
+    ) ?? "bad".clone()) == signed_decoded
+    assert bearer_decoded_token(config.clone(), raw.clone()) == .Some(signed_decoded.clone())
+    assert bearer_decoded_token(
+        config.clone(),
+        "bad-token.signature".clone(),
+    ).is_none()
+    assert bearer_decoded_token(
+        config.clone(),
+        "${raw}.${"A".repeat(44)}".clone(),
+    ).is_none()
+    assert bearer_decoded_token(config.clone(), "a.b.c".clone()).is_none()
+    assert bearer_decoded_token(config.clone(), "".clone()).is_none()
+
+    let special_raw: str = "token+with/slash=and=chars"
+    let special_signed: str = bearer_try_decode(
+        sign_cookie(special_raw.clone(), BEARER_TEST_SECRET.clone()),
+    )
+    assert bearer_decoded_token(config.clone(), special_signed) == .Some(
+        bearer_try_decode(sign_cookie(special_raw.clone(), BEARER_TEST_SECRET.clone())),
+    )
+
+    let strict_config: Config = Config {
+        bearer: BearerSettings {
+            enabled: true,
+            require_signature: true,
+        },
+        ..config.clone()
+    }
+    assert bearer_decoded_token(strict_config.clone(), raw.clone()).is_none()
+    assert bearer_decoded_token(
+        strict_config,
+        bearer_try_decode(sign_cookie(raw.clone(), BEARER_TEST_SECRET.clone())),
+    ) == .Some(signed_decoded)
+
+    assert bearer_ascii_starts_with_ignore_case("bEaReR token".clone(), "bearer ".clone())
+    assert !bearer_ascii_starts_with_ignore_case("Basic token".clone(), "bearer ".clone())
+    assert bearer_verify_hmac("secret".clone(), "data".clone(), "invalid".clone()) == false
+}
+
+test "bearer_before_call_converts_and_preserves_headers" {
+    let config: Config = bearer_test_config()
+    let raw: str = "synthetic-bearer-session-token"
+    let signed: str = bearer_try_decode(sign_cookie(raw.clone(), BEARER_TEST_SECRET.clone()))
+    let call: Call = bearer_test_call(
+        config.clone(),
+        [
+            Header { name: "Authorization".clone(), value: "bEaReR ${signed}".clone() },
+            Header { name: "X-Other".clone(), value: "keep".clone() },
+        ],
+        Option.Some("other=keep-me; better-auth.session_token=stale".clone()),
+    )
+    let converted: Call = bearer_before_call(config.clone(), call)
+    assert session_token_from_cookie(converted.clone(), config.cookies.clone()) == .Some(raw.clone())
+    let cookie_header: str = converted.cookie ?? "".clone()
+    assert cookie_header.contains("other=keep-me")
+    assert !cookie_header.contains("stale")
+    assert converted.headers.len() == 3u64
+    assert converted.headers[0u64].value.starts_with("bEaReR ")
+    assert converted.headers[1u64].name == "X-Other"
+    assert converted.headers[2u64].name == "Cookie"
+    assert converted.headers[2u64].value == cookie_header
+
+    // Invalid authorization leaves the existing cookie untouched.
+    let invalid: Call = bearer_test_call(
+        config.clone(),
+        [Header { name: "authorization".clone(), value: "Bearer bad.token".clone() }],
+        Option.Some("better-auth.session_token=valid".clone()),
+    )
+    let unchanged: Call = bearer_before_call(config.clone(), invalid)
+    assert unchanged.cookie == .Some("better-auth.session_token=valid".clone())
+
+    // Empty token and non-bearer schemes are ignored.
+    for value in ["Bearer ".clone(), "Basic abc".clone()] {
+        let ignored: Call = bearer_test_call(
+            config.clone(),
+            [Header { name: "authorization".clone(), value: value.clone() }],
+            Option.None,
+        )
+        let same: Call = bearer_before_call(config.clone(), ignored)
+        assert same.cookie is .None
+    }
+
+    // Disabled feature ignores authorization entirely.
+    let disabled_config: Config = Config {
+        features: Features {
+            bearer: false,
+            ..Features.default()
+        },
+        bearer: BearerSettings {
+            enabled: false,
+            require_signature: false,
+        },
+        ..config.clone()
+    }
+    let disabled_call: Call = bearer_test_call(
+        disabled_config.clone(),
+        [Header { name: "authorization".clone(), value: "Bearer ${signed}".clone() }],
+        Option.None,
+    )
+    let untouched: Call = bearer_before_call(disabled_config, disabled_call)
+    assert untouched.cookie is .None
+}
+
+test "bearer_after_reply_exposes_token_and_headers" {
+    let config: Config = bearer_test_config()
+    let raw: str = "synthetic-bearer-session-token"
+    let wire: str = sign_cookie(raw.clone(), BEARER_TEST_SECRET.clone())
+    let decoded: str = bearer_try_decode(wire.clone())
+    let reply: Reply = Reply.json(200u16, OkOutput { ok: true })
+    reply.headers.push(Header {
+        name: "Set-Cookie".clone(),
+        value: "better-auth.session_token=${wire}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax".clone(),
+    })
+    reply.headers.push(Header {
+        name: "Access-Control-Expose-Headers".clone(),
+        value: "X-Custom, set-auth-token".clone(),
+    })
+    let after: Reply = bearer_after_reply(config.clone(), reply)
+    assert after.header("set-auth-token".clone()) == .Some(decoded.clone())
+    assert after.header("Access-Control-Expose-Headers".clone()) == .Some(
+        "X-Custom, set-auth-token".clone(),
+    )
+
+    let other_reply: Reply = Reply.json(200u16, OkOutput { ok: true })
+    other_reply.headers.push(Header {
+        name: "Set-Cookie".clone(),
+        value: "better-auth.session_token=${wire}; Max-Age=3600; Path=/".clone(),
+    })
+    let exposed: Reply = bearer_after_reply(config.clone(), other_reply)
+    assert exposed.header("set-auth-token".clone()) == .Some(decoded.clone())
+    assert exposed.header("Access-Control-Expose-Headers".clone()) == .Some(
+        "set-auth-token".clone(),
+    )
+
+    let expired: Reply = Reply.json(200u16, OkOutput { ok: true })
+    expired.headers.push(Header {
+        name: "Set-Cookie".clone(),
+        value: "better-auth.session_token=; Max-Age=0; Path=/".clone(),
+    })
+    let expired_after: Reply = bearer_after_reply(config.clone(), expired)
+    assert expired_after.header("set-auth-token".clone()) is .None
+
+    let cleared: Reply = Reply.json(200u16, OkOutput { ok: true })
+    cleared.headers.push(Header {
+        name: "Set-Cookie".clone(),
+        value: "better-auth.session_token=${wire}; Max-Age=0; Path=/".clone(),
+    })
+    let cleared_after: Reply = bearer_after_reply(config, cleared)
+    assert cleared_after.header("set-auth-token".clone()) is .None
+}
+
+test "bearer_feature_metadata_and_config_validation" {
+    let config: Config = bearer_test_config()
+    let feature: Feature = bearer_feature(config.clone())?
+    assert feature.name == "bearer"
+    assert feature.operations.len() == 0u64
+    let disabled_rejected: bool = try {
+        let _ = bearer_feature(Config.default())?
+        false
+    } catch {
+        e => e.code == "invalid_feature"
+    }
+    assert disabled_rejected
+
+    validate_config(config.clone())?
+    let mismatch: Config = Config {
+        features: Features {
+            bearer: false,
+            ..config.features.clone()
+        },
+        ..config.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let disabled_with_signature: Config = Config {
+        bearer: BearerSettings {
+            enabled: false,
+            require_signature: true,
+        },
+        ..Config.default()
+    }
+    let disabled_rejected_config: bool = try {
+        validate_config(disabled_with_signature)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_rejected_config
+}

@@ -58,6 +58,7 @@ pub const DEFAULT_EMAIL_OTP_TEMPLATE: str = "email.email_otp"
 pub const DEFAULT_PHONE_NUMBER_OTP_TEMPLATE: str = "sms.phone_number_otp"
 pub const DEFAULT_PHONE_NUMBER_RESET_TEMPLATE: str = "sms.phone_number_reset"
 pub const DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS: u64 = 300u64
+pub const DEFAULT_ONE_TIME_TOKEN_EXPIRES_IN_MINUTES: u64 = 3u64
 pub const DEFAULT_MAGIC_LINK_ALLOWED_ATTEMPTS: u64 = 1u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS: u64 = 60u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: u64 = 5u64
@@ -459,10 +460,11 @@ pub fn OneTapSettings.default() -> OneTapSettings {
 @derive(Eq)
 pub struct OAuthPopupSettings {
     pub enabled: bool,
-    /// Manual host configuration flag mirroring upstream `hasPlugin("bearer")`
-    /// behavior when set. Blood does not implement the bearer plugin yet; hosts
-    /// may set this true once a bearer-equivalent authentication path is
-    /// registered (not automatic plugin detection).
+    /// Legacy manual host override mirroring upstream `hasPlugin("bearer")`.
+    /// The real bearer feature (`features.bearer && bearer.enabled`) is now
+    /// authoritative and suppresses the missing-bearer warning automatically;
+    /// this flag remains as an explicit manual override for configurations
+    /// that intentionally register an external bearer-equivalent path.
     pub bearer_plugin_enabled: bool,
 }
 
@@ -471,6 +473,24 @@ pub fn OAuthPopupSettings.default() -> OAuthPopupSettings {
         enabled: false,
         bearer_plugin_enabled: false,
     }
+}
+
+@derive(Eq)
+pub struct BearerSettings {
+    pub enabled: bool,
+    pub require_signature: bool,
+}
+
+pub fn BearerSettings.default() -> BearerSettings {
+    BearerSettings {
+        enabled: false,
+        require_signature: false,
+    }
+}
+
+/// Whether the pinned `bearer` plugin is registered for this deployment.
+pub fn bearer_plugin_active(config: Config) -> bool {
+    config.features.bearer && config.bearer.enabled
 }
 
 /// Matched `oauthProxy` plugin options. `secret` is a dedicated key ring for
@@ -817,6 +837,8 @@ pub struct Features {
     pub generic_oauth: bool = false,
     pub oauth_popup: bool = false,
     pub oauth_proxy: bool = false,
+    pub bearer: bool = false,
+    pub one_time_token: bool = false,
     pub admin: bool = false,
     pub anonymous: bool = false,
     pub username: bool = false,
@@ -975,6 +997,45 @@ pub fn MagicLinkSettings.default() -> MagicLinkSettings {
         send_magic_link_configured: false,
         send_magic_link_template: "".clone(),
         send_magic_link_effects: Vec.new<str>(),
+    }
+}
+
+/// How the one-time-token verification identifier stores the token. Upstream
+/// supports plain, hashed (SHA-256 base64url no padding) and a custom hasher
+/// callback; the callback maps to a deterministic SHA-256 lowercase-hex
+/// declarative equivalent.
+@derive(Copy, Eq)
+pub enum OneTimeTokenStoreMode {
+    Plain,
+    Hashed,
+    CustomHashSha256Hex,
+}
+
+/// Matched `one-time-token` plugin options. Upstream `generateToken` and
+/// `storeToken` custom-hasher callbacks map to declarative generators and
+/// deterministic storage modes; no arbitrary JavaScript is executed.
+@derive(Eq)
+pub struct OneTimeTokenSettings {
+    pub enabled: bool,
+    pub expires_in_minutes: u64,
+    pub disable_client_request: bool,
+    pub disable_set_session_cookie: bool,
+    pub store_token: OneTimeTokenStoreMode,
+    pub generate_kind: ValueGeneratorKind,
+    pub generate_value: str,
+    pub set_ott_header_on_new_session: bool,
+}
+
+pub fn OneTimeTokenSettings.default() -> OneTimeTokenSettings {
+    OneTimeTokenSettings {
+        enabled: false,
+        expires_in_minutes: DEFAULT_ONE_TIME_TOKEN_EXPIRES_IN_MINUTES,
+        disable_client_request: false,
+        disable_set_session_cookie: false,
+        store_token: .Plain,
+        generate_kind: .Default,
+        generate_value: "".clone(),
+        set_ott_header_on_new_session: false,
     }
 }
 
@@ -2810,6 +2871,8 @@ pub struct Config {
     pub generic_oauth: GenericOAuthSettings = GenericOAuthSettings.default(),
     pub oauth_popup: OAuthPopupSettings = OAuthPopupSettings.default(),
     pub oauth_proxy: OAuthProxySettings = OAuthProxySettings.default(),
+    pub bearer: BearerSettings = BearerSettings.default(),
+    pub one_time_token: OneTimeTokenSettings = OneTimeTokenSettings.default(),
     pub admin: AdminSettings = AdminSettings.default(),
     pub anonymous: AnonymousSettings = AnonymousSettings.default(),
     pub username: UsernameSettings = UsernameSettings.default(),
@@ -2902,6 +2965,8 @@ pub fn Config.default() -> Config {
         generic_oauth: GenericOAuthSettings.default(),
         oauth_popup: OAuthPopupSettings.default(),
         oauth_proxy: OAuthProxySettings.default(),
+        bearer: BearerSettings.default(),
+        one_time_token: OneTimeTokenSettings.default(),
         admin: AdminSettings.default(),
         anonymous: AnonymousSettings.default(),
         username: UsernameSettings.default(),
@@ -6264,6 +6329,47 @@ priv fn validate_oauth_popup(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn validate_bearer(config: Config) -> () fails { AuthError } {
+    let settings: BearerSettings = config.bearer
+    if config.features.bearer != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled && settings.require_signature {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_one_time_token(config: Config) -> () fails { AuthError } {
+    let settings: OneTimeTokenSettings = config.one_time_token
+    if config.features.one_time_token != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: OneTimeTokenSettings = OneTimeTokenSettings.default()
+        if settings.expires_in_minutes != defaults.expires_in_minutes
+            || settings.disable_client_request != defaults.disable_client_request
+            || settings.disable_set_session_cookie != defaults.disable_set_session_cookie
+            || settings.store_token != defaults.store_token
+            || settings.generate_kind != defaults.generate_kind
+            || !settings.generate_value.is_empty()
+            || settings.set_ott_header_on_new_session != defaults.set_ott_header_on_new_session
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    match settings.generate_kind {
+        .Default => if !settings.generate_value.is_empty() {
+            fail invalid_config()
+        },
+        .Fixed | .Prefix | .Suffix => if settings.generate_value.is_empty()
+            || !valid_bounded_option_text(settings.generate_value.clone(), 1024u64)
+        {
+            fail invalid_config()
+        },
+    }
+}
+
 priv fn validate_oauth_proxy(config: Config) -> () fails { AuthError } {
     let settings: OAuthProxySettings = config.oauth_proxy
     if config.features.oauth_proxy != settings.enabled {
@@ -6659,6 +6765,8 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?
+    validate_bearer(config.clone())?
+    validate_one_time_token(config.clone())?
     validate_captcha(config.clone())?
     validate_haveibeenpwned(config.clone())?
 }

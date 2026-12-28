@@ -213,6 +213,24 @@ export type ProfileOAuthPopupConfig = {
   enabled?: boolean;
 };
 
+export type ProfileBearerConfig = {
+  requireSignature?: boolean;
+};
+
+export type ProfileOneTimeTokenTokenConfig = {
+  kind: "default" | "fixed" | "prefix" | "suffix";
+  value?: string;
+};
+
+export type ProfileOneTimeTokenConfig = {
+  expiresIn?: number;
+  disableClientRequest?: boolean;
+  disableSetSessionCookie?: boolean;
+  setOttHeaderOnNewSession?: boolean;
+  storeToken?: "plain" | "hashed" | "custom_hash";
+  generateToken?: ProfileOneTimeTokenTokenConfig;
+};
+
 export type ProfileOAuthProxyConfig = {
   enabled?: boolean;
   currentURL?: string;
@@ -694,6 +712,8 @@ export type Profile = {
   genericOAuth?: ProfileGenericOAuthConfig;
   oauthPopup?: ProfileOAuthPopupConfig;
   oauthProxy?: ProfileOAuthProxyConfig;
+  bearer?: ProfileBearerConfig;
+  oneTimeToken?: ProfileOneTimeTokenConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -743,6 +763,8 @@ const PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "bearer",
+  "oneTimeToken",
   "twoFactor",
   "organization",
   "admin",
@@ -774,6 +796,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "bearer",
+  "oneTimeToken",
   "twoFactor",
   "organization",
   "admin",
@@ -2244,6 +2268,122 @@ export function parseOAuthPopupConfig(
       throw new TypeError("oauthPopup.enabled must be a boolean");
     }
     config.enabled = value.enabled;
+  }
+  return config;
+}
+
+export function parseBearerConfig(value: unknown): ProfileBearerConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile bearer must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["requireSignature"]), "bearer");
+  rejectCallbackValue(value, "bearer");
+  const config: ProfileBearerConfig = {};
+  if (value.requireSignature !== undefined) {
+    if (typeof value.requireSignature !== "boolean") {
+      throw new TypeError("bearer.requireSignature must be a boolean");
+    }
+    config.requireSignature = value.requireSignature;
+  }
+  return config;
+}
+
+export function parseOneTimeTokenConfig(
+  value: unknown,
+): ProfileOneTimeTokenConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile oneTimeToken must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "expiresIn",
+      "disableClientRequest",
+      "disableSetSessionCookie",
+      "setOttHeaderOnNewSession",
+      "storeToken",
+      "generateToken",
+    ]),
+    "oneTimeToken",
+  );
+  rejectCallbackValue(value, "oneTimeToken");
+  const config: ProfileOneTimeTokenConfig = {};
+  if (value.expiresIn !== undefined) {
+    config.expiresIn = profileNonNegativeInteger(
+      value.expiresIn,
+      "oneTimeToken.expiresIn",
+    );
+  }
+  for (const key of [
+    "disableClientRequest",
+    "disableSetSessionCookie",
+    "setOttHeaderOnNewSession",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`oneTimeToken.${key} must be a boolean`);
+      }
+      config[key] = value[key];
+    }
+  }
+  if (value.storeToken !== undefined) {
+    if (typeof value.storeToken !== "string") {
+      throw new TypeError(
+        "oneTimeToken.storeToken custom hasher callbacks are not supported",
+      );
+    }
+    if (
+      value.storeToken !== "plain" &&
+      value.storeToken !== "hashed" &&
+      value.storeToken !== "custom_hash"
+    ) {
+      throw new TypeError(
+        "oneTimeToken.storeToken must be plain, hashed or custom_hash",
+      );
+    }
+    config.storeToken = value.storeToken;
+  }
+  if (value.generateToken !== undefined) {
+    if (!isPlainRecord(value.generateToken)) {
+      throw new TypeError("oneTimeToken.generateToken must be a plain object");
+    }
+    assertKnownKeys(
+      value.generateToken,
+      new Set(["kind", "value"]),
+      "oneTimeToken.generateToken",
+    );
+    const kind = value.generateToken.kind;
+    if (
+      kind !== "default" &&
+      kind !== "fixed" &&
+      kind !== "prefix" &&
+      kind !== "suffix"
+    ) {
+      throw new TypeError("oneTimeToken.generateToken.kind is not supported");
+    }
+    let generatorValue: string | undefined;
+    if (value.generateToken.value !== undefined) {
+      generatorValue = profileOptionText(
+        value.generateToken.value,
+        "oneTimeToken.generateToken.value",
+        1024,
+      );
+    }
+    if (kind === "default") {
+      if (generatorValue !== undefined && generatorValue.length > 0) {
+        throw new TypeError(
+          "oneTimeToken.generateToken.value must be empty for default kind",
+        );
+      }
+    } else if (generatorValue === undefined || generatorValue.length === 0) {
+      throw new TypeError(
+        "oneTimeToken.generateToken.value is required for this kind",
+      );
+    }
+    config.generateToken = {
+      kind,
+      ...(generatorValue !== undefined ? { value: generatorValue } : {}),
+    };
   }
   return config;
 }
@@ -6769,6 +6909,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oauthProxy !== undefined) {
     reference.oauthProxy = parseOAuthProxyConfig(profile.oauthProxy);
   }
+  if (profile.bearer !== undefined) {
+    reference.bearer = parseBearerConfig(profile.bearer);
+  }
+  if (profile.oneTimeToken !== undefined) {
+    reference.oneTimeToken = parseOneTimeTokenConfig(profile.oneTimeToken);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -6836,6 +6982,10 @@ export function validateReferenceProfile(
   if (value.genericOAuth !== undefined) parseGenericOAuthConfig(value.genericOAuth);
   if (value.oauthPopup !== undefined) parseOAuthPopupConfig(value.oauthPopup);
   if (value.oauthProxy !== undefined) parseOAuthProxyConfig(value.oauthProxy);
+  if (value.bearer !== undefined) parseBearerConfig(value.bearer);
+  if (value.oneTimeToken !== undefined) {
+    parseOneTimeTokenConfig(value.oneTimeToken);
+  }
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

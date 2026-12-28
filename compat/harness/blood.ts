@@ -22,6 +22,8 @@ import {
   parseOneTapConfig,
   parseOAuthPopupConfig,
   parseOAuthProxyConfig,
+  parseBearerConfig,
+  parseOneTimeTokenConfig,
   parseTwoFactorConfig,
   parseOrganizationConfig,
   parseAdminConfig,
@@ -2698,6 +2700,12 @@ function hostConfigToml(
     profile.oauthProxy !== undefined
       ? parseOAuthProxyConfig(profile.oauthProxy)
       : undefined;
+  const bearerConfig =
+    profile.bearer !== undefined ? parseBearerConfig(profile.bearer) : undefined;
+  const oneTimeTokenConfig =
+    profile.oneTimeToken !== undefined
+      ? parseOneTimeTokenConfig(profile.oneTimeToken)
+      : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3114,6 +3122,8 @@ function hostConfigToml(
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
+    `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
+    `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3597,6 +3607,28 @@ function hostConfigToml(
       : []),
     ...(oauthPopupEnabled
       ? ["", "[auth.oauth_popup]", "enabled = true"]
+      : []),
+    ...(bearerConfig !== undefined
+      ? [
+          "",
+          "[auth.bearer]",
+          "enabled = true",
+          `require_signature = ${bearerConfig.requireSignature ? "true" : "false"}`,
+        ]
+      : []),
+    ...(oneTimeTokenConfig !== undefined
+      ? [
+          "",
+          "[auth.one_time_token]",
+          "enabled = true",
+          `expires_in_minutes = ${oneTimeTokenConfig.expiresIn ?? 3}`,
+          `disable_client_request = ${oneTimeTokenConfig.disableClientRequest ? "true" : "false"}`,
+          `disable_set_session_cookie = ${oneTimeTokenConfig.disableSetSessionCookie ? "true" : "false"}`,
+          `store_token = ${tomlString(oneTimeTokenConfig.storeToken ?? "plain")}`,
+          `generate_kind = ${tomlString(oneTimeTokenConfig.generateToken?.kind ?? "default")}`,
+          `generate_value = ${tomlString(oneTimeTokenConfig.generateToken?.value ?? "")}`,
+          `set_ott_header_on_new_session = ${oneTimeTokenConfig.setOttHeaderOnNewSession ? "true" : "false"}`,
+        ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined
       ? [

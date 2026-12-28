@@ -20,6 +20,7 @@ import {
   REDIRECTS_TRUST_ROOTS_ENV,
   redirectsCookieStateProfile,
   redirectsDisabledProfile,
+  redirectsPopupBearerProfile,
   redirectsPopupCookieProfile,
   redirectsPopupFailureProfile,
   redirectsPopupOnlyProfile,
@@ -527,6 +528,41 @@ it("redirects popup bearer warning and DB state-generation failure", { timeout: 
       cookies.some((cookie) => cookie.startsWith("better-auth.oauth_popup=")),
     ).toBe(false);
     }
+  });
+});
+
+it("redirects popup bearer feature suppresses missing-bearer warning", { timeout: 600_000 }, async () => {
+  await runPair(redirectsPopupBearerProfile, async (s) => {
+    const githubPeer = requirePeer();
+    githubPeer.reset();
+    await clearTables(s);
+    const start = await popupStartRaw(s.a, {
+      provider: "github",
+      popupOrigin: s.profile.origin,
+      popupNonce: "n-bearer",
+    });
+    expect(start.status).toBe(302);
+    const auth = githubPeer.authorizeFromUrl(start.headers.get("location") ?? "");
+    const callback = await s.a.request(
+      `/callback/github?code=${encodeURIComponent(auth.code)}&state=${encodeURIComponent(auth.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: cookieHeaderFromResponse(start) },
+      },
+    );
+    expect(callback.status).toBe(200);
+    const data = popupDataFromHtml(await callback.text());
+    expect(data.nonce).toBe("n-bearer");
+    expect(typeof data.token).toBe("string");
+    expect(callback.headers.get("set-auth-token")).toBe(data.token);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const trace = await record(s);
+    expect(
+      trace.effects.hooks.filter(
+        (hook) => hook.peer === "a" && hook.name === "oauthPopup.missingBearer",
+      ),
+    ).toHaveLength(0);
   });
 });
 
