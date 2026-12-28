@@ -845,6 +845,7 @@ pub fn jose_rs256_sign_jwk(
 
 pub const JOSE_EDDSA: str = "EdDSA"
 pub const JOSE_ES256: str = "ES256"
+pub const JOSE_ES384: str = "ES384"
 pub const JOSE_ES512: str = "ES512"
 pub const JOSE_PS256: str = "PS256"
 
@@ -1146,6 +1147,54 @@ priv fn ec_curve(alg: str) -> Option<EcCurve> {
             gx: gx,
             gy: gy,
             coord_len: 32u64,
+        })
+    } else if alg == JOSE_ES384 {
+        let p: std.bigint.BigInt = match jose_bigint_from_hex(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let b: std.bigint.BigInt = match jose_bigint_from_hex(
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let n: std.bigint.BigInt = match jose_bigint_from_hex(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gx: std.bigint.BigInt = match jose_bigint_from_hex(
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gy: std.bigint.BigInt = match jose_bigint_from_hex(
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let a: std.bigint.BigInt = match jose_bigint_mod_sub(
+            p.clone(),
+            std.bigint.BigInt.from_u64(3u64),
+            p.clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        Option.Some(EcCurve {
+            p: p,
+            a: a,
+            b: b,
+            n: n,
+            gx: gx,
+            gy: gy,
+            coord_len: 48u64,
         })
     } else if alg == JOSE_ES512 {
         let p: std.bigint.BigInt = match jose_bigint_from_hex(
@@ -3295,4 +3344,385 @@ pub fn jose_verify_compact_claims(
         .None => (),
     }
     Option.Some(claims_text)
+}
+
+// ---------------------------------------------------------------------------
+// Raw WebAuthn/COSE signature verification helpers (Plan 05.4)
+// ---------------------------------------------------------------------------
+
+pub fn jose_hash_bytes(hash_name: str, data: [u8]) -> Option<Vec<u8>> {
+    if hash_name == "sha1" {
+        let digest: [u8; 20] = std.crypto.sha1(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+        let i: u64 = 0u64
+        while i < 20u64 {
+            out.push(digest[i])
+            i += 1u64
+        }
+        return Option.Some(out)
+    }
+    if hash_name == "sha256" {
+        return Option.Some(jose_sha256_vec(data))
+    }
+    if hash_name == "sha384" {
+        let digest: [u8; 48] = std.crypto.sha384(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+        let i: u64 = 0u64
+        while i < 48u64 {
+            out.push(digest[i])
+            i += 1u64
+        }
+        return Option.Some(out)
+    }
+    if hash_name == "sha512" {
+        return Option.Some(jose_sha512_vec(data))
+    }
+    Option.None
+}
+
+pub fn jose_verify_ed25519_raw(
+    x: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if x.len() != 32u64 || signature.len() != 64u64 {
+        return false
+    }
+    let key: [u8; 32] = [
+        x[0u64], x[1u64], x[2u64], x[3u64], x[4u64], x[5u64], x[6u64], x[7u64],
+        x[8u64], x[9u64], x[10u64], x[11u64], x[12u64], x[13u64], x[14u64], x[15u64],
+        x[16u64], x[17u64], x[18u64], x[19u64], x[20u64], x[21u64], x[22u64], x[23u64],
+        x[24u64], x[25u64], x[26u64], x[27u64], x[28u64], x[29u64], x[30u64], x[31u64],
+    ]
+    let result: std.crypto.SignatureCheck =
+        std.crypto.ed25519_verify_bytes(key, message, signature)
+    result == .Valid
+}
+
+pub fn jose_verify_ec_raw(
+    curve_name: str,
+    hash_name: str,
+    x: [u8],
+    y: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    let alg: str = if curve_name == "P-256" {
+        "ES256".clone()
+    } else if curve_name == "P-384" {
+        "ES384".clone()
+    } else if curve_name == "P-521" {
+        "ES512".clone()
+    } else {
+        return false
+    };
+    let curve: EcCurve = match ec_curve(alg) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    let public_x: std.bigint.BigInt = match rs256_bigint_from_bytes(x) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let public_y: std.bigint.BigInt = match rs256_bigint_from_bytes(y) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let hash: Vec<u8> = match jose_hash_bytes(hash_name, message) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    ec_verify_hash(hash, signature, public_x, public_y, curve)
+}
+
+priv fn jose_pkcs1_prefix(hash_name: str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    if hash_name == "sha1" {
+        for b in [
+            0x30u8, 0x21u8, 0x30u8, 0x09u8, 0x06u8, 0x05u8, 0x2bu8, 0x0eu8,
+            0x03u8, 0x02u8, 0x1au8, 0x05u8, 0x00u8, 0x04u8, 0x14u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha256" {
+        let i: u64 = 0u64
+        while i < 19u64 {
+            bytes.push(SHA256_DIGEST_INFO_PREFIX[i])
+            i += 1u64
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha384" {
+        for b in [
+            0x30u8, 0x41u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+            0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8, 0x05u8,
+            0x00u8, 0x04u8, 0x30u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha512" {
+        for b in [
+            0x30u8, 0x51u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+            0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8, 0x05u8,
+            0x00u8, 0x04u8, 0x40u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    Option.None
+}
+
+priv fn jose_mgf1_hash(
+    hash_name: str,
+    seed: [u8],
+    mask_len: u64,
+) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(mask_len)
+    let counter: u32 = 0u32
+    let mut_guard: u64 = 0u64
+    while out.len() < mask_len && mut_guard < 4096u64 {
+        mut_guard += 1u64
+        let counter_bytes: [u8; 4] = [
+            ((counter >> 24u32) & 255u32).to_u8(),
+            ((counter >> 16u32) & 255u32).to_u8(),
+            ((counter >> 8u32) & 255u32).to_u8(),
+            (counter & 255u32).to_u8(),
+        ]
+        let input: Vec<u8> = Vec.with_capacity<u8>(seed.len() + 4u64)
+        let a: u64 = 0u64
+        while a < seed.len() {
+            input.push(seed[a])
+            a += 1u64
+        }
+        let b: u64 = 0u64
+        while b < 4u64 {
+            input.push(counter_bytes[b])
+            b += 1u64
+        }
+        let digest: Vec<u8> = match jose_hash_bytes(hash_name.clone(), input.view_of()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let mut_j: u64 = 0u64
+        while mut_j < digest.len() && out.len() < mask_len {
+            out.push(digest[mut_j])
+            mut_j += 1u64
+        }
+        counter += 1u32
+    }
+    if out.len() != mask_len {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+priv fn jose_pss_verify_hash(
+    hash_name: str,
+    message: [u8],
+    em: [u8],
+    em_bits: u64,
+) -> bool {
+    let h_len: u64 = if hash_name == "sha1" {
+        20u64
+    } else if hash_name == "sha256" {
+        32u64
+    } else if hash_name == "sha384" {
+        48u64
+    } else if hash_name == "sha512" {
+        64u64
+    } else {
+        return false
+    };
+    let em_len: u64 = em.len()
+    if em_len < h_len + 2u64 || em_bits < 1u64 {
+        return false
+    }
+    if em[em_len - 1u64] != 0xbcu8 {
+        return false
+    }
+    let db_len: u64 = em_len - h_len - 1u64
+    let masked_db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_i: u64 = 0u64
+    while mut_i < db_len {
+        masked_db.push(em[mut_i])
+        mut_i += 1u64
+    }
+    let h: Vec<u8> = Vec.with_capacity<u8>(h_len)
+    let mut_j: u64 = 0u64
+    while mut_j < h_len {
+        h.push(em[db_len + mut_j])
+        mut_j += 1u64
+    }
+    let unused: u64 = 8u64 * em_len - em_bits
+    if unused > 0u64 {
+        if unused >= 8u64 {
+            return false
+        }
+        let mask: u8 = (0xffu8 << (8u8 - unused.to_u8())) & 0xffu8
+        if (masked_db[0u64] & mask) != 0u8 {
+            return false
+        }
+    }
+    let db_mask: Vec<u8> = match jose_mgf1_hash(hash_name.clone(), h.view_of(), db_len) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_k: u64 = 0u64
+    while mut_k < db_len {
+        db.push(masked_db[mut_k] ^ db_mask[mut_k])
+        mut_k += 1u64
+    }
+    if unused > 0u64 {
+        let mask: u8 = (0xffu8 >> unused.to_u8())
+        db[0u64] = db[0u64] & mask
+    }
+    let mut_sep: Option<u64> = Option.None
+    let mut_s: u64 = 0u64
+    while mut_s < db_len && mut_sep is Option.None {
+        let byte: u8 = db[mut_s]
+        if byte == 0u8 {
+            ()
+        } else if byte == 0x01u8 {
+            mut_sep = Option.Some(mut_s)
+        } else {
+            return false
+        }
+        mut_s += 1u64
+    }
+    let sep: u64 = match mut_sep {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let salt_len: u64 = db_len - sep - 1u64
+    if salt_len != h_len {
+        return false
+    }
+    let m_hash: Vec<u8> = match jose_hash_bytes(hash_name.clone(), message) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + h_len + salt_len)
+    let z: u64 = 0u64
+    while z < 8u64 {
+        m_prime.push(0u8)
+        z += 1u64
+    }
+    let a: u64 = 0u64
+    while a < m_hash.len() {
+        m_prime.push(m_hash[a])
+        a += 1u64
+    }
+    let b: u64 = sep + 1u64
+    while b < db_len {
+        m_prime.push(db[b])
+        b += 1u64
+    }
+    let expected: Vec<u8> = match jose_hash_bytes(hash_name, m_prime.view_of()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if expected.len() != h.len() {
+        return false
+    }
+    std.crypto.ct_eq(expected.view_of(), h.view_of())
+}
+
+pub fn jose_verify_rsa_raw(
+    mode: str,
+    hash_name: str,
+    n: [u8],
+    e: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if n.len == 0u64 || n.len > 1024u64 || e.len == 0u64 || e.len > 8u64 {
+        return false
+    }
+    let n_int: std.bigint.BigInt = match rs256_bigint_from_bytes(n) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let e_int: std.bigint.BigInt = match rs256_bigint_from_bytes(e) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if n_int.is_zero() || n_int.is_neg() || e_int.is_zero() || e_int.is_neg() {
+        return false
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+    if bits < 1024u64 || bits > 8192u64 {
+        return false
+    }
+    let modulus_bytes: u64 = (bits + 7u64) / 8u64
+    if signature.len != modulus_bytes {
+        return false
+    }
+    let s: std.bigint.BigInt = match rs256_bigint_from_bytes(signature) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if s.is_neg() || s >= n_int.clone() {
+        return false
+    }
+    let m: std.bigint.BigInt = match rs256_modpow(s, e_int, n_int.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if mode == "pkcs1" {
+        let prefix: Vec<u8> = match jose_pkcs1_prefix(hash_name.clone()) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        let digest: Vec<u8> = match jose_hash_bytes(hash_name, message) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        if modulus_bytes < 3u64 + prefix.len() + digest.len() {
+            return false
+        }
+        let expected: Vec<u8> = Vec.with_capacity<u8>(modulus_bytes)
+        expected.push(0x00u8)
+        expected.push(0x01u8)
+        let ps_len: u64 = modulus_bytes - 3u64 - prefix.len() - digest.len()
+        let i: u64 = 0u64
+        while i < ps_len {
+            expected.push(0xffu8)
+            i += 1u64
+        }
+        expected.push(0x00u8)
+        let p: u64 = 0u64
+        while p < prefix.len() {
+            expected.push(prefix[p])
+            p += 1u64
+        }
+        let h: u64 = 0u64
+        while h < digest.len() {
+            expected.push(digest[h])
+            h += 1u64
+        }
+        let expected_int: std.bigint.BigInt = match rs256_bigint_from_bytes(expected.view_of()) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        return m == expected_int
+    }
+    if mode == "pss" {
+        let em_bits: u64 = bits - 1u64
+        let em_len: u64 = (em_bits + 7u64) / 8u64
+        let em: Vec<u8> = match rs256_bigint_to_bytes_padded(m, em_len) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        return jose_pss_verify_hash(hash_name, message, em.view_of(), em_bits)
+    }
+    false
 }

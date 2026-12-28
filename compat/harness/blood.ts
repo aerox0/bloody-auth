@@ -26,6 +26,7 @@ import {
   parseOneTimeTokenConfig,
   parseApiKeyConfig,
   parseJwtConfig,
+  parsePasskeyConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -758,6 +759,18 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "alg",
     "crv",
   ],
+  passkey: [
+    "name",
+    "publicKey",
+    "userId",
+    "credentialID",
+    "counter",
+    "deviceType",
+    "backedUp",
+    "transports",
+    "createdAt",
+    "aaguid",
+  ],
   apikey: [
     "configId",
     "name",
@@ -1437,6 +1450,25 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model: "jwks",
         table: jwtSchema.modelName ?? "jwks",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const passkeySchema = profile.passkey?.schema?.passkey;
+  if (passkeySchema) {
+    const fields =
+      passkeySchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            passkeySchema.fields,
+            "passkey",
+            "passkey.schema.passkey.fields",
+          );
+    if (passkeySchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "passkey",
+        table: passkeySchema.modelName ?? "passkey",
         fields,
         additionalFields: [],
       });
@@ -2839,6 +2871,10 @@ function hostConfigToml(
     profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
   const jwtConfig =
     profile.jwt !== undefined ? parseJwtConfig(profile.jwt) : undefined;
+  const passkeyConfig =
+    profile.passkey !== undefined
+      ? parsePasskeyConfig(profile.passkey)
+      : undefined;
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3259,6 +3295,7 @@ function hostConfigToml(
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
     `jwt = ${jwtConfig !== undefined ? "true" : "false"}`,
+    `passkey = ${passkeyConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3850,6 +3887,89 @@ function hostConfigToml(
             if (extra.modulusLength !== undefined) {
               lines.push(`modulus_length = ${extra.modulusLength}`);
             }
+          }
+          return lines;
+        })()
+      : []),
+    ...(passkeyConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.passkey]",
+            "enabled = true",
+          ];
+          if (passkeyConfig.rpID !== undefined) {
+            lines.push(`rp_id = ${tomlString(passkeyConfig.rpID)}`);
+          }
+          if (passkeyConfig.rpName !== undefined) {
+            lines.push(`rp_name = ${tomlString(passkeyConfig.rpName)}`);
+          }
+          if (passkeyConfig.origin !== undefined && passkeyConfig.origin !== null) {
+            if (typeof passkeyConfig.origin === "string") {
+              lines.push(`origin = ${tomlString(passkeyConfig.origin)}`);
+            } else {
+              lines.push(`origins = ${JSON.stringify(passkeyConfig.origin)}`);
+            }
+          }
+          if (passkeyConfig.advanced?.webAuthnChallengeCookie !== undefined) {
+            lines.push(
+              `cookie_name = ${tomlString(passkeyConfig.advanced.webAuthnChallengeCookie)}`,
+            );
+          }
+          const selection = passkeyConfig.authenticatorSelection;
+          if (selection?.authenticatorAttachment !== undefined) {
+            lines.push(
+              `authenticator_attachment = ${tomlString(selection.authenticatorAttachment)}`,
+            );
+          }
+          if (selection?.residentKey !== undefined) {
+            lines.push(`resident_key = ${tomlString(selection.residentKey)}`);
+          }
+          if (selection?.requireResidentKey !== undefined) {
+            lines.push(
+              `require_resident_key = ${selection.requireResidentKey ? "true" : "false"}`,
+            );
+          }
+          if (selection?.userVerification !== undefined) {
+            lines.push(
+              `user_verification = ${tomlString(selection.userVerification)}`,
+            );
+          }
+          const registration = passkeyConfig.registration;
+          if (registration?.supportedAlgorithmIDs !== undefined) {
+            lines.push(
+              `supported_algorithm_ids = ${JSON.stringify(registration.supportedAlgorithmIDs)}`,
+            );
+          }
+          if (registration?.requireSession !== undefined) {
+            lines.push(
+              `require_session = ${registration.requireSession ? "true" : "false"}`,
+            );
+          }
+          if (registration?.resolveUser !== undefined) {
+            lines.push(
+              `resolve_user_json = ${tomlString(JSON.stringify(registration.resolveUser))}`,
+            );
+          }
+          if (registration?.afterVerification !== undefined) {
+            lines.push(
+              `after_verification_json = ${tomlString(JSON.stringify(registration.afterVerification))}`,
+            );
+          }
+          if (registration?.extensions !== undefined) {
+            lines.push(
+              `registration_extensions_json = ${tomlString(JSON.stringify(registration.extensions))}`,
+            );
+          }
+          if (passkeyConfig.authentication?.extensions !== undefined) {
+            lines.push(
+              `authentication_extensions_json = ${tomlString(JSON.stringify(passkeyConfig.authentication.extensions))}`,
+            );
+          }
+          if (passkeyConfig.authentication?.afterVerification?.fail !== undefined) {
+            lines.push(
+              `authentication_after_verification_fail = ${passkeyConfig.authentication.afterVerification.fail ? "true" : "false"}`,
+            );
           }
           return lines;
         })()

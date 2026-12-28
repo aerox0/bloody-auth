@@ -19,6 +19,7 @@ import {
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
+  type ProfilePasskeyConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -544,6 +545,157 @@ async function loadReferenceJwtFactory(
     throw new Error("Reference jwt plugin is unavailable");
   }
   return factory;
+}
+
+type ReferencePasskeyFactory = (
+  options?: Record<string, unknown>,
+) => unknown;
+
+async function loadReferencePasskeyFactory(
+  _cloneRequire: ReturnType<typeof createRequire>,
+): Promise<ReferencePasskeyFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/passkey/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    passkey?: ReferencePasskeyFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.passkey ??
+    (isRecord(loaded.default) &&
+    typeof loaded.default.passkey === "function"
+      ? (loaded.default.passkey as ReferencePasskeyFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference passkey plugin is unavailable");
+  }
+  return factory;
+}
+
+function referencePasskeySchemaOption(
+  config: ProfilePasskeyConfig,
+): Record<string, unknown> | undefined {
+  const schema = config.schema?.passkey;
+  if (!schema) return undefined;
+  return {
+    passkey: {
+      ...(schema.modelName !== undefined ? { modelName: schema.modelName } : {}),
+      ...(schema.fields !== undefined ? { fields: schema.fields } : {}),
+    },
+  };
+}
+
+function referencePasskeyPluginOptions(
+  config: ProfilePasskeyConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.rpID !== undefined) options.rpID = config.rpID;
+  if (config.rpName !== undefined) options.rpName = config.rpName;
+  if (config.origin !== undefined) {
+    options.origin = Array.isArray(config.origin)
+      ? [...config.origin]
+      : config.origin;
+  }
+  if (config.authenticatorSelection !== undefined) {
+    options.authenticatorSelection = { ...config.authenticatorSelection };
+  }
+  if (config.advanced !== undefined) {
+    options.advanced = {
+      ...(config.advanced.webAuthnChallengeCookie !== undefined
+        ? { webAuthnChallengeCookie: config.advanced.webAuthnChallengeCookie }
+        : {}),
+    };
+  }
+  if (config.registration !== undefined) {
+    const registration: Record<string, unknown> = {};
+    const reg = config.registration;
+    if (reg.supportedAlgorithmIDs !== undefined) {
+      registration.supportedAlgorithmIDs = [...reg.supportedAlgorithmIDs];
+    }
+    if (reg.requireSession !== undefined) {
+      registration.requireSession = reg.requireSession;
+    }
+    if (reg.resolveUser !== undefined) {
+      const resolve = reg.resolveUser;
+      registration.resolveUser = async (args: {
+        ctx: { context?: { internalAdapter?: Record<string, any> } };
+      }): Promise<unknown> => {
+        const internal = args?.ctx?.context?.internalAdapter;
+        if (resolve.kind === "fixed") {
+          return {
+            id: resolve.id,
+            name: resolve.name,
+            ...(resolve.displayName !== undefined
+              ? { displayName: resolve.displayName }
+              : {}),
+          };
+        }
+        if (resolve.kind === "existing_email") {
+          const found = await internal?.findUserByEmail?.(resolve.email);
+          const user = found?.user ?? found;
+          if (!user?.id) return undefined;
+          const label = user.name || user.email || user.id;
+          return { id: user.id, name: label, displayName: label };
+        }
+        if (resolve.kind === "existing_id") {
+          const user = await internal?.findUserById?.(resolve.id);
+          if (!user?.id) return undefined;
+          const label = user.name || user.email || user.id;
+          return { id: user.id, name: label, displayName: label };
+        }
+        return undefined;
+      };
+    }
+    if (reg.afterVerification !== undefined) {
+      const after = reg.afterVerification;
+      registration.afterVerification = async (args: {
+        ctx: { context?: { internalAdapter?: Record<string, any> } };
+      }): Promise<unknown> => {
+        if (after.fail) {
+          throw new Error("synthetic afterVerification failure");
+        }
+        let createdId: string | undefined;
+        if (after.createUser !== undefined) {
+          const internal = args?.ctx?.context?.internalAdapter;
+          const created = await internal?.createUser?.(
+            {
+              name: after.createUser.name,
+              email: after.createUser.email,
+            },
+            { method: "passkey" },
+          );
+          createdId = created?.id;
+        }
+        const result: Record<string, unknown> = {};
+        const userId = after.userId ?? createdId;
+        if (userId !== undefined) result.userId = userId;
+        if (after.name !== undefined) result.name = after.name;
+        return result;
+      };
+    }
+    if (reg.extensions !== undefined) {
+      registration.extensions = JSON.parse(JSON.stringify(reg.extensions));
+    }
+    options.registration = registration;
+  }
+  if (config.authentication !== undefined) {
+    const authentication: Record<string, unknown> = {};
+    if (config.authentication.extensions !== undefined) {
+      authentication.extensions = JSON.parse(
+        JSON.stringify(config.authentication.extensions),
+      );
+    }
+    if (config.authentication.afterVerification !== undefined) {
+      const fail = config.authentication.afterVerification.fail === true;
+      authentication.afterVerification = async (): Promise<void> => {
+        if (fail) throw new Error("synthetic authentication afterVerification failure");
+      };
+    }
+    options.authentication = authentication;
+  }
+  const schema = referencePasskeySchemaOption(config);
+  if (schema !== undefined) options.schema = schema;
+  return options;
 }
 
 function referenceJwtSchemaOption(
@@ -2070,6 +2222,16 @@ export async function migrateReference(
           factory(referenceJwtPluginOptions(config.jwt)),
         ];
       }
+      if (config.passkey !== undefined) {
+        const factory = await loadReferencePasskeyFactory(cloneRequire);
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referencePasskeyPluginOptions(config.passkey)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -2146,6 +2308,9 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       ? { schema: reference.apiKey.schema }
       : undefined;
     const jwt = reference.jwt ? { schema: reference.jwt.schema } : undefined;
+    const passkey = reference.passkey
+      ? { schema: reference.passkey.schema }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -2194,6 +2359,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       twoFactor,
       apiKey,
       jwt,
+      passkey,
       organization,
       admin,
       anonymous,
@@ -6440,6 +6606,112 @@ async function runReferenceJwtDirect(
   }
 }
 
+async function runReferencePasskeyDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("passkey.facade.");
+  const prefix = isFacade ? "passkey.facade." : "passkey.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    generatePasskeyRegistrationOptions: "generatePasskeyRegistrationOptions",
+    generateRegistrationOptions: "generatePasskeyRegistrationOptions",
+    generatePasskeyAuthenticationOptions: "generatePasskeyAuthenticationOptions",
+    generateAuthenticationOptions: "generatePasskeyAuthenticationOptions",
+    verifyPasskeyRegistration: "verifyPasskeyRegistration",
+    verifyRegistration: "verifyPasskeyRegistration",
+    verifyPasskeyAuthentication: "verifyPasskeyAuthentication",
+    verifyAuthentication: "verifyPasskeyAuthentication",
+    listPasskeys: "listPasskeys",
+    listUserPasskeys: "listPasskeys",
+    deletePasskey: "deletePasskey",
+    updatePasskey: "updatePasskey",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown passkey direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const hasHeaders =
+    (typeof input.cookie === "string" && input.cookie.length > 0) ||
+    (isRecord(input.headers) && Object.keys(input.headers).length > 0);
+  const args: Record<string, unknown> = { asResponse: true };
+  if (hasHeaders) args.headers = headers;
+  if (isRecord(input.query)) args.query = { ...input.query };
+  if (
+    methodName === "verifyPasskeyRegistration" ||
+    methodName === "verifyPasskeyAuthentication" ||
+    methodName === "deletePasskey" ||
+    methodName === "updatePasskey"
+  ) {
+    args.body = isRecord(input.body) ? input.body : {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceEmailOtpDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -8077,6 +8349,17 @@ async function runReferenceWorker(): Promise<void> {
               jwtFactory(referenceJwtPluginOptions(jwtConfig)),
             ];
           }
+          const passkeyConfig = workerConfig.profile.passkey;
+          if (passkeyConfig) {
+            const passkeyFactory = await loadReferencePasskeyFactory(cloneRequire);
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              passkeyFactory(referencePasskeyPluginOptions(passkeyConfig)),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -8270,6 +8553,11 @@ async function runReferenceWorker(): Promise<void> {
               if (activeProfile.twoFactor.twoFactorTable) {
                 tableNames.add(activeProfile.twoFactor.twoFactorTable);
               }
+            }
+            if (activeProfile?.passkey !== undefined) {
+              tableNames.add(
+                activeProfile.passkey.schema?.passkey?.modelName ?? "passkey",
+              );
             }
             if (activeProfile?.organization !== undefined) {
               const org = activeProfile.organization;
@@ -8657,6 +8945,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceJwtDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("passkey.facade.") ||
+              message.operation.startsWith("passkey.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferencePasskeyDirect(
               authApi,
               message.operation,
               message.input,

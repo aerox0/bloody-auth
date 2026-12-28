@@ -312,6 +312,56 @@ export type ProfileJwtSchemaConfig = {
   };
 };
 
+export type ProfilePasskeyResolveUser =
+  | { kind: "fixed"; id: string; name: string; displayName?: string }
+  | { kind: "existing_email"; email: string }
+  | { kind: "existing_id"; id: string };
+
+export type ProfilePasskeyAfterVerification = {
+  userId?: string;
+  name?: string;
+  createUser?: { name: string; email: string };
+  fail?: boolean;
+};
+
+export type ProfilePasskeyRegistrationConfig = {
+  supportedAlgorithmIDs?: number[];
+  requireSession?: boolean;
+  resolveUser?: ProfilePasskeyResolveUser;
+  afterVerification?: ProfilePasskeyAfterVerification;
+  extensions?: Record<string, unknown>;
+};
+
+export type ProfilePasskeyAuthenticationConfig = {
+  extensions?: Record<string, unknown>;
+  afterVerification?: { fail?: boolean };
+};
+
+export type ProfilePasskeyAuthenticatorSelection = {
+  authenticatorAttachment?: "platform" | "cross-platform";
+  residentKey?: "discouraged" | "preferred" | "required";
+  requireResidentKey?: boolean;
+  userVerification?: "discouraged" | "preferred" | "required";
+};
+
+export type ProfilePasskeySchemaConfig = {
+  passkey?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+};
+
+export type ProfilePasskeyConfig = {
+  rpID?: string;
+  rpName?: string;
+  origin?: string | string[] | null;
+  authenticatorSelection?: ProfilePasskeyAuthenticatorSelection;
+  advanced?: { webAuthnChallengeCookie?: string };
+  registration?: ProfilePasskeyRegistrationConfig;
+  authentication?: ProfilePasskeyAuthenticationConfig;
+  schema?: ProfilePasskeySchemaConfig;
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -798,6 +848,7 @@ export type ProfileCustomSessionConfig = {
 
 export type Profile = {
   id: string;
+  proxyHost?: "127.0.0.1" | "localhost";
   origin: string;
   basePath: string;
   schema: string;
@@ -813,6 +864,7 @@ export type Profile = {
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
   jwt?: ProfileJwtConfig;
+  passkey?: ProfilePasskeyConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -851,6 +903,7 @@ const RESERVED_OPTION_KEYS = [
 
 const PROFILE_KEYS = new Set([
   "id",
+  "proxyHost",
   "origin",
   "basePath",
   "schema",
@@ -866,6 +919,7 @@ const PROFILE_KEYS = new Set([
   "oneTimeToken",
   "apiKey",
   "jwt",
+  "passkey",
   "twoFactor",
   "organization",
   "admin",
@@ -901,6 +955,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oneTimeToken",
   "apiKey",
   "jwt",
+  "passkey",
   "twoFactor",
   "organization",
   "admin",
@@ -3162,6 +3217,489 @@ function parseJwtSchemaConfig(value: unknown): ProfileJwtSchemaConfig {
     }
   }
   return schema;
+}
+
+const PASSKEY_SUPPORTED_ALGORITHM_IDS = [
+  -8, -7, -36, -37, -38, -39, -257, -258, -259, -65535, -35,
+] as const;
+
+function parsePasskeyResolveUser(value: unknown): ProfilePasskeyResolveUser {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("passkey.registration.resolveUser must be a plain object");
+  }
+  rejectCallbackValue(value, "passkey.registration.resolveUser");
+  const kind = value.kind;
+  if (kind === "fixed") {
+    assertKnownKeys(
+      value,
+      new Set(["kind", "id", "name", "displayName"]),
+      "passkey.registration.resolveUser",
+    );
+    const id = apiKeyBoundedString(value.id, "passkey.registration.resolveUser.id", 256);
+    const name = apiKeyBoundedString(value.name, "passkey.registration.resolveUser.name", 256);
+    const result: ProfilePasskeyResolveUser = { kind, id, name };
+    if (value.displayName !== undefined) {
+      result.displayName = apiKeyBoundedString(
+        value.displayName,
+        "passkey.registration.resolveUser.displayName",
+        256,
+      );
+    }
+    return result;
+  }
+  if (kind === "existing_email") {
+    assertKnownKeys(
+      value,
+      new Set(["kind", "email"]),
+      "passkey.registration.resolveUser",
+    );
+    return {
+      kind,
+      email: apiKeyBoundedString(
+        value.email,
+        "passkey.registration.resolveUser.email",
+        512,
+      ),
+    };
+  }
+  if (kind === "existing_id") {
+    assertKnownKeys(
+      value,
+      new Set(["kind", "id"]),
+      "passkey.registration.resolveUser",
+    );
+    return {
+      kind,
+      id: apiKeyBoundedString(value.id, "passkey.registration.resolveUser.id", 256),
+    };
+  }
+  throw new TypeError(
+    "passkey.registration.resolveUser.kind must be fixed, existing_email or existing_id",
+  );
+}
+
+function parsePasskeyAfterVerification(
+  value: unknown,
+  label: string,
+): ProfilePasskeyAfterVerification {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  rejectCallbackValue(value, label);
+  assertKnownKeys(
+    value,
+    new Set(["userId", "name", "createUser", "fail"]),
+    label,
+  );
+  const parsed: ProfilePasskeyAfterVerification = {};
+  if (value.userId !== undefined) {
+    parsed.userId = apiKeyBoundedString(value.userId, `${label}.userId`, 256);
+  }
+  if (value.name !== undefined) {
+    parsed.name = apiKeyBoundedString(value.name, `${label}.name`, 256);
+  }
+  if (value.fail !== undefined) {
+    if (typeof value.fail !== "boolean") {
+      throw new TypeError(`${label}.fail must be a boolean`);
+    }
+    parsed.fail = value.fail;
+  }
+  if (value.createUser !== undefined) {
+    if (!isPlainRecord(value.createUser)) {
+      throw new TypeError(`${label}.createUser must be a plain object`);
+    }
+    rejectCallbackValue(value.createUser, `${label}.createUser`);
+    assertKnownKeys(
+      value.createUser,
+      new Set(["name", "email"]),
+      `${label}.createUser`,
+    );
+    parsed.createUser = {
+      name: apiKeyBoundedString(
+        value.createUser.name,
+        `${label}.createUser.name`,
+        256,
+      ),
+      email: apiKeyBoundedString(
+        value.createUser.email,
+        `${label}.createUser.email`,
+        512,
+      ),
+    };
+  }
+  return parsed;
+}
+
+function parsePasskeyExtensions(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  const cloned = cloneSerializable(value, label, new Set());
+  if (!isPlainRecord(cloned)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  if (JSON.stringify(cloned).length > 16_384) {
+    throw new TypeError(`${label} is too large`);
+  }
+  return cloned;
+}
+
+function parsePasskeySchemaConfig(value: unknown): ProfilePasskeySchemaConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("passkey.schema must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["passkey"]), "passkey.schema");
+  const schema: ProfilePasskeySchemaConfig = {};
+  if (value.passkey !== undefined) {
+    if (!isPlainRecord(value.passkey)) {
+      throw new TypeError("passkey.schema.passkey must be a plain object");
+    }
+    assertKnownKeys(
+      value.passkey,
+      new Set(["modelName", "fields"]),
+      "passkey.schema.passkey",
+    );
+    const model: NonNullable<ProfilePasskeySchemaConfig["passkey"]> = {};
+    if (value.passkey.modelName !== undefined) {
+      if (
+        typeof value.passkey.modelName !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value.passkey.modelName)
+      ) {
+        throw new TypeError("passkey.schema.passkey.modelName must be a valid table name");
+      }
+      model.modelName = value.passkey.modelName;
+    }
+    if (value.passkey.fields !== undefined) {
+      if (!isPlainRecord(value.passkey.fields)) {
+        throw new TypeError("passkey.schema.passkey.fields must be a plain object");
+      }
+      const allowed = new Set([
+        "name",
+        "publicKey",
+        "userId",
+        "credentialID",
+        "counter",
+        "deviceType",
+        "backedUp",
+        "transports",
+        "createdAt",
+        "aaguid",
+      ]);
+      const fields: Record<string, string> = {};
+      for (const [canonical, column] of Object.entries(value.passkey.fields)) {
+        if (!allowed.has(canonical)) {
+          throw new TypeError(
+            `passkey.schema.passkey.fields.${canonical} is not a passkey field`,
+          );
+        }
+        if (
+          typeof column !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(column)
+        ) {
+          throw new TypeError(
+            `passkey.schema.passkey.fields.${canonical} must be a column name`,
+          );
+        }
+        fields[canonical] = column;
+      }
+      if (Object.keys(fields).length > 0) model.fields = fields;
+    }
+    schema.passkey = model;
+  }
+  return schema;
+}
+
+export function parsePasskeyConfig(value: unknown): ProfilePasskeyConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile passkey must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "rpID",
+      "rpName",
+      "origin",
+      "authenticatorSelection",
+      "advanced",
+      "registration",
+      "authentication",
+      "schema",
+    ]),
+    "passkey",
+  );
+  rejectCallbackValue(value, "passkey");
+  const config: ProfilePasskeyConfig = {};
+  if (value.rpID !== undefined) {
+    config.rpID = apiKeyBoundedString(value.rpID, "passkey.rpID", 253);
+  }
+  if (value.rpName !== undefined) {
+    config.rpName = apiKeyBoundedString(value.rpName, "passkey.rpName", 256);
+  }
+  if (value.origin !== undefined) {
+    if (value.origin === null) {
+      config.origin = null;
+    } else if (typeof value.origin === "string") {
+      if (value.origin.length > 2048 || hasControlCharacter(value.origin)) {
+        throw new TypeError("passkey.origin must be a bounded string");
+      }
+      config.origin = value.origin;
+    } else if (Array.isArray(value.origin)) {
+      if (value.origin.length > 16) {
+        throw new TypeError("passkey.origin must have at most 16 entries");
+      }
+      config.origin = value.origin.map((entry, index) => {
+        if (
+          typeof entry !== "string" ||
+          entry.length > 2048 ||
+          hasControlCharacter(entry)
+        ) {
+          throw new TypeError(
+            `passkey.origin[${index}] must be a bounded string`,
+          );
+        }
+        return entry;
+      });
+    } else {
+      throw new TypeError("passkey.origin must be a string, string array or null");
+    }
+  }
+  if (value.authenticatorSelection !== undefined) {
+    if (!isPlainRecord(value.authenticatorSelection)) {
+      throw new TypeError("passkey.authenticatorSelection must be a plain object");
+    }
+    rejectCallbackValue(
+      value.authenticatorSelection,
+      "passkey.authenticatorSelection",
+    );
+    assertKnownKeys(
+      value.authenticatorSelection,
+      new Set([
+        "authenticatorAttachment",
+        "residentKey",
+        "requireResidentKey",
+        "userVerification",
+      ]),
+      "passkey.authenticatorSelection",
+    );
+    const selection: ProfilePasskeyAuthenticatorSelection = {};
+    const attachment = value.authenticatorSelection.authenticatorAttachment;
+    if (attachment !== undefined) {
+      if (attachment !== "platform" && attachment !== "cross-platform") {
+        throw new TypeError(
+          "passkey.authenticatorSelection.authenticatorAttachment must be platform or cross-platform",
+        );
+      }
+      selection.authenticatorAttachment = attachment;
+    }
+    const residentKey = value.authenticatorSelection.residentKey;
+    if (residentKey !== undefined) {
+      if (
+        residentKey !== "discouraged" &&
+        residentKey !== "preferred" &&
+        residentKey !== "required"
+      ) {
+        throw new TypeError(
+          "passkey.authenticatorSelection.residentKey must be discouraged, preferred or required",
+        );
+      }
+      selection.residentKey = residentKey;
+    }
+    const requireResidentKey = value.authenticatorSelection.requireResidentKey;
+    if (requireResidentKey !== undefined) {
+      if (typeof requireResidentKey !== "boolean") {
+        throw new TypeError(
+          "passkey.authenticatorSelection.requireResidentKey must be a boolean",
+        );
+      }
+      selection.requireResidentKey = requireResidentKey;
+    }
+    const userVerification = value.authenticatorSelection.userVerification;
+    if (userVerification !== undefined) {
+      if (
+        userVerification !== "discouraged" &&
+        userVerification !== "preferred" &&
+        userVerification !== "required"
+      ) {
+        throw new TypeError(
+          "passkey.authenticatorSelection.userVerification must be discouraged, preferred or required",
+        );
+      }
+      selection.userVerification = userVerification;
+    }
+    config.authenticatorSelection = selection;
+  }
+  if (value.advanced !== undefined) {
+    if (!isPlainRecord(value.advanced)) {
+      throw new TypeError("passkey.advanced must be a plain object");
+    }
+    rejectCallbackValue(value.advanced, "passkey.advanced");
+    assertKnownKeys(
+      value.advanced,
+      new Set(["webAuthnChallengeCookie"]),
+      "passkey.advanced",
+    );
+    if (value.advanced.webAuthnChallengeCookie !== undefined) {
+      const name = value.advanced.webAuthnChallengeCookie;
+      if (
+        typeof name !== "string" ||
+        name.length === 0 ||
+        name.length > 128 ||
+        /[\s;=,\x00-\x1f\x7f]/.test(name)
+      ) {
+        throw new TypeError(
+          "passkey.advanced.webAuthnChallengeCookie must be a valid cookie name",
+        );
+      }
+      config.advanced = { webAuthnChallengeCookie: name };
+    } else {
+      config.advanced = {};
+    }
+  }
+  if (value.registration !== undefined) {
+    if (!isPlainRecord(value.registration)) {
+      throw new TypeError("passkey.registration must be a plain object");
+    }
+    rejectCallbackValue(value.registration, "passkey.registration");
+    assertKnownKeys(
+      value.registration,
+      new Set([
+        "supportedAlgorithmIDs",
+        "requireSession",
+        "resolveUser",
+        "afterVerification",
+        "extensions",
+      ]),
+      "passkey.registration",
+    );
+    for (const callback of ["resolveUser", "afterVerification"]) {
+      if (
+        value.registration[callback] !== undefined &&
+        typeof value.registration[callback] === "function"
+      ) {
+        throw new TypeError(
+          `passkey.registration.${callback} JavaScript callbacks are not supported; use typed configuration`,
+        );
+      }
+    }
+    const registration: ProfilePasskeyRegistrationConfig = {};
+    if (value.registration.supportedAlgorithmIDs !== undefined) {
+      const ids = value.registration.supportedAlgorithmIDs;
+      if (!Array.isArray(ids)) {
+        throw new TypeError(
+          "passkey.registration.supportedAlgorithmIDs must be an array",
+        );
+      }
+      if (ids.length === 0) {
+        throw new TypeError(
+          "passkey.registration.supportedAlgorithmIDs must list one or more algorithms",
+        );
+      }
+      const seen = new Set<number>();
+      const parsed: number[] = [];
+      for (const id of ids) {
+        if (
+          typeof id !== "number" ||
+          !Number.isInteger(id) ||
+          !(PASSKEY_SUPPORTED_ALGORITHM_IDS as readonly number[]).includes(id)
+        ) {
+          throw new TypeError(
+            `passkey: registration.supportedAlgorithmIDs must list one or more of ${PASSKEY_SUPPORTED_ALGORITHM_IDS.join(", ")}${typeof id === "number" && Number.isInteger(id) ? `; unsupported: ${id}` : ""}`,
+          );
+        }
+        if (seen.has(id)) {
+          throw new TypeError(
+            "passkey: registration.supportedAlgorithmIDs must not repeat an algorithm",
+          );
+        }
+        seen.add(id);
+        parsed.push(id);
+      }
+      registration.supportedAlgorithmIDs = parsed;
+    }
+    if (value.registration.requireSession !== undefined) {
+      if (typeof value.registration.requireSession !== "boolean") {
+        throw new TypeError("passkey.registration.requireSession must be a boolean");
+      }
+      registration.requireSession = value.registration.requireSession;
+    }
+    if (value.registration.resolveUser !== undefined) {
+      registration.resolveUser = parsePasskeyResolveUser(
+        value.registration.resolveUser,
+      );
+    }
+    if (value.registration.afterVerification !== undefined) {
+      registration.afterVerification = parsePasskeyAfterVerification(
+        value.registration.afterVerification,
+        "passkey.registration.afterVerification",
+      );
+    }
+    if (value.registration.extensions !== undefined) {
+      registration.extensions = parsePasskeyExtensions(
+        value.registration.extensions,
+        "passkey.registration.extensions",
+      );
+    }
+    config.registration = registration;
+  }
+  if (value.authentication !== undefined) {
+    if (!isPlainRecord(value.authentication)) {
+      throw new TypeError("passkey.authentication must be a plain object");
+    }
+    rejectCallbackValue(value.authentication, "passkey.authentication");
+    assertKnownKeys(
+      value.authentication,
+      new Set(["extensions", "afterVerification"]),
+      "passkey.authentication",
+    );
+    if (
+      value.authentication.afterVerification !== undefined &&
+      typeof value.authentication.afterVerification === "function"
+    ) {
+      throw new TypeError(
+        "passkey.authentication.afterVerification JavaScript callbacks are not supported; use typed configuration",
+      );
+    }
+    const authentication: ProfilePasskeyAuthenticationConfig = {};
+    if (value.authentication.extensions !== undefined) {
+      authentication.extensions = parsePasskeyExtensions(
+        value.authentication.extensions,
+        "passkey.authentication.extensions",
+      );
+    }
+    if (value.authentication.afterVerification !== undefined) {
+      if (!isPlainRecord(value.authentication.afterVerification)) {
+        throw new TypeError(
+          "passkey.authentication.afterVerification must be a plain object",
+        );
+      }
+      assertKnownKeys(
+        value.authentication.afterVerification,
+        new Set(["fail"]),
+        "passkey.authentication.afterVerification",
+      );
+      if (
+        value.authentication.afterVerification.fail !== undefined &&
+        typeof value.authentication.afterVerification.fail !== "boolean"
+      ) {
+        throw new TypeError(
+          "passkey.authentication.afterVerification.fail must be a boolean",
+        );
+      }
+      authentication.afterVerification = {
+        ...(value.authentication.afterVerification.fail !== undefined
+          ? { fail: value.authentication.afterVerification.fail as boolean }
+          : {}),
+      };
+    }
+    config.authentication = authentication;
+  }
+  if (value.schema !== undefined) {
+    config.schema = parsePasskeySchemaConfig(value.schema);
+  }
+  return config;
 }
 
 export function parseJwtConfig(value: unknown): ProfileJwtConfig {
@@ -7897,6 +8435,13 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
     throw new TypeError("Profile fixture must be a function");
   }
   if (
+    profile.proxyHost !== undefined &&
+    profile.proxyHost !== "127.0.0.1" &&
+    profile.proxyHost !== "localhost"
+  ) {
+    throw new TypeError("Profile proxyHost must be 127.0.0.1 or localhost");
+  }
+  if (
     profile.nodeEnv !== undefined &&
     profile.nodeEnv !== "test" &&
     profile.nodeEnv !== "production"
@@ -7941,6 +8486,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   }
   if (profile.jwt !== undefined) {
     reference.jwt = parseJwtConfig(profile.jwt);
+  }
+  if (profile.passkey !== undefined) {
+    reference.passkey = parsePasskeyConfig(profile.passkey);
   }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
@@ -8015,6 +8563,7 @@ export function validateReferenceProfile(
   }
   if (value.apiKey !== undefined) parseApiKeyConfig(value.apiKey);
   if (value.jwt !== undefined) parseJwtConfig(value.jwt);
+  if (value.passkey !== undefined) parsePasskeyConfig(value.passkey);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

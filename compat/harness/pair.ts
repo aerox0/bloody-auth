@@ -346,7 +346,7 @@ async function runPairing(
   usesRecorder: boolean,
 ): Promise<void> {
   const proxy: TestProxy = await startProxy({
-    origin: "http://127.0.0.1:0",
+    origin: `http://${profile.proxyHost ?? "127.0.0.1"}:0`,
     basePath: profile.basePath,
   });
   let runProfile = withOrigin(profile, proxy.url);

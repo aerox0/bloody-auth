@@ -12,6 +12,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("apiKey.direct.")
         || operation.starts_with("jwt.facade.")
         || operation.starts_with("jwt.direct.")
+        || operation.starts_with("passkey.facade.")
+        || operation.starts_with("passkey.direct.")
 }
 
 priv fn protocols_input_error(
@@ -340,6 +342,15 @@ pub fn protocols_probe_execute(
     }
     if operation.starts_with("jwt.".clone()) {
         return protocols_jwt_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("passkey.".clone()) {
+        return protocols_passkey_probe(
             auth,
             operation,
             input.clone(),
@@ -897,6 +908,485 @@ pub fn protocols_jwt_probe(
         body_json
     } else {
         "{}".clone()
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, false),
+        .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+
+priv fn protocols_passkey_json_kind(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "undefined".clone(),
+        .Some(.Null) => "null".clone(),
+        .Some(.Str { .. }) => "string".clone(),
+        .Some(.Bool { .. }) => "boolean".clone(),
+        .Some(.Number { .. }) => "number".clone(),
+        .Some(.List { .. }) => "array".clone(),
+        .Some(.Object { .. }) => "object".clone(),
+    }
+}
+
+priv fn protocols_passkey_body_root(
+    body_json: str,
+) -> (bool, str, Option<std.json.Value>) {
+    if body_json.trim().is_empty() {
+        return (false, "undefined".clone(), Option.None)
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(body_json)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let is_object: bool = value is .Object { .. };
+            let kind: str = protocols_passkey_json_kind(Option.Some(value.clone()))
+            (is_object, kind, Option.Some(value))
+        },
+        .None => (false, "undefined".clone(), Option.None),
+    }
+}
+
+priv fn protocols_passkey_field(
+    obj: std.json.Value,
+    key: str,
+) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn protocols_passkey_verify_registration_input(
+    body_json: str,
+) -> Result<bloody_auth.PasskeyVerifyRegistrationInput, str> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        protocols_passkey_body_root(body_json.clone())
+    if !parsed.0 {
+        return Result.Err(
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        )
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ),
+    };
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let response_opt: Option<std.json.Value> =
+        protocols_passkey_field(root.clone(), "response".clone())
+    let mut_response: std.json.Value = .Null
+    match response_opt {
+        .None => mut_errors.push(
+            "[body.response] Invalid input: expected nonoptional, received undefined".clone(),
+        ),
+        .Some(value) => mut_response = value,
+    }
+    let name_opt: Option<std.json.Value> =
+        protocols_passkey_field(root.clone(), "name".clone())
+    let mut_name: Option<str> = Option.None
+    match name_opt.clone() {
+        .None => (),
+        .Some(.Str { value }) => {
+            let trimmed: str = value.trim().clone()
+            if !trimmed.is_empty() {
+                mut_name = Option.Some(trimmed)
+            }
+        },
+        .Some(_) => mut_errors.push(
+            "[body.name] Invalid input: expected string, received ${protocols_passkey_json_kind(name_opt)}".clone(),
+        ),
+    }
+    let create_opt: Option<std.json.Value> =
+        protocols_passkey_field(root, "createSession".clone())
+    let mut_create: Option<bool> = Option.None
+    match create_opt.clone() {
+        .None => (),
+        .Some(.Bool { value }) => mut_create = Option.Some(value),
+        .Some(_) => mut_errors.push(
+            "[body.createSession] Invalid input: expected boolean, received ${protocols_passkey_json_kind(create_opt)}".clone(),
+        ),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(bloody_auth.join_errors(mut_errors))
+    }
+    Result.Ok(bloody_auth.PasskeyVerifyRegistrationInput {
+        response: mut_response,
+        name: mut_name,
+        create_session: mut_create,
+    })
+}
+
+priv fn protocols_passkey_verify_authentication_input(
+    body_json: str,
+) -> Result<bloody_auth.PasskeyVerifyAuthenticationInput, str> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        protocols_passkey_body_root(body_json.clone())
+    if !parsed.0 {
+        return Result.Err(
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        )
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ),
+    };
+    let response_opt: Option<std.json.Value> =
+        protocols_passkey_field(root, "response".clone())
+    match response_opt.clone() {
+        .None => Result.Err(
+            "[body.response] Invalid input: expected record, received undefined".clone(),
+        ),
+        .Some(value) if value is .Object { .. } => {
+            Result.Ok(bloody_auth.PasskeyVerifyAuthenticationInput {
+                response: value,
+            })
+        },
+        .Some(_) => Result.Err(
+            "[body.response] Invalid input: expected record, received ${protocols_passkey_json_kind(response_opt)}".clone(),
+        ),
+    }
+}
+
+priv fn protocols_passkey_delete_input(
+    body_json: str,
+) -> Result<bloody_auth.PasskeyDeleteInput, str> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        protocols_passkey_body_root(body_json.clone())
+    if !parsed.0 {
+        return Result.Err(
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        )
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ),
+    };
+    let id_opt: Option<std.json.Value> =
+        protocols_passkey_field(root, "id".clone())
+    match id_opt.clone() {
+        .Some(.Str { value }) => Result.Ok(bloody_auth.PasskeyDeleteInput { id: value }),
+        _ => Result.Err(
+            "[body.id] Invalid input: expected string, received ${protocols_passkey_json_kind(id_opt)}".clone(),
+        ),
+    }
+}
+
+priv fn protocols_passkey_update_input(
+    body_json: str,
+) -> Result<bloody_auth.PasskeyUpdateInput, str> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        protocols_passkey_body_root(body_json.clone())
+    if !parsed.0 {
+        return Result.Err(
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        )
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(
+            "[body] Invalid input: expected object, received undefined".clone(),
+        ),
+    };
+    let id_opt: Option<std.json.Value> =
+        protocols_passkey_field(root.clone(), "id".clone())
+    let name_opt: Option<std.json.Value> =
+        protocols_passkey_field(root, "name".clone())
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let mut_id: str = ""
+    match id_opt.clone() {
+        .Some(.Str { value }) => mut_id = value,
+        _ => mut_errors.push(
+            "[body.id] Invalid input: expected string, received ${protocols_passkey_json_kind(id_opt)}".clone(),
+        ),
+    }
+    let mut_name: str = ""
+    match name_opt.clone() {
+        .Some(.Str { value }) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.is_empty() {
+                mut_errors.push(
+                    "[body.name] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_name = trimmed
+            }
+        },
+        _ => mut_errors.push(
+            "[body.name] Invalid input: expected string, received ${protocols_passkey_json_kind(name_opt)}".clone(),
+        ),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(bloody_auth.join_errors(mut_errors))
+    }
+    Result.Ok(bloody_auth.PasskeyUpdateInput {
+        id: mut_id,
+        name: mut_name,
+    })
+}
+
+pub fn protocols_passkey_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.Delivery,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+} {
+    let is_facade: bool = operation.starts_with("passkey.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["passkey.facade.".len..operation.len].clone()
+    } else if operation.starts_with("passkey.direct.".clone()) {
+        operation["passkey.direct.".len..operation.len].clone()
+    } else {
+        "".clone()
+    };
+    let op_id: str = if suffix == "generatePasskeyRegistrationOptions"
+        || suffix == "generateRegistrationOptions"
+    {
+        "generatePasskeyRegistrationOptions".clone()
+    } else if suffix == "generatePasskeyAuthenticationOptions"
+        || suffix == "generateAuthenticationOptions"
+    {
+        "generatePasskeyAuthenticationOptions".clone()
+    } else if suffix == "verifyPasskeyRegistration" || suffix == "verifyRegistration" {
+        "verifyPasskeyRegistration".clone()
+    } else if suffix == "verifyPasskeyAuthentication"
+        || suffix == "verifyAuthentication"
+    {
+        "verifyPasskeyAuthentication".clone()
+    } else if suffix == "listPasskeys" || suffix == "listUserPasskeys" {
+        "listPasskeys".clone()
+    } else if suffix == "deletePasskey" {
+        "deletePasskey".clone()
+    } else if suffix == "updatePasskey" {
+        "updatePasskey".clone()
+    } else {
+        return Result.Err(protocols_input_error(
+            "unknown passkey direct operation",
+        ))
+    };
+    if is_facade {
+        if op_id == "generatePasskeyRegistrationOptions" {
+            let query_obj: std.json.Value = match protocols_field(input.clone(), "query".clone()) {
+                .Some(value) if value is .Object { .. } => value,
+                _ => match protocols_field(input.clone(), "body".clone()) {
+                    .Some(value) if value is .Object { .. } => value,
+                    _ => std.json.Value.Object {
+                        keys: std.buf.new<str>(),
+                        values: std.buf.new<std.json.Value>(),
+                    },
+                },
+            };
+            let mut_attachment: Option<str> = Option.None
+            let mut_name: Option<str> = Option.None
+            let mut_context: Option<str> = Option.None
+            match protocols_field(query_obj.clone(), "authenticatorAttachment".clone()) {
+                .Some(.Str { value }) => mut_attachment = Option.Some(value),
+                _ => (),
+            }
+            match protocols_field(query_obj.clone(), "name".clone()) {
+                .Some(.Str { value }) => mut_name = Option.Some(value),
+                _ => (),
+            }
+            match protocols_field(query_obj, "context".clone()) {
+                .Some(.Str { value }) => mut_context = Option.Some(value),
+                _ => (),
+            }
+            let typed_input: bloody_auth.PasskeyGenerateRegistrationOptionsInput =
+                bloody_auth.PasskeyGenerateRegistrationOptionsInput {
+                    authenticator_attachment: mut_attachment,
+                    name: mut_name,
+                    context: mut_context,
+                };
+            let outcome: Result<
+                bloody_auth.PasskeyRegistrationOptionsOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_generate_registration_options(
+                    auth,
+                    ctx,
+                    typed_input,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "generatePasskeyAuthenticationOptions" {
+            let outcome: Result<
+                bloody_auth.PasskeyAuthenticationOptionsOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_generate_authentication_options(
+                    auth,
+                    ctx,
+                    bloody_auth.PasskeyGenerateAuthenticationOptionsInput {},
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "verifyPasskeyRegistration" {
+            let parsed: Result<bloody_auth.PasskeyVerifyRegistrationInput, str> =
+                protocols_passkey_verify_registration_input(body_json)
+            let typed_input: bloody_auth.PasskeyVerifyRegistrationInput =
+                match parsed {
+                    .Ok(value) => value,
+                    .Err(message) => return protocols_facade_validation_error(message),
+                };
+            let outcome: Result<
+                bloody_auth.PasskeyVerifyRegistrationOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_verify_registration(
+                    auth,
+                    ctx,
+                    typed_input,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "verifyPasskeyAuthentication" {
+            let parsed: Result<
+                bloody_auth.PasskeyVerifyAuthenticationInput,
+                str,
+            > = protocols_passkey_verify_authentication_input(body_json)
+            let typed_input: bloody_auth.PasskeyVerifyAuthenticationInput =
+                match parsed {
+                    .Ok(value) => value,
+                    .Err(message) => return protocols_facade_validation_error(message),
+                };
+            let outcome: Result<
+                bloody_auth.PasskeyVerifyAuthenticationOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_verify_authentication(
+                    auth,
+                    ctx,
+                    typed_input,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "listPasskeys" {
+            let outcome: Result<
+                Vec<bloody_auth.PasskeyRecordOutput>,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_list(
+                    auth,
+                    ctx,
+                    bloody_auth.PasskeyListInput {},
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "deletePasskey" {
+            let parsed: Result<bloody_auth.PasskeyDeleteInput, str> =
+                protocols_passkey_delete_input(body_json)
+            let typed_input: bloody_auth.PasskeyDeleteInput = match parsed {
+                .Ok(value) => value,
+                .Err(message) => return protocols_facade_validation_error(message),
+            };
+            let outcome: Result<
+                bloody_auth.PasskeyStatusOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_passkey_delete(
+                    auth,
+                    ctx,
+                    typed_input,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(value) => protocols_api_key_facade_value(value),
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        let parsed: Result<bloody_auth.PasskeyUpdateInput, str> =
+            protocols_passkey_update_input(body_json)
+        let typed_input: bloody_auth.PasskeyUpdateInput = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return protocols_facade_validation_error(message),
+        };
+        let outcome: Result<
+            bloody_auth.PasskeyUpdateOutput,
+            bloody_auth.AuthError,
+        > = try {
+            Result.Ok(bloody_auth.api_passkey_update(
+                auth,
+                ctx,
+                typed_input,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(value) => protocols_api_key_facade_value(value),
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let payload: str = if op_id == "generatePasskeyRegistrationOptions" {
+        protocols_api_key_query_json(input, body_json)
+    } else if op_id == "generatePasskeyAuthenticationOptions"
+        || op_id == "listPasskeys"
+    {
+        "{}".clone()
+    } else {
+        body_json
     };
     let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
         Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)

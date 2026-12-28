@@ -70,8 +70,8 @@ function parseLoopbackOrigin(
   if (url.protocol !== "http:") {
     throw new Error(`${label} must use http`);
   }
-  if (url.hostname !== "127.0.0.1") {
-    throw new Error(`${label} must be a loopback 127.0.0.1 origin`);
+  if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+    throw new Error(`${label} must be a loopback 127.0.0.1 or localhost origin`);
   }
   if (url.username || url.password) {
     throw new Error(`${label} must not include credentials`);
@@ -431,7 +431,11 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
   try {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(Number(originUrl.port), originUrl.hostname, () => resolve());
+      server.listen(
+        Number(originUrl.port),
+        originUrl.hostname === "localhost" ? "127.0.0.1" : originUrl.hostname,
+        () => resolve(),
+      );
     });
   } catch (error) {
     agent.destroy();
@@ -447,7 +451,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
     });
     throw new Error("Proxy did not bind to a TCP port");
   }
-  const actualUrl = `http://127.0.0.1:${address.port}`;
+  const actualUrl = `http://${originUrl.hostname === "localhost" ? "localhost" : "127.0.0.1"}:${address.port}`;
   proxyHost = new URL(actualUrl).host;
   const jar = new OriginCookieJar(actualUrl);
 

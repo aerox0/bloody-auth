@@ -542,6 +542,9 @@ priv fn parse_models(
     if features.jwt {
         mut_models = bloody_auth.apply_jwt_model_entries(mut_models)
     }
+    if features.passkey {
+        mut_models = bloody_auth.apply_passkey_model_entries(mut_models)
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2951,6 +2954,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "one_time_token".clone(),
                 "api_key".clone(),
                 "jwt".clone(),
+                "passkey".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -2977,6 +2981,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 one_time_token: opt_bool(table.clone(), "one_time_token", defaults.one_time_token)?,
                 api_key: opt_bool(table.clone(), "api_key", defaults.api_key)?,
                 jwt: opt_bool(table.clone(), "jwt", defaults.jwt)?,
+                passkey: opt_bool(table.clone(), "passkey", defaults.passkey)?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
                 username: opt_bool(table.clone(), "username", defaults.username)?,
@@ -4830,6 +4835,354 @@ priv fn parse_jwt(
     }
 }
 
+
+priv fn passkey_json_string_field(
+    obj: std.json.Value,
+    key: str,
+) -> Result<Option<str>, HostError> {
+    match obj.get_view(key) {
+        .None => Result.Ok(Option.None),
+        .Some(view) => match view.to_owned() {
+            .Str { value } => Result.Ok(Option.Some(value)),
+            _ => Result.Err(invalid_config("passkey json field ${key} must be a string")),
+        },
+    }
+}
+
+priv fn passkey_json_bool_field(
+    obj: std.json.Value,
+    key: str,
+) -> Result<Option<bool>, HostError> {
+    match obj.get_view(key) {
+        .None => Result.Ok(Option.None),
+        .Some(view) => match view.to_owned() {
+            .Bool { value } => Result.Ok(Option.Some(value)),
+            _ => Result.Err(invalid_config("passkey json field ${key} must be a boolean")),
+        },
+    }
+}
+
+priv fn passkey_json_allowed_keys(
+    obj: std.json.Value,
+    allowed: [str],
+    label: str,
+) -> () fails { HostError } {
+    match obj {
+        .Object { keys, values } => {
+            let _ = values
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() {
+                let mut_found: bool = false
+                let mut_j: u64 = 0u64
+                while mut_j < allowed.len() {
+                    if allowed[mut_j] == keys[mut_i] {
+                        mut_found = true
+                    }
+                    mut_j += 1u64
+                }
+                if !mut_found {
+                    fail invalid_config("${label} contains unsupported field ${keys[mut_i]}")
+                }
+                mut_i += 1u64
+            }
+        },
+        _ => fail invalid_config("${label} must be a JSON object"),
+    }
+}
+
+priv fn parse_passkey_resolve_user_json(
+    text: str,
+) -> bloody_auth.PasskeyResolveUser fails { HostError } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => fail invalid_config("passkey resolve_user_json must be valid JSON"),
+    };
+    let kind: str = match passkey_json_string_field(root.clone(), "kind".clone())? {
+        .Some(value) => value,
+        .None => fail invalid_config("passkey resolve_user_json requires kind"),
+    };
+    if kind == "fixed" {
+        passkey_json_allowed_keys(root.clone(), [
+            "kind".clone(),
+            "id".clone(),
+            "name".clone(),
+            "displayName".clone(),
+        ], "passkey resolve_user_json")?
+        let id: str = match passkey_json_string_field(root.clone(), "id".clone())? {
+            .Some(value) => value,
+            .None => fail invalid_config("passkey fixed resolve_user requires id"),
+        };
+        let name: str = match passkey_json_string_field(root.clone(), "name".clone())? {
+            .Some(value) => value,
+            .None => fail invalid_config("passkey fixed resolve_user requires name"),
+        };
+        let display_name: Option<str> =
+            passkey_json_string_field(root, "displayName".clone())?
+        return bloody_auth.PasskeyResolveUser.Fixed {
+            id: id,
+            name: name,
+            display_name: display_name,
+        }
+    } else if kind == "existing_email" {
+        passkey_json_allowed_keys(root.clone(), [
+            "kind".clone(),
+            "email".clone(),
+        ], "passkey resolve_user_json")?
+        let email: str = match passkey_json_string_field(root, "email".clone())? {
+            .Some(value) => value,
+            .None => fail invalid_config("passkey existing_email resolve_user requires email"),
+        };
+        return bloody_auth.PasskeyResolveUser.ExistingEmail { email: email }
+    } else if kind == "existing_id" {
+        passkey_json_allowed_keys(root.clone(), [
+            "kind".clone(),
+            "id".clone(),
+        ], "passkey resolve_user_json")?
+        let id: str = match passkey_json_string_field(root, "id".clone())? {
+            .Some(value) => value,
+            .None => fail invalid_config("passkey existing_id resolve_user requires id"),
+        };
+        return bloody_auth.PasskeyResolveUser.ExistingId { id: id }
+    }
+    fail invalid_config("unknown passkey resolve_user_json kind")
+}
+
+priv fn parse_passkey_after_verification_json(
+    text: str,
+) -> bloody_auth.PasskeyAfterVerification fails { HostError } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => fail invalid_config("passkey after_verification_json must be valid JSON"),
+    };
+    passkey_json_allowed_keys(root.clone(), [
+        "userId".clone(),
+        "name".clone(),
+        "createUser".clone(),
+        "fail".clone(),
+    ], "passkey after_verification_json")?
+    let user_id: Option<str> =
+        passkey_json_string_field(root.clone(), "userId".clone())?
+    let name: Option<str> =
+        passkey_json_string_field(root.clone(), "name".clone())?
+    let fail_flag: bool = match passkey_json_bool_field(root.clone(), "fail".clone())? {
+        .Some(value) => value,
+        .None => false,
+    };
+    let create_user: Option<bloody_auth.PasskeyCreateUser> = match root.get_view("createUser") {
+        .None => Option.None,
+        .Some(view) => {
+            let value: std.json.Value = view.to_owned()
+            passkey_json_allowed_keys(value.clone(), [
+                "name".clone(),
+                "email".clone(),
+            ], "passkey after_verification_json.createUser")?
+            let created_name: str = match passkey_json_string_field(value.clone(), "name".clone())? {
+                .Some(text) => text,
+                .None => fail invalid_config("passkey after_verification_json.createUser requires name"),
+            };
+            let created_email: str = match passkey_json_string_field(value, "email".clone())? {
+                .Some(text) => text,
+                .None => fail invalid_config("passkey after_verification_json.createUser requires email"),
+            };
+            Option.Some(bloody_auth.PasskeyCreateUser {
+                name: created_name,
+                email: created_email,
+            })
+        },
+    };
+    bloody_auth.PasskeyAfterVerification {
+        user_id: user_id,
+        name: name,
+        create_user: create_user,
+        fail: fail_flag,
+    }
+}
+
+priv fn parse_passkey_algorithm_ids(
+    table: toml.Value,
+) -> Option<Vec<i64>> fails { HostError } {
+    match table.get("supported_algorithm_ids") {
+        .None => Option.None,
+        .Some(value) => match value {
+            .Array { items } => {
+                let ids: Vec<i64> = Vec.with_capacity<i64>(items.len())
+                for item in items {
+                    match item {
+                        .Int { v } => ids.push(v),
+                        _ => fail invalid_config("supported_algorithm_ids must be an array of integers"),
+                    }
+                }
+                Option.Some(ids)
+            },
+            _ => fail invalid_config("supported_algorithm_ids must be an array of integers"),
+        },
+    }
+}
+
+priv fn parse_passkey(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.PasskeySettings fails { HostError } {
+    let defaults: bloody_auth.PasskeySettings = bloody_auth.PasskeySettings.default()
+    match table_field(auth, "passkey")? {
+        .None => bloody_auth.PasskeySettings {
+            enabled: features.passkey,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "rp_id".clone(),
+                "rp_name".clone(),
+                "origin".clone(),
+                "origins".clone(),
+                "cookie_name".clone(),
+                "authenticator_attachment".clone(),
+                "resident_key".clone(),
+                "require_resident_key".clone(),
+                "user_verification".clone(),
+                "require_session".clone(),
+                "supported_algorithm_ids".clone(),
+                "registration_extensions_json".clone(),
+                "authentication_extensions_json".clone(),
+                "resolve_user_json".clone(),
+                "after_verification_json".clone(),
+                "authentication_after_verification_fail".clone(),
+            ], "auth.passkey")?
+            let has_origin: bool = table.get("origin") is Option.Some { .. }
+            let has_origins: bool = table.get("origins") is Option.Some { .. }
+            if has_origin && has_origins {
+                fail invalid_config("auth.passkey origin and origins cannot both be set")
+            }
+            let origin_mode: bloody_auth.PasskeyOriginMode = if has_origin {
+                let value: str = opt_str(table.clone(), "origin", "".clone())?
+                let origins: Vec<str> = Vec.new<str>()
+                origins.push(value)
+                bloody_auth.PasskeyOriginMode.Configured { origins: origins }
+            } else if has_origins {
+                let origins: Vec<str> = opt_str_array(
+                    table.clone(),
+                    "origins",
+                    Vec.new<str>(),
+                )?
+                bloody_auth.PasskeyOriginMode.Configured { origins: origins }
+            } else {
+                bloody_auth.PasskeyOriginMode.Derived
+            };
+            let resolve_user: bloody_auth.PasskeyResolveUser =
+                match table.get("resolve_user_json") {
+                    .None => bloody_auth.PasskeyResolveUser.None,
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            bloody_auth.PasskeyResolveUser.None
+                        } else {
+                            parse_passkey_resolve_user_json(v)?
+                        },
+                        _ => fail invalid_config("resolve_user_json must be a string"),
+                    },
+                };
+            let after_verification: Option<bloody_auth.PasskeyAfterVerification> =
+                match table.get("after_verification_json") {
+                    .None => Option.None,
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            Option.None
+                        } else {
+                            Option.Some(parse_passkey_after_verification_json(v)?)
+                        },
+                        _ => fail invalid_config("after_verification_json must be a string"),
+                    },
+                };
+            let registration_extensions_json: Option<str> =
+                match table.get("registration_extensions_json") {
+                    .None => Option.None,
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            Option.None
+                        } else {
+                            Option.Some(v.clone())
+                        },
+                        _ => fail invalid_config("registration_extensions_json must be a string"),
+                    },
+                };
+            let authentication_extensions_json: Option<str> =
+                match table.get("authentication_extensions_json") {
+                    .None => Option.None,
+                    .Some(value) => match value {
+                        .Str { v } => if v.is_empty() {
+                            Option.None
+                        } else {
+                            Option.Some(v.clone())
+                        },
+                        _ => fail invalid_config("authentication_extensions_json must be a string"),
+                    },
+                };
+            let rp_id: Option<str> = opt_str_option(table.clone(), "rp_id".clone())?
+            let rp_name: Option<str> = opt_str_option(table.clone(), "rp_name".clone())?
+            let selection: bloody_auth.PasskeyAuthenticatorSelection =
+                bloody_auth.PasskeyAuthenticatorSelection {
+                    authenticator_attachment: opt_str_option(
+                        table.clone(),
+                        "authenticator_attachment".clone(),
+                    )?,
+                    resident_key: opt_str_option(
+                        table.clone(),
+                        "resident_key".clone(),
+                    )?,
+                    require_resident_key: opt_bool_option(
+                        table.clone(),
+                        "require_resident_key".clone(),
+                    )?,
+                    user_verification: opt_str_option(
+                        table.clone(),
+                        "user_verification".clone(),
+                    )?,
+                };
+            bloody_auth.PasskeySettings {
+                enabled: opt_bool(table.clone(), "enabled", features.passkey)?,
+                rp_id: rp_id,
+                rp_name: rp_name,
+                origin: origin_mode,
+                authenticator_selection: selection,
+                challenge_cookie_name: opt_str(
+                    table.clone(),
+                    "cookie_name",
+                    defaults.challenge_cookie_name.clone(),
+                )?,
+                registration: bloody_auth.PasskeyRegistrationSettings {
+                    supported_algorithm_ids: parse_passkey_algorithm_ids(table.clone())?,
+                    require_session: opt_bool(
+                        table.clone(),
+                        "require_session",
+                        defaults.registration.require_session,
+                    )?,
+                    resolve_user: resolve_user,
+                    after_verification: after_verification,
+                    extensions_json: registration_extensions_json,
+                },
+                authentication: bloody_auth.PasskeyAuthenticationSettings {
+                    extensions_json: authentication_extensions_json,
+                    after_verification_fail: opt_bool(
+                        table,
+                        "authentication_after_verification_fail",
+                        false,
+                    )?,
+                },
+            }
+        },
+    }
+}
+
 priv fn parse_multi_session(
     auth: toml.Value,
     features: bloody_auth.Features,
@@ -6145,6 +6498,7 @@ pub fn load_settings(
         "one_time_token".clone(),
         "api_key".clone(),
         "jwt".clone(),
+        "passkey".clone(),
         "admin".clone(),
         "anonymous".clone(),
         "username".clone(),
@@ -6228,6 +6582,8 @@ pub fn load_settings(
         parse_api_key(auth.clone(), features.clone())?
     let jwt: bloody_auth.JwtSettings =
         parse_jwt(auth.clone(), features.clone())?
+    let passkey: bloody_auth.PasskeySettings =
+        parse_passkey(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -6427,6 +6783,7 @@ pub fn load_settings(
         one_time_token: one_time_token,
         api_key: api_key,
         jwt: jwt,
+        passkey: passkey,
         admin: admin,
         anonymous: anonymous,
         username: username,
