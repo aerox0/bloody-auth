@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,6 +24,8 @@ import {
   type ProfileSiweConfig,
   type ProfileDeviceAuthorizationConfig,
   type ProfileOAuthProviderConfig,
+  type ProfileMcpConfig,
+  type ProfileCimdConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -918,6 +921,179 @@ async function loadReferenceOAuthProviderFactory(
     throw new Error("Reference oauth-provider plugin is unavailable");
   }
   return factory;
+}
+
+type ReferenceMcpModule = {
+  mcp: (options: Record<string, unknown>) => unknown;
+  createMcpProtectedRequestHandler: (
+    options: Record<string, unknown>,
+    handler: (request: Request, claims: Record<string, unknown>) => Promise<Response>,
+  ) => (request: Request) => Promise<Response>;
+};
+
+async function loadReferenceMcpModule(): Promise<ReferenceMcpModule> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/mcp/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as Record<string, unknown>;
+  if (typeof loaded.mcp !== "function" || typeof loaded.createMcpProtectedRequestHandler !== "function") {
+    throw new Error("Reference mcp plugin is unavailable");
+  }
+  return loaded as unknown as ReferenceMcpModule;
+}
+
+type ReferenceCimdModule = {
+  cimd: (options: Record<string, unknown>) => unknown;
+};
+
+async function loadReferenceCimdModule(): Promise<ReferenceCimdModule> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/cimd/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as Record<string, unknown>;
+  if (typeof loaded.cimd !== "function") {
+    throw new Error("Reference cimd plugin is unavailable");
+  }
+  return loaded as unknown as ReferenceCimdModule;
+}
+
+/**
+ * Test-only controlled HTTPS transport for reference CIMD discovery. The
+ * document hostname is resolved to the pairing-scoped local peer; certificate
+ * trust comes from NODE_EXTRA_CA_CERTS (profile oauth trust roots).
+ */
+async function referenceCimdFetch(
+  input: string | URL | Request,
+  init?: RequestInit,
+): Promise<Response> {
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
+  const url = new URL(rawUrl);
+  if (url.protocol !== "https:") {
+    throw new TypeError("CIMD Node transport requires an HTTPS URL");
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    throw new TypeError("CIMD Node transport supports only GET and HEAD");
+  }
+  const headers: Record<string, string> = {};
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+  headers.host = url.host;
+  const signal = init?.signal ?? undefined;
+  return await new Promise<Response>((resolveFetch, rejectFetch) => {
+    const req = httpsRequest(
+      url,
+      {
+        method,
+        headers,
+        agent: false,
+        servername: /^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || url.hostname.startsWith("[")
+          ? undefined
+          : url.hostname,
+        lookup: (_hostname, options, callback) => {
+          const anyOptions = options as { all?: boolean };
+          if (anyOptions.all) {
+            callback(null, [{ address: "127.0.0.1", family: 4 }] as never);
+          } else {
+            callback(null, "127.0.0.1", 4);
+          }
+        },
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size <= 1_048_576) chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 500;
+          const responseHeaders = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (Array.isArray(value)) {
+              for (const item of value) responseHeaders.append(key, item);
+            } else if (typeof value === "string") {
+              responseHeaders.append(key, value);
+            }
+          }
+          const bodyless = method === "HEAD" || status === 204 || status === 205 || status === 304;
+          resolveFetch(
+            new Response(bodyless ? null : Buffer.concat(chunks), {
+              status,
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on("error", rejectFetch);
+      },
+    );
+    req.on("error", rejectFetch);
+    req.end();
+  });
+}
+
+function referenceCimdPluginOptions(
+  config: ProfileCimdConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    fetchClientMetadataResource: referenceCimdFetch,
+  };
+  if (config.metadataProfile !== undefined) options.metadataProfile = config.metadataProfile;
+  if (config.metadataRevalidationInterval !== undefined) {
+    options.metadataRevalidationInterval = config.metadataRevalidationInterval;
+  }
+  if (config.metadataStaleIfError !== undefined) {
+    options.metadataStaleIfError = config.metadataStaleIfError;
+  }
+  if (config.maxCacheEntries !== undefined) options.maxCacheEntries = config.maxCacheEntries;
+  if (config.originBoundFields !== undefined) options.originBoundFields = [...config.originBoundFields];
+  if (config.metadataFetchPolicy !== undefined) {
+    options.metadataFetchPolicy = { ...config.metadataFetchPolicy };
+  }
+  if (config.allowedOrigins !== undefined) {
+    const allowed = new Set(config.allowedOrigins);
+    options.isMetadataDocumentUrlAllowed = (url: string): boolean => {
+      try {
+        return allowed.has(new URL(url).origin);
+      } catch {
+        return false;
+      }
+    };
+  }
+  if (config.allowCrossOriginJwks === true) {
+    const allowed = new Set(config.crossOriginJwksOrigins ?? []);
+    options.isCrossOriginJwksUriAllowed = (input: { clientId: string; jwksUri: string }): boolean => {
+      try {
+        return allowed.has(new URL(input.jwksUri).origin);
+      } catch {
+        return false;
+      }
+    };
+  }
+  return options;
+}
+
+function referenceMcpPluginOptions(
+  oauthConfig: ProfileOAuthProviderConfig | undefined,
+  config: ProfileMcpConfig,
+): Record<string, unknown> {
+  const base = oauthConfig
+    ? referenceOAuthProviderPluginOptions(oauthConfig)
+    : { loginPage: "/login", consentPage: "/consent" };
+  return {
+    ...base,
+    resource: config.resource,
+    ...(config.refreshTokenReuseInterval !== undefined
+      ? { refreshTokenReuseInterval: config.refreshTokenReuseInterval }
+      : {}),
+  };
 }
 
 async function loadReferenceOAuthDeviceAuthorizationFactory(
@@ -2846,7 +3022,16 @@ export async function migrateReference(
           ),
         ];
       }
-      if (config.oauthProvider !== undefined) {
+      if (config.mcp !== undefined) {
+        const mcpModule = await loadReferenceMcpModule();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          mcpModule.mcp(referenceMcpPluginOptions(config.oauthProvider, config.mcp)),
+        ];
+      } else if (config.oauthProvider !== undefined) {
         const factory = await loadReferenceOAuthProviderFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
           ? [...options.plugins]
@@ -2854,6 +3039,16 @@ export async function migrateReference(
         options.plugins = [
           ...existingPlugins,
           factory(referenceOAuthProviderPluginOptions(config.oauthProvider)),
+        ];
+      }
+      if (config.cimd !== undefined) {
+        const cimdModule = await loadReferenceCimdModule();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          cimdModule.cimd(referenceCimdPluginOptions(config.cimd)),
         ];
       }
       await getMigrations(options).then((migrations) =>
@@ -7631,6 +7826,218 @@ async function runReferenceOAuthResourceDirect(
   throw new Error(`Unknown oauth-resource direct operation: ${operation}`);
 }
 
+
+async function runReferenceCimdMcpDirect(
+  operation: string,
+  input: Record<string, unknown>,
+  profile: ReferenceProfile,
+  localOrigin: string,
+  getAuthApi: () => Record<string, unknown> | null,
+): Promise<unknown> {
+  if (operation.startsWith("cimd.")) {
+    const isFacade = operation.startsWith("cimd.facade.");
+    const suffix = isFacade
+      ? operation.slice("cimd.facade.".length)
+      : operation.slice("cimd.direct.".length);
+    if (suffix === "validateMetadata") {
+      const clientId = typeof input.client_id === "string" ? input.client_id : "";
+      const document = input.document;
+      const cimdModule = (await import(
+        pathToFileURL(
+          resolve(await pinnedCloneRoot(), "packages/cimd/dist/index.mjs"),
+        ).href
+      )) as {
+        validateCimdMetadata: (
+          clientId: string,
+          raw: unknown,
+          options?: Record<string, unknown>,
+        ) => { valid: boolean; metadata?: unknown; error?: string };
+      };
+      const options: Record<string, unknown> = {};
+      if (profile.cimd?.metadataProfile !== undefined) {
+        options.metadataProfile = profile.cimd.metadataProfile;
+      }
+      if (profile.cimd?.originBoundFields !== undefined) {
+        options.originBoundFields = profile.cimd.originBoundFields;
+      }
+      const result = cimdModule.validateCimdMetadata(clientId, document, options);
+      if (result.valid) {
+        return isFacade
+          ? { ok: true, status: 200, value: result.metadata }
+          : {
+              ok: true,
+              status: 200,
+              value: result.metadata,
+              headers: [["content-type", "application/json"]],
+            };
+      }
+      return isFacade
+        ? {
+            ok: false,
+            status: 400,
+            code: "invalid_client",
+            message: result.error ?? "invalid metadata document",
+          }
+        : {
+            ok: false,
+            status: 400,
+            code: "invalid_client",
+            message: result.error ?? "invalid metadata document",
+            headers: [["content-type", "application/json"]],
+          };
+    }
+    if (suffix === "resolveClient") {
+      const clientId = typeof input.client_id === "string" ? input.client_id : "";
+      const authApi = getAuthApi();
+      if (!authApi) throw new Error("Reference peer is not initialized");
+      const headers = new Headers();
+      if (isRecord(input.headers)) {
+        for (const [key, value] of Object.entries(input.headers)) {
+          if (typeof value === "string") headers.append(key, value);
+        }
+      }
+      if (typeof input.cookie === "string" && input.cookie.length > 0) {
+        headers.set("cookie", input.cookie);
+      }
+      try {
+        const value = await (
+          authApi.getOAuthClientPublic as (args: Record<string, unknown>) => Promise<unknown>
+        ).call(authApi, { query: { client_id: clientId }, headers });
+        return isFacade
+          ? { ok: true, status: 200, value }
+          : {
+              ok: true,
+              status: 200,
+              value,
+              headers: [["content-type", "application/json"]],
+            };
+      } catch (error) {
+        const statusCode =
+          isRecord(error) && typeof error.statusCode === "number" ? error.statusCode : 500;
+        const body = isRecord(error) && isRecord(error.body) ? error.body : {};
+        const code = typeof body.code === "string" ? body.code : "";
+        const message =
+          typeof body.message === "string"
+            ? body.message
+            : typeof body.error_description === "string"
+              ? body.error_description
+              : error instanceof Error
+                ? error.message
+                : "";
+        return isFacade
+          ? { ok: false, status: statusCode, code, message }
+          : { ok: false, status: statusCode, code, message, headers: [] };
+      }
+    }
+    throw new Error(`Unknown cimd direct operation: ${operation}`);
+  }
+  if (operation.startsWith("mcp.")) {
+    const isFacade = operation.startsWith("mcp.facade.");
+    const suffix = isFacade
+      ? operation.slice("mcp.facade.".length)
+      : operation.slice("mcp.direct.".length);
+    if (suffix === "metadata") {
+      const mcpConfig = profile.mcp;
+      if (!mcpConfig) throw new Error("Reference mcp is not configured");
+      const resolve = (value: string): string => {
+        const parsedOrigin = new URL(profile.origin);
+        return value
+          .replaceAll("{origin}", profile.origin)
+          .replaceAll("{port}", parsedOrigin.port)
+          .replaceAll("{host}", parsedOrigin.hostname);
+      };
+      const resource = resolve(mcpConfig.resource);
+      const oauth = profile.oauthProvider;
+      const scopes = oauth?.advertisedScopesSupported ?? oauth?.scopes ?? [];
+      const resourceScopes = scopes.filter(
+        (scope) =>
+          !["openid", "profile", "email", "phone", "address", "offline_access"].includes(scope),
+      );
+      const metadata: Record<string, unknown> = {
+        resource,
+        authorization_servers: [`${profile.origin}${profile.basePath}`],
+        bearer_methods_supported: ["header"],
+        dpop_signing_alg_values_supported: [
+          ...(oauth?.dpopSigningAlgorithms ?? ["EdDSA", "ES256", "ES512", "PS256", "RS256"]),
+        ],
+      };
+      const configured = oauth?.resources?.find(
+        (entry) =>
+          (typeof entry === "string" ? entry : entry.identifier) === resource,
+      );
+      if (
+        typeof configured === "object" &&
+        configured !== null &&
+        configured.dpopBoundAccessTokensRequired === true
+      ) {
+        metadata.dpop_bound_access_tokens_required = true;
+      }
+      if (resourceScopes.length > 0) metadata.scopes_supported = resourceScopes;
+      return isFacade
+        ? { ok: true, status: 200, value: metadata }
+        : {
+            ok: true,
+            status: 200,
+            value: metadata,
+            headers: [["content-type", "application/json"]],
+          };
+    }
+    if (suffix === "request") {
+      if (!localOrigin) throw new Error("Reference peer is not initialized");
+      const headers = new Headers();
+      if (isRecord(input.headers)) {
+        for (const [key, value] of Object.entries(input.headers)) {
+          if (typeof value === "string") headers.append(key, value);
+        }
+      }
+      if (typeof input.cookie === "string" && input.cookie.length > 0) {
+        headers.set("cookie", input.cookie);
+      }
+      headers.set("content-type", "application/json");
+      const mcpPath = profile.mcp?.path ?? "/mcp";
+      const response = await fetch(`${localOrigin}${mcpPath}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(isRecord(input.body) ? input.body : {}),
+      });
+      const bodyText = await response.text();
+      if (isFacade) {
+        if (response.status >= 400) {
+          let message = "";
+          let code = "";
+          try {
+            const parsed: unknown = JSON.parse(bodyText);
+            if (isRecord(parsed)) {
+              if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
+                message = parsed.error.message;
+              }
+              if (typeof parsed.message === "string") message = parsed.message;
+              if (typeof parsed.error === "string") code = parsed.error;
+            }
+          } catch {
+            message = bodyText;
+          }
+          return { ok: false, status: response.status, code, message };
+        }
+        let value: unknown = null;
+        try {
+          value = JSON.parse(bodyText);
+        } catch {
+          value = bodyText;
+        }
+        return { ok: true, status: response.status, value };
+      }
+      const pairs: Array<[string, string]> = [];
+      response.headers.forEach((value, key) => {
+        pairs.push([key.toLowerCase(), value]);
+      });
+      return { status: response.status, body: bodyText, headers: pairs };
+    }
+    throw new Error(`Unknown mcp direct operation: ${operation}`);
+  }
+  throw new Error(`Unknown cimd/mcp direct operation: ${operation}`);
+}
+
 async function runReferenceOAuthProviderDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -8187,6 +8594,7 @@ async function runReferenceWorker(): Promise<void> {
   let internalAdapter: ReferenceInternalAdapter | null = null;
   let schema = "public";
   let activeProfile: ReferenceProfile | null = null;
+  let referenceLocalOrigin = "";
   let envelopeCrypto: ReferenceCryptoModule | null = null;
   let purposeCrypto: ReferencePurposeCrypto | null = null;
   let joseModule: ReferenceJoseModule | null = null;
@@ -9639,7 +10047,18 @@ async function runReferenceWorker(): Promise<void> {
             ];
           }
           const oauthProviderConfig = workerConfig.profile.oauthProvider;
-          if (oauthProviderConfig) {
+          const mcpConfig = workerConfig.profile.mcp;
+          const cimdConfig = workerConfig.profile.cimd;
+          if (mcpConfig) {
+            const mcpModule = await loadReferenceMcpModule();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              mcpModule.mcp(referenceMcpPluginOptions(oauthProviderConfig, mcpConfig)),
+            ];
+          } else if (oauthProviderConfig) {
             const oauthProviderFactory =
               await loadReferenceOAuthProviderFactory(cloneRequire);
             const existingPlugins = Array.isArray(options.plugins)
@@ -9650,6 +10069,16 @@ async function runReferenceWorker(): Promise<void> {
               oauthProviderFactory(
                 referenceOAuthProviderPluginOptions(oauthProviderConfig),
               ),
+            ];
+          }
+          if (cimdConfig) {
+            const cimdModule = await loadReferenceCimdModule();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              cimdModule.cimd(referenceCimdPluginOptions(cimdConfig)),
             ];
           }
           // Test-only fetch routing: keep pinned provider sources and
@@ -9788,8 +10217,93 @@ async function runReferenceWorker(): Promise<void> {
           authContextRef = authContext as unknown as Record<string, unknown>;
           internalAdapter = authContext.internalAdapter;
           const handler = toNodeHandler(auth);
+          const mcpPath = mcpConfig?.path ?? "/mcp";
+          let mcpGuard: ((request: Request) => Promise<Response>) | null = null;
+          let mcpLocalOrigin = "";
+          if (mcpConfig) {
+            const mcpModule = await loadReferenceMcpModule();
+            const issuer = `${workerConfig.profile.origin}${workerConfig.profile.basePath}`;
+            const mcpName = mcpConfig.name ?? "bloody-auth-mcp";
+            const mcpVersion = mcpConfig.version ?? "1.0.0";
+            const requiredScopes = mcpConfig.requiredScopes;
+            const challengeScopes = mcpConfig.challengeScopes;
+            mcpGuard = (request: Request): Promise<Response> => {
+              const protect = mcpModule.createMcpProtectedRequestHandler(
+                {
+                  issuer,
+                  audience: mcpConfig.resource,
+                  jwksUrl: `${mcpLocalOrigin}${workerConfig.profile.basePath}/jwks`,
+                  ...(requiredScopes !== undefined ? { requiredScopes } : {}),
+                  ...(challengeScopes !== undefined ? { challengeScopes } : {}),
+                },
+                async (verifiedRequest: Request, claims: Record<string, unknown>) => {
+                  let bodyText = "";
+                  try {
+                    bodyText = await verifiedRequest.text();
+                  } catch {
+                    bodyText = "";
+                  }
+                  let parsed: Record<string, unknown> = {};
+                  try {
+                    const value: unknown = JSON.parse(bodyText || "{}");
+                    if (isRecord(value)) parsed = value;
+                  } catch {
+                    return Response.json(
+                      { jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null },
+                      { status: 400 },
+                    );
+                  }
+                  const idValue = parsed.id === undefined ? null : parsed.id;
+                  const method = typeof parsed.method === "string" ? parsed.method : "";
+                  const result =
+                    method === "tools/call"
+                      ? { content: [{ type: "text", text: "guarded" }], isError: false }
+                      : {
+                          serverInfo: { name: mcpName, version: mcpVersion },
+                          capabilities: { tools: {} },
+                          claims,
+                        };
+                  return Response.json({ jsonrpc: "2.0", id: idValue, result });
+                },
+              );
+              return protect(request);
+            };
+          }
           server = createServer((request, response) => {
-            Promise.resolve(handler(request, response)).catch(() => {
+            const run = async (): Promise<void> => {
+              const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+              if (mcpGuard && requestUrl.pathname === mcpPath) {
+                const chunks: Buffer[] = [];
+                for await (const chunk of request) {
+                  chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                }
+                const headers = new Headers();
+                for (const [key, value] of Object.entries(request.headers)) {
+                  if (Array.isArray(value)) {
+                    for (const item of value) headers.append(key, item);
+                  } else if (typeof value === "string") {
+                    headers.append(key, value);
+                  }
+                }
+                const bodyless = request.method === "GET" || request.method === "HEAD";
+                const fetchRequest = new Request(`http://${request.headers.host ?? "127.0.0.1"}${request.url ?? "/"}`, {
+                  method: request.method ?? "GET",
+                  headers,
+                  ...(bodyless ? {} : { body: Buffer.concat(chunks) }),
+                });
+                const protectedResponse = await mcpGuard(fetchRequest);
+                const outHeaders: Record<string, string | string[]> = {};
+                protectedResponse.headers.forEach((value, key) => {
+                  outHeaders[key] = value;
+                });
+                const bodyBuffer = Buffer.from(await protectedResponse.arrayBuffer());
+                response.writeHead(protectedResponse.status, outHeaders);
+                response.end(bodyBuffer);
+                return;
+              }
+              await handler(request, response);
+            };
+            Promise.resolve(run()).catch(() => {
               if (!response.headersSent) {
                 response.writeHead(500, { "content-type": "text/plain" });
               }
@@ -9804,9 +10318,12 @@ async function runReferenceWorker(): Promise<void> {
           if (!address || typeof address === "string") {
             throw new Error("Reference server did not bind to a TCP port");
           }
+          const localOrigin = `http://127.0.0.1:${address.port}`;
+          mcpLocalOrigin = localOrigin;
+          referenceLocalOrigin = localOrigin;
           send({
             type: "ready",
-            url: `http://127.0.0.1:${address.port}`,
+            url: localOrigin,
           });
         } catch (error) {
           send({
@@ -10319,6 +10836,21 @@ async function runReferenceWorker(): Promise<void> {
               authApi,
               message.operation,
               message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("cimd.") ||
+              message.operation.startsWith("mcp."))
+          ) {
+            if (!activeProfile) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceCimdMcpDirect(
+              message.operation,
+              message.input,
+              activeProfile,
+              referenceLocalOrigin,
+              () => authApi,
             );
           } else if (
             typeof message.operation === "string" &&

@@ -552,6 +552,40 @@ export type ProfileOAuthProviderConfig = {
   schema?: ProfileOAuthProviderSchemaConfig;
 };
 
+
+export type ProfileMcpConfig = {
+  resource: string;
+  path?: string;
+  name?: string;
+  version?: string;
+  requiredScopes?: string[];
+  challengeScopes?: string[];
+  issuer?: string;
+  jwksUrl?: string;
+  refreshTokenReuseInterval?: number;
+};
+
+export type ProfileCimdMetadataFetchPolicy = {
+  minimumFetchInterval?: number | string;
+  maximumConcurrentFetches?: number;
+  maximumConcurrentFetchesPerOrigin?: number;
+  maximumFetchesPerMinute?: number;
+  maximumFetchesPerOriginPerMinute?: number;
+};
+
+export type ProfileCimdConfig = {
+  metadataProfile?: "mcp-2026-07-28";
+  metadataRevalidationInterval?: number | string;
+  metadataStaleIfError?: number | string;
+  maxCacheEntries?: number;
+  originBoundFields?: string[];
+  metadataFetchPolicy?: ProfileCimdMetadataFetchPolicy;
+  allowedOrigins?: string[];
+  allowCrossOriginJwks?: boolean;
+  crossOriginJwksOrigins?: string[];
+  clientStoreEnabled?: boolean;
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -1058,6 +1092,8 @@ export type Profile = {
   siwe?: ProfileSiweConfig;
   deviceAuthorization?: ProfileDeviceAuthorizationConfig;
   oauthProvider?: ProfileOAuthProviderConfig;
+  mcp?: ProfileMcpConfig;
+  cimd?: ProfileCimdConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -1116,6 +1152,8 @@ const PROFILE_KEYS = new Set([
   "siwe",
   "deviceAuthorization",
   "oauthProvider",
+  "mcp",
+  "cimd",
   "twoFactor",
   "organization",
   "admin",
@@ -1155,6 +1193,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "siwe",
   "deviceAuthorization",
   "oauthProvider",
+  "mcp",
+  "cimd",
   "twoFactor",
   "organization",
   "admin",
@@ -4821,6 +4861,229 @@ function parseOAuthProviderResources(
     out.push(entry);
   }
   return out;
+}
+
+export function parseMcpConfig(value: unknown): ProfileMcpConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile mcp must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "resource",
+      "path",
+      "name",
+      "version",
+      "requiredScopes",
+      "challengeScopes",
+      "issuer",
+      "jwksUrl",
+      "refreshTokenReuseInterval",
+    ]),
+    "mcp",
+  );
+  if (typeof value.resource !== "string" || value.resource.length === 0 || value.resource.length > 8192) {
+    throw new TypeError("mcp.resource must be a non-empty URL string");
+  }
+  const config: ProfileMcpConfig = { resource: value.resource };
+  if (value.path !== undefined) {
+    if (typeof value.path !== "string" || !value.path.startsWith("/") || /[?#\s]/.test(value.path) || value.path.length > 256) {
+      throw new TypeError("mcp.path must be an absolute path");
+    }
+    config.path = value.path;
+  }
+  for (const key of ["name", "version"] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "string" || value[key].trim().length === 0 || value[key].length > 256) {
+        throw new TypeError(`mcp.${key} must be a non-empty string`);
+      }
+      config[key] = value[key];
+    }
+  }
+  for (const key of ["requiredScopes", "challengeScopes"] as const) {
+    if (value[key] !== undefined) {
+      config[key] = oauthProviderStringList(
+        value[key],
+        `mcp.${key}`,
+        64,
+        256,
+        { pattern: OAUTH_PROVIDER_SCOPE_TOKEN },
+      );
+    }
+  }
+  for (const key of ["issuer", "jwksUrl"] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "string" || value[key].length === 0 || hasControlCharacter(value[key])) {
+        throw new TypeError(`mcp.${key} must be a non-empty string`);
+      }
+      try {
+        const parsed = new URL(value[key]);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error("scheme");
+        }
+      } catch {
+        throw new TypeError(`mcp.${key} must be an http(s) URL`);
+      }
+      config[key] = value[key];
+    }
+  }
+  if (value.refreshTokenReuseInterval !== undefined) {
+    config.refreshTokenReuseInterval = apiKeyInteger(
+      value.refreshTokenReuseInterval,
+      "mcp.refreshTokenReuseInterval",
+      0,
+      86_400,
+    );
+  }
+  return config;
+}
+
+function parseCimdDurationSeconds(
+  value: unknown,
+  label: string,
+  maxSeconds: number,
+): number | string {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0 || value > maxSeconds) {
+      throw new TypeError(`${label} must be a non-negative number of seconds`);
+    }
+    return value;
+  }
+  if (typeof value !== "string" || value.length === 0 || hasControlCharacter(value)) {
+    throw new TypeError(`${label} must be a non-negative number or duration string`);
+  }
+  const match = /^(\d+)(s|m|h|d)$/.exec(value);
+  if (!match) {
+    throw new TypeError(`${label} must be a duration string`);
+  }
+  const amount = Number(match[1]);
+  const unit = match[2];
+  const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400;
+  const seconds = amount * multiplier;
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > maxSeconds) {
+    throw new TypeError(`${label} is out of range`);
+  }
+  return seconds;
+}
+
+export function parseCimdConfig(value: unknown): ProfileCimdConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile cimd must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "metadataProfile",
+      "metadataRevalidationInterval",
+      "metadataStaleIfError",
+      "maxCacheEntries",
+      "originBoundFields",
+      "metadataFetchPolicy",
+      "allowedOrigins",
+      "allowCrossOriginJwks",
+      "crossOriginJwksOrigins",
+      "clientStoreEnabled",
+    ]),
+    "cimd",
+  );
+  const config: ProfileCimdConfig = {};
+  if (value.metadataProfile !== undefined) {
+    if (value.metadataProfile !== "mcp-2026-07-28") {
+      throw new TypeError("cimd.metadataProfile is not supported");
+    }
+    config.metadataProfile = value.metadataProfile;
+  }
+  if (value.metadataRevalidationInterval !== undefined) {
+    config.metadataRevalidationInterval = parseCimdDurationSeconds(
+      value.metadataRevalidationInterval,
+      "cimd.metadataRevalidationInterval",
+      31_536_000,
+    );
+  }
+  if (value.metadataStaleIfError !== undefined) {
+    config.metadataStaleIfError = parseCimdDurationSeconds(
+      value.metadataStaleIfError,
+      "cimd.metadataStaleIfError",
+      86_400,
+    );
+  }
+  if (value.maxCacheEntries !== undefined) {
+    config.maxCacheEntries = apiKeyInteger(value.maxCacheEntries, "cimd.maxCacheEntries", 1, 100_000);
+  }
+  if (value.originBoundFields !== undefined) {
+    config.originBoundFields = oauthProviderStringList(
+      value.originBoundFields,
+      "cimd.originBoundFields",
+      64,
+      128,
+    );
+  }
+  if (value.metadataFetchPolicy !== undefined) {
+    if (!isPlainRecord(value.metadataFetchPolicy)) {
+      throw new TypeError("cimd.metadataFetchPolicy must be a plain object");
+    }
+    assertKnownKeys(
+      value.metadataFetchPolicy,
+      new Set([
+        "minimumFetchInterval",
+        "maximumConcurrentFetches",
+        "maximumConcurrentFetchesPerOrigin",
+        "maximumFetchesPerMinute",
+        "maximumFetchesPerOriginPerMinute",
+      ]),
+      "cimd.metadataFetchPolicy",
+    );
+    const policy: ProfileCimdMetadataFetchPolicy = {};
+    if (value.metadataFetchPolicy.minimumFetchInterval !== undefined) {
+      policy.minimumFetchInterval = parseCimdDurationSeconds(
+        value.metadataFetchPolicy.minimumFetchInterval,
+        "cimd.metadataFetchPolicy.minimumFetchInterval",
+        86_400,
+      );
+    }
+    for (const key of [
+      "maximumConcurrentFetches",
+      "maximumConcurrentFetchesPerOrigin",
+      "maximumFetchesPerMinute",
+      "maximumFetchesPerOriginPerMinute",
+    ] as const) {
+      if (value.metadataFetchPolicy[key] !== undefined) {
+        policy[key] = apiKeyInteger(
+          value.metadataFetchPolicy[key],
+          `cimd.metadataFetchPolicy.${key}`,
+          1,
+          100_000,
+        );
+      }
+    }
+    config.metadataFetchPolicy = policy;
+  }
+  if (value.allowedOrigins !== undefined) {
+    config.allowedOrigins = oauthProviderOriginList(value.allowedOrigins, "cimd.allowedOrigins", false);
+  }
+  if (value.allowCrossOriginJwks !== undefined) {
+    if (typeof value.allowCrossOriginJwks !== "boolean") {
+      throw new TypeError("cimd.allowCrossOriginJwks must be a boolean");
+    }
+    config.allowCrossOriginJwks = value.allowCrossOriginJwks;
+  }
+  if (value.crossOriginJwksOrigins !== undefined) {
+    config.crossOriginJwksOrigins = oauthProviderOriginList(
+      value.crossOriginJwksOrigins,
+      "cimd.crossOriginJwksOrigins",
+      false,
+    );
+  }
+  if (config.allowCrossOriginJwks === true && (config.crossOriginJwksOrigins?.length ?? 0) === 0) {
+    throw new TypeError("cimd.allowCrossOriginJwks requires crossOriginJwksOrigins");
+  }
+  if (value.clientStoreEnabled !== undefined) {
+    if (value.clientStoreEnabled !== true) {
+      throw new TypeError("cimd.clientStoreEnabled must be true");
+    }
+    config.clientStoreEnabled = true;
+  }
+  return config;
 }
 
 export function parseOAuthProviderConfig(
@@ -10400,6 +10663,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oauthProvider !== undefined) {
     reference.oauthProvider = parseOAuthProviderConfig(profile.oauthProvider);
   }
+  if (profile.mcp !== undefined) {
+    reference.mcp = parseMcpConfig(profile.mcp);
+  }
+  if (profile.cimd !== undefined) {
+    reference.cimd = parseCimdConfig(profile.cimd);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -10481,6 +10750,8 @@ export function validateReferenceProfile(
   if (value.oauthProvider !== undefined) {
     parseOAuthProviderConfig(value.oauthProvider);
   }
+  if (value.mcp !== undefined) parseMcpConfig(value.mcp);
+  if (value.cimd !== undefined) parseCimdConfig(value.cimd);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
@@ -10571,6 +10842,12 @@ export function withOrigin(profile: Profile, origin: string): Profile {
       trustedOrigins: profile.options.trustedOrigins.map((entry) =>
         typeof entry === "string" ? resolve(entry) : entry,
       ),
+    };
+  }
+  if (profile.mcp !== undefined) {
+    next.mcp = {
+      ...profile.mcp,
+      resource: resolve(profile.mcp.resource),
     };
   }
   if (profile.oauthProvider !== undefined) {

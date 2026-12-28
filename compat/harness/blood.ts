@@ -30,6 +30,8 @@ import {
   parseSiweConfig,
   parseDeviceAuthorizationConfig,
   parseOAuthProviderConfig,
+  parseMcpConfig,
+  parseCimdConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -3074,6 +3076,13 @@ function hostConfigToml(
     profile.oauthProvider !== undefined
       ? parseOAuthProviderConfig(profile.oauthProvider)
       : undefined;
+  const mcpConfig =
+    profile.mcp !== undefined ? parseMcpConfig(profile.mcp) : undefined;
+  const cimdConfig =
+    profile.cimd !== undefined ? parseCimdConfig(profile.cimd) : undefined;
+  if ((mcpConfig !== undefined || cimdConfig !== undefined) && oauthProviderConfig === undefined) {
+    throw new Error("Blood host mcp/cimd requires oauthProvider configuration");
+  }
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3498,6 +3507,8 @@ function hostConfigToml(
     `siwe = ${siweConfig !== undefined ? "true" : "false"}`,
     `device_authorization = ${deviceAuthorizationConfig !== undefined ? "true" : "false"}`,
     `oauth_provider = ${oauthProviderConfig !== undefined ? "true" : "false"}`,
+    `mcp = ${mcpConfig !== undefined ? "true" : "false"}`,
+    `cimd = ${cimdConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -4516,6 +4527,77 @@ function hostConfigToml(
           }
           return lines;
         })()
+      : []),
+    ...(mcpConfig !== undefined
+      ? [
+          "",
+          "[auth.mcp]",
+          "enabled = true",
+          `resource = ${tomlString(mcpConfig.resource)}`,
+          ...(mcpConfig.path !== undefined ? [`path = ${tomlString(mcpConfig.path)}`] : []),
+          ...(mcpConfig.name !== undefined ? [`name = ${tomlString(mcpConfig.name)}`] : []),
+          ...(mcpConfig.version !== undefined ? [`version = ${tomlString(mcpConfig.version)}`] : []),
+          ...(mcpConfig.requiredScopes !== undefined
+            ? [`required_scopes = ${JSON.stringify(mcpConfig.requiredScopes)}`]
+            : []),
+          ...(mcpConfig.challengeScopes !== undefined
+            ? [`challenge_scopes = ${JSON.stringify(mcpConfig.challengeScopes)}`]
+            : []),
+          ...(mcpConfig.issuer !== undefined ? [`issuer = ${tomlString(mcpConfig.issuer)}`] : []),
+          ...(mcpConfig.jwksUrl !== undefined ? [`jwks_url = ${tomlString(mcpConfig.jwksUrl)}`] : []),
+          ...(mcpConfig.refreshTokenReuseInterval !== undefined
+            ? [`refresh_token_reuse_interval = ${mcpConfig.refreshTokenReuseInterval}`]
+            : []),
+        ]
+      : []),
+    ...(cimdConfig !== undefined
+      ? [
+          "",
+          "[auth.cimd]",
+          "enabled = true",
+          ...(cimdConfig.metadataProfile !== undefined
+            ? [`metadata_profile = ${tomlString(cimdConfig.metadataProfile)}`]
+            : []),
+          ...(cimdConfig.metadataRevalidationInterval !== undefined
+            ? [`metadata_revalidation_interval = ${typeof cimdConfig.metadataRevalidationInterval === "string" ? 0 : cimdConfig.metadataRevalidationInterval}`]
+            : []),
+          ...(cimdConfig.metadataStaleIfError !== undefined
+            ? [`metadata_stale_if_error = ${typeof cimdConfig.metadataStaleIfError === "string" ? 0 : cimdConfig.metadataStaleIfError}`]
+            : []),
+          ...(cimdConfig.maxCacheEntries !== undefined
+            ? [`max_cache_entries = ${cimdConfig.maxCacheEntries}`]
+            : []),
+          ...(cimdConfig.originBoundFields !== undefined
+            ? [`origin_bound_fields = ${JSON.stringify(cimdConfig.originBoundFields)}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.minimumFetchInterval !== undefined
+            ? [`minimum_fetch_interval = ${typeof cimdConfig.metadataFetchPolicy.minimumFetchInterval === "string" ? 0 : cimdConfig.metadataFetchPolicy.minimumFetchInterval}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumConcurrentFetches !== undefined
+            ? [`maximum_concurrent_fetches = ${cimdConfig.metadataFetchPolicy.maximumConcurrentFetches}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumConcurrentFetchesPerOrigin !== undefined
+            ? [`maximum_concurrent_fetches_per_origin = ${cimdConfig.metadataFetchPolicy.maximumConcurrentFetchesPerOrigin}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumFetchesPerMinute !== undefined
+            ? [`maximum_fetches_per_minute = ${cimdConfig.metadataFetchPolicy.maximumFetchesPerMinute}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumFetchesPerOriginPerMinute !== undefined
+            ? [`maximum_fetches_per_origin_per_minute = ${cimdConfig.metadataFetchPolicy.maximumFetchesPerOriginPerMinute}`]
+            : []),
+          ...(cimdConfig.allowedOrigins !== undefined
+            ? [`allowed_origins = ${JSON.stringify(cimdConfig.allowedOrigins)}`]
+            : []),
+          ...(cimdConfig.allowCrossOriginJwks !== undefined
+            ? [`allow_cross_origin_jwks = ${cimdConfig.allowCrossOriginJwks ? "true" : "false"}`]
+            : []),
+          ...(cimdConfig.crossOriginJwksOrigins !== undefined
+            ? [`cross_origin_jwks_origins = ${JSON.stringify(cimdConfig.crossOriginJwksOrigins)}`]
+            : []),
+          ...(cimdConfig.clientStoreEnabled !== undefined
+            ? [`client_store_enabled = ${cimdConfig.clientStoreEnabled ? "true" : "false"}`]
+            : []),
+        ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined
       ? [

@@ -532,6 +532,7 @@ describe("versioned contract inventory", () => {
         deviceAuthorization?: string;
         oauthProvider?: string;
         oauthResource?: string;
+        mcpCimd?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -751,6 +752,28 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.oauthResource).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.oauthResource).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.oauthResource).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/Plan 05 Task 5\.10/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/mcp\.blood|cimd\.blood|compat\/cases\/mcp\.test\.ts/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/200.*401|insufficient_scope/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/stale-if-error/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/coalesc|single-flight/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/clientDiscoveryId|ownership|registration source/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/mapped\/UUID\/serial\/configured|schema CLI/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/typed.*fa[çc]ades|typed facades/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.mcpCimd).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    const mcpCimdRows = matrix.rows.filter((row) => row.feature === "mcp" || row.feature === "cimd");
+    expect(mcpCimdRows.length).toBeGreaterThanOrEqual(14);
+    for (const row of mcpCimdRows) {
+      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.results, row.operation).toBe("not-run");
+      expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.10/);
+      expect(row.notes, row.operation).toMatch(/uncovered|withheld/i);
+      expect(row.notes, row.operation).toMatch(/JavaScript/i);
+    }
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/OAuth provider discloses/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/oauth_provider_device_grant/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/unaudited/i);

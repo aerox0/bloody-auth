@@ -1819,6 +1819,7 @@ pub fn oauthp_supported_token_endpoint_auth_methods(config: Config) -> Vec<str> 
     }
     let public_client_supported: bool =
         settings.allow_unauthenticated_client_registration
+        || (config.features.cimd && config.cimd.enabled)
     let out: Vec<str> = Vec.new<str>()
     if public_client_supported {
         out.push("none".clone())
@@ -1938,7 +1939,7 @@ pub fn oauthp_storage_error() -> AuthError {
     )
 }
 
-pub fn oauthp_find_client(
+pub fn oauthp_find_client_raw(
     config: Config,
     client_id: str,
 ) -> Option<OAuthClientRow> needs { sql.Db } fails { AuthError } {
@@ -1965,6 +1966,19 @@ pub fn oauthp_find_client(
     match result {
         .Ok(value) => value,
         .Err(_) => fail oauthp_storage_error(),
+    }
+}
+
+/// Resolve an OAuth client by ID, consulting the CIMD discovery source for
+/// URL client identifiers when the `cimd` feature is enabled.
+pub fn oauthp_find_client(
+    config: Config,
+    client_id: str,
+) -> Option<OAuthClientRow> needs { sql.Db, std.sys.Clock, http.Client, CacheSigner, std.sys.Random } fails { AuthError } {
+    let existing: Option<OAuthClientRow> = oauthp_find_client_raw(config.clone(), client_id.clone())?
+    match cimd_resolve_client(config.clone(), client_id.clone(), existing)? {
+        .Some(row) => Option.Some(row),
+        .None => Option.None,
     }
 }
 
@@ -2240,7 +2254,7 @@ pub fn oauthp_update_client(
         .Ok(changes) => if changes == 0i64 {
             Option.None
         } else {
-            oauthp_find_client(config.clone(), client_id.clone())?
+            oauthp_find_client_raw(config.clone(), client_id.clone())?
         },
         .Err(_) => fail oauthp_storage_error(),
     }
@@ -4259,6 +4273,9 @@ pub fn oauthp_auth_server_metadata_json(config: Config) -> str {
     let backchannel: str = if disable_jwt { "false".clone() } else { "true".clone() };
     mut_first = oauthp_metadata_append(mut out, mut_first, "backchannel_logout_supported".clone(), backchannel.clone())
     mut_first = oauthp_metadata_append(mut out, mut_first, "backchannel_logout_session_supported".clone(), backchannel)
+    if config.features.cimd && config.cimd.enabled {
+        mut_first = oauthp_metadata_append(mut out, mut_first, "client_id_metadata_document_supported".clone(), "true".clone())
+    }
     out.push("}")
     let _ = mut_first
     out
@@ -4551,7 +4568,7 @@ pub fn oauthp_verify_client_assertion(
     expected_audience: str,
     endpoint_only: bool,
     assert_rotatable: bool,
-) -> Result<OAuthClientRow, OAuthAssertionError> needs { sql.Db, std.sys.Clock } {
+) -> Result<OAuthClientRow, OAuthAssertionError> needs { sql.Db, std.sys.Clock, http.Client, CacheSigner, std.sys.Random } {
     if client_assertion_type != oauthp_client_assertion_type() {
         return Result.Err(oauthp_assertion_error(
             400u16,

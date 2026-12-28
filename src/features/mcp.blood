@@ -1,0 +1,404 @@
+namespace bloody_auth
+
+// Model Context Protocol resource-server feature implementing the pinned
+// `@better-auth/mcp` v1.7.31 surface: canonical MCP resource validation,
+// RFC 9728 protected resource metadata aliases, and guarded JSON-RPC endpoint
+// requests verified through the shared protected-resource machinery.
+
+pub const MCP_PROTECTED_RESOURCE_METADATA_PATH: str = "/.well-known/oauth-protected-resource"
+
+pub fn mcp_is_loopback_host(hostname: str) -> bool {
+    let mut_name: str = credential_ascii_lower(hostname.clone())
+    if mut_name.starts_with("[") && mut_name.ends_with("]") && mut_name.len() >= 2u64 {
+        mut_name = mut_name[1u64..mut_name.len() - 1u64].clone()
+    }
+    if mut_name == "localhost" || mut_name.ends_with(".localhost") {
+        return true
+    }
+    if mut_name == "::1" {
+        return true
+    }
+    let parts: Vec<str> = mut_name.split(".")
+    if parts.len() == 4u64 {
+        let first: Option<u64> = try {
+            Option.Some(std.num.parse_u64(parts[0u64].clone())?)
+        } catch {
+            _ => Option.None,
+        };
+        match first {
+            .Some(value) => if value == 127u64 {
+                return true
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn mcp_resource_error(resource: str) -> Option<str> {
+    if resource.is_empty() {
+        return Option.Some("MCP resource must be an absolute URL".clone())
+    }
+    let parts: OAuthUrlParts = match oauthp_url_parse(resource.clone()) {
+        .Some(value) => value,
+        .None => return Option.Some("MCP resource must be an absolute URL".clone()),
+    };
+    if !parts.userinfo.is_empty() {
+        return Option.Some("MCP resource URL must not contain credentials".clone())
+    }
+    if resource.contains("#".clone()) {
+        return Option.Some("MCP resource URL must not contain a fragment".clone())
+    }
+    if resource.contains("?".clone()) {
+        return Option.Some(
+            "MCP resource URL must not contain a query; to protect a query-carrying resource, verify tokens with verifyAccessTokenRequest and build challenges with createResourceServerChallenge"
+                .clone(),
+        )
+    }
+    if parts.scheme != "https"
+        && !(parts.scheme == "http" && mcp_is_loopback_host(parts.hostname.clone()))
+    {
+        return Option.Some(
+            "MCP resource URL must use HTTPS, except for localhost or loopback IP development URLs"
+                .clone(),
+        )
+    }
+    Option.None
+}
+
+pub fn mcp_required_resource(config: Config) -> str {
+    match config.mcp.resource.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+}
+
+pub fn mcp_issuer(config: Config) -> str {
+    match config.mcp.issuer.clone() {
+        .Some(value) => if value.is_empty() {
+            oauthp_issuer(config)
+        } else {
+            oauthp_validate_issuer_url(value)
+        },
+        .None => oauthp_issuer(config),
+    }
+}
+
+pub fn mcp_resource_metadata_json(config: Config) -> str {
+    let settings: McpSettings = config.mcp
+    let resource: str = mcp_required_resource(config.clone())
+    let out: str = "{}".clone()
+    out = oauth_resource_json_object_set(out, "resource".clone(), json_quote(resource.clone()))
+    out = oauth_resource_json_object_set(
+        out,
+        "authorization_servers".clone(),
+        "[${json_quote(mcp_issuer(config.clone()))}]".clone(),
+    )
+    out = oauth_resource_json_object_set(out, "bearer_methods_supported".clone(), "[\"header\"]".clone())
+    let algs: Vec<str> = oauth_token_dpop_signing_algorithms(config.clone())
+    out = oauth_resource_json_object_set(out, "dpop_signing_alg_values_supported".clone(), oauthp_encode_string_array(algs))
+    let mut_dpop_required: bool = false
+    for configured in config.oauth_provider.resources.clone() {
+        if configured.identifier == resource && configured.dpop_bound_access_tokens_required == Option.Some(true) {
+            mut_dpop_required = true
+        }
+    }
+    if mut_dpop_required {
+        out = oauth_resource_json_object_set(out, "dpop_bound_access_tokens_required".clone(), "true".clone())
+    }
+    let scopes: Vec<str> = match config.oauth_provider.advertised_scopes_supported.clone() {
+        .Some(list) => list,
+        .None => config.oauth_provider.scopes.clone(),
+    };
+    let resource_scopes: Vec<str> = Vec.new<str>()
+    for scope in scopes {
+        if scope == "openid"
+            || scope == "profile"
+            || scope == "email"
+            || scope == "phone"
+            || scope == "address"
+            || scope == "offline_access"
+        {
+            continue
+        }
+        resource_scopes.push(scope.clone())
+    }
+    if resource_scopes.len() > 0u64 {
+        out = oauth_resource_json_object_set(out, "scopes_supported".clone(), oauthp_encode_string_array(resource_scopes))
+    }
+    let _ = settings
+    out
+}
+
+pub fn mcp_metadata_paths(config: Config) -> (str, str) {
+    let resource: str = mcp_required_resource(config.clone())
+    let mut_resource_path: str = "".clone()
+    match oauthp_url_parse(resource) {
+        .Some(parts) => {
+            mut_resource_path = parts.path.clone()
+            if mut_resource_path == "/" {
+                mut_resource_path = "".clone()
+            }
+            if mut_resource_path.ends_with("/".clone()) && mut_resource_path.len() > 1u64 {
+                mut_resource_path = mut_resource_path[0u64..mut_resource_path.len() - 1u64].clone()
+            }
+        },
+        .None => (),
+    }
+    (
+        MCP_PROTECTED_RESOURCE_METADATA_PATH.clone(),
+        "${MCP_PROTECTED_RESOURCE_METADATA_PATH}${mut_resource_path}".clone(),
+    )
+}
+
+pub fn mcp_metadata_reply(
+    config: Config,
+    method: http.Method,
+    full_path: str,
+) -> Option<Reply> {
+    if !config.features.mcp || !config.mcp.enabled {
+        return Option.None
+    }
+    let (root_path, alias_path): (str, str) = mcp_metadata_paths(config.clone())
+    let request_path: str = full_path.clone()
+    if request_path.ends_with("/".clone()) && request_path.len() > 1u64 {
+        request_path = request_path[0u64..request_path.len() - 1u64].clone()
+    }
+    if request_path != root_path && request_path != alias_path {
+        return Option.None
+    }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return Option.Some(
+            Reply.empty(405u16).with_header("Allow".clone(), "GET, HEAD".clone()),
+        )
+    }
+    let cache_control: str = "public, max-age=15, stale-while-revalidate=15, stale-if-error=86400".clone()
+    if method is http.Method.Head {
+        return Option.Some(
+            Reply.empty(200u16)
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+                .with_added_header("Cache-Control".clone(), cache_control),
+        )
+    }
+    let body: str = mcp_resource_metadata_json(config.clone())
+    Option.Some(
+        oauthp_json_reply(200u16, body)
+            .with_added_header("Cache-Control".clone(), cache_control),
+    )
+}
+
+priv fn mcp_jsonrpc_error_reply(status: u16, code: i64, message: str) -> Reply {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":${code},\"message\":${json_quote(message)}},\"id\":null}".clone()
+    oauthp_json_reply(status, body)
+}
+
+priv fn mcp_challenge_reply(call: Call, resource: str, err: AuthError) -> Reply {
+    let config: Config = call.config.clone()
+    let error_code: str = oauth_resource_error_code_for_challenge(err.clone())
+    let insufficient: bool = err.code == "insufficient_scope".clone()
+    let mut_description: str = err.message.clone()
+    let mut_scope: str = "".clone()
+    if insufficient {
+        let prefix: str = "access token is missing required scope: ".clone()
+        if mut_description.starts_with(prefix.clone()) {
+            mut_scope = mut_description[prefix.len()..mut_description.len()].clone()
+        }
+    } else {
+        let hint_scopes: Vec<str> = if config.mcp.challenge_scopes.len() > 0u64 {
+            config.mcp.challenge_scopes.clone()
+        } else {
+            config.mcp.required_scopes.clone()
+        };
+        if hint_scopes.len() > 0u64 {
+            mut_scope = oauth_token_scope_text(hint_scopes)
+        }
+    }
+    let scheme: str = oauth_resource_presented_scheme(call.clone())
+    let mut_use_dpop: bool = scheme == "DPoP".clone()
+    if !mut_use_dpop
+        && (error_code == "invalid_dpop_proof".clone()
+            || (error_code == "invalid_token".clone()
+                && mut_description.contains("DPoP".clone())))
+    {
+        if scheme == "Bearer".clone() || scheme.is_empty() {
+            mut_use_dpop = true
+        }
+    }
+    let challenge: str = if mut_use_dpop {
+        let dpop_code: str = if error_code.is_empty() {
+            "invalid_token".clone()
+        } else {
+            error_code.clone()
+        };
+        oauth_resource_build_dpop_challenge(
+            config.clone(),
+            dpop_code,
+            mut_description.clone(),
+            mut_scope.clone(),
+        )
+    } else {
+        oauth_resource_build_bearer_challenge(
+            resource.clone(),
+            error_code.clone(),
+            mut_description.clone(),
+            mut_scope.clone(),
+            insufficient,
+        )
+    };
+    let message: str = if mut_description.is_empty() {
+        "Unauthorized".clone()
+    } else {
+        mut_description.clone()
+    };
+    let body: str = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":${json_quote(message)}},\"id\":null}".clone()
+    let status: u16 = if insufficient { 403u16 } else { 401u16 };
+    oauthp_json_reply(status, body)
+        .with_added_header("WWW-Authenticate".clone(), challenge)
+        .with_added_header("Access-Control-Expose-Headers".clone(), "WWW-Authenticate".clone())
+}
+
+pub fn mcp_handle(call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
+    let config: Config = call.config.clone()
+    if !config.features.mcp || !config.mcp.enabled {
+        return Reply.empty(404u16)
+    }
+    let resource: str = mcp_required_resource(config.clone())
+    let required: Vec<str> = config.mcp.required_scopes.clone()
+    let claims_result: Result<str, AuthError> = try {
+        Result.Ok(require_resource(call.clone(), resource.clone(), required)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let claims_json: str = match claims_result {
+        .Ok(value) => value,
+        .Err(err) => return mcp_challenge_reply(call, resource, err),
+    };
+    let input_text: str = call.input.clone()
+    let trimmed: str = input_text.trim().clone()
+    if trimmed.is_empty() {
+        return mcp_jsonrpc_error_reply(400u16, -32700i64, "Parse error".clone())
+    }
+    let parsed: Option<std.json.Value> = oauthp_json_parse(trimmed.clone())
+    let request_value: std.json.Value = match parsed {
+        .Some(.Object { .. }) => match parsed {
+            .Some(value) => value,
+            _ => std.json.Value.Null,
+        },
+        _ => return mcp_jsonrpc_error_reply(400u16, -32700i64, "Parse error".clone()),
+    };
+    let mut_request_value: std.json.Value = request_value.clone()
+    if oauthp_json_str(request_value.clone(), "method".clone()) is Option.None {
+        match oauthp_json_field(request_value.clone(), "body".clone()) {
+            .Some(.Object { .. }) => match oauthp_json_field(request_value, "body".clone()) {
+                .Some(value) => mut_request_value = value,
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    let request_value: std.json.Value = mut_request_value;
+    let id_json: str = match oauthp_json_field(request_value.clone(), "id".clone()) {
+        .Some(value) => value.encode(),
+        .None => "null".clone(),
+    };
+    let method: str = match oauthp_json_str(request_value.clone(), "method".clone()) {
+        .Some(value) => value,
+        .None => "".clone(),
+    };
+    let settings: McpSettings = config.mcp
+    let result_body: str = if method == "tools/call".clone() {
+        "{\"content\":[{\"type\":\"text\",\"text\":\"guarded\"}],\"isError\":false}".clone()
+    } else {
+        "{\"serverInfo\":{\"name\":${json_quote(settings.name.clone())},\"version\":${json_quote(settings.version.clone())}},\"capabilities\":{\"tools\":{}},\"claims\":${claims_json}}".clone()
+    };
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_body}}".clone()
+    oauthp_json_reply(200u16, body)
+}
+
+pub fn mcp_operation(op_id: str) -> bool {
+    op_id == "mcpRequest"
+}
+
+pub fn mcp_handle_op(op_id: str, call: Call) -> Reply needs { sql.Db, std.sys.Clock } {
+    if op_id == "mcpRequest" {
+        mcp_handle(call)
+    } else {
+        Reply.empty(404u16)
+    }
+}
+
+pub fn mcp_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.mcp || !config.mcp.enabled {
+        fail oauthp_provider_error(
+            400u16,
+            "invalid_feature".clone(),
+            "mcp feature is not enabled".clone(),
+        )
+    }
+    let settings: McpSettings = config.mcp
+    match settings.resource.clone() {
+        .Some(resource) => match mcp_resource_error(resource) {
+            .Some(message) => fail oauthp_provider_error(
+                400u16,
+                "invalid_feature".clone(),
+                message,
+            ),
+            .None => (),
+        },
+        .None => fail oauthp_provider_error(
+            400u16,
+            "invalid_feature".clone(),
+            "mcp resource is required".clone(),
+        ),
+    }
+    let errors: Vec<ErrorSpec> = Vec.new<ErrorSpec>()
+    errors.push(ErrorSpec {
+        code: "UNAUTHORIZED".clone(),
+        status: 401u16,
+        message: "Unauthorized".clone(),
+    })
+    errors.push(ErrorSpec {
+        code: "invalid_token".clone(),
+        status: 401u16,
+        message: "Invalid token".clone(),
+    })
+    errors.push(ErrorSpec {
+        code: "insufficient_scope".clone(),
+        status: 403u16,
+        message: "Insufficient scope".clone(),
+    })
+    let op: Operation = Operation {
+        id: "mcpRequest".clone(),
+        method: .Post,
+        path: settings.path.clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "MCPRequestInput".clone(),
+        output_type: "MCPResponseOutput".clone(),
+        handler: .Builtin,
+        errors: errors,
+        ..Operation.default("mcpRequest", .Post, settings.path.clone())
+    }
+    let ops: Vec<Operation> = Vec.new<Operation>()
+    ops.push(op)
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "MCPRequestInput".clone(),
+        fields: [
+            PublicField { name: "body".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "MCPResponseOutput".clone(),
+        fields: Vec.new<PublicField>(),
+    })
+    Feature {
+        name: "mcp".clone(),
+        dependencies: ["oauth_provider".clone()],
+        capabilities: [.Database, .Clock],
+        public_types: types,
+        operations: ops,
+        errors: Vec.new<ErrorSpec>(),
+        ..Feature.new("mcp")
+    }
+}

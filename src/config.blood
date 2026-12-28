@@ -883,6 +883,8 @@ pub struct Features {
     pub siwe: bool = false,
     pub device_authorization: bool = false,
     pub oauth_provider: bool = false,
+    pub mcp: bool = false,
+    pub cimd: bool = false,
     pub admin: bool = false,
     pub anonymous: bool = false,
     pub username: bool = false,
@@ -1385,6 +1387,83 @@ pub fn DeviceAuthorizationSettings.default() -> DeviceAuthorizationSettings {
         verification_uri: Option.None,
         on_request_effects: Vec.new<str>(),
         oauth_provider_device_grant: false,
+    }
+}
+
+
+/// Matched MCP resource-server options. The MCP feature composes the OAuth
+/// provider, binds issued tokens to `resource`, serves RFC 9728 protected
+/// resource metadata, and guards the configured MCP endpoint.
+@derive(Eq)
+pub struct McpSettings {
+    pub enabled: bool,
+    pub resource: Option<str>,
+    pub path: str,
+    pub name: str,
+    pub version: str,
+    pub required_scopes: Vec<str>,
+    pub challenge_scopes: Vec<str>,
+    pub issuer: Option<str>,
+    pub jwks_url: Option<str>,
+    pub refresh_token_reuse_interval_seconds: Option<u64>,
+}
+
+pub fn McpSettings.default() -> McpSettings {
+    McpSettings {
+        enabled: false,
+        resource: Option.None,
+        path: "/mcp".clone(),
+        name: "bloody-auth-mcp".clone(),
+        version: "1.0.0".clone(),
+        required_scopes: Vec.new<str>(),
+        challenge_scopes: Vec.new<str>(),
+        issuer: Option.None,
+        jwks_url: Option.None,
+        refresh_token_reuse_interval_seconds: Option.None,
+    }
+}
+
+/// Matched Client ID Metadata Document (CIMD) draft-02 discovery options.
+/// Network access is provided by the host `http.Client` service; arbitrary
+/// JavaScript fetch/callback options are rejected in favour of typed policy.
+@derive(Eq)
+pub struct CimdSettings {
+    pub enabled: bool,
+    pub metadata_profile: Option<str>,
+    pub metadata_revalidation_interval_seconds: u64,
+    pub metadata_stale_if_error_seconds: Option<u64>,
+    pub max_cache_entries: u64,
+    pub origin_bound_fields: Vec<str>,
+    pub minimum_fetch_interval_seconds: u64,
+    pub maximum_concurrent_fetches: u64,
+    pub maximum_concurrent_fetches_per_origin: u64,
+    pub maximum_fetches_per_minute: u64,
+    pub maximum_fetches_per_origin_per_minute: u64,
+    pub allowed_origins: Option<Vec<str>>,
+    pub allow_cross_origin_jwks: bool,
+    pub cross_origin_jwks_origins: Vec<str>,
+    pub client_store_enabled: bool,
+}
+
+pub fn CimdSettings.default() -> CimdSettings {
+    let origin_fields: Vec<str> = Vec.new<str>()
+    origin_fields.push("post_logout_redirect_uris".clone())
+    CimdSettings {
+        enabled: false,
+        metadata_profile: Option.None,
+        metadata_revalidation_interval_seconds: 3600u64,
+        metadata_stale_if_error_seconds: Option.None,
+        max_cache_entries: 1000u64,
+        origin_bound_fields: origin_fields,
+        minimum_fetch_interval_seconds: 1u64,
+        maximum_concurrent_fetches: 16u64,
+        maximum_concurrent_fetches_per_origin: 4u64,
+        maximum_fetches_per_minute: 120u64,
+        maximum_fetches_per_origin_per_minute: 30u64,
+        allowed_origins: Option.None,
+        allow_cross_origin_jwks: false,
+        cross_origin_jwks_origins: Vec.new<str>(),
+        client_store_enabled: true,
     }
 }
 
@@ -4096,6 +4175,8 @@ pub struct Config {
     pub siwe: SiweSettings = SiweSettings.default(),
     pub device_authorization: DeviceAuthorizationSettings = DeviceAuthorizationSettings.default(),
     pub oauth_provider: OAuthProviderSettings = OAuthProviderSettings.default(),
+    pub mcp: McpSettings = McpSettings.default(),
+    pub cimd: CimdSettings = CimdSettings.default(),
     pub admin: AdminSettings = AdminSettings.default(),
     pub anonymous: AnonymousSettings = AnonymousSettings.default(),
     pub username: UsernameSettings = UsernameSettings.default(),
@@ -4196,6 +4277,8 @@ pub fn Config.default() -> Config {
         siwe: SiweSettings.default(),
         device_authorization: DeviceAuthorizationSettings.default(),
         oauth_provider: OAuthProviderSettings.default(),
+        mcp: McpSettings.default(),
+        cimd: CimdSettings.default(),
         admin: AdminSettings.default(),
         anonymous: AnonymousSettings.default(),
         username: UsernameSettings.default(),
@@ -6960,6 +7043,146 @@ priv fn same_str_vec(left: Vec<str>, right: Vec<str>) -> bool {
     true
 }
 
+priv fn validate_mcp(config: Config) -> () fails { AuthError } {
+    let settings: McpSettings = config.mcp
+    if config.features.mcp != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        if settings != McpSettings.default() {
+            fail invalid_config()
+        }
+        return
+    }
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        fail invalid_config()
+    }
+    match settings.resource.clone() {
+        .Some(resource) => {
+            if mcp_resource_error(resource) != Option.None {
+                fail invalid_config()
+            }
+        },
+        .None => fail invalid_config(),
+    }
+    if settings.path.is_empty()
+        || !settings.path.starts_with("/")
+        || settings.path.contains("?")
+        || settings.path.contains("#")
+        || settings.path.contains(" ")
+    {
+        fail invalid_config()
+    }
+    if settings.name.trim().is_empty() || settings.name.len > 256u64 {
+        fail invalid_config()
+    }
+    if settings.version.trim().is_empty() || settings.version.len > 128u64 {
+        fail invalid_config()
+    }
+    for scope in settings.required_scopes.clone() {
+        if !valid_oauth_scope(scope) {
+            fail invalid_config()
+        }
+    }
+    for scope in settings.challenge_scopes.clone() {
+        if !valid_oauth_scope(scope) {
+            fail invalid_config()
+        }
+    }
+    match settings.issuer.clone() {
+        .Some(issuer) => if issuer.is_empty() || oauthp_url_parse(issuer) is Option.None {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.jwks_url.clone() {
+        .Some(url) => if url.is_empty() || oauthp_url_parse(url) is Option.None {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.refresh_token_reuse_interval_seconds {
+        .Some(seconds) => if seconds > 86_400u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+}
+
+priv fn validate_cimd(config: Config) -> () fails { AuthError } {
+    let settings: CimdSettings = config.cimd
+    if config.features.cimd != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        if settings != CimdSettings.default() {
+            fail invalid_config()
+        }
+        return
+    }
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        fail invalid_config()
+    }
+    match settings.metadata_profile.clone() {
+        .Some(profile) => if profile != "mcp-2026-07-28" {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if settings.metadata_revalidation_interval_seconds > 31_536_000u64 {
+        fail invalid_config()
+    }
+    match settings.metadata_stale_if_error_seconds {
+        .Some(seconds) => if seconds > 86_400u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if settings.max_cache_entries == 0u64 || settings.max_cache_entries > 100_000u64 {
+        fail invalid_config()
+    }
+    if settings.minimum_fetch_interval_seconds > 86_400u64 {
+        fail invalid_config()
+    }
+    if settings.maximum_concurrent_fetches == 0u64
+        || settings.maximum_concurrent_fetches > 1024u64
+        || settings.maximum_concurrent_fetches_per_origin == 0u64
+        || settings.maximum_concurrent_fetches_per_origin > 1024u64
+        || settings.maximum_fetches_per_minute == 0u64
+        || settings.maximum_fetches_per_minute > 100_000u64
+        || settings.maximum_fetches_per_origin_per_minute == 0u64
+        || settings.maximum_fetches_per_origin_per_minute > 100_000u64
+    {
+        fail invalid_config()
+    }
+    for field in settings.origin_bound_fields.clone() {
+        if field.trim().is_empty() || field.len > 128u64 || field.contains(" ") {
+            fail invalid_config()
+        }
+    }
+    match settings.allowed_origins.clone() {
+        .Some(list) => {
+            for origin in list {
+                if !valid_origin(origin.clone()) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    if settings.allow_cross_origin_jwks && settings.cross_origin_jwks_origins.len() == 0u64 {
+        fail invalid_config()
+    }
+    for origin in settings.cross_origin_jwks_origins.clone() {
+        if !valid_origin(origin.clone()) {
+            fail invalid_config()
+        }
+    }
+    if !settings.client_store_enabled {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_captcha(config: Config) -> () fails { AuthError } {
     let settings: CaptchaSettings = config.captcha
     if config.features.captcha != settings.enabled {
@@ -9361,6 +9584,8 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_siwe(config.clone())?
     validate_device_authorization(config.clone())?
     validate_oauth_provider(config.clone())?
+    validate_mcp(config.clone())?
+    validate_cimd(config.clone())?
     validate_captcha(config.clone())?
     validate_haveibeenpwned(config.clone())?
 }
