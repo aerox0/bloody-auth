@@ -1858,6 +1858,10 @@ it("codes phone options and verification policy", { timeout: 600_000 }, async ()
         ).length,
     ).toBe(0);
     await s.db.query(
+      `DELETE FROM "verification" WHERE "identifier" = $1`,
+      [`phone-number-reset-${phone}`],
+    );
+    await s.db.query(
       `INSERT INTO "verification" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt")
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [

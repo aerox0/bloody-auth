@@ -1151,9 +1151,7 @@ scenario("oauth_token grant security", async (s) => {
     raceWinner!.access_token,
   );
   expect(raceIntrospection.status).toBe(200);
-  expect(raceIntrospection.body).toMatchObject({
-    active: expect.any(Boolean),
-  });
+  expect(typeof raceIntrospection.body.active).toBe("boolean");
   if (raceIntrospection.body.active) {
     expect(raceIntrospection.body).toMatchObject({
       client_id: client.client_id,
