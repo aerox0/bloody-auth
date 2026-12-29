@@ -548,21 +548,49 @@ priv fn stripe_api_list_subscriptions(
     customer_id: str,
     status: Option<str>,
 ) -> Result<Vec<std.json.Value>, StripeApiError> needs { http.Client } {
-    let params: Vec<StripeKv> = Vec.new<StripeKv>()
-    params.push(StripeKv { key: "customer".clone(), value: customer_id.clone() })
-    params.push(StripeKv { key: "limit".clone(), value: "100".clone() })
-    match status {
-        .Some(s) => params.push(StripeKv { key: "status".clone(), value: s.clone() }),
-        .None => (),
+    let all: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_after: Option<str> = Option.None
+    let mut_pages: u64 = 0u64
+    while mut_pages < 1000u64 {
+        let params: Vec<StripeKv> = Vec.new<StripeKv>()
+        params.push(StripeKv { key: "customer".clone(), value: customer_id.clone() })
+        params.push(StripeKv { key: "limit".clone(), value: "100".clone() })
+        match status.clone() {
+            .Some(s) => params.push(StripeKv { key: "status".clone(), value: s }),
+            .None => (),
+        }
+        match mut_after.clone() {
+            .Some(cursor) => params.push(StripeKv { key: "starting_after".clone(), value: cursor }),
+            .None => (),
+        }
+        let res: std.json.Value = stripe_api_request(
+            config.clone(),
+            "GET".clone(),
+            "/v1/subscriptions".clone(),
+            params,
+        )?
+        let data: std.json.Value = stripe_json_get(res.clone(), "data".clone()) ?? std.json.Value.Null
+        let page: Vec<std.json.Value> = stripe_json_list(data)
+        let mut_last_id: Option<str> = Option.None
+        for item in page {
+            mut_last_id = stripe_json_str(item.clone(), "id".clone())
+            all.push(item.clone())
+        }
+        let has_more: bool = stripe_json_bool(res, "has_more".clone()) ?? false
+        if !has_more {
+            break
+        }
+        match mut_last_id {
+            .Some(lid) => if lid.is_empty() {
+                break
+            } else {
+                mut_after = Option.Some(lid)
+            },
+            .None => break,
+        }
+        mut_pages += 1u64
     }
-    let res: std.json.Value = stripe_api_request(
-        config,
-        "GET".clone(),
-        "/v1/subscriptions".clone(),
-        params,
-    )?
-    let data: std.json.Value = stripe_json_get(res, "data".clone()) ?? std.json.Value.Null
-    Result.Ok(stripe_json_list(data))
+    Result.Ok(all)
 }
 
 priv fn stripe_api_retrieve_customer(
@@ -599,28 +627,50 @@ priv fn stripe_api_search_or_list_user_customer(
         },
         .Err(_) => (),
     }
-    // Fallback to customers.list when search API is unavailable
-    let list_params: Vec<StripeKv> = [
-        StripeKv { key: "email".clone(), value: email.clone() },
-        StripeKv { key: "limit".clone(), value: "100".clone() },
-    ]
-    match stripe_api_request(config, "GET".clone(), "/v1/customers".clone(), list_params) {
-        .Ok(res) => {
-            let items: Vec<std.json.Value> = stripe_json_list(
-                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
-            )
-            for customer in items {
-                let meta: std.json.Value =
-                    stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
-                let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
-                if ctype != "organization" {
-                    return Option.Some(customer.clone())
+    // Fallback to paginated customers.list when search API is unavailable
+    let mut_after: Option<str> = Option.None
+    let mut_pages: u64 = 0u64
+    while mut_pages < 1000u64 {
+        let list_params: Vec<StripeKv> = Vec.new<StripeKv>()
+        list_params.push(StripeKv { key: "email".clone(), value: email.clone() })
+        list_params.push(StripeKv { key: "limit".clone(), value: "100".clone() })
+        match mut_after.clone() {
+            .Some(cursor) => list_params.push(StripeKv { key: "starting_after".clone(), value: cursor }),
+            .None => (),
+        }
+        match stripe_api_request(config.clone(), "GET".clone(), "/v1/customers".clone(), list_params) {
+            .Ok(res) => {
+                let items: Vec<std.json.Value> = stripe_json_list(
+                    stripe_json_get(res.clone(), "data".clone()) ?? std.json.Value.Null,
+                )
+                let mut_last_id: Option<str> = Option.None
+                for customer in items {
+                    mut_last_id = stripe_json_str(customer.clone(), "id".clone())
+                    let meta: std.json.Value =
+                        stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
+                    let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
+                    if ctype != "organization" {
+                        return Option.Some(customer.clone())
+                    }
                 }
-            }
-            Option.None
-        },
-        .Err(_) => Option.None,
+                let has_more: bool = stripe_json_bool(res, "has_more".clone()) ?? false
+                if !has_more {
+                    return Option.None
+                }
+                match mut_last_id {
+                    .Some(lid) => if lid.is_empty() {
+                        return Option.None
+                    } else {
+                        mut_after = Option.Some(lid)
+                    },
+                    .None => return Option.None,
+                }
+            },
+            .Err(_) => return Option.None,
+        }
+        mut_pages += 1u64
     }
+    Option.None
 }
 
 priv fn stripe_api_search_or_list_org_customer(
@@ -645,27 +695,49 @@ priv fn stripe_api_search_or_list_org_customer(
         },
         .Err(_) => (),
     }
-    let list_params: Vec<StripeKv> = [
-        StripeKv { key: "limit".clone(), value: "100".clone() },
-    ]
-    match stripe_api_request(config, "GET".clone(), "/v1/customers".clone(), list_params) {
-        .Ok(res) => {
-            let items: Vec<std.json.Value> = stripe_json_list(
-                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
-            )
-            for customer in items {
-                let meta: std.json.Value =
-                    stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
-                let oid: str = stripe_json_str(meta.clone(), "organizationId".clone()) ?? ""
-                let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
-                if oid == org_id && ctype == "organization" {
-                    return Option.Some(customer.clone())
+    let mut_after: Option<str> = Option.None
+    let mut_pages: u64 = 0u64
+    while mut_pages < 1000u64 {
+        let list_params: Vec<StripeKv> = Vec.new<StripeKv>()
+        list_params.push(StripeKv { key: "limit".clone(), value: "100".clone() })
+        match mut_after.clone() {
+            .Some(cursor) => list_params.push(StripeKv { key: "starting_after".clone(), value: cursor }),
+            .None => (),
+        }
+        match stripe_api_request(config.clone(), "GET".clone(), "/v1/customers".clone(), list_params) {
+            .Ok(res) => {
+                let items: Vec<std.json.Value> = stripe_json_list(
+                    stripe_json_get(res.clone(), "data".clone()) ?? std.json.Value.Null,
+                )
+                let mut_last_id: Option<str> = Option.None
+                for customer in items {
+                    mut_last_id = stripe_json_str(customer.clone(), "id".clone())
+                    let meta: std.json.Value =
+                        stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
+                    let oid: str = stripe_json_str(meta.clone(), "organizationId".clone()) ?? ""
+                    let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
+                    if oid == org_id && ctype == "organization" {
+                        return Option.Some(customer.clone())
+                    }
                 }
-            }
-            Option.None
-        },
-        .Err(_) => Option.None,
+                let has_more: bool = stripe_json_bool(res, "has_more".clone()) ?? false
+                if !has_more {
+                    return Option.None
+                }
+                match mut_last_id {
+                    .Some(lid) => if lid.is_empty() {
+                        return Option.None
+                    } else {
+                        mut_after = Option.Some(lid)
+                    },
+                    .None => return Option.None,
+                }
+            },
+            .Err(_) => return Option.None,
+        }
+        mut_pages += 1u64
     }
+    Option.None
 }
 
 priv fn stripe_resolve_price(
@@ -1696,6 +1768,269 @@ priv fn stripe_ensure_org_customer(
     customer_id
 }
 
+// --- Multi-item & scheduled upgrade diff helpers ---
+
+@derive(Eq)
+pub struct StripeExistingItem {
+    pub id: str,
+    pub price: str,
+    pub quantity: Option<i64>,
+}
+
+@derive(Eq)
+pub struct StripePriceDelta {
+    pub price: str,
+    pub delta: i64,
+}
+
+@derive(Eq)
+pub struct StripeUpgradeScheduleItem {
+    pub price: str,
+    pub quantity: Option<i64>,
+}
+
+@derive(Eq)
+pub struct StripeUpgradeUpdateItem {
+    pub id: Option<str>,
+    pub price: Option<str>,
+    pub quantity: Option<i64>,
+    pub deleted: bool,
+}
+
+priv fn stripe_delta_add(
+    mut entries: Vec<StripePriceDelta>,
+    price: str,
+    change: i64,
+) -> () {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].price == price {
+            let next_delta: i64 = entries[i].delta + change
+            entries[i] = StripePriceDelta {
+                price: entries[i].price.clone(),
+                delta: next_delta,
+            }
+            return
+        }
+        i += 1u64
+    }
+    entries.push(StripePriceDelta {
+        price: price.clone(),
+        delta: change,
+    })
+}
+
+priv fn stripe_delta_take_one(
+    mut entries: Vec<StripePriceDelta>,
+    price: str,
+) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].price == price && entries[i].delta > 0i64 {
+            let next_delta: i64 = entries[i].delta - 1i64
+            entries[i] = StripePriceDelta {
+                price: entries[i].price.clone(),
+                delta: next_delta,
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Multiset diff of plan line items: old -> -1, new -> +1, zero deltas removed.
+pub fn stripe_compute_line_item_delta(
+    old_items: Vec<StripePlanLineItem>,
+    new_items: Vec<StripePlanLineItem>,
+) -> Vec<StripePriceDelta> {
+    let raw: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    for li in old_items {
+        if !li.price.is_empty() {
+            stripe_delta_add(mut raw, li.price, -1i64)
+        }
+    }
+    for li in new_items {
+        if !li.price.is_empty() {
+            stripe_delta_add(mut raw, li.price, 1i64)
+        }
+    }
+    let out: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    for entry in raw {
+        if entry.delta != 0i64 {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Compute `phases[1].items` for `scheduleAtPeriodEnd`, matching pinned
+/// Better Auth `packages/stripe/src/routes.ts` (`priceMap` takes priority over
+/// base price for seat-only plans, unchanged items preserve existing quantity,
+/// and `lineItemDelta` removes/adds multiset items without duplicates).
+pub fn stripe_compute_schedule_phase_items(
+    current_items: Vec<StripeExistingItem>,
+    stripe_sub_price_id: str,
+    price_id_to_use: str,
+    old_seat_price_opt: Option<str>,
+    new_seat_price_opt: Option<str>,
+    line_item_delta: Vec<StripePriceDelta>,
+    is_auto_managed_seats: bool,
+    is_metered: bool,
+    member_count: i64,
+    requested_seats: i64,
+) -> Vec<StripeUpgradeScheduleItem> {
+    let remove_quota: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    let add_remaining: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    for entry in line_item_delta {
+        if entry.delta < 0i64 {
+            remove_quota.push(StripePriceDelta {
+                price: entry.price.clone(),
+                delta: 0i64 - entry.delta,
+            })
+        } else if entry.delta > 0i64 {
+            add_remaining.push(entry.clone())
+        }
+    }
+    let out: Vec<StripeUpgradeScheduleItem> = Vec.new<StripeUpgradeScheduleItem>()
+    for item in current_items {
+        let pid: str = item.price.clone()
+        if stripe_delta_take_one(mut remove_quota, pid.clone()) {
+            continue
+        }
+        // priceMap takes priority (handles seat-only plans where base price === seat price)
+        let is_seat_replacement: bool = match (old_seat_price_opt.clone(), new_seat_price_opt.clone()) {
+            (.Some(old_sp), .Some(_)) => !old_sp.is_empty() && pid == old_sp,
+            _ => false,
+        }
+        if is_seat_replacement {
+            let new_sp: str = new_seat_price_opt.clone() ?? pid.clone()
+            out.push(StripeUpgradeScheduleItem {
+                price: new_sp,
+                quantity: Option.Some(member_count),
+            })
+            continue
+        }
+        // Replace base plan price
+        if pid == stripe_sub_price_id {
+            let qty: Option<i64> = if is_metered {
+                Option.None
+            } else if is_auto_managed_seats {
+                Option.Some(1i64)
+            } else {
+                Option.Some(requested_seats)
+            }
+            out.push(StripeUpgradeScheduleItem {
+                price: price_id_to_use.clone(),
+                quantity: qty,
+            })
+            continue
+        }
+        // Keep unchanged item as-is, preserving existing quantity
+        out.push(StripeUpgradeScheduleItem {
+            price: pid.clone(),
+            quantity: item.quantity.clone(),
+        })
+        let _ = stripe_delta_take_one(mut add_remaining, pid)
+    }
+    for entry in add_remaining {
+        let mut_k: i64 = 0i64
+        while mut_k < entry.delta {
+            out.push(StripeUpgradeScheduleItem {
+                price: entry.price.clone(),
+                quantity: Option.None,
+            })
+            mut_k += 1i64
+        }
+    }
+    out
+}
+
+/// Compute `items` updates for immediate multi-item upgrades (`POST /v1/subscriptions/:id`),
+/// matching pinned Better Auth `packages/stripe/src/routes.ts`.
+pub fn stripe_compute_immediate_item_updates(
+    current_items: Vec<StripeExistingItem>,
+    stripe_sub_price_id: str,
+    price_id_to_use: str,
+    old_seat_price_opt: Option<str>,
+    new_seat_price_opt: Option<str>,
+    line_item_delta: Vec<StripePriceDelta>,
+    is_auto_managed_seats: bool,
+    is_metered: bool,
+    member_count: i64,
+    requested_seats: i64,
+) -> Vec<StripeUpgradeUpdateItem> {
+    let remove_quota: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    let add_remaining: Vec<StripePriceDelta> = Vec.new<StripePriceDelta>()
+    for entry in line_item_delta {
+        if entry.delta < 0i64 {
+            remove_quota.push(StripePriceDelta {
+                price: entry.price.clone(),
+                delta: 0i64 - entry.delta,
+            })
+        } else if entry.delta > 0i64 {
+            add_remaining.push(entry.clone())
+        }
+    }
+    let out: Vec<StripeUpgradeUpdateItem> = Vec.new<StripeUpgradeUpdateItem>()
+    for si in current_items {
+        let pid: str = si.price.clone()
+        if stripe_delta_take_one(mut remove_quota, pid.clone()) {
+            out.push(StripeUpgradeUpdateItem {
+                id: Option.Some(si.id.clone()),
+                price: Option.None,
+                quantity: Option.None,
+                deleted: true,
+            })
+            continue
+        }
+        let is_seat_replacement: bool = match (old_seat_price_opt.clone(), new_seat_price_opt.clone()) {
+            (.Some(old_sp), .Some(_)) => !old_sp.is_empty() && pid == old_sp,
+            _ => false,
+        }
+        if is_seat_replacement {
+            let new_sp: str = new_seat_price_opt.clone() ?? pid
+            out.push(StripeUpgradeUpdateItem {
+                id: Option.Some(si.id.clone()),
+                price: Option.Some(new_sp),
+                quantity: Option.Some(member_count),
+                deleted: false,
+            })
+            continue
+        }
+        if pid == stripe_sub_price_id {
+            let qty: Option<i64> = if is_metered {
+                Option.None
+            } else if is_auto_managed_seats {
+                Option.Some(1i64)
+            } else {
+                Option.Some(requested_seats)
+            }
+            out.push(StripeUpgradeUpdateItem {
+                id: Option.Some(si.id.clone()),
+                price: Option.Some(price_id_to_use.clone()),
+                quantity: qty,
+                deleted: false,
+            })
+            continue
+        }
+        let _ = stripe_delta_take_one(mut add_remaining, pid)
+    }
+    for entry in add_remaining {
+        let mut_k: i64 = 0i64
+        while mut_k < entry.delta {
+            out.push(StripeUpgradeUpdateItem {
+                id: Option.None,
+                price: Option.Some(entry.price.clone()),
+                quantity: Option.None,
+                deleted: false,
+            })
+            mut_k += 1i64
+        }
+    }
+    out
+}
+
 // --- Route handlers ---
 
 priv fn stripe_handle_webhook(
@@ -2104,6 +2439,28 @@ priv fn stripe_handle_upgrade(
                 },
                 .None => false,
             }
+            let old_seat_price_opt: Option<str> = if seat_price_changed {
+                match old_plan.clone() {
+                    .Some(op) => op.seat_price_id,
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            let new_seat_price_opt: Option<str> = if seat_price_changed {
+                plan.seat_price_id.clone()
+            } else {
+                Option.None
+            }
+            let old_line_items: Vec<StripePlanLineItem> = match old_plan.clone() {
+                .Some(op) => op.line_items,
+                .None => Vec.new<StripePlanLineItem>(),
+            }
+            let line_item_delta: Vec<StripePriceDelta> = stripe_compute_line_item_delta(
+                old_line_items,
+                plan.line_items.clone(),
+            )
+            let has_line_item_delta: bool = line_item_delta.len() > 0u64
             let return_url: str = stripe_get_url(config.clone(), return_url_opt ?? "/")
             let upgrade_url: str = if schedule_at_period_end {
                 let create_params: Vec<StripeKv> = [
@@ -2131,6 +2488,7 @@ priv fn stripe_handle_upgrade(
                 let cur_items: Vec<std.json.Value> = stripe_json_list(
                     stripe_json_get(cur_phase, "items".clone()) ?? std.json.Value.Null,
                 )
+                let cur_phase_inputs: Vec<StripeExistingItem> = Vec.new<StripeExistingItem>()
                 let upd_params: Vec<StripeKv> = Vec.new<StripeKv>()
                 upd_params.push(StripeKv { key: "metadata[source]".clone(), value: "@better-auth/stripe".clone() })
                 upd_params.push(StripeKv { key: "end_behavior".clone(), value: "release".clone() })
@@ -2139,43 +2497,43 @@ priv fn stripe_handle_upgrade(
                 let mut_ci: u64 = 0u64
                 while mut_ci < cur_items.len() {
                     let pid: str = stripe_item_price_id(cur_items[mut_ci].clone()) ?? ""
+                    let qty_opt: Option<i64> = stripe_json_i64(cur_items[mut_ci].clone(), "quantity".clone())
+                    cur_phase_inputs.push(StripeExistingItem {
+                        id: "".clone(),
+                        price: pid.clone(),
+                        quantity: qty_opt.clone(),
+                    })
                     upd_params.push(StripeKv { key: "phases[0][items][${std.text.show(mut_ci)}][price]".clone(), value: pid })
-                    match stripe_json_i64(cur_items[mut_ci].clone(), "quantity".clone()) {
+                    match qty_opt {
                         .Some(q) => upd_params.push(StripeKv { key: "phases[0][items][${std.text.show(mut_ci)}][quantity]".clone(), value: std.text.show(q) }),
                         .None => (),
                     }
                     mut_ci += 1u64
                 }
+                let next_phase_items: Vec<StripeUpgradeScheduleItem> =
+                    stripe_compute_schedule_phase_items(
+                        cur_phase_inputs,
+                        stripe_sub_price_id.clone(),
+                        price_id_to_use.clone(),
+                        old_seat_price_opt,
+                        new_seat_price_opt,
+                        line_item_delta,
+                        is_auto_managed_seats,
+                        is_metered,
+                        member_count,
+                        requested_seats,
+                    )
                 upd_params.push(StripeKv { key: "phases[1][start_date]".clone(), value: std.text.show(end_date) })
                 upd_params.push(StripeKv { key: "phases[1][proration_behavior]".clone(), value: "none".clone() })
                 let mut_ni: u64 = 0u64
-                let mut_k: u64 = 0u64
-                while mut_k < cur_items.len() {
-                    let pid: str = stripe_item_price_id(cur_items[mut_k].clone()) ?? ""
-                    let new_price: str = if pid == stripe_sub_price_id {
-                        price_id_to_use.clone()
-                    } else if seat_price_changed && match old_plan.clone() {
-                        .Some(op) => match op.seat_price_id {
-                            .Some(osp) => osp == pid,
-                            .None => false,
-                        },
-                        .None => false,
-                    } {
-                        plan.seat_price_id.clone() ?? pid
-                    } else {
-                        pid
-                    }
-                    upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][price]".clone(), value: new_price })
-                    if !is_metered {
-                        let qty: i64 = if is_auto_managed_seats {
-                            if seat_price_changed { member_count } else { 1i64 }
-                        } else {
-                            requested_seats
-                        }
-                        upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][quantity]".clone(), value: std.text.show(qty) })
+                while mut_ni < next_phase_items.len() {
+                    let item: StripeUpgradeScheduleItem = next_phase_items[mut_ni].clone()
+                    upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][price]".clone(), value: item.price })
+                    match item.quantity {
+                        .Some(q) => upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][quantity]".clone(), value: std.text.show(q) }),
+                        .None => (),
                     }
                     mut_ni += 1u64
-                    mut_k += 1u64
                 }
                 match stripe_api_request(
                     config.clone(),
@@ -2197,34 +2555,51 @@ priv fn stripe_handle_upgrade(
                     .None => (),
                 }
                 return_url
-            } else if seat_price_changed {
+            } else if seat_price_changed || has_line_item_delta {
                 let items: Vec<std.json.Value> = stripe_sub_items(active_stripe_sub)
+                let cur_sub_inputs: Vec<StripeExistingItem> = Vec.new<StripeExistingItem>()
+                for si in items {
+                    cur_sub_inputs.push(StripeExistingItem {
+                        id: stripe_json_str(si.clone(), "id".clone()) ?? "",
+                        price: stripe_item_price_id(si.clone()) ?? "",
+                        quantity: stripe_json_i64(si, "quantity".clone()),
+                    })
+                }
+                let item_updates: Vec<StripeUpgradeUpdateItem> =
+                    stripe_compute_immediate_item_updates(
+                        cur_sub_inputs,
+                        stripe_sub_price_id.clone(),
+                        price_id_to_use.clone(),
+                        old_seat_price_opt,
+                        new_seat_price_opt,
+                        line_item_delta,
+                        is_auto_managed_seats,
+                        is_metered,
+                        member_count,
+                        requested_seats,
+                    )
                 let upd_params: Vec<StripeKv> = Vec.new<StripeKv>()
                 let pb: str = plan.proration_behavior.clone() ?? "create_prorations"
                 upd_params.push(StripeKv { key: "proration_behavior".clone(), value: pb })
                 let mut_idx: u64 = 0u64
-                let old_sp_id: str = match old_plan {
-                    .Some(op) => op.seat_price_id ?? "",
-                    .None => "".clone(),
-                }
-                let new_sp_id: str = plan.seat_price_id.clone() ?? ""
-                for si in items {
-                    let si_id: str = stripe_json_str(si.clone(), "id".clone()) ?? ""
-                    let si_pid: str = stripe_item_price_id(si) ?? ""
-                    if !old_sp_id.is_empty() && si_pid == old_sp_id {
-                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][id]".clone(), value: si_id })
-                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][price]".clone(), value: new_sp_id.clone() })
-                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][quantity]".clone(), value: std.text.show(member_count) })
-                        mut_idx += 1u64
-                    } else if si_pid == stripe_sub_price_id {
-                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][id]".clone(), value: si_id })
-                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][price]".clone(), value: price_id_to_use.clone() })
-                        if !is_metered {
-                            let qty: i64 = if is_auto_managed_seats { 1i64 } else { requested_seats }
-                            upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][quantity]".clone(), value: std.text.show(qty) })
-                        }
-                        mut_idx += 1u64
+                for upd in item_updates {
+                    match upd.id.clone() {
+                        .Some(si_id) => upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][id]".clone(), value: si_id }),
+                        .None => (),
                     }
+                    if upd.deleted {
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][deleted]".clone(), value: "true".clone() })
+                    } else {
+                        match upd.price.clone() {
+                            .Some(p) => upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][price]".clone(), value: p }),
+                            .None => (),
+                        }
+                        match upd.quantity {
+                            .Some(q) => upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][quantity]".clone(), value: std.text.show(q) }),
+                            .None => (),
+                        }
+                    }
+                    mut_idx += 1u64
                 }
                 match stripe_api_request(
                     config.clone(),
@@ -3253,6 +3628,7 @@ pub fn stripe_before_delete_organization(
     if !config.features.stripe
         || !config.stripe.enabled
         || !config.stripe.organization_enabled
+        || config.organization.disable_organization_deletion
     {
         return
     }
@@ -3275,20 +3651,30 @@ pub fn stripe_before_delete_organization(
         .Some(v) => if v.is_empty() { return } else { v },
         .None => return,
     }
-    // Only enforce once caller is a member (unauthorized callers get normal org 403)
+    // Only enforce once caller is authorized to delete the organization
+    // (mirrors org_delete_inner so unauthorized callers get 403 without calling Stripe).
     let role_opt: Option<str> = try {
         stripe_find_member_role(config.clone(), session_ctx.user.id.clone(), org_id.clone())?
     } catch {
         _ => Option.None,
     }
-    match role_opt {
-        .Some(role_text) => {
-            let roles: Vec<str> = parse_role_list(role_text)
-            if !roles.contains("owner".clone()) && !roles.contains("admin".clone()) {
-                return
-            }
-        },
+    let role_text: str = match role_opt {
+        .Some(rt) => rt,
         .None => return,
+    }
+    let allowed: bool = try {
+        org_has_permission_dynamic(
+            call.clone(),
+            org_id.clone(),
+            role_text,
+            "{\"organization\":[\"delete\"]}".clone(),
+            false,
+        )?
+    } catch {
+        _ => false,
+    }
+    if !allowed {
+        return
     }
     let org_opt: Option<StripeOrgCustomerRow> = try {
         stripe_get_org_customer_row(config.clone(), org_id)?
@@ -3309,7 +3695,7 @@ pub fn stripe_before_delete_organization(
         Option.Some("all".clone()),
     ) {
         .Ok(list) => list,
-        .Err(err) => fail stripe_error(400u16, err.code, err.message),
+        .Err(err) => fail stripe_error(500u16, err.code, err.message),
     }
     for sub in subs {
         let st: str = stripe_json_str(sub, "status".clone()) ?? ""
@@ -3323,6 +3709,60 @@ pub fn stripe_before_delete_organization(
     }
 }
 
+priv fn stripe_resolve_verify_email_user_id(
+    config: Config,
+    call: Call,
+) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    let token: str = match stripe_query_param(call.query.clone(), "token".clone()) {
+        .Some(t) => if t.is_empty() { return Option.None } else { t },
+        .None => return Option.None,
+    }
+    let claims_opt: Option<str> = try {
+        Option.Some(jwt_verify_email(token, config.keys.current.secret.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let claims_text: str = match claims_opt {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(claims_text)?)
+    } catch {
+        _ => Option.None,
+    }
+    let claims: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match stripe_json_str(claims.clone(), "userId".clone()) {
+        .Some(uid) => if !uid.is_empty() {
+            return Option.Some(uid)
+        },
+        .None => (),
+    }
+    let email_candidate: Option<str> = match stripe_json_str(claims.clone(), "updateTo".clone()) {
+        .Some(e) => if !e.is_empty() { Option.Some(e) } else { stripe_json_str(claims, "email".clone()) },
+        .None => stripe_json_str(claims, "email".clone()),
+    }
+    match email_candidate {
+        .Some(email) => if !email.is_empty() {
+            let user_opt: Option<User> = try {
+                find_user_by_email_with_config(config, email)?
+            } catch {
+                _ => Option.None,
+            }
+            match user_opt {
+                .Some(u) => Option.Some(u.id),
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
 /// Post-reply hook wiring `createCustomerOnSignUp`, user email sync, org name
 /// sync, and org seat quantity sync.
 pub fn stripe_after_reply(
@@ -3330,6 +3770,9 @@ pub fn stripe_after_reply(
     move reply: Reply,
 ) -> Reply needs {
     sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
     EmailServices,
     http.Client,
 } {
@@ -3337,22 +3780,28 @@ pub fn stripe_after_reply(
     if !config.features.stripe || !config.stripe.enabled {
         return reply
     }
-    if reply.status < 200u16 || reply.status >= 300u16 {
+    if reply.status < 200u16 || (reply.status >= 300u16 && reply.status != 302u16) {
         return reply
     }
     let path: str = request_path(call.clone())
-    let parsed_reply: Option<std.json.Value> = try {
-        Option.Some(std.json.decode_bytes<std.json.Value>(reply.body.view_of())?)
-    } catch {
-        _ => Option.None,
+    let parsed_reply: Option<std.json.Value> = if reply.status >= 200u16 && reply.status < 300u16 {
+        try {
+            Option.Some(std.json.decode_bytes<std.json.Value>(reply.body.view_of())?)
+        } catch {
+            _ => Option.None,
+        }
+    } else {
+        Option.None
     }
 
     // 1. User creation -> createCustomerOnSignUp
     if config.stripe.create_customer_on_sign_up
+        && reply.status >= 200u16
+        && reply.status < 300u16
         && (path == "/sign-up/email"
             || path == "/sign-in/anonymous"
             || path == "/admin/create-user"
-            || path == "/email-otp/sign-in"
+            || path == "/sign-in/email-otp"
             || path == "/magic-link/verify"
             || path == "/phone-number/verify")
     {
@@ -3392,27 +3841,59 @@ pub fn stripe_after_reply(
         }
     }
 
-    // 2. User email update -> sync email to Stripe customer
+    // 2. User email update -> sync email to Stripe customer (supports 2xx and 302 verify-email redirects)
     if path == "/change-email" || path == "/update-user" || path == "/verify-email" {
-        let user_id_opt: Option<str> = match parsed_reply.clone() {
-            .Some(root) => {
-                let user_node: std.json.Value =
-                    stripe_json_get(root.clone(), "user".clone()) ?? root
-                stripe_json_str(user_node, "id".clone())
-            },
-            .None => Option.None,
+        let is_error_redirect: bool = if reply.status == 302u16 {
+            match reply.header("Location".clone()) {
+                .Some(loc) => loc.contains("?error=".clone()) || loc.contains("&error=".clone()),
+                .None => false,
+            }
+        } else {
+            false
         }
-        match user_id_opt {
-            .Some(uid) => stripe_sync_user_email(config.clone(), uid),
-            .None => match call.principal.clone() {
-                .Some(p) => stripe_sync_user_email(config.clone(), p.user_id),
+        if !is_error_redirect {
+            let mut_uid: Option<str> = match parsed_reply.clone() {
+                .Some(root) => {
+                    let user_node: std.json.Value =
+                        stripe_json_get(root.clone(), "user".clone()) ?? root
+                    stripe_json_str(user_node, "id".clone())
+                },
+                .None => Option.None,
+            }
+            if mut_uid is Option.None {
+                match call.principal.clone() {
+                    .Some(p) => if !p.user_id.is_empty() {
+                        mut_uid = Option.Some(p.user_id)
+                    },
+                    .None => (),
+                }
+            }
+            if mut_uid is Option.None {
+                let (sess_opt, _): (Option<SessionContext>, Vec<Header>) =
+                    optional_session_context(call.clone())
+                match sess_opt {
+                    .Some(s) => mut_uid = Option.Some(s.user.id),
+                    .None => (),
+                }
+            }
+            if mut_uid is Option.None && path == "/verify-email" {
+                mut_uid = stripe_resolve_verify_email_user_id(config.clone(), call.clone())
+            }
+            match mut_uid {
+                .Some(uid) => if !uid.is_empty() {
+                    stripe_sync_user_email(config.clone(), uid)
+                },
                 .None => (),
-            },
+            }
         }
     }
 
     // 3. Organization update -> sync name to Stripe customer
-    if config.stripe.organization_enabled && path == "/organization/update" {
+    if config.stripe.organization_enabled
+        && reply.status >= 200u16
+        && reply.status < 300u16
+        && path == "/organization/update"
+    {
         let org_id_opt: Option<str> = match parsed_reply.clone() {
             .Some(root) => stripe_json_str(root, "id".clone()),
             .None => Option.None,
@@ -3426,10 +3907,12 @@ pub fn stripe_after_reply(
     // 4. Organization member add/remove/accept-invitation -> sync seats
     if config.stripe.organization_enabled
         && config.stripe.subscription_enabled
+        && reply.status >= 200u16
+        && reply.status < 300u16
         && (path == "/organization/remove-member"
             || path == "/organization/accept-invitation"
             || path == "/organization/add-member"
-            || path == "/")
+            || call.op_id == "addMember")
     {
         let mut_org_id: Option<str> = match parsed_reply {
             .Some(root) => {

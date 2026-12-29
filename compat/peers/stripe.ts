@@ -808,14 +808,20 @@ export async function startStripePeer(options: {
         if (pathname === "/v1/customers" && method === "GET") {
           const emailFilter = flatQuery.email;
           const limit = asNumber(flatQuery.limit) ?? 100;
+          const startingAfter = flatQuery.starting_after;
           let list = [...state.customers.values()].filter((c) => !c.deleted);
           if (emailFilter !== undefined) {
             list = list.filter((c) => c.email === emailFilter);
           }
+          if (startingAfter) {
+            const idx = list.findIndex((c) => c.id === startingAfter);
+            list = idx >= 0 ? list.slice(idx + 1) : [];
+          }
+          const page = list.slice(0, limit);
           sendJson(200, {
             object: "list",
-            data: list.slice(0, limit),
-            has_more: false,
+            data: page,
+            has_more: list.length > page.length,
             url: "/v1/customers",
           });
           return;
@@ -1007,6 +1013,7 @@ export async function startStripePeer(options: {
           const customerFilter = flatQuery.customer;
           const statusFilter = flatQuery.status;
           const limit = asNumber(flatQuery.limit) ?? 100;
+          const startingAfter = flatQuery.starting_after;
           let list = [...state.subscriptions.values()];
           if (customerFilter) {
             list = list.filter((s) => s.customer === customerFilter);
@@ -1014,10 +1021,15 @@ export async function startStripePeer(options: {
           if (statusFilter && statusFilter !== "all") {
             list = list.filter((s) => s.status === statusFilter);
           }
+          if (startingAfter) {
+            const idx = list.findIndex((s) => s.id === startingAfter);
+            list = idx >= 0 ? list.slice(idx + 1) : [];
+          }
+          const page = list.slice(0, limit);
           sendJson(200, {
             object: "list",
-            data: list.slice(0, limit),
-            has_more: false,
+            data: page,
+            has_more: list.length > page.length,
             url: "/v1/subscriptions",
           });
           return;

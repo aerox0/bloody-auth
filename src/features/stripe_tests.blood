@@ -170,6 +170,31 @@ test "stripe_webhook_signature_tolerance_and_missing_inputs" {
         },
         .Ok(_) => assert false,
     }
+
+    // Malformed Stripe-Signature headers and negative timestamps -> 400 FAILED_TO_CONSTRUCT_STRIPE_EVENT
+    let malformed_headers: Vec<str> = [
+        "foo=bar".clone(),
+        "v1=${hex.clone()}".clone(),
+        "t=abc,v1=${hex.clone()}".clone(),
+        "t=1700000000".clone(),
+        "t=1700000000,v1=".clone(),
+        "t=-1,v1=${hex.clone()}".clone(),
+    ]
+    for bad_sig in malformed_headers {
+        let bad_res: Result<(), AuthError> = try {
+            verify_stripe_signature(raw.view_of(), bad_sig, secret.clone(), 300u64, ts)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match bad_res {
+            .Err(err) => {
+                assert err.status == 400u16
+                assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+            },
+            .Ok(_) => assert false,
+        }
+    }
 }
 
 test "stripe_plan_lookup_item_resolution_seats_and_search_escape" {
@@ -248,6 +273,49 @@ test "stripe_feature_conditional_routes_and_config_validation" {
         err => Result.Err(err),
     }
     assert bad_url_res is Result.Err { .. }
+
+    // Disabled stripe config rejects non-default customer id columns
+    let disabled_base: Config = Config.default()
+    let disabled_secret: str = "01234567890123456789012345678901".clone()
+    let bad_user_col_cfg: Config = Config {
+        keys: KeyRing.single(disabled_secret.clone()),
+        cookies: CookieSettings {
+            secret: disabled_secret.clone(),
+            ..disabled_base.cookies.clone()
+        },
+        stripe: StripeSettings {
+            user_customer_id_column: "custom_cust_col".clone(),
+            ..StripeSettings.default()
+        },
+        ..disabled_base.clone()
+    }
+    let bad_user_col_res: Result<(), AuthError> = try {
+        validate_config(bad_user_col_cfg)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_user_col_res is Result.Err { .. }
+
+    let bad_org_col_cfg: Config = Config {
+        keys: KeyRing.single(disabled_secret.clone()),
+        cookies: CookieSettings {
+            secret: disabled_secret,
+            ..disabled_base.cookies.clone()
+        },
+        stripe: StripeSettings {
+            organization_customer_id_column: "custom_org_cust_col".clone(),
+            ..StripeSettings.default()
+        },
+        ..disabled_base
+    }
+    let bad_org_col_res: Result<(), AuthError> = try {
+        validate_config(bad_org_col_cfg)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_org_col_res is Result.Err { .. }
 }
 
 priv layer StripeNoTouchDb: sql.Db {
@@ -335,7 +403,7 @@ test "stripe_accept_event_rejects_bad_json_and_v2_thin_events_after_valid_sig" {
 
     // Unknown event type with valid signature succeeds 200 without touching DB
     let unknown_raw: Vec<u8> = std.bytes.of_str("{\"id\":\"evt_unk\",\"object\":\"event\",\"type\":\"invoice.paid\",\"data\":{\"object\":{}}}".clone())
-    let unknown_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str, unknown_raw.view_of(), secret)}"
+    let unknown_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str.clone(), unknown_raw.view_of(), secret.clone())}"
     let unknown_reply: Reply = provide {
         StripeNoTouchDb,
         std.sys.Clock.Fixed,
@@ -343,8 +411,136 @@ test "stripe_accept_event_rejects_bad_json_and_v2_thin_events_after_valid_sig" {
         EmailServices.None,
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
-        accept_event(config, unknown_raw.view_of(), Option.Some(unknown_sig))?
+        accept_event(config.clone(), unknown_raw.view_of(), Option.Some(unknown_sig))?
     }
     assert unknown_reply.status == 200u16
     assert (std.bytes.to_str(unknown_reply.body.view_of()) ?? "") == "{\"success\":true}"
+
+    // Invalid signature under accept_event MUST fail 400 with zero DB touches
+    let sub_raw: Vec<u8> = std.bytes.of_str("{\"id\":\"evt_sub\",\"object\":\"event\",\"type\":\"customer.subscription.updated\",\"data\":{\"object\":{\"id\":\"sub_1\"}}}".clone())
+    let bad_sig_res: Result<Reply, AuthError> = provide {
+        StripeNoTouchDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        EmailServices.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        try {
+            Result.Ok(accept_event(
+                config.clone(),
+                sub_raw.view_of(),
+                Option.Some("t=0,v1=0000000000000000000000000000000000000000000000000000000000000000".clone()),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+    }
+    match bad_sig_res {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Whitespace-reformatted JSON under original signature MUST fail 400 with zero DB touches
+    let orig_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str, sub_raw.view_of(), secret)}"
+    let reformatted_sub: Vec<u8> = std.bytes.of_str("{\n  \"id\": \"evt_sub\",\n  \"object\": \"event\",\n  \"type\": \"customer.subscription.updated\",\n  \"data\": { \"object\": { \"id\": \"sub_1\" } }\n}".clone())
+    let reformatted_res: Result<Reply, AuthError> = provide {
+        StripeNoTouchDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        EmailServices.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        try {
+            Result.Ok(accept_event(config, reformatted_sub.view_of(), Option.Some(orig_sig))?)
+        } catch {
+            err => Result.Err(err),
+        }
+    }
+    match reformatted_res {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "stripe_scheduled_and_immediate_multi_item_upgrade_diffs" {
+    // 1. Scheduled seat-plan upgrade + unchanged item + lineItemDelta (remove old, keep shared, add new)
+    let old_line_items: Vec<StripePlanLineItem> = [
+        StripePlanLineItem { price: "price_addon_old".clone(), quantity: Option.None },
+        StripePlanLineItem { price: "price_addon_shared".clone(), quantity: Option.None },
+    ]
+    let new_line_items: Vec<StripePlanLineItem> = [
+        StripePlanLineItem { price: "price_addon_shared".clone(), quantity: Option.None },
+        StripePlanLineItem { price: "price_addon_new".clone(), quantity: Option.None },
+    ]
+    let delta: Vec<StripePriceDelta> = stripe_compute_line_item_delta(old_line_items, new_line_items)
+    assert delta.len() == 2u64
+
+    let cur_items: Vec<StripeExistingItem> = [
+        StripeExistingItem { id: "si_base".clone(), price: "price_team_base".clone(), quantity: Option.Some(1i64) },
+        StripeExistingItem { id: "si_seat".clone(), price: "price_team_seat".clone(), quantity: Option.Some(3i64) },
+        StripeExistingItem { id: "si_old".clone(), price: "price_addon_old".clone(), quantity: Option.Some(1i64) },
+        StripeExistingItem { id: "si_shared".clone(), price: "price_addon_shared".clone(), quantity: Option.Some(4i64) },
+    ]
+    let sched_items: Vec<StripeUpgradeScheduleItem> = stripe_compute_schedule_phase_items(
+        cur_items.clone(),
+        "price_team_base".clone(),
+        "price_ent_base".clone(),
+        Option.Some("price_team_seat".clone()),
+        Option.Some("price_ent_seat".clone()),
+        delta.clone(),
+        true,
+        false,
+        7i64,
+        1i64,
+    )
+    // Expect: base (qty 1), seat (qty 7), shared (preserved qty 4), new (qty None); old removed
+    assert sched_items.len() == 4u64
+    assert sched_items[0u64] == StripeUpgradeScheduleItem { price: "price_ent_base".clone(), quantity: Option.Some(1i64) }
+    assert sched_items[1u64] == StripeUpgradeScheduleItem { price: "price_ent_seat".clone(), quantity: Option.Some(7i64) }
+    assert sched_items[2u64] == StripeUpgradeScheduleItem { price: "price_addon_shared".clone(), quantity: Option.Some(4i64) }
+    assert sched_items[3u64] == StripeUpgradeScheduleItem { price: "price_addon_new".clone(), quantity: Option.None }
+
+    // 2. Immediate multi-item upgrade emits delete for old, replace for base & seat, add for new (keeps shared untouched)
+    let imm_updates: Vec<StripeUpgradeUpdateItem> = stripe_compute_immediate_item_updates(
+        cur_items,
+        "price_team_base".clone(),
+        "price_ent_base".clone(),
+        Option.Some("price_team_seat".clone()),
+        Option.Some("price_ent_seat".clone()),
+        delta,
+        true,
+        false,
+        7i64,
+        1i64,
+    )
+    assert imm_updates.len() == 4u64
+    assert imm_updates[0u64] == StripeUpgradeUpdateItem { id: Option.Some("si_base".clone()), price: Option.Some("price_ent_base".clone()), quantity: Option.Some(1i64), deleted: false }
+    assert imm_updates[1u64] == StripeUpgradeUpdateItem { id: Option.Some("si_seat".clone()), price: Option.Some("price_ent_seat".clone()), quantity: Option.Some(7i64), deleted: false }
+    assert imm_updates[2u64] == StripeUpgradeUpdateItem { id: Option.Some("si_old".clone()), price: Option.None, quantity: Option.None, deleted: true }
+    assert imm_updates[3u64] == StripeUpgradeUpdateItem { id: Option.None, price: Option.Some("price_addon_new".clone()), quantity: Option.None, deleted: false }
+
+    // 3. Seat-only plan (base price === seat price) prioritizes priceMap -> member_count (not 1)
+    let seat_only_cur: Vec<StripeExistingItem> = [
+        StripeExistingItem { id: "si_only".clone(), price: "price_seat_only_v1".clone(), quantity: Option.Some(2i64) },
+    ]
+    let seat_only_sched: Vec<StripeUpgradeScheduleItem> = stripe_compute_schedule_phase_items(
+        seat_only_cur,
+        "price_seat_only_v1".clone(),
+        "price_seat_only_v2".clone(),
+        Option.Some("price_seat_only_v1".clone()),
+        Option.Some("price_seat_only_v2".clone()),
+        Vec.new<StripePriceDelta>(),
+        true,
+        false,
+        5i64,
+        1i64,
+    )
+    assert seat_only_sched.len() == 1u64
+    assert seat_only_sched[0u64] == StripeUpgradeScheduleItem { price: "price_seat_only_v2".clone(), quantity: Option.Some(5i64) }
 }

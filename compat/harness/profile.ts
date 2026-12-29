@@ -3412,7 +3412,116 @@ export function parseStripeConfig(value: unknown): ProfileStripeConfig {
       new Set(["subscription", "user", "organization"]),
       "stripe.schema",
     );
-    config.schema = structuredClone(value.schema) as ProfileStripeSchemaConfig;
+    const schema: ProfileStripeSchemaConfig = {};
+    const subscriptionFields = new Set([
+      "plan",
+      "referenceId",
+      "stripeCustomerId",
+      "stripeSubscriptionId",
+      "status",
+      "periodStart",
+      "periodEnd",
+      "cancelAtPeriodEnd",
+      "cancelAt",
+      "canceledAt",
+      "endedAt",
+      "seats",
+      "trialStart",
+      "trialEnd",
+      "billingInterval",
+      "stripeScheduleId",
+    ]);
+    if (value.schema.subscription !== undefined) {
+      if (!isPlainRecord(value.schema.subscription)) {
+        throw new TypeError("stripe.schema.subscription must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.subscription,
+        new Set(["modelName", "fields"]),
+        "stripe.schema.subscription",
+      );
+      const subSchema: { modelName?: string; fields?: Record<string, string> } =
+        {};
+      if (value.schema.subscription.modelName !== undefined) {
+        if (
+          typeof value.schema.subscription.modelName !== "string" ||
+          !API_KEY_COLUMN_NAME.test(value.schema.subscription.modelName)
+        ) {
+          throw new TypeError(
+            "stripe.schema.subscription.modelName must be a valid table name",
+          );
+        }
+        subSchema.modelName = value.schema.subscription.modelName;
+      }
+      if (value.schema.subscription.fields !== undefined) {
+        if (!isPlainRecord(value.schema.subscription.fields)) {
+          throw new TypeError(
+            "stripe.schema.subscription.fields must be a plain object",
+          );
+        }
+        const fields: Record<string, string> = {};
+        for (const [canonical, column] of Object.entries(
+          value.schema.subscription.fields,
+        )) {
+          if (!subscriptionFields.has(canonical)) {
+            throw new TypeError(
+              `stripe.schema.subscription.fields.${canonical} is not a subscription field`,
+            );
+          }
+          if (typeof column !== "string" || !API_KEY_COLUMN_NAME.test(column)) {
+            throw new TypeError(
+              `stripe.schema.subscription.fields.${canonical} must be a column name`,
+            );
+          }
+          fields[canonical] = column;
+        }
+        if (Object.keys(fields).length > 0) {
+          subSchema.fields = fields;
+        }
+      }
+      schema.subscription = subSchema;
+    }
+    for (const modelKey of ["user", "organization"] as const) {
+      const modelVal = value.schema[modelKey];
+      if (modelVal !== undefined) {
+        if (!isPlainRecord(modelVal)) {
+          throw new TypeError(`stripe.schema.${modelKey} must be a plain object`);
+        }
+        assertKnownKeys(
+          modelVal,
+          new Set(["fields"]),
+          `stripe.schema.${modelKey}`,
+        );
+        const modelSchema: { fields?: { stripeCustomerId?: string } } = {};
+        if (modelVal.fields !== undefined) {
+          if (!isPlainRecord(modelVal.fields)) {
+            throw new TypeError(
+              `stripe.schema.${modelKey}.fields must be a plain object`,
+            );
+          }
+          assertKnownKeys(
+            modelVal.fields,
+            new Set(["stripeCustomerId"]),
+            `stripe.schema.${modelKey}.fields`,
+          );
+          if (modelVal.fields.stripeCustomerId !== undefined) {
+            if (
+              typeof modelVal.fields.stripeCustomerId !== "string" ||
+              !API_KEY_COLUMN_NAME.test(modelVal.fields.stripeCustomerId)
+            ) {
+              throw new TypeError(
+                `stripe.schema.${modelKey}.fields.stripeCustomerId must be a column name`,
+              );
+            }
+            modelSchema.fields = {
+              stripeCustomerId: modelVal.fields.stripeCustomerId,
+            };
+          }
+        }
+        schema[modelKey] = modelSchema;
+      }
+    }
+    config.schema = schema;
   }
   return config;
 }

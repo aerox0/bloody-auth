@@ -291,6 +291,19 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       );
       expect(createCalls).toHaveLength(1);
 
+      // Changing email via HTTP /change-email syncs the new email to Stripe customer
+      const changedEmail = `changed-${randomBytes(4).toString("hex")}@example.test`;
+      const changeEmailRes = await postJson(
+        s.b,
+        s.profile.origin,
+        "/change-email",
+        { newEmail: changedEmail },
+        { cookie: user.cookie },
+      );
+      expect(changeEmailRes.status).toBe(200);
+      const syncedCustomer = peer.customers.find((c) => c.id === customerId);
+      expect(syncedCustomer?.email).toBe(changedEmail);
+
       // Search API fallback to customers.list when search fails
       peer.configure({ disableSearch: true });
       const user2 = await signUpUser(s.b, s.profile.origin, "fallback");
@@ -436,7 +449,27 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       expect(portalBody.url).toContain("/billing-portal/bps_");
       expect(portalBody.redirect).toBe(false);
 
-      // 5. POST /subscription/cancel on s.a returns cancel billing portal URL
+      // 5. POST /subscription/cancel ownership check: another user cannot cancel user's subscription
+      const otherUser = await signUpUser(s.b, s.profile.origin, "other-cancel");
+      peer.clearRequests();
+      const stealCancel = await postJson(
+        s.b,
+        s.profile.origin,
+        "/subscription/cancel",
+        {
+          subscriptionId: stripeSubId,
+          returnUrl: "/account",
+          disableRedirect: true,
+        },
+        { cookie: otherUser.cookie },
+      );
+      expect(stealCancel.status).toBe(400);
+      expect(((await stealCancel.json()) as { code?: string }).code).toBe(
+        "SUBSCRIPTION_NOT_FOUND",
+      );
+      expect(peer.requests).toHaveLength(0);
+
+      // POST /subscription/cancel on s.a returns cancel billing portal URL
       const cancel = await postJson(
         s.a,
         s.profile.origin,
@@ -500,6 +533,34 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       }>;
       expect(afterRestoreRows[0]?.cancelAtPeriodEnd).toBe(false);
 
+      // Restore clearing explicit cancel_at timestamp (in addition to cancel_at_period_end)
+      stripeSub.cancel_at = Math.floor(Date.now() / 1000) + 86_400;
+      stripeSub.canceled_at = Math.floor(Date.now() / 1000);
+      const cancelAtEvt = buildStripeEvent("customer.subscription.updated", {
+        ...stripeSub,
+      });
+      expect(
+        (await sendSignedWebhook(s.b, JSON.stringify(cancelAtEvt))).status,
+      ).toBe(200);
+      const restoreCancelAt = await postJson(
+        s.a,
+        s.profile.origin,
+        "/subscription/restore",
+        {},
+        { cookie: user.cookie },
+      );
+      expect(restoreCancelAt.status).toBe(200);
+      const restoredCancelAtBody = (await restoreCancelAt.json()) as {
+        cancel_at: number | null;
+      };
+      expect(restoredCancelAtBody.cancel_at).toBeNull();
+      expect(peer.getSubscription(stripeSubId)?.cancel_at).toBeNull();
+      const dbAfterCancelAtRestore = await s.db.query<{ cancelAt: Date | null }>(
+        'SELECT "cancelAt" FROM "public"."subscription" WHERE "stripeSubscriptionId" = $1',
+        [stripeSubId],
+      );
+      expect(dbAfterCancelAtRestore.rows[0]?.cancelAt).toBeNull();
+
       // Scheduled upgrade at period end + restore releasing the schedule
       const scheduled = await postJson(
         s.a,
@@ -540,6 +601,25 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       expect(immediateChange.status).toBe(200);
       const immediateBody = (await immediateChange.json()) as { url: string };
       expect(immediateBody.url).toContain("/billing-portal/bps_");
+
+      // Stale/canceled Stripe subscription cleanup during POST /subscription/cancel
+      stripeSub.status = "canceled";
+      const staleCancel = await postJson(
+        s.a,
+        s.profile.origin,
+        "/subscription/cancel",
+        { returnUrl: "/account", disableRedirect: true },
+        { cookie: user.cookie },
+      );
+      expect(staleCancel.status).toBe(400);
+      expect(((await staleCancel.json()) as { code?: string }).code).toBe(
+        "SUBSCRIPTION_NOT_FOUND",
+      );
+      const staleRows = await s.db.query(
+        'SELECT "id" FROM "public"."subscription" WHERE "stripeSubscriptionId" = $1',
+        [stripeSubId],
+      );
+      expect(staleRows.rows).toHaveLength(0);
     });
   });
 
@@ -757,6 +837,135 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
           ?.quantity,
       ).toBe(2);
 
+      // Authorized owner organization billing portal returns 200 URL
+      const orgPortal = await postJson(
+        s.a,
+        s.profile.origin,
+        "/subscription/billing-portal",
+        {
+          customerType: "organization",
+          referenceId: org.id,
+          returnUrl: "/org-billing",
+          disableRedirect: true,
+        },
+        { cookie: owner.cookie },
+      );
+      expect(orgPortal.status).toBe(200);
+      const orgPortalBody = (await orgPortal.json()) as {
+        url: string;
+        redirect: boolean;
+      };
+      expect(orgPortalBody.url).toContain("/billing-portal/bps_");
+      expect(orgPortalBody.redirect).toBe(false);
+
+      // Invite an admin member (admin has no organization:delete permission)
+      const adminUser = await signUpUser(s.a, s.profile.origin, "org-admin");
+      const invAdmin = await postJson(
+        s.a,
+        s.profile.origin,
+        "/organization/invite-member",
+        { organizationId: org.id, email: adminUser.email, role: "admin" },
+        { cookie: owner.cookie },
+      );
+      expect(invAdmin.status).toBe(200);
+      const invAdminBody = (await invAdmin.json()) as { id: string };
+      expect(
+        (
+          await postJson(
+            s.b,
+            s.profile.origin,
+            "/organization/accept-invitation",
+            { invitationId: invAdminBody.id },
+            { cookie: adminUser.cookie },
+          )
+        ).status,
+      ).toBe(200);
+      // Now org has 3 members (owner, memberUser, adminUser)
+      expect(
+        stripeTeamSub.items.data.find((i) => i.price.id === "price_team_seat")
+          ?.quantity,
+      ).toBe(3);
+
+      // Scheduled seat-plan + lineItems upgrade (team -> enterprise):
+      // base qty=1, seat qty=3 (memberCount), shared addon kept, old addon removed, new addon added
+      const schedOrgUpgrade = await postJson(
+        s.a,
+        s.profile.origin,
+        "/subscription/upgrade",
+        {
+          plan: "enterprise",
+          customerType: "organization",
+          referenceId: org.id,
+          scheduleAtPeriodEnd: true,
+          returnUrl: "/org-billing",
+          disableRedirect: true,
+        },
+        { cookie: owner.cookie },
+      );
+      expect(schedOrgUpgrade.status).toBe(200);
+      expect(peer.schedules).toHaveLength(1);
+      const phase1Items = peer.schedules[0]?.phases[1]?.items ?? [];
+      expect(phase1Items.find((i) => i.price === "price_enterprise_base")?.quantity).toBe(1);
+      expect(phase1Items.find((i) => i.price === "price_enterprise_seat")?.quantity).toBe(3);
+      expect(phase1Items.some((i) => i.price === "price_shared_addon")).toBe(true);
+      expect(phase1Items.some((i) => i.price === "price_ent_addon_b")).toBe(true);
+      expect(phase1Items.some((i) => i.price === "price_team_addon_a")).toBe(false);
+
+      // Immediate multi-item upgrade (releases schedule & applies seat + lineItemDelta directly)
+      const immOrgUpgrade = await postJson(
+        s.b,
+        s.profile.origin,
+        "/subscription/upgrade",
+        {
+          plan: "enterprise",
+          customerType: "organization",
+          referenceId: org.id,
+          returnUrl: "/org-billing",
+          disableRedirect: true,
+        },
+        { cookie: owner.cookie },
+      );
+      expect(immOrgUpgrade.status).toBe(200);
+      const updatedItems = stripeTeamSub.items.data;
+      expect(updatedItems.find((i) => i.price.id === "price_enterprise_base")?.quantity).toBe(1);
+      expect(updatedItems.find((i) => i.price.id === "price_enterprise_seat")?.quantity).toBe(3);
+      expect(updatedItems.some((i) => i.price.id === "price_shared_addon")).toBe(true);
+      expect(updatedItems.some((i) => i.price.id === "price_ent_addon_b")).toBe(true);
+      expect(updatedItems.some((i) => i.price.id === "price_team_addon_a")).toBe(false);
+
+      // Unauthorized admin attempting /organization/delete gets 403 WITHOUT calling Stripe
+      peer.clearRequests();
+      const adminDel = await postJson(
+        s.b,
+        s.profile.origin,
+        "/organization/delete",
+        { organizationId: org.id },
+        { cookie: adminUser.cookie },
+      );
+      expect(adminDel.status).toBe(403);
+      expect(((await adminDel.json()) as { code?: string }).code).toBe(
+        "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION",
+      );
+      expect(peer.requests).toHaveLength(0);
+
+      // Stripe API failure during authorized owner delete guard maps to 500
+      peer.setFault({
+        method: "GET",
+        pathExact: "/v1/subscriptions",
+        status: 500,
+        code: "api_error",
+        message: "Stripe list failed",
+        once: true,
+      });
+      const faultDel = await postJson(
+        s.a,
+        s.profile.origin,
+        "/organization/delete",
+        { organizationId: org.id },
+        { cookie: owner.cookie },
+      );
+      expect(faultDel.status).toBe(500);
+
       // Organization deletion MUST be blocked while Stripe subscription is active
       const blockedDel = await postJson(
         s.b,
@@ -813,6 +1022,22 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       expect(((await noSig.json()) as { code?: string }).code).toBe(
         "STRIPE_SIGNATURE_NOT_FOUND",
       );
+
+      // Malformed Stripe-Signature headers & negative timestamps -> 400 FAILED_TO_CONSTRUCT_STRIPE_EVENT
+      const malformedRaw = JSON.stringify(buildStripeEvent("invoice.paid", { id: "in_bad" }));
+      for (const badHeader of [
+        "foo=bar",
+        `v1=${"a".repeat(64)}`,
+        `t=abc,v1=${"a".repeat(64)}`,
+        "t=1700000000",
+        `t=-1,v1=${"a".repeat(64)}`,
+      ]) {
+        const res = await sendSignedWebhook(s.a, malformedRaw, badHeader);
+        expect(res.status, badHeader).toBe(400);
+        expect(((await res.json()) as { code?: string }).code, badHeader).toBe(
+          "FAILED_TO_CONSTRUCT_STRIPE_EVENT",
+        );
+      }
 
       // Expired timestamp (beyond 60s tolerance) -> 400 FAILED_TO_CONSTRUCT_STRIPE_EVENT
       const oldEvent = buildStripeEvent("invoice.paid", { id: "in_old" });
@@ -1334,6 +1559,34 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
         apiKeyEnv: "K",
         webhookSecretEnv: "W",
         webhookToleranceSeconds: 100_000,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseStripeConfig({
+        apiKeyEnv: "K",
+        webhookSecretEnv: "W",
+        schema: { subscription: { modelName: 123 as unknown as string } },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseStripeConfig({
+        apiKeyEnv: "K",
+        webhookSecretEnv: "W",
+        schema: { subscription: { fields: { unknownField: "col" } } },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseStripeConfig({
+        apiKeyEnv: "K",
+        webhookSecretEnv: "W",
+        schema: { subscription: { fields: { plan: "bad col!" } } },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseStripeConfig({
+        apiKeyEnv: "K",
+        webhookSecretEnv: "W",
+        schema: { user: { fields: { stripeCustomerId: 42 as unknown as string } } },
       }),
     ).toThrow();
 

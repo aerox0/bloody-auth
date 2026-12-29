@@ -58,6 +58,10 @@ export function defaultStripePlans(): ProfileStripePlanConfig[] {
       seatPriceId: "price_team_seat",
       prorationBehavior: "create_prorations",
       limits: { projects: 200, seats: 25 },
+      lineItems: [
+        { price: "price_team_addon_a" },
+        { price: "price_shared_addon" },
+      ],
     },
     {
       name: "enterprise",
@@ -65,6 +69,10 @@ export function defaultStripePlans(): ProfileStripePlanConfig[] {
       seatPriceId: "price_enterprise_seat",
       prorationBehavior: "always_invoice",
       limits: { projects: 1000, seats: 500 },
+      lineItems: [
+        { price: "price_shared_addon" },
+        { price: "price_ent_addon_b" },
+      ],
     },
   ];
 }
@@ -116,6 +124,12 @@ export const stripeProfile: Profile = {
   id: "stripe",
   options: {
     ...defaultProfile.options,
+    user: {
+      changeEmail: {
+        enabled: true,
+        updateEmailWithoutVerification: true,
+      },
+    },
     advanced: {
       ...defaultProfile.options.advanced,
       disableOriginCheck: false,
