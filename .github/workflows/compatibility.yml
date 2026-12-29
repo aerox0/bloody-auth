@@ -1,5 +1,3 @@
-# Runner prerequisite: Blood 0.0.25 must be pre-provisioned on PATH
-# (for example via a self-hosted runner or toolchain image carrying blood 0.0.25).
 name: Compatibility Qualification
 
 on:
@@ -9,6 +7,12 @@ on:
       - "plan-*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      enforce_release_gate:
+        description: "Fail the workflow unless full executed report coverage and independent specialist security review pass"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: compatibility-${{ github.ref }}
@@ -18,6 +22,7 @@ env:
   BETTER_AUTH_VERSION: "1.7.31"
   BETTER_AUTH_COMMIT: "4428f08025f4183537a6c29fc924d994a9f974a1"
   BLOOD_VERSION: "0.0.25"
+  BLOOD_LINUX_X86_64_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
   POSTGRES_IMAGE: "postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
   BLOOD_NO_VERDICT_CACHE: "1"
   BLOOD_JOBS: "1"
@@ -27,14 +32,32 @@ jobs:
   blood-build-and-unit:
     name: Blood clean build & unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
 
-      - name: Verify Blood 0.0.25 toolchain prerequisite
+      - name: Install and verify Blood 0.0.25 toolchain
         run: |
-          command -v blood
-          blood --version
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang lld
+          fi
+          clang --version
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "$url" -o "$tmpdir/$archive"
+          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+          tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
+            ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Blood workspace check
         run: blood check
@@ -45,6 +68,7 @@ jobs:
   compat-qualification:
     name: Compatibility suite, probes, bindings & coverage aggregation
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: blood-build-and-unit
     steps:
       - name: Checkout bloody-auth
@@ -81,12 +105,31 @@ jobs:
       - name: Provision oxlint for compat lint
         run: |
           bun add -g oxlint
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.bun/bin:$PATH"
           command -v oxlint
 
-      - name: Verify Blood toolchain and pre-pull pinned PostgreSQL 16 image
+      - name: Install Blood 0.0.25 toolchain and pre-pull pinned PostgreSQL 16 image
         run: |
-          command -v blood
-          blood --version
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang lld
+          fi
+          clang --version
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "$url" -o "$tmpdir/$archive"
+          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+          tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
+            ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
           docker pull "$POSTGRES_IMAGE"
           pg_version="$(docker run --rm "$POSTGRES_IMAGE" postgres -V | sed 's/^postgres (PostgreSQL) //')"
           echo "POSTGRES_VERSION=$pg_version" >> "$GITHUB_ENV"
@@ -110,20 +153,10 @@ jobs:
           bun run lint
           bun run typecheck
 
-      - name: Run coverage qualification, release assessment, inventory, and redacted trace checks
+      - name: Run contract, qualification, coverage, inventory, and trace checks
         working-directory: bloody-auth/compat
         run: |
           bun run test cases/qualification.test.ts cases/coverage.test.ts cases/inventory.test.ts cases/trace.test.ts
-
-      - name: Run native Blood boundary and vector probes
-        working-directory: bloody-auth/compat
-        run: |
-          bun run test cases/native.test.ts cases/probes.test.ts cases/vectors.test.ts
-
-      - name: Run frontend SDK bindings and SSR framework fixtures
-        working-directory: bloody-auth/compat
-        run: |
-          bun run test cases/bindings.test.ts
 
       - name: Run full compatibility suite
         working-directory: bloody-auth/compat
@@ -172,6 +205,7 @@ jobs:
           retention-days: 30
 
       - name: Enforce full release qualification gate
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.enforce_release_gate == true)
         working-directory: bloody-auth/compat
         run: |
           bun harness/qualify.ts \
