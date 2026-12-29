@@ -1308,6 +1308,43 @@ export type ProfileStripeConfig = {
   schema?: ProfileStripeSchemaConfig;
 };
 
+export type ProfileI18nDetection = "header" | "cookie" | "session" | "callback";
+
+export type ProfileI18nCallback =
+  | { kind: "header"; name: string }
+  | { kind: "query"; name: string }
+  | { kind: "fixed"; locale: string };
+
+export type ProfileI18nConfig = {
+  translations: Record<string, Record<string, string>>;
+  defaultLocale?: string;
+  detection?: ProfileI18nDetection[];
+  localeCookie?: string;
+  userLocaleField?: string;
+  callback?: ProfileI18nCallback;
+};
+
+export type ProfileOpenApiTheme =
+  | "alternate"
+  | "default"
+  | "moon"
+  | "purple"
+  | "solarized"
+  | "bluePlanet"
+  | "saturn"
+  | "kepler"
+  | "mars"
+  | "deepSpace"
+  | "laserwave"
+  | "none";
+
+export type ProfileOpenApiConfig = {
+  path?: string;
+  disableDefaultReference?: boolean;
+  theme?: ProfileOpenApiTheme;
+  nonce?: string;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1325,6 +1362,8 @@ export type Profile = {
   expo?: ProfileExpoConfig;
   electron?: ProfileElectronConfig;
   stripe?: ProfileStripeConfig;
+  i18n?: ProfileI18nConfig;
+  openApi?: ProfileOpenApiConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
@@ -1390,6 +1429,8 @@ const PROFILE_KEYS = new Set([
   "expo",
   "electron",
   "stripe",
+  "i18n",
+  "openApi",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -1436,6 +1477,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "expo",
   "electron",
   "stripe",
+  "i18n",
+  "openApi",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -3524,6 +3567,247 @@ export function parseStripeConfig(value: unknown): ProfileStripeConfig {
     config.schema = schema;
   }
   return config;
+}
+
+const I18N_DETECTION_STRATEGIES = new Set<ProfileI18nDetection>([
+  "header",
+  "cookie",
+  "session",
+  "callback",
+]);
+
+const OPEN_API_THEMES = new Set<ProfileOpenApiTheme>([
+  "alternate",
+  "default",
+  "moon",
+  "purple",
+  "solarized",
+  "bluePlanet",
+  "saturn",
+  "kepler",
+  "mars",
+  "deepSpace",
+  "laserwave",
+  "none",
+]);
+
+const I18N_LOCALE_TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
+const I18N_CODE_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const I18N_COOKIE_TOKEN = /^[^\x00-\x20\x7f;=]{1,128}$/;
+const I18N_HEADER_TOKEN = /^[A-Za-z0-9-]{1,128}$/;
+const I18N_FIELD_TOKEN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const OPEN_API_NONCE_TOKEN = /^[^\x00-\x20\x7f"'<>\\`]{1,256}$/;
+
+export function parseI18nConfig(value: unknown): ProfileI18nConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile i18n must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "translations",
+      "defaultLocale",
+      "detection",
+      "localeCookie",
+      "userLocaleField",
+      "callback",
+    ]),
+    "i18n",
+  );
+  rejectCallbackValue(value, "i18n");
+  if (!isPlainRecord(value.translations)) {
+    throw new TypeError("i18n.translations must be a plain object");
+  }
+  const localeEntries = Object.entries(value.translations);
+  if (localeEntries.length === 0) {
+    throw new TypeError(
+      "i18n plugin: translations object is empty. At least one locale must be provided.",
+    );
+  }
+  const translations: Record<string, Record<string, string>> = {};
+  for (const [locale, dict] of localeEntries) {
+    if (!I18N_LOCALE_TOKEN.test(locale)) {
+      throw new TypeError(`i18n.translations locale "${locale}" is invalid`);
+    }
+    if (!isPlainRecord(dict)) {
+      throw new TypeError(
+        `i18n.translations.${locale} must be a plain object`,
+      );
+    }
+    const parsedDict: Record<string, string> = {};
+    for (const [code, message] of Object.entries(dict)) {
+      if (!I18N_CODE_TOKEN.test(code)) {
+        throw new TypeError(
+          `i18n.translations.${locale}.${code} error code is invalid`,
+        );
+      }
+      if (
+        typeof message !== "string" ||
+        message.length > 4096 ||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)
+      ) {
+        throw new TypeError(
+          `i18n.translations.${locale}.${code} must be a bounded printable string`,
+        );
+      }
+      parsedDict[code] = message;
+    }
+    translations[locale] = parsedDict;
+  }
+  const result: ProfileI18nConfig = { translations };
+  if (value.defaultLocale !== undefined) {
+    if (
+      typeof value.defaultLocale !== "string" ||
+      !I18N_LOCALE_TOKEN.test(value.defaultLocale)
+    ) {
+      throw new TypeError("i18n.defaultLocale must be a valid locale token");
+    }
+    result.defaultLocale = value.defaultLocale;
+  }
+  if (value.detection !== undefined) {
+    if (!Array.isArray(value.detection)) {
+      throw new TypeError("i18n.detection must be an array");
+    }
+    const detection: ProfileI18nDetection[] = [];
+    for (const strategy of value.detection) {
+      if (
+        typeof strategy !== "string" ||
+        !I18N_DETECTION_STRATEGIES.has(strategy as ProfileI18nDetection)
+      ) {
+        throw new TypeError(
+          `i18n.detection contains unsupported strategy "${String(strategy)}"`,
+        );
+      }
+      detection.push(strategy as ProfileI18nDetection);
+    }
+    result.detection = detection;
+  }
+  if (value.localeCookie !== undefined) {
+    if (
+      typeof value.localeCookie !== "string" ||
+      !I18N_COOKIE_TOKEN.test(value.localeCookie)
+    ) {
+      throw new TypeError("i18n.localeCookie must be a valid cookie name");
+    }
+    result.localeCookie = value.localeCookie;
+  }
+  if (value.userLocaleField !== undefined) {
+    if (
+      typeof value.userLocaleField !== "string" ||
+      !I18N_FIELD_TOKEN.test(value.userLocaleField)
+    ) {
+      throw new TypeError(
+        "i18n.userLocaleField must be a valid identifier",
+      );
+    }
+    result.userLocaleField = value.userLocaleField;
+  }
+  if (value.callback !== undefined) {
+    if (!isPlainRecord(value.callback)) {
+      throw new TypeError("i18n.callback must be a plain object");
+    }
+    rejectCallbackValue(value.callback, "i18n.callback");
+    const kind = value.callback.kind;
+    if (kind === "header") {
+      assertKnownKeys(value.callback, new Set(["kind", "name"]), "i18n.callback");
+      if (
+        typeof value.callback.name !== "string" ||
+        !I18N_HEADER_TOKEN.test(value.callback.name)
+      ) {
+        throw new TypeError(
+          "i18n.callback.name must be a valid HTTP header name",
+        );
+      }
+      result.callback = { kind: "header", name: value.callback.name };
+    } else if (kind === "query") {
+      assertKnownKeys(value.callback, new Set(["kind", "name"]), "i18n.callback");
+      if (
+        typeof value.callback.name !== "string" ||
+        !/^[A-Za-z0-9_.-]{1,128}$/.test(value.callback.name)
+      ) {
+        throw new TypeError(
+          "i18n.callback.name must be a valid query parameter name",
+        );
+      }
+      result.callback = { kind: "query", name: value.callback.name };
+    } else if (kind === "fixed") {
+      assertKnownKeys(
+        value.callback,
+        new Set(["kind", "locale"]),
+        "i18n.callback",
+      );
+      if (
+        typeof value.callback.locale !== "string" ||
+        !I18N_LOCALE_TOKEN.test(value.callback.locale)
+      ) {
+        throw new TypeError(
+          "i18n.callback.locale must be a valid locale token",
+        );
+      }
+      result.callback = { kind: "fixed", locale: value.callback.locale };
+    } else {
+      throw new TypeError(
+        `i18n.callback.kind must be "header", "query", or "fixed"`,
+      );
+    }
+  }
+  return result;
+}
+
+export function parseOpenApiConfig(value: unknown): ProfileOpenApiConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile openApi must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set(["path", "disableDefaultReference", "theme", "nonce"]),
+    "openApi",
+  );
+  rejectCallbackValue(value, "openApi");
+  const result: ProfileOpenApiConfig = {};
+  if (value.path !== undefined) {
+    if (
+      typeof value.path !== "string" ||
+      !value.path.startsWith("/") ||
+      value.path.length > 256 ||
+      /[\x00-\x20\x7f?#]/.test(value.path) ||
+      value.path === "/open-api/generate-schema"
+    ) {
+      throw new TypeError(
+        "openApi.path must be a valid route path starting with '/'",
+      );
+    }
+    result.path = value.path;
+  }
+  if (value.disableDefaultReference !== undefined) {
+    if (typeof value.disableDefaultReference !== "boolean") {
+      throw new TypeError("openApi.disableDefaultReference must be a boolean");
+    }
+    result.disableDefaultReference = value.disableDefaultReference;
+  }
+  if (value.theme !== undefined) {
+    if (
+      typeof value.theme !== "string" ||
+      !OPEN_API_THEMES.has(value.theme as ProfileOpenApiTheme)
+    ) {
+      throw new TypeError(
+        `openApi.theme must be a supported Scalar theme`,
+      );
+    }
+    result.theme = value.theme as ProfileOpenApiTheme;
+  }
+  if (value.nonce !== undefined) {
+    if (
+      typeof value.nonce !== "string" ||
+      !OPEN_API_NONCE_TOKEN.test(value.nonce)
+    ) {
+      throw new TypeError(
+        "openApi.nonce must be a safe non-empty CSP nonce token",
+      );
+    }
+    result.nonce = value.nonce;
+  }
+  return result;
 }
 
 export function parseOneTimeTokenConfig(
@@ -12567,6 +12851,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.stripe !== undefined) {
     reference.stripe = parseStripeConfig(profile.stripe);
   }
+  if (profile.i18n !== undefined) {
+    reference.i18n = parseI18nConfig(profile.i18n);
+  }
+  if (profile.openApi !== undefined) {
+    reference.openApi = parseOpenApiConfig(profile.openApi);
+  }
   if (profile.bearer !== undefined) {
     reference.bearer = parseBearerConfig(profile.bearer);
   }
@@ -12675,6 +12965,8 @@ export function validateReferenceProfile(
   if (value.expo !== undefined) parseExpoConfig(value.expo);
   if (value.electron !== undefined) parseElectronConfig(value.electron);
   if (value.stripe !== undefined) parseStripeConfig(value.stripe);
+  if (value.i18n !== undefined) parseI18nConfig(value.i18n);
+  if (value.openApi !== undefined) parseOpenApiConfig(value.openApi);
   if (value.bearer !== undefined) parseBearerConfig(value.bearer);
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);

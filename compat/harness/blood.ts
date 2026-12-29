@@ -25,6 +25,8 @@ import {
   parseExpoConfig,
   parseElectronConfig,
   parseStripeConfig,
+  parseI18nConfig,
+  parseOpenApiConfig,
   parseBearerConfig,
   parseOneTimeTokenConfig,
   parseApiKeyConfig,
@@ -3256,6 +3258,12 @@ function hostConfigToml(
       : undefined;
   const stripeConfig =
     profile.stripe !== undefined ? parseStripeConfig(profile.stripe) : undefined;
+  const i18nConfig =
+    profile.i18n !== undefined ? parseI18nConfig(profile.i18n) : undefined;
+  const openApiConfig =
+    profile.openApi !== undefined
+      ? parseOpenApiConfig(profile.openApi)
+      : undefined;
   const apiKeyConfig =
     profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
   const jwtConfig =
@@ -3725,6 +3733,8 @@ function hostConfigToml(
     `expo = ${expoConfig !== undefined ? "true" : "false"}`,
     `electron = ${electronConfig !== undefined ? "true" : "false"}`,
     `stripe = ${stripeConfig !== undefined ? "true" : "false"}`,
+    `i18n = ${i18nConfig !== undefined ? "true" : "false"}`,
+    `open_api = ${openApiConfig !== undefined ? "true" : "false"}`,
     `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
@@ -4238,6 +4248,64 @@ function hostConfigToml(
           `redirect_cookie_expires_in = ${electronConfig.redirectCookieExpiresIn ?? 120}`,
           `cookie_prefix = ${tomlString(electronConfig.cookiePrefix ?? "better-auth")}`,
           `client_id = ${tomlString(electronConfig.clientID ?? "electron")}`,
+        ]
+      : []),
+    ...(i18nConfig !== undefined
+      ? [
+          "",
+          "[auth.i18n]",
+          "enabled = true",
+          ...(i18nConfig.defaultLocale !== undefined
+            ? [`default_locale = ${tomlString(i18nConfig.defaultLocale)}`]
+            : []),
+          ...(i18nConfig.detection !== undefined
+            ? [`detection = [${i18nConfig.detection.map((s) => tomlString(s)).join(", ")}]`]
+            : []),
+          ...(i18nConfig.localeCookie !== undefined
+            ? [`locale_cookie = ${tomlString(i18nConfig.localeCookie)}`]
+            : []),
+          ...(i18nConfig.userLocaleField !== undefined
+            ? [`user_locale_field = ${tomlString(i18nConfig.userLocaleField)}`]
+            : []),
+          ...(i18nConfig.callback !== undefined
+            ? [
+                `callback_kind = ${tomlString(i18nConfig.callback.kind)}`,
+                ...(i18nConfig.callback.kind === "header" ||
+                i18nConfig.callback.kind === "query"
+                  ? [`callback_name = ${tomlString(i18nConfig.callback.name)}`]
+                  : []),
+                ...(i18nConfig.callback.kind === "fixed"
+                  ? [`callback_locale = ${tomlString(i18nConfig.callback.locale)}`]
+                  : []),
+              ]
+            : []),
+          ...Object.entries(i18nConfig.translations).flatMap(
+            ([locale, dict]) => [
+              "",
+              `[auth.i18n.translations.${tomlString(locale)}]`,
+              ...Object.entries(dict).map(
+                ([code, message]) =>
+                  `${tomlString(code)} = ${tomlString(message)}`,
+              ),
+            ],
+          ),
+        ]
+      : []),
+    ...(openApiConfig !== undefined
+      ? [
+          "",
+          "[auth.open_api]",
+          "enabled = true",
+          ...(openApiConfig.path !== undefined
+            ? [`path = ${tomlString(openApiConfig.path)}`]
+            : []),
+          `disable_default_reference = ${openApiConfig.disableDefaultReference ? "true" : "false"}`,
+          ...(openApiConfig.theme !== undefined
+            ? [`theme = ${tomlString(openApiConfig.theme)}`]
+            : []),
+          ...(openApiConfig.nonce !== undefined
+            ? [`nonce = ${tomlString(openApiConfig.nonce)}`]
+            : []),
         ]
       : []),
     ...(stripeConfig !== undefined

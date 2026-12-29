@@ -599,6 +599,12 @@ pub fn execute_operation(
                 electron_handle_op(op.id.clone(), call)?
             } else if stripe_operation(op.id.clone()) {
                 stripe_handle_op(op.id.clone(), call)?
+            } else if open_api_operation(op.id.clone()) {
+                let open_api_call: Call = Call {
+                    op_id: op.id.clone(),
+                    ..call.clone()
+                }
+                open_api_handle_with_registry(auth.registry.clone(), open_api_call)?
             } else if two_factor_operation(op.id.clone()) {
                 two_factor_handle_op(op.id.clone(), call)?
             } else if email_otp_operation(op.id.clone()) {
@@ -898,7 +904,18 @@ pub fn dispatch_handle(
     }
     match middleware_outcome {
         .Ok(()) => (),
-        .Err(err) => return reply_to_response(error_reply(err)),
+        .Err(err) => {
+            let err_rep: Reply = error_reply(err)
+            // Upstream global CSRF middleware short-circuits before endpoint
+            // after-hooks when a Cookie header is present; unauthenticated
+            // endpoint origin/body errors flow through after-hooks (i18n).
+            let localized: Reply = if call.cookie is Option.None {
+                i18n_after_reply(call.clone(), move err_rep)
+            } else {
+                err_rep
+            }
+            return reply_to_response(move localized)
+        },
     }
 
     if has_hook(auth, .BeforeFeature) {
@@ -931,7 +948,11 @@ pub fn dispatch_handle(
     call = match api_key_hook {
         .Ok(value) => value,
         .Err(failure) => {
-            return reply_to_response(api_key_failure_reply(failure))
+            let localized: Reply = i18n_after_reply(
+                call.clone(),
+                api_key_failure_reply(failure),
+            )
+            return reply_to_response(move localized)
         },
     }
     if auth.config.features.oauth_provider
@@ -993,7 +1014,8 @@ pub fn dispatch_handle(
     } else {
         reply_route
     }
-    reply_to_response(move reply_feature)
+    let reply_i18n: Reply = i18n_after_reply(call.clone(), move reply_feature)
+    reply_to_response(move reply_i18n)
 }
 
 pub fn dispatch_invoke(
@@ -1078,5 +1100,13 @@ pub fn dispatch_invoke(
         .Ok(value) => value,
         .Err(failure) => fail api_key_auth_error_from_failure(failure),
     };
-    execute_operation(auth, operation, api_key_call)?
+    let invoke_outcome: Result<Reply, AuthError> = try {
+        Result.Ok(execute_operation(auth, operation, api_key_call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match invoke_outcome {
+        .Ok(reply) => i18n_after_reply(api_key_call, move reply),
+        .Err(err) => fail i18n_localize_auth_error(api_key_call, err),
+    }
 }

@@ -1,0 +1,915 @@
+namespace bloody_auth
+
+/// Matched `openAPI` plugin registration (`GET /open-api/generate-schema` and
+/// `GET <path>` defaulting to `/reference`). Both operations are marked
+/// `openapi_hidden: true` so the generated schema mirrors upstream
+/// `if (plugin.id === "open-api") continue;` and never describes itself.
+pub fn open_api_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.open_api || !config.open_api.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            500u16,
+            "invalid_config".clone(),
+            "open_api feature is not enabled".clone(),
+        )
+    }
+    let ref_path: str = if config.open_api.path.is_empty() {
+        DEFAULT_OPEN_API_PATH.clone()
+    } else {
+        config.open_api.path.clone()
+    }
+    let schema_op: Operation = Operation {
+        id: "generateOpenAPISchema".clone(),
+        method: .Get,
+        path: "/open-api/generate-schema".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OpenApiEmptyInput".clone(),
+        output_type: "OpenApiDocumentOutput".clone(),
+        handler: .Builtin,
+        hide_metadata: false,
+        openapi_hidden: true,
+        ..Operation.default("generateOpenAPISchema", .Get, "/open-api/generate-schema")
+    }
+    let ref_op: Operation = Operation {
+        id: "openAPIReference".clone(),
+        method: .Get,
+        path: ref_path.clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OpenApiEmptyInput".clone(),
+        output_type: "OpenApiHtmlOutput".clone(),
+        handler: .Builtin,
+        hide_metadata: true,
+        openapi_hidden: true,
+        ..Operation.default("openAPIReference", .Get, ref_path)
+    }
+    let empty_input: PublicType = PublicType {
+        name: "OpenApiEmptyInput".clone(),
+        fields: Vec.new<PublicField>(),
+    }
+    let doc_output: PublicType = PublicType {
+        name: "OpenApiDocumentOutput".clone(),
+        fields: [
+            PublicField {
+                name: "openapi".clone(),
+                type_name: "str".clone(),
+                optional: false,
+            },
+        ],
+    }
+    let html_output: PublicType = PublicType {
+        name: "OpenApiHtmlOutput".clone(),
+        fields: [
+            PublicField {
+                name: "html".clone(),
+                type_name: "str".clone(),
+                optional: false,
+            },
+        ],
+    }
+    Feature {
+        name: "open_api".clone(),
+        public_types: [empty_input, doc_output, html_output],
+        operations: [schema_op, ref_op],
+        ..Feature.new("open_api")
+    }
+}
+
+pub fn open_api_operation(op_id: str) -> bool {
+    op_id == "generateOpenAPISchema" || op_id == "openAPIReference"
+}
+
+priv fn open_api_is_core_feature(name: str) -> bool {
+    name == "core"
+        || name == "email_password"
+        || name == "session"
+        || name == "signout"
+        || name == "email"
+        || name == "credentials"
+        || name == "recovery"
+        || name == "user_lifecycle"
+        || name == "oauth"
+        || name == "accounts"
+        || name == "error_page"
+        || name == "social"
+}
+
+priv fn open_api_capitalize(text: str) -> str {
+    if text.is_empty() {
+        return text.clone()
+    }
+    let first: u8 = text.byte(0u64)
+    if first >= 97u8 && first <= 122u8 {
+        let upper_bytes: Vec<u8> = Vec.with_capacity<u8>(text.len)
+        upper_bytes.push(first - 32u8)
+        let mut_i: u64 = 1u64
+        while mut_i < text.len {
+            let b: u8 = text.byte(mut_i)
+            if b == 95u8 {
+                upper_bytes.push(45u8)
+            } else {
+                upper_bytes.push(b)
+            }
+            mut_i += 1u64
+        }
+        std.bytes.to_str(upper_bytes.view_of()) ?? text.clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn open_api_method_key(method: http.Method) -> Option<str> {
+    match method {
+        .Get => Option.Some("get".clone()),
+        .Post => Option.Some("post".clone()),
+        .Put => Option.Some("put".clone()),
+        .Patch => Option.Some("patch".clone()),
+        .Delete => Option.Some("delete".clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn open_api_method_suffix(method: http.Method) -> str {
+    match method {
+        .Get => "Get".clone(),
+        .Post => "Post".clone(),
+        .Put => "Put".clone(),
+        .Patch => "Patch".clone(),
+        .Delete => "Delete".clone(),
+        _ => "Op".clone(),
+    }
+}
+
+priv fn open_api_method_has_body(method: http.Method) -> bool {
+    match method {
+        .Post | .Put | .Patch => true,
+        _ => false,
+    }
+}
+
+priv fn open_api_to_path(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < parts.len() {
+        if mut_i > 0u64 {
+            out.push("/")
+        }
+        let part: str = parts[mut_i].clone()
+        if !part.is_empty() && part.byte(0u64) == 58u8 {
+            out.push("{")
+            out.push(part[1u64..part.len].clone())
+            out.push("}")
+        } else {
+            out.push(part)
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
+priv fn open_api_path_params(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts: Vec<str> = path.split("/")
+    for part in parts {
+        if part.len > 1u64 && part.byte(0u64) == 58u8 {
+            out.push(part[1u64..part.len].clone())
+        }
+    }
+    out
+}
+
+priv fn open_api_is_disabled(
+    disabled: Vec<DisabledPath>,
+    method: http.Method,
+    path: str,
+) -> bool {
+    for d in disabled {
+        if d.method == method && d.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn open_api_find_public_type(
+    types: Vec<PublicType>,
+    name: str,
+) -> Option<PublicType> {
+    for t in types {
+        if t.name == name {
+            return Option.Some(t.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn open_api_type_schema_depth(
+    types: Vec<PublicType>,
+    type_name: str,
+    depth: u64,
+) -> str {
+    if type_name == "str" || type_name == "string" {
+        return "{\"type\":\"string\"}".clone()
+    }
+    if type_name == "bool" || type_name == "boolean" {
+        return "{\"type\":\"boolean\"}".clone()
+    }
+    if type_name == "i64"
+        || type_name == "u64"
+        || type_name == "u32"
+        || type_name == "u16"
+        || type_name == "f64"
+        || type_name == "number"
+        || type_name == "integer"
+    {
+        return "{\"type\":\"number\"}".clone()
+    }
+    if type_name == "json" || type_name == "any" || type_name == "Value" {
+        return "{}".clone()
+    }
+    if depth >= 4u64 {
+        return "{\"type\":\"object\"}".clone()
+    }
+    match open_api_find_public_type(types.clone(), type_name) {
+        .Some(pt) => {
+            if pt.array {
+                let item_schema: str = match pt.item_type {
+                    .Some(item) => open_api_type_schema_depth(types, item, depth + 1u64),
+                    .None => "{}".clone(),
+                }
+                return "{\"type\":\"array\",\"items\":${item_schema}}"
+            }
+            let props: str = "{"
+            let req: str = "["
+            let mut_first_prop: bool = true
+            let mut_first_req: bool = true
+            for field in pt.fields {
+                if !mut_first_prop {
+                    props.push(",")
+                }
+                mut_first_prop = false
+                props.push(json_quote(field.name.clone()))
+                props.push(":")
+                props.push(open_api_type_schema_depth(
+                    types.clone(),
+                    field.type_name.clone(),
+                    depth + 1u64,
+                ))
+                if !field.optional {
+                    if !mut_first_req {
+                        req.push(",")
+                    }
+                    mut_first_req = false
+                    req.push(json_quote(field.name.clone()))
+                }
+            }
+            props.push("}")
+            req.push("]")
+            if mut_first_req {
+                "{\"type\":\"object\",\"properties\":${props}}"
+            } else {
+                "{\"type\":\"object\",\"properties\":${props},\"required\":${req}}"
+            }
+        },
+        .None => "{\"type\":\"object\"}".clone(),
+    }
+}
+
+priv fn open_api_additional_field_schema(field: AdditionalField) -> str {
+    let base: str = match field.field_type {
+        .String | .Uuid => "\"type\":\"string\"".clone(),
+        .Integer | .BigInt => "\"type\":\"number\"".clone(),
+        .Boolean => "\"type\":\"boolean\"".clone(),
+        .Date => "\"type\":\"string\",\"format\":\"date-time\"".clone(),
+        .Json => "".clone(),
+        .StringArray => "\"type\":\"array\",\"items\":{\"type\":\"string\"}".clone(),
+        .NumberArray => "\"type\":\"array\",\"items\":{\"type\":\"number\"}".clone(),
+    }
+    if base.is_empty() {
+        return "{}".clone()
+    }
+    let out: str = "{${base}"
+    if field.has_default && !field.default_json.is_empty() {
+        out.push(",\"default\":")
+        out.push(field.default_json.clone())
+    }
+    if !field.input {
+        out.push(",\"readOnly\":true")
+    }
+    out.push("}")
+    out
+}
+
+priv fn open_api_request_body_for_op(
+    types: Vec<PublicType>,
+    op: Operation,
+    config_opt: Option<Config>,
+) -> str {
+    let is_user_input_path: bool =
+        op.path == "/sign-up/email" || op.path == "/update-user"
+    let base_fields: Vec<PublicField> = match open_api_find_public_type(
+        types.clone(),
+        op.input_type.clone(),
+    ) {
+        .Some(pt) => pt.fields,
+        .None => Vec.new<PublicField>(),
+    }
+    let mut_props: str = "{"
+    let mut_req: str = "["
+    let mut_first_prop: bool = true
+    let mut_first_req: bool = true
+    let seen_names: Vec<str> = Vec.new<str>()
+    for field in base_fields {
+        if !mut_first_prop {
+            mut_props.push(",")
+        }
+        mut_first_prop = false
+        seen_names.push(field.name.clone())
+        mut_props.push(json_quote(field.name.clone()))
+        mut_props.push(":")
+        mut_props.push(open_api_type_schema_depth(
+            types.clone(),
+            field.type_name.clone(),
+            1u64,
+        ))
+        if !field.optional {
+            if !mut_first_req {
+                mut_req.push(",")
+            }
+            mut_first_req = false
+            mut_req.push(json_quote(field.name.clone()))
+        }
+    }
+    if is_user_input_path {
+        match config_opt {
+            .Some(cfg) => {
+                for model in cfg.models {
+                    if model.model == "user" {
+                        for af in model.additional_fields {
+                            if !af.input || seen_names.contains(af.name.clone()) {
+                                continue
+                            }
+                            if !mut_first_prop {
+                                mut_props.push(",")
+                            }
+                            mut_first_prop = false
+                            seen_names.push(af.name.clone())
+                            mut_props.push(json_quote(af.name.clone()))
+                            mut_props.push(":")
+                            mut_props.push(open_api_additional_field_schema(af.clone()))
+                            if op.path == "/sign-up/email" && af.required && !af.has_default {
+                                if !mut_first_req {
+                                    mut_req.push(",")
+                                }
+                                mut_first_req = false
+                                mut_req.push(json_quote(af.name.clone()))
+                            }
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    mut_props.push("}")
+    mut_req.push("]")
+    let schema_json: str = if mut_first_req {
+        "{\"type\":\"object\",\"properties\":${mut_props}}"
+    } else {
+        "{\"type\":\"object\",\"properties\":${mut_props},\"required\":${mut_req}}"
+    }
+    let body_required: str = if !mut_first_req { "true".clone() } else { "false".clone() }
+    "{\"required\":${body_required},\"content\":{\"application/json\":{\"schema\":${schema_json}}}}"
+}
+
+priv fn open_api_parameters_for_op(
+    types: Vec<PublicType>,
+    op: Operation,
+) -> str {
+    let out: str = "["
+    let mut_first: bool = true
+    let path_params: Vec<str> = open_api_path_params(op.path.clone())
+    if !open_api_method_has_body(op.method) {
+        match open_api_find_public_type(types.clone(), op.input_type.clone()) {
+            .Some(pt) => {
+                for field in pt.fields {
+                    if path_params.contains(field.name.clone()) {
+                        continue
+                    }
+                    if !mut_first {
+                        out.push(",")
+                    }
+                    mut_first = false
+                    let fschema: str = open_api_type_schema_depth(
+                        types.clone(),
+                        field.type_name.clone(),
+                        1u64,
+                    )
+                    out.push("{\"name\":")
+                    out.push(json_quote(field.name.clone()))
+                    out.push(",\"in\":\"query\"")
+                    if !field.optional {
+                        out.push(",\"required\":true")
+                    }
+                    out.push(",\"schema\":")
+                    out.push(fschema)
+                    out.push("}")
+                }
+            },
+            .None => (),
+        }
+    }
+    for pname in path_params {
+        if !mut_first {
+            out.push(",")
+        }
+        mut_first = false
+        out.push("{\"name\":")
+        out.push(json_quote(pname))
+        out.push(",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn open_api_responses_for_op(
+    types: Vec<PublicType>,
+    op: Operation,
+) -> str {
+    let ok_schema: str = if op.path == "/get-session" {
+        let inner: str = open_api_type_schema_depth(types, op.output_type.clone(), 0u64)
+        if inner.starts_with("{\"type\":\"object\"".clone()) {
+            "{\"type\":[\"object\",\"null\"]${inner[16u64..inner.len]}"
+        } else {
+            "{\"type\":[\"object\",\"null\"]}".clone()
+        }
+    } else {
+        open_api_type_schema_depth(types, op.output_type.clone(), 0u64)
+    }
+    let out: str = "{\"200\":{\"description\":\"Success\",\"content\":{\"application/json\":{\"schema\":${ok_schema}}}},"
+    out.push("\"400\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}}},\"description\":\"Bad Request. Usually due to missing parameters, or invalid parameters.\"},")
+    out.push("\"401\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}}},\"description\":\"Unauthorized. Due to missing or invalid authentication.\"},")
+    out.push("\"403\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}},\"description\":\"Forbidden. You do not have permission to access this resource or to perform this action.\"},")
+    out.push("\"404\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}},\"description\":\"Not Found. The requested resource was not found.\"},")
+    out.push("\"429\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}},\"description\":\"Too Many Requests. You have exceeded the rate limit. Try again later.\"},")
+    out.push("\"500\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}},\"description\":\"Internal Server Error. This is a problem with the server that you cannot fix.\"}}")
+    out
+}
+
+priv fn open_api_unique_operation_id(
+    base_id: str,
+    method: http.Method,
+    mut used: Vec<str>,
+) -> str {
+    let candidate: str = if !used.contains(base_id.clone()) {
+        base_id.clone()
+    } else {
+        let suffix: str = open_api_method_suffix(method)
+        let mut_name: str = "${base_id}${suffix}"
+        let mut_idx: u64 = 2u64
+        while used.contains(mut_name.clone()) {
+            let next: str = "${base_id}${suffix}"
+            std.text.push_u64(mut next, mut_idx)
+            mut_name = next
+            mut_idx += 1u64
+        }
+        mut_name
+    }
+    used.push(candidate.clone())
+    candidate
+}
+
+priv fn open_api_operation_id_base(op: Operation) -> str {
+    if op.id == "session.get" || op.id == "session.post" {
+        "getSession".clone()
+    } else if op.id == "signup.email" {
+        "signUpEmail".clone()
+    } else if op.id == "signin.email" {
+        "signInEmail".clone()
+    } else if op.id == "signout" {
+        "signOut".clone()
+    } else if op.id == "session.list" {
+        "listSessions".clone()
+    } else if op.id == "session.revoke" {
+        "revokeSession".clone()
+    } else if op.id == "session.revoke_all" {
+        "revokeSessions".clone()
+    } else if op.id == "session.revoke_others" {
+        "revokeOtherSessions".clone()
+    } else if op.id == "email.send_verification" {
+        "sendVerificationEmail".clone()
+    } else if op.id == "email.verify" {
+        "verifyEmail".clone()
+    } else if op.id == "email.change" {
+        "changeEmail".clone()
+    } else if op.id == "error.page" {
+        "error".clone()
+    } else {
+        op.id.clone()
+    }
+}
+
+priv struct OpenApiPathBucket {
+    pub path: str,
+    pub methods: Vec<str>,
+    pub entries: Vec<str>,
+}
+
+priv fn open_api_user_model_json(config_opt: Option<Config>) -> str {
+    let props: str = "{\"id\":{\"type\":\"string\",\"readOnly\":true},\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"},\"emailVerified\":{\"type\":\"boolean\",\"default\":false,\"readOnly\":true},\"image\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"updatedAt\":{\"type\":\"string\",\"format\":\"date-time\"}"
+    let req: str = "[\"id\",\"name\",\"email\",\"emailVerified\",\"createdAt\",\"updatedAt\""
+    let seen: Vec<str> = [
+        "id".clone(),
+        "name".clone(),
+        "email".clone(),
+        "emailVerified".clone(),
+        "image".clone(),
+        "createdAt".clone(),
+        "updatedAt".clone(),
+    ]
+    match config_opt {
+        .Some(cfg) => {
+            for model in cfg.models {
+                if model.model == "user" {
+                    for af in model.additional_fields {
+                        if seen.contains(af.name.clone()) {
+                            continue
+                        }
+                        seen.push(af.name.clone())
+                        props.push(",")
+                        props.push(json_quote(af.name.clone()))
+                        props.push(":")
+                        props.push(open_api_additional_field_schema(af.clone()))
+                        if af.required && af.returned {
+                            req.push(",")
+                            req.push(json_quote(af.name.clone()))
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    props.push("}")
+    req.push("]")
+    "{\"type\":\"object\",\"properties\":${props},\"required\":${req}}"
+}
+
+priv fn open_api_session_model_json(config_opt: Option<Config>) -> str {
+    let props: str = "{\"id\":{\"type\":\"string\",\"readOnly\":true},\"expiresAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"token\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"updatedAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"ipAddress\":{\"type\":\"string\"},\"userAgent\":{\"type\":\"string\"},\"userId\":{\"type\":\"string\"}"
+    let req: str = "[\"id\",\"expiresAt\",\"token\",\"createdAt\",\"updatedAt\",\"userId\""
+    let seen: Vec<str> = [
+        "id".clone(),
+        "expiresAt".clone(),
+        "token".clone(),
+        "createdAt".clone(),
+        "updatedAt".clone(),
+        "ipAddress".clone(),
+        "userAgent".clone(),
+        "userId".clone(),
+    ]
+    match config_opt {
+        .Some(cfg) => {
+            for model in cfg.models {
+                if model.model == "session" {
+                    for af in model.additional_fields {
+                        if seen.contains(af.name.clone()) {
+                            continue
+                        }
+                        seen.push(af.name.clone())
+                        props.push(",")
+                        props.push(json_quote(af.name.clone()))
+                        props.push(":")
+                        props.push(open_api_additional_field_schema(af.clone()))
+                        if af.required && af.returned {
+                            req.push(",")
+                            req.push(json_quote(af.name.clone()))
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    props.push("}")
+    req.push("]")
+    "{\"type\":\"object\",\"properties\":${props},\"required\":${req}}"
+}
+
+priv fn open_api_components_schemas_json(
+    config_opt: Option<Config>,
+) -> str {
+    let out: str = "{"
+    out.push("\"User\":")
+    out.push(open_api_user_model_json(config_opt.clone()))
+    out.push(",\"Session\":")
+    out.push(open_api_session_model_json(config_opt.clone()))
+    out.push(",\"Account\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"accountId\":{\"type\":\"string\"},\"providerId\":{\"type\":\"string\"},\"userId\":{\"type\":\"string\"},\"accessToken\":{\"type\":\"string\"},\"refreshToken\":{\"type\":\"string\"},\"idToken\":{\"type\":\"string\"},\"accessTokenExpiresAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"refreshTokenExpiresAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"scope\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"updatedAt\":{\"type\":\"string\",\"format\":\"date-time\"}},\"required\":[\"id\",\"accountId\",\"providerId\",\"userId\",\"createdAt\",\"updatedAt\"]}")
+    out.push(",\"Verification\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"identifier\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"expiresAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"updatedAt\":{\"type\":\"string\",\"format\":\"date-time\"}},\"required\":[\"id\",\"identifier\",\"value\",\"expiresAt\"]}")
+    match config_opt {
+        .Some(cfg) => {
+            if cfg.features.two_factor {
+                out.push(",\"TwoFactor\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"secret\":{\"type\":\"string\"},\"backupCodes\":{\"type\":\"string\"},\"userId\":{\"type\":\"string\"}},\"required\":[\"id\",\"secret\",\"backupCodes\",\"userId\"]}")
+            }
+            if cfg.features.organization {
+                out.push(",\"Organization\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"name\":{\"type\":\"string\"},\"slug\":{\"type\":\"string\"},\"logo\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"metadata\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\",\"slug\",\"createdAt\"]}")
+                out.push(",\"Member\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"organizationId\":{\"type\":\"string\"},\"userId\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"}},\"required\":[\"id\",\"organizationId\",\"userId\",\"role\",\"createdAt\"]}")
+                out.push(",\"Invitation\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"organizationId\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"expiresAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"inviterId\":{\"type\":\"string\"}},\"required\":[\"id\",\"organizationId\",\"email\",\"status\",\"expiresAt\",\"inviterId\"]}")
+            }
+            if cfg.features.jwt && cfg.jwt.enabled {
+                out.push(",\"Jwks\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"publicKey\":{\"type\":\"string\"},\"privateKey\":{\"type\":\"string\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"}},\"required\":[\"id\",\"publicKey\",\"privateKey\",\"createdAt\"]}")
+            }
+            if cfg.features.api_key && cfg.api_key.enabled {
+                out.push(",\"Apikey\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"name\":{\"type\":\"string\"},\"start\":{\"type\":\"string\"},\"prefix\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"userId\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"createdAt\":{\"type\":\"string\",\"format\":\"date-time\"},\"updatedAt\":{\"type\":\"string\",\"format\":\"date-time\"}},\"required\":[\"id\",\"key\",\"userId\",\"createdAt\",\"updatedAt\"]}")
+            }
+            if cfg.features.stripe && cfg.stripe.enabled && cfg.stripe.subscription_enabled {
+                out.push(",\"Subscription\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"plan\":{\"type\":\"string\"},\"referenceId\":{\"type\":\"string\"},\"stripeCustomerId\":{\"type\":\"string\"},\"stripeSubscriptionId\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"required\":[\"id\",\"plan\",\"referenceId\"]}")
+            }
+        },
+        .None => (),
+    }
+    out.push("}")
+    out
+}
+
+priv fn open_api_generate_document(
+    config_opt: Option<Config>,
+    registry: Registry,
+) -> str {
+    let buckets: Vec<OpenApiPathBucket> = Vec.new<OpenApiPathBucket>()
+    let used_op_ids: Vec<str> = Vec.new<str>()
+
+    for feature in registry.features {
+        if feature.name == "open_api" {
+            continue
+        }
+        let is_core: bool = open_api_is_core_feature(feature.name.clone())
+        let tag_name: str = if is_core {
+            "Default".clone()
+        } else {
+            open_api_capitalize(feature.name.clone())
+        }
+        for op in feature.operations {
+            // Strictly exclude server-only / privileged / hidden / disabled routes.
+            if !(op.visibility is Visibility.Public) {
+                continue
+            }
+            if op.policy is Policy.Trusted {
+                continue
+            }
+            if op.openapi_hidden {
+                continue
+            }
+            if op.path.is_empty() {
+                continue
+            }
+            if open_api_is_disabled(
+                registry.disabled_paths.clone(),
+                op.method,
+                op.path.clone(),
+            ) {
+                continue
+            }
+            let method_key: str = match open_api_method_key(op.method) {
+                .Some(k) => k,
+                .None => continue,
+            }
+            let oa_path: str = open_api_to_path(op.path.clone())
+            let op_id: str = open_api_unique_operation_id(
+                open_api_operation_id_base(op.clone()),
+                op.method,
+                mut used_op_ids,
+            )
+            let params_json: str = open_api_parameters_for_op(
+                registry.public_types.clone(),
+                op.clone(),
+            )
+            let responses_json: str = open_api_responses_for_op(
+                registry.public_types.clone(),
+                op.clone(),
+            )
+            let op_json: str = "{\"tags\":[${json_quote(tag_name.clone())}],\"operationId\":${json_quote(op_id)},\"security\":[{\"bearerAuth\":[]}],\"parameters\":${params_json}"
+            if open_api_method_has_body(op.method) {
+                let req_body: str = open_api_request_body_for_op(
+                    registry.public_types.clone(),
+                    op.clone(),
+                    config_opt.clone(),
+                )
+                op_json.push(",\"requestBody\":")
+                op_json.push(req_body)
+            }
+            op_json.push(",\"responses\":")
+            op_json.push(responses_json)
+            op_json.push("}")
+
+            let mut_found_idx: Option<u64> = Option.None
+            let mut_bi: u64 = 0u64
+            while mut_bi < buckets.len() {
+                if buckets[mut_bi].path == oa_path {
+                    mut_found_idx = Option.Some(mut_bi)
+                    break
+                }
+                mut_bi += 1u64
+            }
+            match mut_found_idx {
+                .Some(idx) => {
+                    buckets[idx].methods.push(method_key)
+                    buckets[idx].entries.push(op_json)
+                },
+                .None => {
+                    let methods: Vec<str> = Vec.new<str>()
+                    let entries: Vec<str> = Vec.new<str>()
+                    methods.push(method_key)
+                    entries.push(op_json)
+                    buckets.push(OpenApiPathBucket {
+                        path: oa_path,
+                        methods: methods,
+                        entries: entries,
+                    })
+                },
+            }
+        }
+    }
+
+    let paths_json: str = "{"
+    let mut_bi: u64 = 0u64
+    while mut_bi < buckets.len() {
+        if mut_bi > 0u64 {
+            paths_json.push(",")
+        }
+        paths_json.push(json_quote(buckets[mut_bi].path.clone()))
+        paths_json.push(":{")
+        let mut_mi: u64 = 0u64
+        while mut_mi < buckets[mut_bi].methods.len() {
+            if mut_mi > 0u64 {
+                paths_json.push(",")
+            }
+            paths_json.push(json_quote(buckets[mut_bi].methods[mut_mi].clone()))
+            paths_json.push(":")
+            paths_json.push(buckets[mut_bi].entries[mut_mi].clone())
+            mut_mi += 1u64
+        }
+        paths_json.push("}")
+        mut_bi += 1u64
+    }
+    paths_json.push("}")
+
+    let server_url: str = match config_opt.clone() {
+        .Some(cfg) => {
+            let clean_origin: str = if cfg.origin.len > 1u64
+                && cfg.origin.byte(cfg.origin.len - 1u64) == 47u8
+            {
+                cfg.origin[0u64..cfg.origin.len - 1u64].clone()
+            } else {
+                cfg.origin.clone()
+            }
+            "${clean_origin}${cfg.base_path}"
+        },
+        .None => registry.base_path.clone(),
+    }
+
+    let schemas_json: str = open_api_components_schemas_json(config_opt)
+    let out: str = "{\"openapi\":\"3.1.1\",\"info\":{\"title\":\"Better Auth\",\"description\":\"API Reference for your Better Auth Instance\",\"version\":\"1.1.0\"},\"components\":{\"schemas\":${schemas_json},\"securitySchemes\":{\"apiKeyCookie\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"apiKeyCookie\",\"description\":\"API Key authentication via cookie\"},\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"description\":\"Bearer token authentication\"}}},\"security\":[{\"apiKeyCookie\":[],\"bearerAuth\":[]}],\"servers\":[{\"url\":${json_quote(server_url)}}],\"tags\":[{\"name\":\"Default\",\"description\":\"Default endpoints that are included with Better Auth by default. These endpoints are not part of any plugin.\"}],\"paths\":${paths_json}}"
+    out
+}
+
+/// Derive a public OpenAPI 3.1.1 JSON schema from the active `Registry`,
+/// excluding all private/server-only, hidden, disabled, and self routes.
+pub fn public_schema(registry: Registry) -> str {
+    open_api_generate_document(Option.None, registry)
+}
+
+/// Config-aware OpenAPI 3.1.1 JSON schema generator incorporating server URL,
+/// enabled model schemas, and `additionalFields`.
+pub fn public_schema_for(config: Config, registry: Registry) -> str {
+    open_api_generate_document(Option.Some(config.clone()), registry)
+}
+
+/// HTML-escape attribute/text special characters to prevent XSS/injection.
+pub fn open_api_html_escape(text: str) -> str {
+    let out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < text.len {
+        let b: u8 = text.byte(mut_i)
+        if b == 38u8 {
+            out.push("&amp;")
+        } else if b == 34u8 {
+            out.push("&quot;")
+        } else if b == 39u8 {
+            out.push("&#39;")
+        } else if b == 60u8 {
+            out.push("&lt;")
+        } else if b == 62u8 {
+            out.push("&gt;")
+        } else {
+            out.push(text[mut_i..mut_i + 1u64].clone())
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
+/// Escape `<` as `\u003c` so embedded JSON inside `<script type="application/json">`
+/// can never terminate the script element early (`</script>`).
+priv fn open_api_script_safe_json(json_text: str) -> str {
+    let out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < json_text.len {
+        let b: u8 = json_text.byte(mut_i)
+        if b == 60u8 {
+            out.push("\\u003c")
+        } else {
+            out.push(json_text[mut_i..mut_i + 1u64].clone())
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
+priv const OPEN_API_FAVICON_SVG_ENCODED: str =
+    "%3Csvg%20width%3D%2275%22%20height%3D%2275%22%20viewBox%3D%220%200%2075%2075%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%20width%3D%2275%22%20height%3D%2275%22%20fill%3D%22%23000%22%2F%3E%3Cpath%20d%3D%22M18%2022h18v31H18V22zm21%200h18v14H39V22zm0%2017h18v14H39V39z%22%20fill%3D%22%23fff%22%2F%3E%3C%2Fsvg%3E"
+
+/// Render Scalar API Reference HTML matching `packages/better-auth/src/plugins/open-api/index.ts`,
+/// with defense-in-depth HTML-escaping of `nonce` and `<script>`-safe JSON embedding.
+pub fn open_api_render_reference_html(
+    schema_json: str,
+    theme: str,
+    nonce: Option<str>,
+) -> str {
+    let safe_theme: str = if valid_open_api_theme(theme.clone()) {
+        theme
+    } else {
+        DEFAULT_OPEN_API_THEME.clone()
+    }
+    let nonce_attr: str = match nonce {
+        .Some(raw_nonce) => {
+            if raw_nonce.is_empty() {
+                "".clone()
+            } else {
+                let escaped: str = open_api_html_escape(raw_nonce)
+                "nonce=\"${escaped}\""
+            }
+        },
+        .None => "".clone(),
+    }
+    let safe_schema: str = open_api_script_safe_json(schema_json)
+    let out: str = "<!doctype html>\n<html>\n  <head>\n    <title>Scalar API Reference</title>\n    <meta charset=\"utf-8\" />\n    <meta\n      name=\"viewport\"\n      content=\"width=device-width, initial-scale=1\" />\n  </head>\n  <body>\n    <script\n      id=\"api-reference\"\n      type=\"application/json\">\n    "
+    out.push(safe_schema)
+    out.push("\n    </script>\n\t <script ")
+    out.push(nonce_attr.clone())
+    out.push(">\n      var configuration = {\n\t  \tfavicon: \"data:image/svg+xml;utf8,")
+    out.push(OPEN_API_FAVICON_SVG_ENCODED.clone())
+    out.push("\",\n\t   \ttheme: \"")
+    out.push(safe_theme)
+    out.push("\",\n        metaData: {\n\t\t\ttitle: \"Better Auth API\",\n\t\t\tdescription: \"API Reference for your Better Auth Instance\",\n\t\t}\n      }\n\n      document.getElementById('api-reference').dataset.configuration =\n        JSON.stringify(configuration)\n    </script>\n\t  <script src=\"https://cdn.jsdelivr.net/npm/@scalar/api-reference\" ")
+    out.push(nonce_attr)
+    out.push("></script>\n  </body>\n</html>")
+    out
+}
+
+pub fn open_api_handle_with_registry(
+    registry: Registry,
+    call: Call,
+) -> Reply fails { AuthError } {
+    if !call.config.features.open_api || !call.config.open_api.enabled {
+        fail AuthError.new(.Unsupported, 404u16, "not_found".clone(), "not found".clone())
+    }
+    let route_path: str = relative_path(call.path.clone(), call.base_path.clone())
+    let is_schema: bool = call.op_id == "generateOpenAPISchema"
+        || route_path == "/open-api/generate-schema"
+    if is_schema {
+        let doc: str = public_schema_for(call.config.clone(), registry)
+        return Reply.bytes(200u16, std.bytes.of_str(doc))
+            .with_added_header("Content-Type".clone(), "application/json".clone())
+    }
+    let ref_path: str = if call.config.open_api.path.is_empty() {
+        DEFAULT_OPEN_API_PATH.clone()
+    } else {
+        call.config.open_api.path.clone()
+    }
+    let is_reference: bool = call.op_id == "openAPIReference"
+        || route_path == ref_path
+    if is_reference {
+        if call.config.open_api.disable_default_reference {
+            return Reply.empty(404u16)
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+        }
+        let doc: str = public_schema_for(call.config.clone(), registry)
+        let html: str = open_api_render_reference_html(
+            doc,
+            call.config.open_api.theme.clone(),
+            call.config.open_api.nonce.clone(),
+        )
+        return Reply.bytes(200u16, std.bytes.of_str(html))
+            .with_added_header("Content-Type".clone(), "text/html".clone())
+    }
+    fail AuthError.new(.Unsupported, 404u16, "not_found".clone(), "not found".clone())
+}
+
+/// Standalone OpenAPI handler deriving the active registry from `call.config`.
+pub fn open_api_handle(call: Call) -> Reply fails { AuthError } {
+    let auth: Auth = configure(call.config.clone())?
+    open_api_handle_with_registry(auth.registry, call)?
+}

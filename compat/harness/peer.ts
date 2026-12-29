@@ -22,6 +22,8 @@ import {
   type ProfileExpoConfig,
   type ProfileElectronConfig,
   type ProfileStripeConfig,
+  type ProfileI18nConfig,
+  type ProfileOpenApiConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
@@ -360,6 +362,190 @@ function referenceExpoPluginOptions(
     options.disableOriginOverride = config.disableOriginOverride;
   }
   return options;
+}
+
+type ReferenceI18nFactory = (options: Record<string, unknown>) => unknown;
+
+async function loadReferenceI18nFactory(): Promise<ReferenceI18nFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/i18n/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    i18n?: ReferenceI18nFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.i18n ??
+    (isRecord(loaded.default) && typeof loaded.default.i18n === "function"
+      ? (loaded.default.i18n as ReferenceI18nFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference i18n plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceI18nPluginOptions(
+  config: ProfileI18nConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    translations: config.translations,
+  };
+  if (config.defaultLocale !== undefined) {
+    options.defaultLocale = config.defaultLocale;
+  }
+  if (config.detection !== undefined) {
+    options.detection = [...config.detection];
+  }
+  if (config.localeCookie !== undefined) {
+    options.localeCookie = config.localeCookie;
+  }
+  if (config.userLocaleField !== undefined) {
+    options.userLocaleField = config.userLocaleField;
+  }
+  if (config.callback !== undefined) {
+    const cb = config.callback;
+    if (cb.kind === "header") {
+      options.getLocale = (ctx: { headers?: Headers | null }) =>
+        ctx.headers?.get(cb.name) ?? null;
+    } else if (cb.kind === "query") {
+      options.getLocale = (ctx: { request?: Request | null; query?: Record<string, unknown> }) => {
+        if (ctx.request?.url) {
+          try {
+            return new URL(ctx.request.url).searchParams.get(cb.name);
+          } catch {
+            return null;
+          }
+        }
+        const qv = ctx.query?.[cb.name];
+        return typeof qv === "string" ? qv : null;
+      };
+    } else if (cb.kind === "fixed") {
+      options.getLocale = () => cb.locale;
+    }
+  }
+  return options;
+}
+
+type ReferenceOpenApiFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceOpenApiFactory(): Promise<ReferenceOpenApiFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(
+    cloneRoot,
+    "packages/better-auth/dist/plugins/open-api/index.mjs",
+  );
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    openAPI?: ReferenceOpenApiFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.openAPI ??
+    (isRecord(loaded.default) && typeof loaded.default.openAPI === "function"
+      ? (loaded.default.openAPI as ReferenceOpenApiFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference openAPI plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceOpenApiPluginOptions(
+  config: ProfileOpenApiConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.path !== undefined) {
+    options.path = config.path;
+  }
+  if (config.disableDefaultReference !== undefined) {
+    options.disableDefaultReference = config.disableDefaultReference;
+  }
+  if (config.theme !== undefined) {
+    options.theme = config.theme;
+  }
+  if (config.nonce !== undefined) {
+    options.nonce = config.nonce;
+  }
+  return options;
+}
+
+async function runReferenceOpenApiDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("openApi.facade.");
+  const prefix = isFacade ? "openApi.facade." : "openApi.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    generateOpenAPISchema: "generateOpenAPISchema",
+    generateSchema: "generateOpenAPISchema",
+    openAPIReference: "openAPIReference",
+    reference: "openAPIReference",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown openApi direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    return {
+      ok: false,
+      status: 404,
+      code: "not_found",
+      message: "not found",
+    };
+  }
+  const headers = referenceSessionHeaders(input);
+  try {
+    const response = (await (
+      method as (args: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, { headers, asResponse: true })) as Response;
+    const status = response.status;
+    const contentType = response.headers.get("content-type") ?? "";
+    const text = await response.text();
+    if (status >= 400) {
+      let parsed: Record<string, unknown> = {};
+      if (text.length > 0) {
+        try {
+          const decoded = JSON.parse(text) as unknown;
+          if (isRecord(decoded)) parsed = decoded;
+        } catch {
+          // Non-JSON error body
+        }
+      }
+      return {
+        ok: false,
+        status,
+        code: typeof parsed.code === "string" ? parsed.code : "",
+        message: typeof parsed.message === "string" ? parsed.message : "",
+      };
+    }
+    if (methodName === "generateOpenAPISchema") {
+      const schema = JSON.parse(text) as unknown;
+      return { ok: true, status, contentType, schema };
+    }
+    return { ok: true, status, contentType, html: text };
+  } catch (error) {
+    const status =
+      isRecord(error) && typeof error.statusCode === "number"
+        ? error.statusCode
+        : 500;
+    const body =
+      isRecord(error) && isRecord(error.body) ? error.body : {};
+    return {
+      ok: false,
+      status,
+      code: typeof body.code === "string" ? body.code : "",
+      message:
+        typeof body.message === "string"
+          ? body.message
+          : error instanceof Error
+            ? error.message
+            : "",
+    };
+  }
 }
 
 type ReferenceElectronFactory = (options?: Record<string, unknown>) => unknown;
@@ -11861,6 +12047,28 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const i18nConfig = workerConfig.profile.i18n;
+          if (i18nConfig) {
+            const i18nFactory = await loadReferenceI18nFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              i18nFactory(referenceI18nPluginOptions(i18nConfig)),
+            ];
+          }
+          const openApiConfig = workerConfig.profile.openApi;
+          if (openApiConfig) {
+            const openApiFactory = await loadReferenceOpenApiFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              openApiFactory(referenceOpenApiPluginOptions(openApiConfig)),
+            ];
+          }
           const apiKeyConfig = workerConfig.profile.apiKey;
           if (apiKeyConfig) {
             const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
@@ -12694,6 +12902,19 @@ async function runReferenceWorker(): Promise<void> {
               message.input,
               activeProfile?.origin ?? "http://127.0.0.1",
               activeProfile?.basePath ?? "/api/auth",
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("openApi.facade.") ||
+              message.operation.startsWith("openApi.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceOpenApiDirect(
+              authApi,
+              message.operation,
+              message.input,
             );
           } else if (
             typeof message.operation === "string" &&

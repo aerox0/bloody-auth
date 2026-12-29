@@ -12,6 +12,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("electron.direct.")
         || operation.starts_with("stripe.facade.")
         || operation.starts_with("stripe.direct.")
+        || operation.starts_with("openApi.facade.")
+        || operation.starts_with("openApi.direct.")
         || operation.starts_with("oneTimeToken.facade.")
         || operation.starts_with("oneTimeToken.direct.")
         || operation.starts_with("apiKey.facade.")
@@ -532,6 +534,9 @@ pub fn protocols_probe_execute(
             ctx.clone(),
             body_json.clone(),
         )
+    }
+    if operation.starts_with("openApi.".clone()) {
+        return protocols_open_api_probe(auth, operation, ctx.clone())
     }
     let suffix: str =
         if operation.starts_with("oneTimeToken.facade.".clone()) {
@@ -4632,5 +4637,97 @@ pub fn protocols_stripe_probe(
     match outcome {
         .Ok(reply) => protocols_reply_envelope(reply, false),
         .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+priv fn protocols_open_api_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    ctx: bloody_auth.TrustedContext,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let is_facade: bool = operation.starts_with("openApi.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["openApi.facade.".len..operation.len].clone()
+    } else {
+        operation["openApi.direct.".len..operation.len].clone()
+    }
+    let op_id: str = if suffix == "generateOpenAPISchema" || suffix == "generateSchema" {
+        "generateOpenAPISchema".clone()
+    } else if suffix == "openAPIReference" || suffix == "reference" {
+        "openAPIReference".clone()
+    } else {
+        return Result.Err(protocols_input_error("unknown openApi direct operation"))
+    }
+    if op_id == "generateOpenAPISchema" {
+        let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+            if is_facade {
+                Result.Ok(bloody_auth.api_open_api_generate_schema(auth, ctx)?)
+            } else {
+                let reply: bloody_auth.Reply = bloody_auth.invoke(auth, ctx, op_id, "".clone())?
+                let body_str: str = std.bytes.to_str(reply.body.view_of()) ?? "{}"
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(body_str)?
+                } catch {
+                    _ => std.json.Value.Null,
+                }
+                Result.Ok(parsed)
+            }
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(schema_val) => {
+                let text: str = "{\"ok\":true,\"status\":200,\"contentType\":\"application/json\",\"schema\":${schema_val.encode()}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    let outcome: Result<bloody_auth.OpenApiReferenceOutput, bloody_auth.AuthError> = try {
+        if is_facade {
+            Result.Ok(bloody_auth.api_open_api_reference(auth, ctx)?)
+        } else {
+            let reply: bloody_auth.Reply = bloody_auth.invoke(auth, ctx, op_id, "".clone())?
+            if reply.status >= 400u16 {
+                fail bloody_auth.AuthError.new(
+                    .Unsupported,
+                    reply.status,
+                    "NOT_FOUND".clone(),
+                    "Not Found".clone(),
+                )
+            }
+            let ct: str = reply.header("Content-Type".clone()) ?? "text/html".clone()
+            let html: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+            Result.Ok(bloody_auth.OpenApiReferenceOutput {
+                status: reply.status,
+                content_type: ct,
+                html: html,
+            })
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(out) => {
+            let text: str = "{\"ok\":true,\"status\":${out.status},\"contentType\":${bloody_auth.json_quote(out.content_type)},\"html\":${bloody_auth.json_quote(out.html)}}"
+            protocols_parse_json(text)
+        },
+        .Err(err) => protocols_error_envelope(err, is_facade),
     }
 }
