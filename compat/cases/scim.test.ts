@@ -67,6 +67,9 @@ afterAll(async () => {
   }
   await scimDnsPeer.close();
   await scimIdpPeer.close();
+  delete process.env[SSO_DNS_ENV];
+  delete process.env[SSO_IDP_ORIGIN_ENV];
+  delete process.env[SSO_TRUST_ROOTS_ENV];
 });
 
 function cookiesFromResponse(response: Response): string {
@@ -393,7 +396,7 @@ scenario("tenant provisioning", async (s) => {
     const additionResponse = await addition;
     addition = undefined;
     expect(
-      [401, 409, 500].includes(additionResponse.status),
+      [401, 409].includes(additionResponse.status),
       await additionResponse.clone().text(),
     ).toBe(true);
   } finally {
@@ -847,6 +850,63 @@ it("serves SCIM discovery and User/Group resource lifecycle", async () => {
     });
     expect(replacedGroupBody).not.toHaveProperty("externalId");
 
+    // Missing required value on phoneNumbers/roles/entitlements is rejected.
+    const missingPhoneValue = await scimRequest(s.a, "/scim/v2/Users", token, {
+      method: "POST",
+      body: {
+        schemas: [SCIM_USER_SCHEMA],
+        userName: `invalid-phone-${suffix}@example.com`,
+        phoneNumbers: [{ type: "work" }],
+      },
+    });
+    expect(missingPhoneValue.status).toBe(400);
+    expect(await missingPhoneValue.json()).toMatchObject({
+      status: "400",
+      scimType: "invalidValue",
+    });
+
+    // PATCH targeting a nested sub-attribute when parent complex object is absent
+    // creates only the target object without nesting sibling attributes.
+    const missingParentUser = await scimRequest(s.a, "/scim/v2/Users", token, {
+      method: "POST",
+      body: {
+        schemas: [SCIM_USER_SCHEMA, "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"],
+        userName: `missing-parent-${suffix}@example.com`,
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": {
+          department: "Security",
+        },
+      },
+    });
+    expect(missingParentUser.status, await missingParentUser.clone().text()).toBe(201);
+    const missingParentId = String(((await missingParentUser.json()) as { id: string }).id);
+    const patchedMissingParent = await scimRequest(
+      s.b,
+      `/scim/v2/Users/${encodeURIComponent(missingParentId)}`,
+      token,
+      {
+        method: "PATCH",
+        body: {
+          schemas: [SCIM_PATCH_SCHEMA],
+          Operations: [
+            {
+              op: "Add",
+              path: "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager.value",
+              value: "mgr-42",
+            },
+          ],
+        },
+      },
+    );
+    expect(patchedMissingParent.status, await patchedMissingParent.clone().text()).toBe(200);
+    expect(
+      ((await patchedMissingParent.json()) as Record<string, unknown>)[
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+      ],
+    ).toEqual({
+      department: "Security",
+      manager: { value: "mgr-42" },
+    });
+
     // Delete user and group; Better Auth user is preserved.
     const deletedUser = await scimRequest(s.a, `/scim/v2/Users/${encodeURIComponent(userId)}`, token, {
       method: "DELETE",
@@ -1224,6 +1284,101 @@ it("resolves SCIM identities, tombstones, and projection reconciliation", async 
       ["workforce", existingUserId],
     );
     expect(memberBefore.rows).toEqual([{ userId: existingUserId, role: "member" }]);
+
+    // Manual-only organization member must remain untouched when SCIM users are deleted.
+    const manualMemberId = `manual-only-${suffix}`;
+    await s.db.query(
+      'INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES ($1, $2, $3, true, now(), now())',
+      [manualMemberId, "Manual Only", `${manualMemberId}@example.test`],
+    );
+    await s.db.query(
+      'INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ($1, $2, $3, $4, now())',
+      [`manual-only-row-${suffix}`, "workforce", manualMemberId, "member"],
+    );
+
+    // Re-reconciling users who already hold active SCIM projection grants must
+    // succeed across adding a second member, patching the projected user, and
+    // calling reconcileSCIMProjection.
+    const secondProjected = await scimRequest(s.a, "/scim/v2/Users", token, {
+      method: "POST",
+      body: {
+        schemas: [SCIM_USER_SCHEMA],
+        userName: `projected-two-${suffix}@example.com`,
+        displayName: "Projected Two",
+      },
+    });
+    expect(secondProjected.status, await secondProjected.clone().text()).toBe(201);
+    const secondProjectedBody = (await secondProjected.json()) as { id: string };
+    const secondProjectedRow = await s.db.query('SELECT "userId" FROM "scimUser" WHERE "id" = $1', [
+      secondProjectedBody.id,
+    ]);
+    const secondProjectedUserId = String(secondProjectedRow.rows[0].userId);
+
+    const addedSecond = await scimRequest(s.b, `/scim/v2/Groups/${encodeURIComponent(groupBody.id)}`, token, {
+      method: "PATCH",
+      body: {
+        schemas: [SCIM_PATCH_SCHEMA],
+        Operations: [{ op: "Add", path: "members", value: [{ value: secondProjectedBody.id }] }],
+      },
+    });
+    expect(addedSecond.status, await addedSecond.clone().text()).toBe(200);
+    const patchedProjected = await scimRequest(
+      s.a,
+      `/scim/v2/Users/${encodeURIComponent(secondProjectedBody.id)}`,
+      token,
+      {
+        method: "PATCH",
+        body: {
+          schemas: [SCIM_PATCH_SCHEMA],
+          Operations: [{ op: "Replace", path: "displayName", value: "Projected Two Updated" }],
+        },
+      },
+    );
+    expect(patchedProjected.status, await patchedProjected.clone().text()).toBe(200);
+    const reconcileActive = directValue<{
+      provisioningDomainId: string;
+      reconciledUsers: number;
+      batches: number;
+    }>(
+      await s.b.direct("scim.direct.reconcileSCIMProjection", {
+        body: { provisioningDomainId: "workforce" },
+      }),
+    );
+    expect(reconcileActive.reconciledUsers).toBeGreaterThanOrEqual(2);
+    expect(
+      (
+        await s.db.query(
+          'SELECT "userId", "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+          ["workforce", secondProjectedUserId],
+        )
+      ).rows,
+    ).toEqual([{ userId: secondProjectedUserId, role: "member" }]);
+
+    // Deleting a projected SCIM User on the peer host revokes their projected
+    // organization membership while preserving manual-only members.
+    const deletedProjected = await scimRequest(
+      s.b,
+      `/scim/v2/Users/${encodeURIComponent(secondProjectedBody.id)}`,
+      token,
+      { method: "DELETE" },
+    );
+    expect(deletedProjected.status).toBe(204);
+    expect(
+      (
+        await s.db.query(
+          'SELECT "userId" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+          ["workforce", secondProjectedUserId],
+        )
+      ).rows,
+    ).toEqual([]);
+    expect(
+      (
+        await s.db.query(
+          'SELECT "userId" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+          ["workforce", manualMemberId],
+        )
+      ).rows,
+    ).toEqual([{ userId: manualMemberId }]);
 
     const removed = await scimRequest(s.a, `/scim/v2/Groups/${encodeURIComponent(groupBody.id)}`, token, {
       method: "PATCH",

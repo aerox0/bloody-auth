@@ -1309,7 +1309,11 @@ function referenceScimPluginOptions(
             ],
             limit: 1,
           });
-          if (scimSources.length > 0 || projected.has(key)) {
+          const scimSubject = await findOne({
+            model: "scimSubject",
+            where: [{ field: "userId", value: userId }],
+          });
+          if (scimSources.length > 0 || scimSubject !== null || projected.has(key)) {
             projected.delete(key);
             await deleteMany({ model: "member", where });
           }

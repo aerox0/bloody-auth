@@ -1011,9 +1011,15 @@ pub fn scim_verify_managed_token(
     let conn_select: str = scim_select(config.clone(), "scimManagedConnection".clone())
     let conn_id_col: str = scim_col(config.clone(), "scimManagedConnection".clone(), "id".clone())
     let conn_status_col: str = scim_col(config.clone(), "scimManagedConnection".clone(), "status".clone())
+    let conn_id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "scimManagedConnection".clone(),
+        "id".clone(),
+        credential.connection_record_id.clone(),
+    )?
     let connection: ScimManagedConnectionRow = match scim_qopt<ScimManagedConnectionRow>(
         "SELECT ${conn_select} FROM ${conn_table} WHERE ${quote_ident(conn_id_col)} = ? AND ${quote_ident(conn_status_col)} = 'active' LIMIT 1",
-        [sql.text(credential.connection_record_id.clone())],
+        [conn_id_bind],
     )? {
         .Some(value) => value,
         .None => return Option.None,
@@ -1041,9 +1047,15 @@ pub fn scim_verify_managed_token(
             .Some(_) => "UPDATE ${table} SET ${quote_ident(last_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(status_col)} = 'active' AND ${quote_ident(last_col)} = CAST(? AS timestamptz)",
             .None => "UPDATE ${table} SET ${quote_ident(last_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(status_col)} = 'active' AND ${quote_ident(last_col)} IS NULL",
         };
+        let cred_id_bind: sql.Val = bind_field_text(
+            config.clone(),
+            "scimManagedCredential".clone(),
+            "id".clone(),
+            credential.id.clone(),
+        )?
         let params: Vec<sql.Val> = match credential.last_used_at.clone() {
-            .Some(previous) => [sql.text(now_iso.clone()), sql.text(credential.id.clone()), sql.text(previous)],
-            .None => [sql.text(now_iso.clone()), sql.text(credential.id.clone())],
+            .Some(previous) => [sql.text(now_iso.clone()), cred_id_bind, sql.text(previous)],
+            .None => [sql.text(now_iso.clone()), cred_id_bind],
         };
         let _ignored: Option<i64> = try {
             Option.Some(scim_exec_sql(statement, params)?)
@@ -2312,6 +2324,24 @@ pub fn scim_reconcile_projection_user(
     user_id_opt: Option<str>,
     now_iso: str,
 ) -> () needs { sql.Db, std.sys.Random } fails { AuthError } {
+    scim_reconcile_projection_user_with_hint(
+        config,
+        provisioning_domain_id_opt,
+        scim_user_id,
+        user_id_opt,
+        now_iso,
+        false,
+    )?
+}
+
+pub fn scim_reconcile_projection_user_with_hint(
+    config: Config,
+    provisioning_domain_id_opt: Option<str>,
+    scim_user_id: str,
+    user_id_opt: Option<str>,
+    now_iso: str,
+    prior_grants_removed: bool,
+) -> () needs { sql.Db, std.sys.Random } fails { AuthError } {
     let mut_user_id: str = match user_id_opt.clone() {
         .Some(value) => value,
         .None => match scim_find_scim_user_by_id_any(config.clone(), scim_user_id.clone())? {
@@ -2357,6 +2387,15 @@ pub fn scim_reconcile_projection_user(
             }
         }
     }
+    // Load existing grants before mutating so re-reconciliation skips already
+    // persisted keys instead of hitting the grantKey UNIQUE constraint.
+    let existing_grants: Vec<ScimProjectionGrantRow> =
+        scim_list_projection_grants(config.clone(), mut_domain.clone(), mut_user_id.clone())?
+    let mut_existing_keys: Vec<str> = Vec.new<str>()
+    for grant in existing_grants.clone() {
+        mut_existing_keys.push(grant.grant_key.clone())
+    }
+    let mut_had_grants: bool = existing_grants.len() > 0u64 || prior_grants_removed
     // Desired grants from active group memberships.
     let mut_desired_keys: Vec<str> = Vec.new<str>()
     let mut_desired_roles: Vec<str> = Vec.new<str>()
@@ -2389,30 +2428,29 @@ pub fn scim_reconcile_projection_user(
                     if !mut_desired_roles.contains(role.clone()) {
                         mut_desired_roles.push(role.clone())
                     }
-                    let mut_row: str = "{}".clone()
-                    mut_row = scim_json_object_set(mut_row, "connectionId".clone(), json_quote(source.connection_id.clone()))
-                    mut_row = scim_json_object_set(mut_row, "provisioningDomainId".clone(), json_quote(mut_domain.clone()))
-                    mut_row = scim_json_object_set(mut_row, "scimUserId".clone(), json_quote(source.id.clone()))
-                    mut_row = scim_json_object_set(mut_row, "userId".clone(), json_quote(mut_user_id.clone()))
-                    mut_row = scim_json_object_set(mut_row, "sourceKind".clone(), json_quote("group".clone()))
-                    mut_row = scim_json_object_set(mut_row, "sourceId".clone(), json_quote(group.id.clone()))
-                    let source_value: str = match group.external_id.clone() {
-                        .Some(value) => value,
-                        .None => group.display_name.clone(),
-                    };
-                    mut_row = scim_json_object_set(mut_row, "sourceValue".clone(), json_quote(source_value))
-                    mut_row = scim_json_object_set(mut_row, "role".clone(), json_quote(role.clone()))
-                    mut_row = scim_json_object_set(mut_row, "grantKey".clone(), json_quote(grant_key.clone()))
-                    mut_row = scim_json_object_set(mut_row, "createdAt".clone(), json_quote(now_iso.clone()))
-                    mut_row = scim_json_object_set(mut_row, "updatedAt".clone(), json_quote(now_iso.clone()))
-                    let _id: str = scim_exec_returning_id(config.clone(), "scimProjectionGrant".clone(), mut_row)?
+                    if !mut_existing_keys.contains(grant_key.clone()) {
+                        let mut_row: str = "{}".clone()
+                        mut_row = scim_json_object_set(mut_row, "connectionId".clone(), json_quote(source.connection_id.clone()))
+                        mut_row = scim_json_object_set(mut_row, "provisioningDomainId".clone(), json_quote(mut_domain.clone()))
+                        mut_row = scim_json_object_set(mut_row, "scimUserId".clone(), json_quote(source.id.clone()))
+                        mut_row = scim_json_object_set(mut_row, "userId".clone(), json_quote(mut_user_id.clone()))
+                        mut_row = scim_json_object_set(mut_row, "sourceKind".clone(), json_quote("group".clone()))
+                        mut_row = scim_json_object_set(mut_row, "sourceId".clone(), json_quote(group.id.clone()))
+                        let source_value: str = match group.external_id.clone() {
+                            .Some(value) => value,
+                            .None => group.display_name.clone(),
+                        };
+                        mut_row = scim_json_object_set(mut_row, "sourceValue".clone(), json_quote(source_value))
+                        mut_row = scim_json_object_set(mut_row, "role".clone(), json_quote(role.clone()))
+                        mut_row = scim_json_object_set(mut_row, "grantKey".clone(), json_quote(grant_key.clone()))
+                        mut_row = scim_json_object_set(mut_row, "createdAt".clone(), json_quote(now_iso.clone()))
+                        mut_row = scim_json_object_set(mut_row, "updatedAt".clone(), json_quote(now_iso.clone()))
+                        let _id: str = scim_exec_returning_id(config.clone(), "scimProjectionGrant".clone(), mut_row)?
+                    }
                 }
             }
         }
     }
-    let existing_grants: Vec<ScimProjectionGrantRow> =
-        scim_list_projection_grants(config.clone(), mut_domain.clone(), mut_user_id.clone())?
-    let mut_had_grants: bool = existing_grants.len() > 0u64
     for grant in existing_grants.clone() {
         if !mut_desired_keys.contains(grant.grant_key.clone()) {
             scim_delete_projection_grant(
@@ -3056,6 +3094,9 @@ priv fn scim_create_user_impl(
                         },
                         .Ok(.None) => (),
                         .Err(err) => {
+                            if err.code == SCIM_CONCURRENT_RETRY_CODE {
+                                fail err
+                            }
                             if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
                                 let recheck: Result<(), AuthError> = try {
                                     scim_assert_user_keys_available(config.clone(), connection.id.clone(), user_name_key.clone(), external_id_key.clone(), Option.None)?
@@ -3066,7 +3107,7 @@ priv fn scim_create_user_impl(
                                 };
                                 match recheck {
                                     .Err(re) => return scim_error_reply_from_auth(re),
-                                    .Ok(_) => (),
+                                    .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
                                 }
                             }
                             return scim_error_reply_from_auth(err)
@@ -3169,6 +3210,9 @@ priv fn scim_create_user_impl(
         let row: ScimUserRow = match tx_outcome {
             .Ok(value) => value,
             .Err(err) => {
+                if err.code == SCIM_CONCURRENT_RETRY_CODE {
+                    fail err
+                }
                 if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
                     let recheck: Result<(), AuthError> = try {
                         scim_assert_user_keys_available(config.clone(), connection.id.clone(), user_name_key.clone(), external_id_key.clone(), Option.None)?
@@ -3183,7 +3227,7 @@ priv fn scim_create_user_impl(
                     };
                     match recheck {
                         .Err(re) => return scim_error_reply_from_auth(re),
-                        .Ok(_) => (),
+                        .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
                     }
                 }
                 return scim_error_reply_from_auth(err)
@@ -3199,15 +3243,25 @@ pub fn scim_handle_create_user(
     call: Call,
     body: std.json.Value,
 ) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(scim_create_user_impl(config, connection, call, body)?)
-    } catch {
-        err => Result.Err(err)
-    };
-    match outcome {
-        .Ok(reply) => reply,
-        .Err(err) => scim_error_reply_from_auth(err),
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 3u64 {
+        let outcome: Result<Reply, AuthError> = try {
+            Result.Ok(scim_create_user_impl(config.clone(), connection.clone(), call.clone(), body.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(reply) => return reply,
+            .Err(err) => {
+                mut_attempt += 1u64
+                if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                    continue
+                }
+                return scim_error_reply_from_auth(err)
+            },
+        }
     }
+    scim_error_reply_from_auth(scim_identity_concurrent())
 }
 
 priv fn scim_get_user_impl(
@@ -3414,6 +3468,9 @@ priv fn scim_replace_user_impl(
         let row: ScimUserRow = match tx_outcome {
             .Ok(value) => value,
             .Err(err) => {
+                if err.code == SCIM_CONCURRENT_RETRY_CODE {
+                    fail err
+                }
                 if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
                     let recheck: Result<(), AuthError> = try {
                         scim_assert_user_keys_available(config.clone(), connection.id.clone(), user_name_key.clone(), external_id_key.clone(), Option.Some(source.id.clone()))?
@@ -3423,7 +3480,7 @@ priv fn scim_replace_user_impl(
                     };
                     match recheck {
                         .Err(re) => return scim_error_reply_from_auth(re),
-                        .Ok(_) => (),
+                        .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
                     }
                 }
                 return scim_error_reply_from_auth(err)
@@ -3440,15 +3497,25 @@ pub fn scim_handle_replace_user(
     user_id: str,
     body: std.json.Value,
 ) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(scim_replace_user_impl(config, connection, call, user_id, body)?)
-    } catch {
-        err => Result.Err(err)
-    };
-    match outcome {
-        .Ok(reply) => reply,
-        .Err(err) => scim_error_reply_from_auth(err),
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 3u64 {
+        let outcome: Result<Reply, AuthError> = try {
+            Result.Ok(scim_replace_user_impl(config.clone(), connection.clone(), call.clone(), user_id.clone(), body.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(reply) => return reply,
+            .Err(err) => {
+                mut_attempt += 1u64
+                if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                    continue
+                }
+                return scim_error_reply_from_auth(err)
+            },
+        }
     }
+    scim_error_reply_from_auth(scim_identity_concurrent())
 }
 
 priv fn scim_patch_user_impl(
@@ -3572,7 +3639,46 @@ priv fn scim_patch_user_impl(
         };
         let row: ScimUserRow = match tx_outcome {
             .Ok(value) => value,
-            .Err(err) => return scim_error_reply_from_auth(err),
+            .Err(err) => {
+                if err.code == SCIM_CONCURRENT_RETRY_CODE {
+                    fail err
+                }
+                if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
+                    let current_profile: Option<ScimUserProfile> = try {
+                        Option.Some(scim_profile_from_row(source.clone())?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    match current_profile {
+                        .Some(profile_before) => {
+                            match scim_apply_user_patch(profile_before, operations.clone()) {
+                                .Ok(patched_profile) => {
+                                    let recheck: Result<(), AuthError> = try {
+                                        let ukey: str = scim_user_name_key(connection.id.clone(), patched_profile.user_name.clone())
+                                        let ekey: Option<str> = match patched_profile.external_id.clone() {
+                                            .Some(value) if !value.is_empty() => Option.Some(scim_user_external_id_key(connection.id.clone(), value)),
+                                            _ => Option.None,
+                                        };
+                                        scim_assert_user_keys_available(config.clone(), connection.id.clone(), ukey, ekey, Option.Some(source.id.clone()))?
+                                        scim_assert_better_auth_email_available(config.clone(), patched_profile.primary_email.clone(), Option.Some(source.user_id.clone()))?
+                                        Result.Ok(())
+                                    } catch {
+                                        e => Result.Err(e)
+                                    };
+                                    match recheck {
+                                        .Err(re) => return scim_error_reply_from_auth(re),
+                                        .Ok(_) => (),
+                                    }
+                                },
+                                .Err(_) => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                    return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone())))
+                }
+                return scim_error_reply_from_auth(err)
+            },
         };
         let built: (str, str) = scim_build_user_resource(config.clone(), row)?
         scim_project_and_reply(200u16, built.1, projection, Option.Some(built.0), false)
@@ -3585,15 +3691,25 @@ pub fn scim_handle_patch_user(
     user_id: str,
     body: std.json.Value,
 ) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(scim_patch_user_impl(config, connection, call, user_id, body)?)
-    } catch {
-        err => Result.Err(err)
-    };
-    match outcome {
-        .Ok(reply) => reply,
-        .Err(err) => scim_error_reply_from_auth(err),
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 3u64 {
+        let outcome: Result<Reply, AuthError> = try {
+            Result.Ok(scim_patch_user_impl(config.clone(), connection.clone(), call.clone(), user_id.clone(), body.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(reply) => return reply,
+            .Err(err) => {
+                mut_attempt += 1u64
+                if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                    continue
+                }
+                return scim_error_reply_from_auth(err)
+            },
+        }
     }
+    scim_error_reply_from_auth(scim_identity_concurrent())
 }
 
 priv fn scim_delete_user_impl(
@@ -3652,7 +3768,7 @@ priv fn scim_delete_user_impl(
                     let grant_table: str = scim_table(config.clone(), "scimProjectionGrant".clone())
                     let grant_user_col: str = scim_col(config.clone(), "scimProjectionGrant".clone(), "scimUserId".clone())
                     let grant_bind: sql.Val = bind_field_text(config.clone(), "scimProjectionGrant".clone(), "scimUserId".clone(), current.id.clone())?
-                    let _deleted_grants: i64 = scim_exec_sql(
+                    let deleted_grants: i64 = scim_exec_sql(
                         "DELETE FROM ${grant_table} WHERE ${quote_ident(grant_user_col)} = ?",
                         [grant_bind],
                     )?
@@ -3671,12 +3787,13 @@ priv fn scim_delete_user_impl(
                         current.id.clone(),
                         now_iso.clone(),
                     )?
-                    scim_reconcile_projection_user(
+                    scim_reconcile_projection_user_with_hint(
                         config.clone(),
                         Option.Some(current.provisioning_domain_id.clone()),
                         current.id.clone(),
                         Option.Some(current.user_id.clone()),
                         now_iso.clone(),
+                        deleted_grants > 0i64,
                     )?
                     let _after: ScimSubjectRow = scim_identity_reconcile_user(config.clone(), mut_subject)?
                     let _fenced: ScimConnectionBindingRow =
@@ -3692,7 +3809,12 @@ priv fn scim_delete_user_impl(
         };
         match tx_outcome {
             .Ok(_) => Reply.empty(204u16),
-            .Err(err) => scim_error_reply_from_auth(err),
+            .Err(err) => {
+                if err.code == SCIM_CONCURRENT_RETRY_CODE {
+                    fail err
+                }
+                scim_error_reply_from_auth(err)
+            },
         }
 }
 
@@ -3701,15 +3823,25 @@ pub fn scim_handle_delete_user(
     connection: ScimConnection,
     user_id: str,
 ) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let outcome: Result<Reply, AuthError> = try {
-        Result.Ok(scim_delete_user_impl(config, connection, user_id)?)
-    } catch {
-        err => Result.Err(err)
-    };
-    match outcome {
-        .Ok(reply) => reply,
-        .Err(err) => scim_error_reply_from_auth(err),
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 3u64 {
+        let outcome: Result<Reply, AuthError> = try {
+            Result.Ok(scim_delete_user_impl(config.clone(), connection.clone(), user_id.clone())?)
+        } catch {
+            err => Result.Err(err)
+        };
+        match outcome {
+            .Ok(reply) => return reply,
+            .Err(err) => {
+                mut_attempt += 1u64
+                if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                    continue
+                }
+                return scim_error_reply_from_auth(err)
+            },
+        }
     }
+    scim_error_reply_from_auth(scim_identity_concurrent())
 }
 
 // ---------------------------------------------------------------------------
@@ -3842,72 +3974,87 @@ pub fn scim_handle_create_group(
         };
         scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.None)?
         scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.None)?
-        let now_iso: str = scim_now_iso()
-        let now_ms: i64 = scim_now_ms()
-        let tx_outcome: Result<ScimGroupRow, AuthError> = try {
-            let created: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
-                provide { sql.InTx(tx.id()) } {
-                    scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.None)?
-                    scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.None)?
-                    let created_group: ScimGroupRow = scim_insert_scim_group_row(
-                        config.clone(),
-                        connection.clone(),
-                        input.display_name.clone(),
-                        display_name_key.clone(),
-                        input.external_id.clone(),
-                        external_id_key.clone(),
-                        now_iso.clone(),
-                        now_ms,
-                    )?
-                    scim_lock_group_subject_users(
-                        config.clone(),
-                        connection.clone(),
-                        input.member_ids.clone(),
-                        now_iso.clone(),
-                    )?
-                    let _delta: ScimMembershipDelta = scim_replace_group_memberships(
-                        config.clone(),
-                        connection.id.clone(),
-                        created_group.id.clone(),
-                        input.member_ids.clone(),
-                        now_iso.clone(),
-                        Vec.new<ScimGroupMemberRow>(),
-                    )?
-                    scim_reconcile_group_users(
-                        config.clone(),
-                        connection.clone(),
-                        input.member_ids.clone(),
-                        now_iso.clone(),
-                    )?
-                    let _fenced: ScimConnectionBindingRow =
-                        scim_fence_active_connection(config.clone(), connection.id.clone())?
-                    created_group
-                }
-            })?;
-            Result.Ok(created)
-        } catch {
-            AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
-            sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
-            _ => Result.Err(scim_storage_error()),
-        };
-        let group: ScimGroupRow = match tx_outcome {
-            .Ok(value) => value,
-            .Err(err) => {
-                if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
-                    let recheck: Result<(), AuthError> = try {
+        let mut_attempt: u64 = 0u64
+        let mut_group: Option<ScimGroupRow> = Option.None
+        while mut_attempt < 3u64 {
+            let now_iso: str = scim_now_iso()
+            let now_ms: i64 = scim_now_ms()
+            let tx_outcome: Result<ScimGroupRow, AuthError> = try {
+                let created: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
+                    provide { sql.InTx(tx.id()) } {
                         scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.None)?
                         scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.None)?
-                        Result.Ok(())
-                    } catch {
-                        e => Result.Err(e)
-                    };
-                    match recheck {
-                        .Err(re) => return scim_error_reply_from_auth(re),
-                        .Ok(_) => (),
+                        let created_group: ScimGroupRow = scim_insert_scim_group_row(
+                            config.clone(),
+                            connection.clone(),
+                            input.display_name.clone(),
+                            display_name_key.clone(),
+                            input.external_id.clone(),
+                            external_id_key.clone(),
+                            now_iso.clone(),
+                            now_ms,
+                        )?
+                        scim_lock_group_subject_users(
+                            config.clone(),
+                            connection.clone(),
+                            input.member_ids.clone(),
+                            now_iso.clone(),
+                        )?
+                        let _delta: ScimMembershipDelta = scim_replace_group_memberships(
+                            config.clone(),
+                            connection.id.clone(),
+                            created_group.id.clone(),
+                            input.member_ids.clone(),
+                            now_iso.clone(),
+                            Vec.new<ScimGroupMemberRow>(),
+                        )?
+                        scim_reconcile_group_users(
+                            config.clone(),
+                            connection.clone(),
+                            input.member_ids.clone(),
+                            now_iso.clone(),
+                        )?
+                        let _fenced: ScimConnectionBindingRow =
+                            scim_fence_active_connection(config.clone(), connection.id.clone())?
+                        created_group
                     }
-                }
-                return scim_error_reply_from_auth(err)
-            },
+                })?;
+                Result.Ok(created)
+            } catch {
+                AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+                sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
+                _ => Result.Err(scim_storage_error()),
+            };
+            match tx_outcome {
+                .Ok(value) => {
+                    mut_group = Option.Some(value)
+                    break
+                },
+                .Err(err) => {
+                    mut_attempt += 1u64
+                    if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                        continue
+                    }
+                    if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
+                        let recheck: Result<(), AuthError> = try {
+                            scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.None)?
+                            scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.None)?
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e)
+                        };
+                        match recheck {
+                            .Err(re) => return scim_error_reply_from_auth(re),
+                            .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
+                        }
+                    }
+                    return scim_error_reply_from_auth(err)
+                },
+            }
+        }
+        let group: ScimGroupRow = match mut_group {
+            .Some(value) => value,
+            .None => return scim_error_reply_from_auth(scim_identity_concurrent()),
         };
         let memberships: Vec<ScimGroupMemberRow> =
             scim_group_memberships(config.clone(), connection.id.clone(), group.id.clone())?
@@ -4081,89 +4228,104 @@ pub fn scim_handle_replace_group(
         };
         scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(group.id.clone()))?
         scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(group.id.clone()))?
-        let now_iso: str = scim_now_iso()
-        let tx_outcome: Result<ScimGroupRow, AuthError> = try {
-            let updated: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
-                provide { sql.InTx(tx.id()) } {
-                    let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
-                    scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(current.id.clone()))?
-                    scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(current.id.clone()))?
-                    let current_memberships: Vec<ScimGroupMemberRow> =
-                        scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
-                    let mut_lock_ids: Vec<str> = Vec.new<str>()
-                    for membership in current_memberships.clone() {
-                        mut_lock_ids.push(membership.scim_user_id.clone())
+        let mut_attempt: u64 = 0u64
+        let mut_updated_group: Option<ScimGroupRow> = Option.None
+        while mut_attempt < 3u64 {
+            let now_iso: str = scim_now_iso()
+            let tx_outcome: Result<ScimGroupRow, AuthError> = try {
+                let updated: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
+                    provide { sql.InTx(tx.id()) } {
+                        let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
+                        scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(current.id.clone()))?
+                        scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(current.id.clone()))?
+                        let current_memberships: Vec<ScimGroupMemberRow> =
+                            scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
+                        let mut_lock_ids: Vec<str> = Vec.new<str>()
+                        for membership in current_memberships.clone() {
+                            mut_lock_ids.push(membership.scim_user_id.clone())
+                        }
+                        for id in input.member_ids.clone() {
+                            mut_lock_ids.push(id.clone())
+                        }
+                        scim_lock_group_subject_users(
+                            config.clone(),
+                            connection.clone(),
+                            mut_lock_ids,
+                            now_iso.clone(),
+                        )?
+                        let delta: ScimMembershipDelta = scim_replace_group_memberships(
+                            config.clone(),
+                            connection.id.clone(),
+                            current.id.clone(),
+                            input.member_ids.clone(),
+                            now_iso.clone(),
+                            current_memberships.clone(),
+                        )?
+                        let mut_update: str = "{}".clone()
+                        mut_update = scim_json_object_set(mut_update, "displayName".clone(), json_quote(input.display_name.clone()))
+                        mut_update = scim_json_object_set(mut_update, "displayNameKey".clone(), json_quote(display_name_key.clone()))
+                        match input.external_id.clone() {
+                            .Some(value) => mut_update = scim_json_object_set(mut_update, "externalId".clone(), json_quote(value)),
+                            .None => mut_update = scim_json_object_set(mut_update, "externalId".clone(), "null".clone()),
+                        }
+                        match external_id_key.clone() {
+                            .Some(value) => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), json_quote(value)),
+                            .None => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), "null".clone()),
+                        }
+                        mut_update = scim_json_object_set(mut_update, "updatedAt".clone(), json_quote(now_iso.clone()))
+                        let updated_row: ScimGroupRow = match scim_update_scim_group_row(config.clone(), connection.id.clone(), current.id.clone(), mut_update)? {
+                            .Some(value) => value,
+                            .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
+                        };
+                        let mut_affected: Vec<str> = Vec.new<str>()
+                        for id in input.member_ids.clone() {
+                            mut_affected.push(id.clone())
+                        }
+                        for membership in delta.removed.clone() {
+                            mut_affected.push(membership.scim_user_id.clone())
+                        }
+                        scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
+                        let _fenced: ScimConnectionBindingRow =
+                            scim_fence_active_connection(config.clone(), connection.id.clone())?
+                        updated_row
                     }
-                    for id in input.member_ids.clone() {
-                        mut_lock_ids.push(id.clone())
+                })?;
+                Result.Ok(updated)
+            } catch {
+                AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+                sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
+                _ => Result.Err(scim_storage_error()),
+            };
+            match tx_outcome {
+                .Ok(value) => {
+                    mut_updated_group = Option.Some(value)
+                    break
+                },
+                .Err(err) => {
+                    mut_attempt += 1u64
+                    if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                        continue
                     }
-                    scim_lock_group_subject_users(
-                        config.clone(),
-                        connection.clone(),
-                        mut_lock_ids,
-                        now_iso.clone(),
-                    )?
-                    let delta: ScimMembershipDelta = scim_replace_group_memberships(
-                        config.clone(),
-                        connection.id.clone(),
-                        current.id.clone(),
-                        input.member_ids.clone(),
-                        now_iso.clone(),
-                        current_memberships.clone(),
-                    )?
-                    let mut_update: str = "{}".clone()
-                    mut_update = scim_json_object_set(mut_update, "displayName".clone(), json_quote(input.display_name.clone()))
-                    mut_update = scim_json_object_set(mut_update, "displayNameKey".clone(), json_quote(display_name_key.clone()))
-                    match input.external_id.clone() {
-                        .Some(value) => mut_update = scim_json_object_set(mut_update, "externalId".clone(), json_quote(value)),
-                        .None => mut_update = scim_json_object_set(mut_update, "externalId".clone(), "null".clone()),
+                    if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
+                        let recheck: Result<(), AuthError> = try {
+                            scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(group.id.clone()))?
+                            scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(group.id.clone()))?
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e)
+                        };
+                        match recheck {
+                            .Err(re) => return scim_error_reply_from_auth(re),
+                            .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
+                        }
                     }
-                    match external_id_key.clone() {
-                        .Some(value) => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), json_quote(value)),
-                        .None => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), "null".clone()),
-                    }
-                    mut_update = scim_json_object_set(mut_update, "updatedAt".clone(), json_quote(now_iso.clone()))
-                    let updated_row: ScimGroupRow = match scim_update_scim_group_row(config.clone(), connection.id.clone(), current.id.clone(), mut_update)? {
-                        .Some(value) => value,
-                        .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
-                    };
-                    let mut_affected: Vec<str> = Vec.new<str>()
-                    for id in input.member_ids.clone() {
-                        mut_affected.push(id.clone())
-                    }
-                    for membership in delta.removed.clone() {
-                        mut_affected.push(membership.scim_user_id.clone())
-                    }
-                    scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
-                    let _fenced: ScimConnectionBindingRow =
-                        scim_fence_active_connection(config.clone(), connection.id.clone())?
-                    updated_row
-                }
-            })?;
-            Result.Ok(updated)
-        } catch {
-            AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
-            sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
-            _ => Result.Err(scim_storage_error()),
-        };
-        let updated_group: ScimGroupRow = match tx_outcome {
-            .Ok(value) => value,
-            .Err(err) => {
-                if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
-                    let recheck: Result<(), AuthError> = try {
-                        scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(group.id.clone()))?
-                        scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(group.id.clone()))?
-                        Result.Ok(())
-                    } catch {
-                        e => Result.Err(e)
-                    };
-                    match recheck {
-                        .Err(re) => return scim_error_reply_from_auth(re),
-                        .Ok(_) => (),
-                    }
-                }
-                return scim_error_reply_from_auth(err)
-            },
+                    return scim_error_reply_from_auth(err)
+                },
+            }
+        }
+        let updated_group: ScimGroupRow = match mut_updated_group {
+            .Some(value) => value,
+            .None => return scim_error_reply_from_auth(scim_identity_concurrent()),
         };
         let memberships: Vec<ScimGroupMemberRow> =
             scim_group_memberships(config.clone(), connection.id.clone(), updated_group.id.clone())?
@@ -4223,99 +4385,155 @@ pub fn scim_handle_patch_group(
             .Some(value) => value,
             .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
         };
-        let now_iso: str = scim_now_iso()
-        let tx_outcome: Result<ScimGroupRow, AuthError> = try {
-            let updated: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
-                provide { sql.InTx(tx.id()) } {
-                    let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
-                    let current_memberships: Vec<ScimGroupMemberRow> =
-                        scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
-                    let mut_current_ids: Vec<str> = Vec.new<str>()
-                    for membership in current_memberships.clone() {
-                        mut_current_ids.push(membership.scim_user_id.clone())
-                    }
-                    let patch: ScimGroupPatchResult = match scim_apply_group_patch(
-                        current.id.clone(),
-                        current.display_name.clone(),
-                        current.external_id.clone(),
-                        mut_current_ids,
-                        operations.clone(),
-                    ) {
-                        .Ok(value) => value,
-                        .Err(err) => fail scim_throw_error_from_validation(err),
-                    };
-                    let display_name_key: str = scim_group_display_name_key(connection.id.clone(), patch.display_name.clone())
-                    let external_id_key: Option<str> = match patch.external_id.clone() {
-                        .Some(value) => Option.Some(scim_group_external_id_key(connection.id.clone(), value)),
-                        .None => Option.None,
-                    };
-                    scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(current.id.clone()))?
-                    scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(current.id.clone()))?
-                    let mut_lock_ids: Vec<str> = Vec.new<str>()
-                    for membership in current_memberships.clone() {
-                        mut_lock_ids.push(membership.scim_user_id.clone())
-                    }
-                    for id in patch.member_ids.clone() {
-                        mut_lock_ids.push(id.clone())
-                    }
-                    scim_lock_group_subject_users(
-                        config.clone(),
-                        connection.clone(),
-                        mut_lock_ids,
-                        now_iso.clone(),
-                    )?
-                    let delta: ScimMembershipDelta = scim_replace_group_memberships(
-                        config.clone(),
-                        connection.id.clone(),
-                        current.id.clone(),
-                        patch.member_ids.clone(),
-                        now_iso.clone(),
-                        current_memberships.clone(),
-                    )?
-                    let metadata_changed: bool = patch.display_name != current.display_name
-                        || patch.external_id != current.external_id
-                    let mut_affected: Vec<str> = Vec.new<str>()
-                    for id in patch.member_ids.clone() {
-                        mut_affected.push(id.clone())
-                    }
-                    for membership in delta.removed.clone() {
-                        mut_affected.push(membership.scim_user_id.clone())
-                    }
-                    let resource_changed: bool = metadata_changed || mut_affected.len() > 0u64
-                    let mut_result: ScimGroupRow = current.clone()
-                    if resource_changed {
-                        let mut_update: str = "{}".clone()
-                        mut_update = scim_json_object_set(mut_update, "displayName".clone(), json_quote(patch.display_name.clone()))
-                        mut_update = scim_json_object_set(mut_update, "displayNameKey".clone(), json_quote(display_name_key.clone()))
-                        match patch.external_id.clone() {
-                            .Some(value) => mut_update = scim_json_object_set(mut_update, "externalId".clone(), json_quote(value)),
-                            .None => mut_update = scim_json_object_set(mut_update, "externalId".clone(), "null".clone()),
+        let mut_attempt: u64 = 0u64
+        let mut_updated_group: Option<ScimGroupRow> = Option.None
+        while mut_attempt < 3u64 {
+            let now_iso: str = scim_now_iso()
+            let tx_outcome: Result<ScimGroupRow, AuthError> = try {
+                let updated: ScimGroupRow = sql.tx(|mut tx: sql.Tx| -> ScimGroupRow {
+                    provide { sql.InTx(tx.id()) } {
+                        let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
+                        let current_memberships: Vec<ScimGroupMemberRow> =
+                            scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
+                        let mut_current_ids: Vec<str> = Vec.new<str>()
+                        for membership in current_memberships.clone() {
+                            mut_current_ids.push(membership.scim_user_id.clone())
                         }
-                        match external_id_key.clone() {
-                            .Some(value) => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), json_quote(value)),
-                            .None => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), "null".clone()),
-                        }
-                        mut_update = scim_json_object_set(mut_update, "updatedAt".clone(), json_quote(now_iso.clone()))
-                        mut_result = match scim_update_scim_group_row(config.clone(), connection.id.clone(), current.id.clone(), mut_update)? {
-                            .Some(value) => value,
-                            .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
+                        let patch: ScimGroupPatchResult = match scim_apply_group_patch(
+                            current.id.clone(),
+                            current.display_name.clone(),
+                            current.external_id.clone(),
+                            mut_current_ids,
+                            operations.clone(),
+                        ) {
+                            .Ok(value) => value,
+                            .Err(err) => fail scim_throw_error_from_validation(err),
                         };
-                        scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
+                        let display_name_key: str = scim_group_display_name_key(connection.id.clone(), patch.display_name.clone())
+                        let external_id_key: Option<str> = match patch.external_id.clone() {
+                            .Some(value) => Option.Some(scim_group_external_id_key(connection.id.clone(), value)),
+                            .None => Option.None,
+                        };
+                        scim_assert_group_display_available(config.clone(), connection.id.clone(), display_name_key.clone(), Option.Some(current.id.clone()))?
+                        scim_assert_group_external_available(config.clone(), connection.id.clone(), external_id_key.clone(), Option.Some(current.id.clone()))?
+                        let mut_lock_ids: Vec<str> = Vec.new<str>()
+                        for membership in current_memberships.clone() {
+                            mut_lock_ids.push(membership.scim_user_id.clone())
+                        }
+                        for id in patch.member_ids.clone() {
+                            mut_lock_ids.push(id.clone())
+                        }
+                        scim_lock_group_subject_users(
+                            config.clone(),
+                            connection.clone(),
+                            mut_lock_ids,
+                            now_iso.clone(),
+                        )?
+                        let delta: ScimMembershipDelta = scim_replace_group_memberships(
+                            config.clone(),
+                            connection.id.clone(),
+                            current.id.clone(),
+                            patch.member_ids.clone(),
+                            now_iso.clone(),
+                            current_memberships.clone(),
+                        )?
+                        let metadata_changed: bool = patch.display_name != current.display_name
+                            || patch.external_id != current.external_id
+                        let mut_affected: Vec<str> = Vec.new<str>()
+                        if metadata_changed {
+                            for id in patch.member_ids.clone() {
+                                mut_affected.push(id.clone())
+                            }
+                        } else {
+                            for membership in delta.added.clone() {
+                                mut_affected.push(membership.scim_user_id.clone())
+                            }
+                        }
+                        for membership in delta.removed.clone() {
+                            if !mut_affected.contains(membership.scim_user_id.clone()) {
+                                mut_affected.push(membership.scim_user_id.clone())
+                            }
+                        }
+                        let resource_changed: bool = metadata_changed
+                            || delta.added.len() > 0u64
+                            || delta.removed.len() > 0u64
+                        let mut_result: ScimGroupRow = current.clone()
+                        if resource_changed {
+                            let mut_update: str = "{}".clone()
+                            mut_update = scim_json_object_set(mut_update, "displayName".clone(), json_quote(patch.display_name.clone()))
+                            mut_update = scim_json_object_set(mut_update, "displayNameKey".clone(), json_quote(display_name_key.clone()))
+                            match patch.external_id.clone() {
+                                .Some(value) => mut_update = scim_json_object_set(mut_update, "externalId".clone(), json_quote(value)),
+                                .None => mut_update = scim_json_object_set(mut_update, "externalId".clone(), "null".clone()),
+                            }
+                            match external_id_key.clone() {
+                                .Some(value) => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), json_quote(value)),
+                                .None => mut_update = scim_json_object_set(mut_update, "externalIdKey".clone(), "null".clone()),
+                            }
+                            mut_update = scim_json_object_set(mut_update, "updatedAt".clone(), json_quote(now_iso.clone()))
+                            mut_result = match scim_update_scim_group_row(config.clone(), connection.id.clone(), current.id.clone(), mut_update)? {
+                                .Some(value) => value,
+                                .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
+                            };
+                            scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
+                        }
+                        let _fenced: ScimConnectionBindingRow =
+                            scim_fence_active_connection(config.clone(), connection.id.clone())?
+                        mut_result
                     }
-                    let _fenced: ScimConnectionBindingRow =
-                        scim_fence_active_connection(config.clone(), connection.id.clone())?
-                    mut_result
-                }
-            })?;
-            Result.Ok(updated)
-        } catch {
-            AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
-            sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
-            _ => Result.Err(scim_storage_error()),
-        };
-        let updated_group: ScimGroupRow = match tx_outcome {
-            .Ok(value) => value,
-            .Err(err) => return scim_error_reply_from_auth(err),
+                })?;
+                Result.Ok(updated)
+            } catch {
+                AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+                sql.Error.UniqueViolation => Result.Err(scim_feature_error(409u16, "SCIM_UNIQUE_VIOLATION".clone(), "SCIM uniqueness conflict".clone())),
+                _ => Result.Err(scim_storage_error()),
+            };
+            match tx_outcome {
+                .Ok(value) => {
+                    mut_updated_group = Option.Some(value)
+                    break
+                },
+                .Err(err) => {
+                    mut_attempt += 1u64
+                    if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                        continue
+                    }
+                    if err.code == "SCIM_UNIQUE_VIOLATION".clone() {
+                        let recheck: Result<(), AuthError> = try {
+                            match scim_apply_group_patch(
+                                group.id.clone(),
+                                group.display_name.clone(),
+                                group.external_id.clone(),
+                                Vec.new<str>(),
+                                operations.clone(),
+                            ) {
+                                .Ok(p) => {
+                                    let dkey: str = scim_group_display_name_key(connection.id.clone(), p.display_name.clone())
+                                    let ekey: Option<str> = match p.external_id.clone() {
+                                        .Some(value) => Option.Some(scim_group_external_id_key(connection.id.clone(), value)),
+                                        .None => Option.None,
+                                    };
+                                    scim_assert_group_display_available(config.clone(), connection.id.clone(), dkey, Option.Some(group.id.clone()))?
+                                    scim_assert_group_external_available(config.clone(), connection.id.clone(), ekey, Option.Some(group.id.clone()))?
+                                },
+                                .Err(_) => (),
+                            }
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e)
+                        };
+                        match recheck {
+                            .Err(re) => return scim_error_reply_from_auth(re),
+                            .Ok(_) => return scim_error_reply_from_auth(scim_throw(409u16, "SCIM uniqueness conflict".clone(), Option.Some("uniqueness".clone()))),
+                        }
+                    }
+                    return scim_error_reply_from_auth(err)
+                },
+            }
+        }
+        let updated_group: ScimGroupRow = match mut_updated_group {
+            .Some(value) => value,
+            .None => return scim_error_reply_from_auth(scim_identity_concurrent()),
         };
         let memberships: Vec<ScimGroupMemberRow> =
             scim_group_memberships(config.clone(), connection.id.clone(), updated_group.id.clone())?
@@ -4340,55 +4558,65 @@ pub fn scim_handle_delete_group(
             .Some(value) => value,
             .None => fail scim_throw(404u16, "SCIM Group not found".clone(), Option.None),
         };
-        let now_iso: str = scim_now_iso()
-        let tx_outcome: Result<(), AuthError> = try {
-            let done: () = sql.tx(|mut tx: sql.Tx| -> () {
-                provide { sql.InTx(tx.id()) } {
-                    let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
-                    let memberships: Vec<ScimGroupMemberRow> =
-                        scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
-                    let mut_affected: Vec<str> = Vec.new<str>()
-                    for membership in memberships.clone() {
-                        mut_affected.push(membership.scim_user_id.clone())
+        let mut_attempt: u64 = 0u64
+        while mut_attempt < 3u64 {
+            let now_iso: str = scim_now_iso()
+            let tx_outcome: Result<(), AuthError> = try {
+                let done: () = sql.tx(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } {
+                        let current: ScimGroupRow = scim_acquire_group_lock(config.clone(), connection.clone(), group.id.clone())?
+                        let memberships: Vec<ScimGroupMemberRow> =
+                            scim_group_memberships(config.clone(), connection.id.clone(), current.id.clone())?
+                        let mut_affected: Vec<str> = Vec.new<str>()
+                        for membership in memberships.clone() {
+                            mut_affected.push(membership.scim_user_id.clone())
+                        }
+                        scim_lock_group_subject_users(
+                            config.clone(),
+                            connection.clone(),
+                            mut_affected.clone(),
+                            now_iso.clone(),
+                        )?
+                        let _delta: ScimMembershipDelta = scim_replace_group_memberships(
+                            config.clone(),
+                            connection.id.clone(),
+                            current.id.clone(),
+                            Vec.new<str>(),
+                            now_iso.clone(),
+                            memberships.clone(),
+                        )?
+                        let table: str = scim_table(config.clone(), "scimGroup".clone())
+                        let id_col: str = scim_col(config.clone(), "scimGroup".clone(), "id".clone())
+                        let conn_col: str = scim_col(config.clone(), "scimGroup".clone(), "connectionId".clone())
+                        let id_bind: sql.Val = bind_field_text(config.clone(), "scimGroup".clone(), "id".clone(), current.id.clone())?
+                        let conn_bind: sql.Val = bind_field_text(config.clone(), "scimGroup".clone(), "connectionId".clone(), connection.id.clone())?
+                        let _deleted: i64 = scim_exec_sql(
+                            "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(conn_col)} = ?",
+                            [id_bind, conn_bind],
+                        )?
+                        scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
+                        let _fenced: ScimConnectionBindingRow =
+                            scim_fence_active_connection(config.clone(), connection.id.clone())?
+                        ()
                     }
-                    scim_lock_group_subject_users(
-                        config.clone(),
-                        connection.clone(),
-                        mut_affected.clone(),
-                        now_iso.clone(),
-                    )?
-                    let _delta: ScimMembershipDelta = scim_replace_group_memberships(
-                        config.clone(),
-                        connection.id.clone(),
-                        current.id.clone(),
-                        Vec.new<str>(),
-                        now_iso.clone(),
-                        memberships.clone(),
-                    )?
-                    let table: str = scim_table(config.clone(), "scimGroup".clone())
-                    let id_col: str = scim_col(config.clone(), "scimGroup".clone(), "id".clone())
-                    let conn_col: str = scim_col(config.clone(), "scimGroup".clone(), "connectionId".clone())
-                    let id_bind: sql.Val = bind_field_text(config.clone(), "scimGroup".clone(), "id".clone(), current.id.clone())?
-                    let conn_bind: sql.Val = bind_field_text(config.clone(), "scimGroup".clone(), "connectionId".clone(), connection.id.clone())?
-                    let _deleted: i64 = scim_exec_sql(
-                        "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(conn_col)} = ?",
-                        [id_bind, conn_bind],
-                    )?
-                    scim_reconcile_group_users(config.clone(), connection.clone(), mut_affected, now_iso.clone())?
-                    let _fenced: ScimConnectionBindingRow =
-                        scim_fence_active_connection(config.clone(), connection.id.clone())?
-                    ()
-                }
-            })?;
-            Result.Ok(done)
-        } catch {
-            AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
-            _ => Result.Err(scim_storage_error()),
-        };
-        Result.Ok(match tx_outcome {
-            .Ok(_) => Reply.empty(204u16),
-            .Err(err) => scim_error_reply_from_auth(err),
-        })
+                })?;
+                Result.Ok(done)
+            } catch {
+                AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
+                _ => Result.Err(scim_storage_error()),
+            };
+            match tx_outcome {
+                .Ok(_) => return Reply.empty(204u16),
+                .Err(err) => {
+                    mut_attempt += 1u64
+                    if err.code == SCIM_CONCURRENT_RETRY_CODE && mut_attempt < 3u64 {
+                        continue
+                    }
+                    return scim_error_reply_from_auth(err)
+                },
+            }
+        }
+        Result.Ok(scim_error_reply_from_auth(scim_identity_concurrent()))
     } catch {
         AuthError { cause, status, code, message } => Result.Err(AuthError { cause: cause, status: status, code: code, message: message }),
     };
@@ -5445,7 +5673,7 @@ pub fn scim_decommission_connection_core(
                             mut_params,
                         )?
                         let has_batch: bool = candidates.len() > 0u64
-                        let has_more: bool = candidates.len() > 51u64
+                        let has_more: bool = candidates.len() > 50u64
                         let take_count: u64 = if candidates.len() > 50u64 { 50u64 } else { candidates.len() }
                         let mut_batch_user_ids: Vec<str> = Vec.new<str>()
                         let mut_batch_scim_ids: Vec<str> = Vec.new<str>()
@@ -5895,7 +6123,7 @@ pub fn scim_handle_reconcile_projection(
                 mut_running = false
                 continue
             }
-            let has_more: bool = candidates.len() > 51u64
+            let has_more: bool = candidates.len() > 50u64
             let take_count: u64 = if candidates.len() > 50u64 { 50u64 } else { candidates.len() }
             let mut_batch_user_ids: Vec<str> = Vec.new<str>()
             let mut_batch_scim_ids: Vec<str> = Vec.new<str>()
