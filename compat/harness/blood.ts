@@ -32,6 +32,7 @@ import {
   parseOAuthProviderConfig,
   parseMcpConfig,
   parseCimdConfig,
+  parseSsoConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -777,6 +778,16 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "aaguid",
   ],
   walletAddress: ["userId", "address", "chainId", "isPrimary", "createdAt"],
+  ssoProvider: [
+    "issuer",
+    "oidcConfig",
+    "samlConfig",
+    "userId",
+    "providerId",
+    "organizationId",
+    "domain",
+    "domainVerified",
+  ],
   deviceCode: [
     "deviceCode",
     "userCode",
@@ -1660,6 +1671,25 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model,
         table: modelSchema.modelName ?? model,
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const ssoProviderSchema = profile.sso?.schema?.ssoProvider;
+  if (ssoProviderSchema) {
+    const fields =
+      ssoProviderSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            ssoProviderSchema.fields,
+            "ssoProvider",
+            "sso.schema.ssoProvider.fields",
+          );
+    if (ssoProviderSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "ssoProvider",
+        table: ssoProviderSchema.modelName ?? "ssoProvider",
         fields,
         additionalFields: [],
       });
@@ -3080,6 +3110,8 @@ function hostConfigToml(
     profile.mcp !== undefined ? parseMcpConfig(profile.mcp) : undefined;
   const cimdConfig =
     profile.cimd !== undefined ? parseCimdConfig(profile.cimd) : undefined;
+  const ssoConfig =
+    profile.sso !== undefined ? parseSsoConfig(profile.sso) : undefined;
   if ((mcpConfig !== undefined || cimdConfig !== undefined) && oauthProviderConfig === undefined) {
     throw new Error("Blood host mcp/cimd requires oauthProvider configuration");
   }
@@ -3509,6 +3541,7 @@ function hostConfigToml(
     `oauth_provider = ${oauthProviderConfig !== undefined ? "true" : "false"}`,
     `mcp = ${mcpConfig !== undefined ? "true" : "false"}`,
     `cimd = ${cimdConfig !== undefined ? "true" : "false"}`,
+    `sso = ${ssoConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -4596,6 +4629,48 @@ function hostConfigToml(
             : []),
           ...(cimdConfig.clientStoreEnabled !== undefined
             ? [`client_store_enabled = ${cimdConfig.clientStoreEnabled ? "true" : "false"}`]
+            : []),
+        ]
+      : []),
+    ...(ssoConfig !== undefined
+      ? [
+          "",
+          "[auth.sso]",
+          "enabled = true",
+          ...(ssoConfig.domainVerification !== undefined
+            ? [
+                `domain_verification_enabled = ${ssoConfig.domainVerification.enabled === true ? "true" : "false"}`,
+                ...(ssoConfig.domainVerification.tokenPrefix !== undefined
+                  ? [`domain_verification_token_prefix = ${tomlString(ssoConfig.domainVerification.tokenPrefix)}`]
+                  : []),
+              ]
+            : []),
+          ...(ssoConfig.providersLimit !== undefined
+            ? [`providers_limit = ${ssoConfig.providersLimit}`]
+            : []),
+          ...(ssoConfig.disableImplicitSignUp !== undefined
+            ? [`disable_implicit_sign_up = ${ssoConfig.disableImplicitSignUp ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.trustEmailVerified !== undefined
+            ? [`trust_email_verified = ${ssoConfig.trustEmailVerified ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.defaultOverrideUserInfo !== undefined
+            ? [`default_override_user_info = ${ssoConfig.defaultOverrideUserInfo ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.provisionUserOnEveryLogin !== undefined
+            ? [`provision_user_on_every_login = ${ssoConfig.provisionUserOnEveryLogin ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.organizationProvisioning?.disabled !== undefined
+            ? [`organization_provisioning_disabled = ${ssoConfig.organizationProvisioning.disabled ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.organizationProvisioning?.defaultRole !== undefined
+            ? [`organization_provisioning_default_role = ${tomlString(ssoConfig.organizationProvisioning.defaultRole)}`]
+            : []),
+          ...(ssoConfig.redirectURI !== undefined
+            ? [`redirect_uri = ${tomlString(ssoConfig.redirectURI)}`]
+            : []),
+          ...(ssoConfig.dnsResolver !== undefined
+            ? [`dns_resolver = ${tomlString(ssoConfig.dnsResolver)}`]
             : []),
         ]
       : []),

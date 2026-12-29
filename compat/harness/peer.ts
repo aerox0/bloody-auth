@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { setServers as setDnsServers } from "node:dns";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -26,6 +27,7 @@ import {
   type ProfileOAuthProviderConfig,
   type ProfileMcpConfig,
   type ProfileCimdConfig,
+  type ProfileSsoConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -955,6 +957,28 @@ async function loadReferenceCimdModule(): Promise<ReferenceCimdModule> {
   return loaded as unknown as ReferenceCimdModule;
 }
 
+type ReferenceSsoFactory = (
+  options: Record<string, unknown>,
+) => unknown;
+
+async function loadReferenceSsoFactory(): Promise<ReferenceSsoFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/sso/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    sso?: ReferenceSsoFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.sso ??
+    (isRecord(loaded.default) && typeof loaded.default.sso === "function"
+      ? (loaded.default.sso as ReferenceSsoFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference sso plugin is unavailable");
+  }
+  return factory;
+}
+
 /**
  * Test-only controlled HTTPS transport for reference CIMD discovery. The
  * document hostname is resolved to the pairing-scoped local peer; certificate
@@ -1134,6 +1158,40 @@ function referenceOAuthProviderSchemaOption(
     };
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function referenceSsoPluginOptions(
+  config: ProfileSsoConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.domainVerification !== undefined) {
+    options.domainVerification = { ...config.domainVerification };
+  }
+  for (const key of [
+    "providersLimit",
+    "disableImplicitSignUp",
+    "trustEmailVerified",
+    "defaultOverrideUserInfo",
+    "provisionUserOnEveryLogin",
+  ] as const) {
+    if (config[key] !== undefined) options[key] = config[key];
+  }
+  if (config.organizationProvisioning !== undefined) {
+    options.organizationProvisioning = { ...config.organizationProvisioning };
+  }
+  if (config.redirectURI !== undefined) options.redirectURI = config.redirectURI;
+  if (config.schema?.ssoProvider !== undefined) {
+    const schema = config.schema.ssoProvider;
+    options.schema = {
+      ssoProvider: {
+        ...(schema.modelName !== undefined
+          ? { modelName: schema.modelName }
+          : {}),
+        ...(schema.fields !== undefined ? { fields: { ...schema.fields } } : {}),
+      },
+    };
+  }
+  return options;
 }
 
 function referenceOAuthProviderPluginOptions(
@@ -3051,6 +3109,16 @@ export async function migrateReference(
           cimdModule.cimd(referenceCimdPluginOptions(config.cimd)),
         ];
       }
+      if (config.sso !== undefined) {
+        const ssoFactory = await loadReferenceSsoFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          ssoFactory(referenceSsoPluginOptions(config.sso)),
+        ];
+      }
       await getMigrations(options).then((migrations) =>
         migrations.runMigrations(),
       );
@@ -3139,6 +3207,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const oauthProvider = reference.oauthProvider
       ? { schema: reference.oauthProvider.schema }
       : undefined;
+    const sso = reference.sso ? { schema: reference.sso.schema } : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -3191,6 +3260,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       siwe,
       deviceAuthorization,
       oauthProvider,
+      sso,
       organization,
       admin,
       anonymous,
@@ -7645,6 +7715,152 @@ async function runReferenceSiweDirect(
   }
 }
 
+async function runReferenceSsoDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("sso.facade.");
+  const prefix = isFacade ? "sso.facade." : "sso.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    registerSSOProvider: "registerSSOProvider",
+    register: "registerSSOProvider",
+    listSSOProviders: "listSSOProviders",
+    listProviders: "listSSOProviders",
+    getSSOProvider: "getSSOProvider",
+    getProvider: "getSSOProvider",
+    updateSSOProvider: "updateSSOProvider",
+    updateProvider: "updateSSOProvider",
+    deleteSSOProvider: "deleteSSOProvider",
+    deleteProvider: "deleteSSOProvider",
+    requestDomainVerification: "requestDomainVerification",
+    requestDomainVerificationEndpoint: "requestDomainVerification",
+    verifyDomain: "verifyDomain",
+    signInSSO: "signInSSO",
+    signIn: "signInSSO",
+    callbackSSO: "callbackSSO",
+    callback: "callbackSSO",
+    callbackSSOShared: "callbackSSOShared",
+    callbackShared: "callbackSSOShared",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown sso direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  if (isRecord(input.headers)) {
+    for (const [key, value] of Object.entries(input.headers)) {
+      if (typeof value === "string") headers.set(key, value);
+    }
+  }
+  const args: Record<string, unknown> = { asResponse: true, headers };
+  if (isRecord(input.params)) args.params = { ...input.params };
+  if (isRecord(input.query)) args.query = { ...input.query };
+  if (isRecord(input.body)) args.body = { ...input.body };
+  if (methodName === "callbackSSO") {
+    const params = isRecord(input.params) ? input.params : {};
+    if (typeof params.providerId !== "string" && typeof input.providerId === "string") {
+      args.params = { providerId: input.providerId };
+    }
+  }
+  if (
+    methodName === "getSSOProvider" ||
+    methodName === "listSSOProviders" ||
+    methodName === "callbackSSO" ||
+    methodName === "callbackSSOShared"
+  ) {
+    if (isRecord(input.query)) args.query = { ...input.query };
+    if (typeof input.providerId === "string" && methodName === "getSSOProvider") {
+      args.query = { ...(isRecord(args.query) ? args.query : {}), providerId: input.providerId };
+    }
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    const location = response.headers.get("location") ?? "";
+    if (status >= 300 && status < 400 && location.length > 0) {
+      if (isFacade) {
+        return { ok: true, redirect: true, location, headers: referenceSessionHeaderPairs(response) };
+      }
+      return {
+        ok: true,
+        redirect: true,
+        status,
+        location,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return {
+      ok: true,
+      status,
+      value: parsed,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : error.status === "FOUND"
+          ? 302
+          : 500;
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = referenceErrorLocation(error) ?? "";
+      if (isFacade) {
+        return { ok: true, redirect: true, location, headers: errorHeaders };
+      }
+      return { ok: true, redirect: true, status: statusCode, location, headers: errorHeaders };
+    }
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return { ok: false, status: statusCode, code, message, headers: errorHeaders };
+  }
+}
+
 async function loadReferenceOAuthResourceModules(): Promise<{
   verifyAccessTokenRequest: (request: unknown, opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
   requestToResourceInput: (request: Request) => Record<string, unknown>;
@@ -8584,6 +8800,10 @@ async function runReferenceTwoFactorDirect(
 }
 
 async function runReferenceWorker(): Promise<void> {
+  const dnsResolver = process.env.BLOOD_TEST_DNS_RESOLVER;
+  if (typeof dnsResolver === "string" && dnsResolver.length > 0) {
+    setDnsServers([dnsResolver]);
+  }
   const send = (message: unknown): void => {
     if (process.send) process.send(message);
   };
@@ -10081,6 +10301,17 @@ async function runReferenceWorker(): Promise<void> {
               cimdModule.cimd(referenceCimdPluginOptions(cimdConfig)),
             ];
           }
+          const ssoConfig = workerConfig.profile.sso;
+          if (ssoConfig) {
+            const ssoFactory = await loadReferenceSsoFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              ssoFactory(referenceSsoPluginOptions(ssoConfig)),
+            ];
+          }
           // Test-only fetch routing: keep pinned provider sources and
           // behavior while directing requests to the controlled peer.
           if (
@@ -10394,6 +10625,12 @@ async function runReferenceWorker(): Promise<void> {
               ] as const) {
                 tableNames.add(provider.schema?.[model]?.modelName ?? model);
               }
+            }
+            if (activeProfile?.sso !== undefined) {
+              tableNames.add(
+                activeProfile.sso.schema?.ssoProvider?.modelName ??
+                  "ssoProvider",
+              );
             }
             if (activeProfile?.organization !== undefined) {
               const org = activeProfile.organization;
@@ -10851,6 +11088,19 @@ async function runReferenceWorker(): Promise<void> {
               activeProfile,
               referenceLocalOrigin,
               () => authApi,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("sso.facade.") ||
+              message.operation.startsWith("sso.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceSsoDirect(
+              authApi,
+              message.operation,
+              message.input,
             );
           } else if (
             typeof message.operation === "string" &&

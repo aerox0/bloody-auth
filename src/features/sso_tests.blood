@@ -1,0 +1,257 @@
+namespace bloody_auth
+
+priv fn sso_test_secret() -> str {
+    "synthetic-sso-test-secret-0123456789abcdef"
+}
+
+priv fn sso_test_base_config() -> Config {
+    let secret: str = sso_test_secret()
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn sso_test_enabled_config() -> Config {
+    let base: Config = sso_test_base_config()
+    let models: Vec<ModelConfig> = apply_sso_model_entries(base.models.clone())
+    Config {
+        features: Features {
+            sso: true,
+            ..base.features.clone()
+        },
+        sso: SsoSettings {
+            enabled: true,
+            domain_verification_enabled: true,
+            ..SsoSettings.default()
+        },
+        models: models,
+        ..base
+    }
+}
+
+test "sso_config_validation_enabled_disabled_and_bounds" {
+    validate_config(sso_test_base_config())?
+    let enabled: Config = sso_test_enabled_config()
+    validate_config(enabled.clone())?
+    let tables: Vec<TableSpec> = expected_tables(enabled.clone())
+    let mut_sso_table: bool = false
+    for table in tables {
+        if table.name == "ssoProvider" {
+            mut_sso_table = true
+            assert table.columns.len() == 9u64
+            let mut_verified: bool = false
+            for column in table.columns {
+                if column.name == "domainVerified" {
+                    mut_verified = true
+                    assert column.nullable
+                }
+            }
+            assert mut_verified
+        }
+    }
+    assert mut_sso_table
+
+    let mismatch: Config = Config {
+        features: Features {
+            sso: false,
+            ..enabled.features.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_mismatch: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_mismatch
+
+    let bad_prefix: Config = Config {
+        sso: SsoSettings {
+            domain_verification_token_prefix: "bad_prefix!".clone(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_prefix: bool = try {
+        validate_config(bad_prefix)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_prefix
+
+    let bad_role: Config = Config {
+        sso: SsoSettings {
+            organization_provisioning_default_role: "owner".clone(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_role: bool = try {
+        validate_config(bad_role)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_role
+
+    let bad_redirect: Config = Config {
+        sso: SsoSettings {
+            redirect_uri: Option.Some("https://example.test/\n".clone()),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_redirect: bool = try {
+        validate_config(bad_redirect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_redirect
+
+    let disabled_models: Config = Config {
+        features: Features {
+            sso: false,
+            ..enabled.features.clone()
+        },
+        sso: SsoSettings.default(),
+        ..enabled.clone()
+    }
+    let rejected_disabled_model: bool = try {
+        validate_config(disabled_models)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_disabled_model
+}
+
+test "sso_provider_domain_parsing_matching_and_masking" {
+    let domains_opt: Option<Vec<str>> = sso_parse_provider_domains(
+        "Company.COM, subsidiary.example ,company.com".clone(),
+    )
+    let domains: Vec<str> = match domains_opt {
+        .Some(value) => value,
+        .None => fail AuthError.new(.InvalidInput, 400u16, "test".clone(), "missing domains".clone()),
+    };
+    assert domains.len() == 2u64
+    assert domains[0u64] == "company.com"
+    assert domains[1u64] == "subsidiary.example"
+    let url_domains_opt: Option<Vec<str>> = sso_parse_provider_domains(
+        "https://Example.com:8443/path?x=1,https://sub.example.test/".clone(),
+    )
+    let url_domains: Vec<str> = match url_domains_opt {
+        .Some(value) => value,
+        .None => fail AuthError.new(.InvalidInput, 400u16, "test".clone(), "missing domains".clone()),
+    };
+    assert url_domains[0u64] == "example.com"
+    assert url_domains[1u64] == "sub.example.test"
+    assert sso_parse_provider_domains(" , ,".clone()) is Option.None
+    assert sso_parse_provider_domains("bad domain".clone()) is Option.None
+    assert sso_domain_matches("example.com".clone(), "example.com".clone())
+    assert sso_domain_matches("sub.example.com".clone(), "example.com".clone())
+    assert !sso_domain_matches("notexample.com".clone(), "example.com".clone())
+    assert sso_validate_email_domain("ada@Example.COM".clone(), "example.com".clone())
+    assert sso_validate_email_domain("ada@sub.example.com".clone(), "example.com".clone())
+    assert !sso_validate_email_domain("ada@other.test".clone(), "example.com".clone())
+    assert sso_mask_client_id("abcdefgh".clone()) == "****efgh"
+    assert sso_mask_client_id("abcd".clone()) == "****"
+    assert sso_compute_discovery_url("https://idp.example.test/".clone())
+        == "https://idp.example.test/.well-known/openid-configuration"
+    assert sso_compute_discovery_url("https://idp.example.test/issuer/".clone())
+        == "https://idp.example.test/issuer/.well-known/openid-configuration"
+}
+
+test "sso_provider_reference_ignores_secrets_and_binds_row" {
+    let row_a: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_b: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-b\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_c: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://attacker.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_d: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-2\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    assert sso_provider_fingerprint(row_a.clone()) == sso_provider_fingerprint(row_b.clone())
+    assert sso_provider_fingerprint(row_a.clone()) != sso_provider_fingerprint(row_c.clone())
+    let reference_text: str = sso_provider_reference_json(row_a.clone())
+    let reference: std.json.Value = std.json.Value.parse(reference_text)?
+    assert sso_is_current_reference(row_b.clone(), reference.clone())
+    assert !sso_is_current_reference(row_c.clone(), reference.clone())
+    assert !sso_is_current_reference(row_d.clone(), reference.clone())
+    let configured_row: std.json.Value = std.json.Value.parse(
+        "{\"providerId\":\"configured\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"c\\\",\\\"clientSecret\\\":\\\"s\\\"}\"}".clone(),
+    )?
+    let configured_ref: std.json.Value = std.json.Value.parse(
+        sso_provider_reference_json(configured_row.clone()),
+    )?
+    assert sso_is_current_reference(configured_row.clone(), configured_ref.clone())
+    assert !sso_is_current_reference(row_a.clone(), configured_ref)
+}
+
+test "sso_dns_query_and_txt_segment_join" {
+    let query: Vec<u8> = sso_dns_build_query("_better-auth-token-workforce.example.com".clone())?
+    assert query.len() > 12u64
+    assert query[0u8] == 0x53u8 && query[1u8] == 0x53u8
+    assert query[2u8] == 0x01u8 && query[3u8] == 0x00u8
+    assert query[4u8] == 0u8 && query[5u8] == 1u8
+    let bad: bool = try {
+        let _ = sso_dns_build_query("bad name.example.com".clone())?
+        false
+    } catch {
+        _ => true
+    };
+    assert bad
+
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    msg.push_u16_be(0x5353u16)
+    msg.push_u16_be(0x8180u16)
+    msg.push_u16_be(1u16)
+    msg.push_u16_be(1u16)
+    msg.push_u16_be(0u16)
+    msg.push_u16_be(0u16)
+    // question: _t.example.com TXT IN
+    msg.push_byte(2u8)
+    msg.push_byte(95u8)
+    msg.push_byte(116u8)
+    msg.push_byte(7u8)
+    msg.push_str("example")
+    msg.push_byte(3u8)
+    msg.push_str("com")
+    msg.push_byte(0u8)
+    msg.push_u16_be(16u16)
+    msg.push_u16_be(1u16)
+    // answer: pointer, TXT, IN, TTL, rdlen 11, segments "token=" "abc"
+    msg.push_u16_be(0xc00cu16)
+    msg.push_u16_be(16u16)
+    msg.push_u16_be(1u16)
+    msg.push_u32_be(60u32)
+    msg.push_u16_be(11u16)
+    msg.push_byte(6u8)
+    msg.push_str("token=")
+    msg.push_byte(3u8)
+    msg.push_str("abc")
+    let records: Vec<str> = sso_dns_parse_txt_response(msg.view_of())?
+    assert records.len() == 1u64
+    assert records[0u64] == "token=abc"
+
+    let nx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    nx.push_u16_be(1u16)
+    nx.push_u16_be(0x8183u16)
+    nx.push_u16_be(1u16)
+    nx.push_u16_be(0u16)
+    nx.push_u16_be(0u16)
+    nx.push_u16_be(0u16)
+    let empty: Vec<str> = sso_dns_parse_txt_response(nx.view_of())?
+    assert empty.len() == 0u64
+}

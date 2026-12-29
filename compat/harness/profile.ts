@@ -586,6 +586,30 @@ export type ProfileCimdConfig = {
   clientStoreEnabled?: boolean;
 };
 
+export type ProfileSsoConfig = {
+  domainVerification?: {
+    enabled?: boolean;
+    tokenPrefix?: string;
+  };
+  providersLimit?: number;
+  disableImplicitSignUp?: boolean;
+  trustEmailVerified?: boolean;
+  defaultOverrideUserInfo?: boolean;
+  provisionUserOnEveryLogin?: boolean;
+  organizationProvisioning?: {
+    disabled?: boolean;
+    defaultRole?: "member" | "admin";
+  };
+  redirectURI?: string;
+  dnsResolver?: string;
+  schema?: {
+    ssoProvider?: {
+      modelName?: string;
+      fields?: Record<string, string>;
+    };
+  };
+};
+
 export type ProfileJwtConfig = {
   sessionCookieCache?: boolean;
   disableSettingJwtHeader?: boolean;
@@ -1094,6 +1118,7 @@ export type Profile = {
   oauthProvider?: ProfileOAuthProviderConfig;
   mcp?: ProfileMcpConfig;
   cimd?: ProfileCimdConfig;
+  sso?: ProfileSsoConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -1154,6 +1179,7 @@ const PROFILE_KEYS = new Set([
   "oauthProvider",
   "mcp",
   "cimd",
+  "sso",
   "twoFactor",
   "organization",
   "admin",
@@ -1195,6 +1221,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauthProvider",
   "mcp",
   "cimd",
+  "sso",
   "twoFactor",
   "organization",
   "admin",
@@ -4964,6 +4991,210 @@ function parseCimdDurationSeconds(
     throw new TypeError(`${label} is out of range`);
   }
   return seconds;
+}
+
+export function parseSsoConfig(value: unknown): ProfileSsoConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile sso must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "domainVerification",
+      "providersLimit",
+      "disableImplicitSignUp",
+      "trustEmailVerified",
+      "defaultOverrideUserInfo",
+      "provisionUserOnEveryLogin",
+      "organizationProvisioning",
+      "redirectURI",
+      "dnsResolver",
+      "schema",
+    ]),
+    "sso",
+  );
+  const config: ProfileSsoConfig = {};
+  if (value.domainVerification !== undefined) {
+    if (!isPlainRecord(value.domainVerification)) {
+      throw new TypeError("sso.domainVerification must be a plain object");
+    }
+    assertKnownKeys(
+      value.domainVerification,
+      new Set(["enabled", "tokenPrefix"]),
+      "sso.domainVerification",
+    );
+    const domainVerification: NonNullable<ProfileSsoConfig["domainVerification"]> = {};
+    if (value.domainVerification.enabled !== undefined) {
+      if (typeof value.domainVerification.enabled !== "boolean") {
+        throw new TypeError("sso.domainVerification.enabled must be a boolean");
+      }
+      domainVerification.enabled = value.domainVerification.enabled;
+    }
+    if (value.domainVerification.tokenPrefix !== undefined) {
+      if (
+        typeof value.domainVerification.tokenPrefix !== "string" ||
+        value.domainVerification.tokenPrefix.length === 0 ||
+        value.domainVerification.tokenPrefix.length > 48 ||
+        !/^[A-Za-z0-9-]+$/.test(value.domainVerification.tokenPrefix)
+      ) {
+        throw new TypeError(
+          "sso.domainVerification.tokenPrefix must be a DNS label of 1-48 letters, digits or hyphens",
+        );
+      }
+      domainVerification.tokenPrefix = value.domainVerification.tokenPrefix;
+    }
+    config.domainVerification = domainVerification;
+  }
+  for (const key of [
+    "disableImplicitSignUp",
+    "trustEmailVerified",
+    "defaultOverrideUserInfo",
+    "provisionUserOnEveryLogin",
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (typeof value[key] !== "boolean") {
+        throw new TypeError(`sso.${key} must be a boolean`);
+      }
+      config[key] = value[key];
+    }
+  }
+  if (value.providersLimit !== undefined) {
+    config.providersLimit = apiKeyInteger(
+      value.providersLimit,
+      "sso.providersLimit",
+      0,
+      1000,
+    );
+  }
+  if (value.organizationProvisioning !== undefined) {
+    if (!isPlainRecord(value.organizationProvisioning)) {
+      throw new TypeError("sso.organizationProvisioning must be a plain object");
+    }
+    assertKnownKeys(
+      value.organizationProvisioning,
+      new Set(["disabled", "defaultRole"]),
+      "sso.organizationProvisioning",
+    );
+    const org: NonNullable<ProfileSsoConfig["organizationProvisioning"]> = {};
+    if (value.organizationProvisioning.disabled !== undefined) {
+      if (typeof value.organizationProvisioning.disabled !== "boolean") {
+        throw new TypeError(
+          "sso.organizationProvisioning.disabled must be a boolean",
+        );
+      }
+      org.disabled = value.organizationProvisioning.disabled;
+    }
+    if (value.organizationProvisioning.defaultRole !== undefined) {
+      if (
+        value.organizationProvisioning.defaultRole !== "member" &&
+        value.organizationProvisioning.defaultRole !== "admin"
+      ) {
+        throw new TypeError(
+          "sso.organizationProvisioning.defaultRole must be member or admin",
+        );
+      }
+      org.defaultRole = value.organizationProvisioning.defaultRole;
+    }
+    config.organizationProvisioning = org;
+  }
+  for (const key of ["redirectURI", "dnsResolver"] as const) {
+    if (value[key] !== undefined) {
+      if (
+        typeof value[key] !== "string" ||
+        value[key].length === 0 ||
+        value[key].length > 512 ||
+        hasControlCharacter(value[key])
+      ) {
+        throw new TypeError(`sso.${key} must be a non-empty string`);
+      }
+      if (key === "redirectURI") {
+        try {
+          const parsed = new URL(value[key]);
+          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            throw new Error("scheme");
+          }
+        } catch {
+          if (!value[key].startsWith("/") || value[key].startsWith("//")) {
+            throw new TypeError(
+              "sso.redirectURI must be an absolute http(s) URL or root-relative path",
+            );
+          }
+        }
+      }
+      config[key] = value[key];
+    }
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("sso.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(["ssoProvider"]), "sso.schema");
+    if (value.schema.ssoProvider !== undefined) {
+      if (!isPlainRecord(value.schema.ssoProvider)) {
+        throw new TypeError("sso.schema.ssoProvider must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.ssoProvider,
+        new Set(["modelName", "fields"]),
+        "sso.schema.ssoProvider",
+      );
+      const schema: NonNullable<NonNullable<ProfileSsoConfig["schema"]>["ssoProvider"]> = {};
+      if (value.schema.ssoProvider.modelName !== undefined) {
+        if (
+          typeof value.schema.ssoProvider.modelName !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(
+            value.schema.ssoProvider.modelName,
+          )
+        ) {
+          throw new TypeError(
+            "sso.schema.ssoProvider.modelName must be a valid identifier",
+          );
+        }
+        schema.modelName = value.schema.ssoProvider.modelName;
+      }
+      if (value.schema.ssoProvider.fields !== undefined) {
+        if (!isPlainRecord(value.schema.ssoProvider.fields)) {
+          throw new TypeError(
+            "sso.schema.ssoProvider.fields must be a plain object",
+          );
+        }
+        const fields: Record<string, string> = {};
+        const allowedFields = new Set([
+          "issuer",
+          "oidcConfig",
+          "samlConfig",
+          "userId",
+          "providerId",
+          "organizationId",
+          "domain",
+          "domainVerified",
+        ]);
+        for (const [key, raw] of Object.entries(
+          value.schema.ssoProvider.fields,
+        )) {
+          if (!allowedFields.has(key)) {
+            throw new TypeError(
+              `sso.schema.ssoProvider.fields contains unsupported field ${key}`,
+            );
+          }
+          if (
+            typeof raw !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(raw)
+          ) {
+            throw new TypeError(
+              `sso.schema.ssoProvider.fields.${key} must be a valid column identifier`,
+            );
+          }
+          fields[key] = raw;
+        }
+        schema.fields = fields;
+      }
+      if (Object.keys(schema).length > 0) {
+        config.schema = { ssoProvider: schema };
+      }
+    }
+  }
+  return config;
 }
 
 export function parseCimdConfig(value: unknown): ProfileCimdConfig {
@@ -10669,6 +10900,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.cimd !== undefined) {
     reference.cimd = parseCimdConfig(profile.cimd);
   }
+  if (profile.sso !== undefined) {
+    reference.sso = parseSsoConfig(profile.sso);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -10752,6 +10986,7 @@ export function validateReferenceProfile(
   }
   if (value.mcp !== undefined) parseMcpConfig(value.mcp);
   if (value.cimd !== undefined) parseCimdConfig(value.cimd);
+  if (value.sso !== undefined) parseSsoConfig(value.sso);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)
@@ -10809,7 +11044,12 @@ function resolveOriginTemplate(
   return value
     .replaceAll("{origin}", origin)
     .replaceAll("{port}", parsedOrigin.port)
-    .replaceAll("{host}", parsedOrigin.hostname);
+    .replaceAll("{host}", parsedOrigin.hostname)
+    .replaceAll("{dns}", process.env.BLOOD_TEST_DNS_RESOLVER ?? "")
+    .replaceAll(
+      "{ssoIdpOrigin}",
+      process.env.BLOOD_TEST_SSO_IDP_ORIGIN ?? "",
+    );
 }
 
 export function withOrigin(profile: Profile, origin: string): Profile {
@@ -10849,6 +11089,12 @@ export function withOrigin(profile: Profile, origin: string): Profile {
       ...profile.mcp,
       resource: resolve(profile.mcp.resource),
     };
+  }
+  if (profile.sso !== undefined) {
+    const sso = { ...profile.sso };
+    if (sso.redirectURI !== undefined) sso.redirectURI = resolve(sso.redirectURI);
+    if (sso.dnsResolver !== undefined) sso.dnsResolver = resolve(sso.dnsResolver);
+    next.sso = sso;
   }
   if (profile.oauthProvider !== undefined) {
     const oauthProvider = { ...profile.oauthProvider };
