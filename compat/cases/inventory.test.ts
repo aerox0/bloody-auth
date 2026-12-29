@@ -190,6 +190,35 @@ const ssoCoveredOperations = new Set([
   "initiateSLO",
 ]);
 
+const scimCoveredOperations = new Set([
+  "getSCIMServiceProviderConfig",
+  "getSCIMSchemas",
+  "getSCIMSchema",
+  "getSCIMResourceTypes",
+  "getSCIMResourceType",
+  "createSCIMUser",
+  "getSCIMUser",
+  "listSCIMUsers",
+  "replaceSCIMUser",
+  "patchSCIMUser",
+  "deleteSCIMUser",
+  "createSCIMGroup",
+  "getSCIMGroup",
+  "listSCIMGroups",
+  "replaceSCIMGroup",
+  "patchSCIMGroup",
+  "deleteSCIMGroup",
+  "createSCIMManagedConnection",
+  "listSCIMManagedConnections",
+  "getSCIMManagedConnection",
+  "rotateSCIMManagedCredential",
+  "revokeSCIMManagedCredential",
+  "decommissionSCIMManagedConnection",
+  "listSCIMManagedConnectionEvents",
+  "decommissionSCIMConnection",
+  "reconcileSCIMProjection",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -324,7 +353,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(222);
+    expect(coveredNonCore).toHaveLength(248);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -411,6 +440,9 @@ describe("versioned contract inventory", () => {
           (row.feature === "sso" &&
             row.mode === "http" &&
             ssoCoveredOperations.has(row.operation)) ||
+          (row.feature === "scim" &&
+            (row.mode === "http" || row.mode === "library") &&
+            scimCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -519,6 +551,11 @@ describe("versioned contract inventory", () => {
               row.mode === "http" &&
               ssoCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "scim" &&
+              (row.mode === "http" || row.mode === "library") &&
+              scimCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -559,6 +596,7 @@ describe("versioned contract inventory", () => {
         oauthResource?: string;
         mcpCimd?: string;
         sso?: string;
+        scim?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -673,7 +711,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/255\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/281\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/26 Plan 05 Task 5\.13 SCIM/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.9 OAuth protected resource/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
     expect(matrix.claimBoundary.jwt).toMatch(/4 jwt rows/i);
@@ -853,6 +892,26 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/allow_private_ips/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/direct\/facade|direct and facade/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/MCP\/CIMD/i);
+    expect(matrix.claimBoundary.scim).toMatch(/Plan 05 Task 5\.13/i);
+    expect(matrix.claimBoundary.scim).toMatch(/26.*(HTTP|library)|17 HTTP/i);
+    expect(matrix.claimBoundary.scim).toMatch(/compat\/cases\/scim\.test\.ts/i);
+    expect(matrix.claimBoundary.scim).toMatch(/201.*409|uniqueness/i);
+    expect(matrix.claimBoundary.scim).toMatch(/restoredMembers|decommission/i);
+    expect(matrix.claimBoundary.scim).toMatch(/mapped\/UUID\/serial\/configured|schema CLI/i);
+    expect(matrix.claimBoundary.scim).toMatch(/disabled sibling/i);
+    expect(matrix.claimBoundary.scim).toMatch(/typed.*fa[çc]ades|typed facades/i);
+    expect(matrix.claimBoundary.scim).toMatch(/uncovered|withheld/i);
+    expect(matrix.claimBoundary.scim).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.scim).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.scim).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/SCIM disclosures/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/verifyBearerToken|verify bearer/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/resolveUser|reconcileUser/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Okta|Google/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/SAML/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/SCIM JavaScript/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/verifyBearerToken/i);
     expect(matrix.claimBoundary.oauthProvider).toMatch(/Plan 05 Tasks 5\.9\/5\.10/i);
     expect(matrix.claimBoundary.oauthProvider).not.toMatch(
       /CIMD remains uncovered|resources\/CIMD remain uncovered|CIMD\/backchannel-logout behavior is not implemented/i,
@@ -961,7 +1020,7 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.checks).toMatch(/BotID|botid/i);
     expect(matrix.claimBoundary.checks).toMatch(/uncovered/i);
     expect(matrix.claimBoundary.checks).toMatch(/withheld|rejected/i);
-    expect(matrix.claimBoundary.checks).toMatch(/255\/844 covered rows/i);
+    expect(matrix.claimBoundary.checks).toMatch(/281\/844 covered rows/i);
     expect(matrix.claimBoundary.checks).not.toMatch(/249\/844|239\/844|232\/844|224\/844|202\/844|197\/844|194\/844|187\/844|183\/844|176\/844|174\/844/);
     expect(matrix.claimBoundary.checks).toMatch(/no production|not.*production/i);
     expect(matrix.rows.every((row) => !/Deferred to Plans/i.test(row.notes))).toBe(
@@ -977,11 +1036,42 @@ describe("versioned contract inventory", () => {
       "blood/upstream:standalone",
     ];
     const allHosts = ["upstream", "blood:embedded", "blood:standalone"];
+    const scimRows = matrix.rows.filter((row) => row.feature === "scim");
+    expect(scimRows).toHaveLength(32);
+    const scimPackageRows = new Set([
+      ".",
+      "SCIM_MANAGED_CREATION_REQUEST_ID_CONFLICT",
+      "SCIM_REQUIRES_NATIVE_TRANSACTIONS",
+      "acquireActiveSCIMUserLink",
+      "package",
+      "scim",
+    ]);
+    for (const row of scimRows) {
+      if (row.mode === "http" || row.mode === "library") {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("05");
+        expect(row.configs, row.operation).toContain("scim");
+        expect(row.cases, row.operation).toContain("compat/cases/scim.test.ts");
+        expect(row.results, row.operation).toBe("passed");
+        expect(row.pairings, row.operation).toEqual(allPairings);
+        expect(row.hosts, row.operation).toEqual(allHosts);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.13/);
+        expect(row.notes, row.operation).toMatch(/unaudited/i);
+      } else {
+        expect(scimPackageRows.has(row.operation), row.operation).toBe(true);
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.configs, row.operation).toEqual([]);
+        expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.13/);
+        expect(row.notes, row.operation).toMatch(/uncovered|withheld/i);
+        expect(row.notes, row.operation).toMatch(/JavaScript/i);
+      }
+    }
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(255);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 255);
+    expect(matrix.summary.coveredRows).toBe(281);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 281);
     const keyOf = (row: {
       feature: string;
       operation: string;

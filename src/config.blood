@@ -886,6 +886,7 @@ pub struct Features {
     pub mcp: bool = false,
     pub cimd: bool = false,
     pub sso: bool = false,
+    pub scim: bool = false,
     pub admin: bool = false,
     pub anonymous: bool = false,
     pub username: bool = false,
@@ -1521,6 +1522,10 @@ pub struct SsoSettings {
     pub saml_allowed_key_encryption_algorithms: Vec<str>,
     pub saml_allowed_data_encryption_algorithms: Vec<str>,
     pub default_sso: Vec<DefaultSsoProvider>,
+    pub resolve_user_mode: str,
+    pub resolve_user_scim_connection_id: Option<str>,
+    pub resolve_user_reject_code: Option<str>,
+    pub resolve_user_reject_message: Option<str>,
 }
 
 pub fn SsoSettings.default() -> SsoSettings {
@@ -1555,6 +1560,92 @@ pub fn SsoSettings.default() -> SsoSettings {
         saml_allowed_key_encryption_algorithms: Vec.new<str>(),
         saml_allowed_data_encryption_algorithms: Vec.new<str>(),
         default_sso: Vec.new<DefaultSsoProvider>(),
+        resolve_user_mode: "default".clone(),
+        resolve_user_scim_connection_id: Option.None,
+        resolve_user_reject_code: Option.None,
+        resolve_user_reject_message: Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct ScimCredentialConfig {
+    pub id: str,
+    pub token: str,
+    pub scopes: Vec<str>,
+    pub expires_at_unix_ms: Option<i64>,
+}
+
+@derive(Eq)
+pub struct ScimConnectionConfig {
+    pub id: str,
+    pub provisioning_domain_id: Option<str>,
+    pub credentials: Vec<ScimCredentialConfig>,
+}
+
+@derive(Eq)
+pub struct ScimDynamicCredentialConfig {
+    pub token: str,
+    pub kind: str,
+    pub connection_id: Option<str>,
+    pub provisioning_domain_id: Option<str>,
+    pub credential_id: Option<str>,
+    pub scopes: Vec<str>,
+    pub expires_at_unix_ms: Option<i64>,
+    pub resolved_connection_id: Option<str>,
+    pub resolved_provisioning_domain_id: Option<str>,
+}
+
+@derive(Eq)
+pub struct ScimRoleMappingConfig {
+    pub group_external_id: Option<str>,
+    pub group_display_name: Option<str>,
+    pub roles: Vec<str>,
+}
+
+/// Typed SCIM 2.0 service-provider options replacing upstream JavaScript
+/// connection, identity, projection and compatibility callbacks.
+@derive(Eq)
+pub struct ScimSettings {
+    pub enabled: bool,
+    pub connections: Vec<ScimConnectionConfig>,
+    pub managed_connections_enabled: bool,
+    pub managed_credential_hash_secret: Option<str>,
+    pub managed_max_active_credentials: u64,
+    pub managed_last_used_write_interval_seconds: u64,
+    pub dynamic_auth_enabled: bool,
+    pub dynamic_credentials: Vec<ScimDynamicCredentialConfig>,
+    pub identity_resolve_mode: str,
+    pub identity_link_profile: str,
+    pub identity_link_emails: Vec<str>,
+    pub identity_reject_code: Option<str>,
+    pub identity_reject_message: Option<str>,
+    pub organization_projection_enabled: bool,
+    pub organization_membership_source: str,
+    pub organization_default_role: str,
+    pub role_mappings: Vec<ScimRoleMappingConfig>,
+    pub entra_accept_legacy_group_schema: bool,
+}
+
+pub fn ScimSettings.default() -> ScimSettings {
+    ScimSettings {
+        enabled: false,
+        connections: Vec.new<ScimConnectionConfig>(),
+        managed_connections_enabled: false,
+        managed_credential_hash_secret: Option.None,
+        managed_max_active_credentials: 5u64,
+        managed_last_used_write_interval_seconds: 300u64,
+        dynamic_auth_enabled: false,
+        dynamic_credentials: Vec.new<ScimDynamicCredentialConfig>(),
+        identity_resolve_mode: "create".clone(),
+        identity_link_profile: "preserve".clone(),
+        identity_link_emails: Vec.new<str>(),
+        identity_reject_code: Option.None,
+        identity_reject_message: Option.None,
+        organization_projection_enabled: false,
+        organization_membership_source: "groups".clone(),
+        organization_default_role: "member".clone(),
+        role_mappings: Vec.new<ScimRoleMappingConfig>(),
+        entra_accept_legacy_group_schema: false,
     }
 }
 
@@ -4159,6 +4250,67 @@ pub fn apply_sso_model_entries(
 }
 
 
+pub fn scim_model_config(table: str, model: str) -> ModelConfig {
+    ModelConfig {
+        model: model.clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware SCIM model contributions while preserving any
+/// configured table/field mappings. Managed connection tables are conditional
+/// on the managed connection catalog being configured.
+pub fn apply_scim_model_entries(
+    models: Vec<ModelConfig>,
+    settings: ScimSettings,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let base_models: [str; 7] = [
+        "scimConnectionBinding".clone(),
+        "scimIdentityTombstone".clone(),
+        "scimSubject".clone(),
+        "scimUser".clone(),
+        "scimProjectionGrant".clone(),
+        "scimGroup".clone(),
+        "scimGroupMember".clone(),
+    ]
+    for entry in models {
+        out.push(entry.clone())
+    }
+    for model in base_models {
+        let mut_have: bool = false
+        for entry in out.clone() {
+            if entry.model == model {
+                mut_have = true
+            }
+        }
+        if !mut_have {
+            out.push(scim_model_config(model.clone(), model))
+        }
+    }
+    if settings.managed_connections_enabled {
+        let managed_models: [str; 3] = [
+            "scimManagedConnection".clone(),
+            "scimManagedCredential".clone(),
+            "scimManagedConnectionEvent".clone(),
+        ]
+        for model in managed_models {
+            let mut_have: bool = false
+            for entry in out.clone() {
+                if entry.model == model {
+                    mut_have = true
+                }
+            }
+            if !mut_have {
+                out.push(scim_model_config(model.clone(), model))
+            }
+        }
+    }
+    out
+}
+
 /// Request-local copy of the browser policy and limit settings. It never
 /// carries keys, cookies or other secrets.
 @derive(Eq)
@@ -4298,6 +4450,7 @@ pub struct Config {
     pub mcp: McpSettings = McpSettings.default(),
     pub cimd: CimdSettings = CimdSettings.default(),
     pub sso: SsoSettings = SsoSettings.default(),
+    pub scim: ScimSettings = ScimSettings.default(),
     pub admin: AdminSettings = AdminSettings.default(),
     pub anonymous: AnonymousSettings = AnonymousSettings.default(),
     pub username: UsernameSettings = UsernameSettings.default(),
@@ -4401,6 +4554,7 @@ pub fn Config.default() -> Config {
         mcp: McpSettings.default(),
         cimd: CimdSettings.default(),
         sso: SsoSettings.default(),
+        scim: ScimSettings.default(),
         admin: AdminSettings.default(),
         anonymous: AnonymousSettings.default(),
         username: UsernameSettings.default(),
@@ -7207,6 +7361,38 @@ priv fn validate_sso(config: Config) -> () fails { AuthError } {
     {
         fail invalid_config()
     }
+    if settings.resolve_user_mode != "default"
+        && settings.resolve_user_mode != "scim_active_link"
+    {
+        fail invalid_config()
+    }
+    if settings.resolve_user_mode == "scim_active_link" {
+        if !config.features.scim || !config.scim.enabled {
+            fail invalid_config()
+        }
+        match settings.resolve_user_scim_connection_id.clone() {
+            .Some(connection_id) => if connection_id.is_empty()
+                || connection_id.len > 255u64
+            {
+                fail invalid_config()
+            },
+            .None => fail invalid_config(),
+        }
+    } else if settings.resolve_user_scim_connection_id is Option.Some { .. } {
+        fail invalid_config()
+    }
+    match settings.resolve_user_reject_code.clone() {
+        .Some(value) => if value.is_empty() || value.len > 255u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.resolve_user_reject_message.clone() {
+        .Some(value) => if value.is_empty() || value.len > 255u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
     match settings.redirect_uri.clone() {
         .Some(uri) => if uri.is_empty() || uri.len > 512u64
             || !valid_error_url(uri)
@@ -7303,6 +7489,272 @@ priv fn validate_sso(config: Config) -> () fails { AuthError } {
                     fail invalid_config()
                 },
                 .None => (),
+            }
+        }
+    }
+}
+
+priv fn scim_valid_identifier(value: str) -> bool {
+    if value.is_empty() || value.len > 255u64 || value != value.trim() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn scim_valid_scopes(scopes: Vec<str>) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    for scope in scopes {
+        if scope != "scim.users.read"
+            && scope != "scim.users.write"
+            && scope != "scim.groups.read"
+            && scope != "scim.groups.write"
+        {
+            return false
+        }
+        if seen.contains(scope.clone()) {
+            return false
+        }
+        seen.push(scope.clone())
+    }
+    true
+}
+
+priv fn scim_has_model(config: Config, model: str) -> bool {
+    for entry in config.models {
+        if entry.model == model {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_scim(config: Config) -> () fails { AuthError } {
+    let settings: ScimSettings = config.scim
+    if config.features.scim != settings.enabled {
+        fail invalid_config()
+    }
+    let base_models: [str; 7] = [
+        "scimConnectionBinding".clone(),
+        "scimIdentityTombstone".clone(),
+        "scimSubject".clone(),
+        "scimUser".clone(),
+        "scimProjectionGrant".clone(),
+        "scimGroup".clone(),
+        "scimGroupMember".clone(),
+    ]
+    let managed_models: [str; 3] = [
+        "scimManagedConnection".clone(),
+        "scimManagedCredential".clone(),
+        "scimManagedConnectionEvent".clone(),
+    ]
+    if !settings.enabled {
+        if settings != ScimSettings.default() {
+            fail invalid_config()
+        }
+        for model in base_models {
+            if scim_has_model(config.clone(), model.clone()) {
+                fail invalid_config()
+            }
+        }
+        for model in managed_models {
+            if scim_has_model(config.clone(), model.clone()) {
+                fail invalid_config()
+            }
+        }
+        return
+    }
+    for model in base_models {
+        if !scim_has_model(config.clone(), model.clone()) {
+            fail invalid_config()
+        }
+    }
+    for model in managed_models {
+        if scim_has_model(config.clone(), model.clone()) != settings.managed_connections_enabled {
+            fail invalid_config()
+        }
+    }
+    if settings.connections.len() == 0u64
+        && !settings.dynamic_auth_enabled
+        && !settings.managed_connections_enabled
+    {
+        fail invalid_config()
+    }
+    let seen_connections: Vec<str> = Vec.new<str>()
+    let seen_tokens: Vec<str> = Vec.new<str>()
+    for connection in settings.connections.clone() {
+        if !scim_valid_identifier(connection.id.clone())
+            || seen_connections.contains(connection.id.clone())
+            || connection.id.starts_with("ba_scim_connection_".clone())
+        {
+            fail invalid_config()
+        }
+        seen_connections.push(connection.id.clone())
+        match connection.provisioning_domain_id.clone() {
+            .Some(domain) => if !scim_valid_identifier(domain) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        if connection.credentials.len() == 0u64 && !settings.dynamic_auth_enabled {
+            fail invalid_config()
+        }
+        let seen_credentials: Vec<str> = Vec.new<str>()
+        for credential in connection.credentials.clone() {
+            if !scim_valid_identifier(credential.id.clone())
+                || seen_credentials.contains(credential.id.clone())
+                || credential.token.is_empty()
+                || credential.token.contains(" ".clone())
+                || credential.token.contains("\t".clone())
+                || credential.token.contains("\n".clone())
+                || credential.token.contains("\r".clone())
+                || seen_tokens.contains(credential.token.clone())
+                || !scim_valid_scopes(credential.scopes.clone())
+            {
+                fail invalid_config()
+            }
+            seen_credentials.push(credential.id.clone())
+            seen_tokens.push(credential.token.clone())
+        }
+    }
+    if settings.managed_connections_enabled {
+        match settings.managed_credential_hash_secret.clone() {
+            .Some(secret) => if secret.len < 32u64 {
+                fail invalid_config()
+            },
+            .None => fail invalid_config(),
+        }
+        if settings.managed_max_active_credentials < 1u64
+            || settings.managed_max_active_credentials > 100u64
+        {
+            fail invalid_config()
+        }
+    } else {
+        match settings.managed_credential_hash_secret.clone() {
+            .Some(_) => fail invalid_config(),
+            .None => (),
+        }
+    }
+    if settings.dynamic_auth_enabled {
+        if settings.dynamic_credentials.len() == 0u64 {
+            fail invalid_config()
+        }
+        for credential in settings.dynamic_credentials.clone() {
+            if credential.token.is_empty()
+                || credential.token.contains(" ".clone())
+                || credential.token.contains("\n".clone())
+                || credential.token.contains("\r".clone())
+                || seen_tokens.contains(credential.token.clone())
+                || !scim_valid_scopes(credential.scopes.clone())
+            {
+                fail invalid_config()
+            }
+            seen_tokens.push(credential.token.clone())
+            if credential.kind != "declared"
+                && credential.kind != "resolved"
+                && credential.kind != "invalid"
+                && credential.kind != "ambiguous"
+                && credential.kind != "throw"
+                && credential.kind != "null"
+            {
+                fail invalid_config()
+            }
+            match credential.connection_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.provisioning_domain_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.credential_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.resolved_connection_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.resolved_provisioning_domain_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        }
+    } else if settings.dynamic_credentials.len() > 0u64 {
+        fail invalid_config()
+    }
+    if settings.identity_resolve_mode != "create"
+        && settings.identity_resolve_mode != "link_by_email"
+        && settings.identity_resolve_mode != "reject"
+    {
+        fail invalid_config()
+    }
+    if settings.identity_link_profile != "manage"
+        && settings.identity_link_profile != "preserve"
+    {
+        fail invalid_config()
+    }
+    if settings.identity_link_emails.len() > 64u64 {
+        fail invalid_config()
+    }
+    for email in settings.identity_link_emails.clone() {
+        if email.is_empty() || email.len > 254u64 || email.contains(" ".clone()) {
+            fail invalid_config()
+        }
+    }
+    if settings.organization_projection_enabled {
+        if !config.features.organization || !config.organization.enabled {
+            fail invalid_config()
+        }
+        if settings.organization_membership_source != "groups" {
+            fail invalid_config()
+        }
+        if settings.organization_default_role.is_empty()
+            || settings.organization_default_role.len > 64u64
+            || settings.organization_default_role.contains(",".clone())
+        {
+            fail invalid_config()
+        }
+    } else if settings.organization_membership_source != "groups"
+        || settings.organization_default_role != "member"
+        || settings.role_mappings.len() > 0u64
+    {
+        fail invalid_config()
+    }
+    for mapping in settings.role_mappings.clone() {
+        if mapping.group_external_id is Option.None
+            && mapping.group_display_name is Option.None
+        {
+            fail invalid_config()
+        }
+        if mapping.roles.len() == 0u64 || mapping.roles.len() > 16u64 {
+            fail invalid_config()
+        }
+        for role in mapping.roles.clone() {
+            if role.is_empty()
+                || role.len > 64u64
+                || role.contains(",".clone())
+                || role.contains("\n".clone())
+                || role.contains("\r".clone())
+            {
+                fail invalid_config()
             }
         }
     }
@@ -9856,6 +10308,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_mcp(config.clone())?
     validate_cimd(config.clone())?
     validate_sso(config.clone())?
+    validate_scim(config.clone())?
     validate_captcha(config.clone())?
     validate_haveibeenpwned(config.clone())?
 }

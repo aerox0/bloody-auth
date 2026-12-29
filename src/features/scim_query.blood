@@ -1,0 +1,1126 @@
+namespace bloody_auth
+
+// SCIM 2.0 discovery/schema constants, collection query parsing, filters,
+// attribute projection and canonical resource key helpers.
+
+pub const SCIM_USER_SCHEMA: str = "urn:ietf:params:scim:schemas:core:2.0:User"
+pub const SCIM_ENTERPRISE_USER_SCHEMA: str =
+    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+pub const SCIM_GROUP_SCHEMA: str = "urn:ietf:params:scim:schemas:core:2.0:Group"
+pub const SCIM_PATCH_SCHEMA: str = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+pub const SCIM_ERROR_SCHEMA: str = "urn:ietf:params:scim:api:messages:2.0:Error"
+pub const SCIM_LIST_RESPONSE_SCHEMA: str =
+    "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+pub const SCIM_SERVICE_PROVIDER_CONFIG_SCHEMA: str =
+    "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"
+pub const SCIM_SCHEMA_SCHEMA: str = "urn:ietf:params:scim:schemas:core:2.0:Schema"
+pub const SCIM_RESOURCE_TYPE_SCHEMA: str =
+    "urn:ietf:params:scim:schemas:core:2.0:ResourceType"
+pub const SCIM_MEDIA_TYPE: str = "application/scim+json"
+pub const SCIM_MAX_PAGE_SIZE: u64 = 100u64
+pub const SCIM_MAX_GROUP_MEMBERS: u64 = 1_000u64
+pub const SCIM_MAX_MULTI_VALUE_COUNT: u64 = 20u64
+pub const SCIM_MAX_STRUCTURED_VALUE_COUNT: u64 = 10u64
+pub const SCIM_MAX_SERIALIZED_USER_ATTRIBUTES_LENGTH: u64 = 65_535u64
+pub const SCIM_LEGACY_ENTRA_GROUP_SCHEMA: str =
+    "http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group"
+pub const SCIM_GRAPH_ENTRA_GROUP_SCHEMA: str =
+    "urn:ietf:params:scim:schemas:extension:Microsoft:Entra:2.0:Group"
+
+pub fn scim_ascii_lower(text: str) -> str {
+    credential_ascii_lower(text.clone())
+}
+
+pub fn scim_sha256_b64url(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+pub fn scim_scoped_key(parts: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(json_quote(parts[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    scim_sha256_b64url(out)
+}
+
+pub fn scim_connection_key(connection_id: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("scim-connection".clone())
+    parts.push(connection_id.clone())
+    scim_scoped_key(parts)
+}
+
+pub fn scim_user_external_id_key(connection_id: str, external_id: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("scim-user-external-id".clone())
+    parts.push(connection_id.clone())
+    parts.push(external_id.clone())
+    scim_scoped_key(parts)
+}
+
+pub fn scim_iso_from_ms(ms: i64) -> str {
+    format_iso_millis(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+pub fn scim_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn scim_now_iso() -> str needs { std.sys.Clock } {
+    format_iso_millis(std.sys.Clock.wall())
+}
+
+pub fn scim_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+pub fn scim_json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn scim_json_has_key(value: std.json.Value, key: str) -> bool {
+    scim_json_field(value, key.clone()) is Option.Some { .. }
+}
+
+pub fn scim_json_str(value: std.json.Value, key: str) -> Option<str> {
+    match scim_json_field(value, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn scim_json_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match scim_json_field(value, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn scim_json_int(value: std.json.Value, key: str) -> Option<i64> {
+    match scim_json_field(value, key) {
+        .Some(inner) => match inner {
+            .Number { .. } => inner.as_i64(),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn scim_json_object(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match scim_json_field(value, key) {
+        .Some(v) if v is .Object { .. } => Option.Some(v),
+        _ => Option.None,
+    }
+}
+
+pub fn scim_json_array(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match scim_json_field(value, key) {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn scim_json_opt_text(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_quote(text),
+        .None => "null".clone(),
+    }
+}
+
+pub fn scim_json_opt_bool(value: Option<bool>) -> str {
+    match value {
+        .Some(flag) => if flag { "true".clone() } else { "false".clone() },
+        .None => "null".clone(),
+    }
+}
+
+pub fn scim_json_opt_i64(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => std.text.show(number),
+        .None => "null".clone(),
+    }
+}
+
+pub fn scim_json_object_set(text: str, key: str, value_json: str) -> str {
+    oauth_resource_json_object_set(text, key, value_json)
+}
+
+pub fn scim_string_array_json(items: Vec<str>) -> str {
+    oauthp_encode_string_array(items)
+}
+
+pub fn scim_json_is_object(value: std.json.Value) -> bool {
+    value is .Object { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-qualified attribute path resolution
+// ---------------------------------------------------------------------------
+
+pub fn scim_strip_core_prefix(resource_type: str, attribute_path: str) -> str {
+    let schema_id: str = if resource_type == "Group" {
+        SCIM_GROUP_SCHEMA.clone()
+    } else {
+        SCIM_USER_SCHEMA.clone()
+    };
+    let lower_path: str = scim_ascii_lower(attribute_path.clone())
+    let lower_schema: str = scim_ascii_lower(schema_id.clone())
+    let prefix: str = "${lower_schema}:"
+    if lower_path.starts_with(prefix.clone()) {
+        return attribute_path[lower_schema.len + 1u64..attribute_path.len].clone()
+    }
+    attribute_path.clone()
+}
+
+/// Resolve schema-qualified paths and input aliases for one side of the wire.
+pub fn scim_resolve_attribute_path(
+    resource_type: str,
+    attribute_path: str,
+    canonical_side: bool,
+) -> str {
+    let lower_path: str = scim_ascii_lower(attribute_path.clone())
+    if resource_type == "Group" {
+        let lower_group: str = scim_ascii_lower(SCIM_GROUP_SCHEMA.clone())
+        if lower_path == lower_group {
+            return attribute_path.clone()
+        }
+        if lower_path.starts_with("${lower_group}:".clone()) {
+            return attribute_path[lower_group.len + 1u64..attribute_path.len].clone()
+        }
+        return attribute_path.clone()
+    }
+    let mapped_enterprise: str = if canonical_side {
+        "enterprise".clone()
+    } else {
+        SCIM_ENTERPRISE_USER_SCHEMA.clone()
+    };
+    let lower_enterprise: str = scim_ascii_lower(SCIM_ENTERPRISE_USER_SCHEMA.clone())
+    let lower_core: str = scim_ascii_lower(SCIM_USER_SCHEMA.clone())
+    // Enterprise schema URN is longer than core, so it is checked first.
+    if lower_path == lower_enterprise {
+        return mapped_enterprise
+    }
+    if lower_path.starts_with("${lower_enterprise}:".clone()) {
+        let suffix: str =
+            attribute_path[lower_enterprise.len + 1u64..attribute_path.len].clone()
+        return "${mapped_enterprise}.${suffix}"
+    }
+    if lower_path == "manager".clone() || lower_path.starts_with("manager.".clone()) {
+        let suffix: str = attribute_path["manager".len..attribute_path.len].clone()
+        return "${mapped_enterprise}.manager${suffix}"
+    }
+    if lower_path == lower_core {
+        return attribute_path.clone()
+    }
+    if lower_path.starts_with("${lower_core}:".clone()) {
+        return attribute_path[lower_core.len + 1u64..attribute_path.len].clone()
+    }
+    attribute_path.clone()
+}
+
+pub fn scim_resolve_response_path(resource_type: str, attribute_path: str) -> str {
+    scim_resolve_attribute_path(resource_type, attribute_path, false)
+}
+
+pub fn scim_resolve_canonical_path(resource_type: str, attribute_path: str) -> str {
+    scim_resolve_attribute_path(resource_type, attribute_path, true)
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+pub fn scim_error_body(status: u16, detail: Option<str>, scim_type: Option<str>) -> str {
+    let mut_out: str = "{}".clone()
+    mut_out = scim_json_object_set(mut_out, "schemas".clone(), scim_string_array_json([SCIM_ERROR_SCHEMA.clone()].to_vec()))
+    mut_out = scim_json_object_set(mut_out, "status".clone(), json_quote(std.text.show(status)))
+    match detail {
+        .Some(text) => mut_out = scim_json_object_set(mut_out, "detail".clone(), json_quote(text)),
+        .None => (),
+    }
+    match scim_type {
+        .Some(kind) => mut_out = scim_json_object_set(mut_out, "scimType".clone(), json_quote(kind)),
+        .None => (),
+    }
+    mut_out
+}
+
+pub fn scim_error_reply(
+    status: u16,
+    detail: Option<str>,
+    scim_type: Option<str>,
+) -> Reply {
+    let body: str = scim_error_body(status, detail, scim_type)
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), SCIM_MEDIA_TYPE.clone())
+}
+
+pub fn scim_error_with_headers(
+    status: u16,
+    detail: Option<str>,
+    scim_type: Option<str>,
+    headers: Vec<Header>,
+) -> Reply {
+    let mut_reply: Reply = scim_error_reply(status, detail, scim_type)
+    for header in headers {
+        mut_reply = mut_reply.with_added_header(header.name.clone(), header.value.clone())
+    }
+    mut_reply
+}
+
+pub fn scim_json_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), SCIM_MEDIA_TYPE.clone())
+}
+
+pub fn scim_scim_error_from_auth(err: AuthError) -> Reply {
+    // SCIM errors already carry an envelope in their message? We keep explicit
+    // status/detail mapping at call sites and treat unexpected errors as 500.
+    scim_error_reply(
+        err.status,
+        Option.Some(if err.message.is_empty() {
+            "Internal Server Error".clone()
+        } else {
+            err.message.clone()
+        }),
+        Option.None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Collection query parsing
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimQueryError {
+    pub scim_type: str,
+    pub detail: str,
+}
+
+@derive(Eq)
+pub struct ScimFilter {
+    pub attribute: str,
+    pub value: str,
+}
+
+@derive(Eq)
+pub struct ScimPagination {
+    pub start_index: u64,
+    pub offset: u64,
+    pub count: u64,
+}
+
+@derive(Eq)
+pub struct ScimProjection {
+    pub mode: str,
+    pub attributes: Vec<str>,
+}
+
+@derive(Eq)
+pub struct ScimCollectionQuery {
+    pub filters: Vec<ScimFilter>,
+    pub pagination: ScimPagination,
+    pub projection: ScimProjection,
+}
+
+pub fn scim_projection_default() -> ScimProjection {
+    ScimProjection {
+        mode: "default".clone(),
+        attributes: Vec.new<str>(),
+    }
+}
+
+pub fn scim_is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn scim_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn scim_is_whitespace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn scim_parse_int_param(
+    raw: str,
+    parameter: str,
+) -> Result<Option<i64>, ScimQueryError> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidValue".clone(),
+            detail: "${parameter} must be an integer".clone(),
+        })
+    }
+    let mut_i: u64 = 0u64
+    if trimmed.byte(0u64) == 45u8 {
+        mut_i = 1u64
+    }
+    if mut_i >= trimmed.len {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidValue".clone(),
+            detail: "${parameter} must be an integer".clone(),
+        })
+    }
+    while mut_i < trimmed.len {
+        if !scim_is_ascii_digit(trimmed.byte(mut_i)) {
+            return Result.Err(ScimQueryError {
+                scim_type: "invalidValue".clone(),
+                detail: "${parameter} must be an integer".clone(),
+            })
+        }
+        mut_i += 1u64
+    }
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(trimmed.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => Result.Ok(Option.Some(value)),
+        .None => Result.Err(ScimQueryError {
+            scim_type: "invalidValue".clone(),
+            detail: "${parameter} must be an integer".clone(),
+        }),
+    }
+}
+
+pub fn scim_parse_pagination(
+    start_index_raw: Option<str>,
+    count_raw: Option<str>,
+) -> Result<ScimPagination, ScimQueryError> {
+    let mut_start: i64 = 1i64
+    match start_index_raw.clone() {
+        .Some(raw) => match scim_parse_int_param(raw, "startIndex".clone())? {
+            .Some(value) => mut_start = value,
+            .None => (),
+        },
+        .None => (),
+    }
+    let mut_count: i64 = SCIM_MAX_PAGE_SIZE.to_i64()
+    match count_raw.clone() {
+        .Some(raw) => match scim_parse_int_param(raw, "count".clone())? {
+            .Some(value) => mut_count = value,
+            .None => (),
+        },
+        .None => (),
+    }
+    let start: u64 = if mut_start < 1i64 { 1u64 } else { mut_start.to_u64() }
+    let bounded_count: i64 = if mut_count < 0i64 {
+        0i64
+    } else if mut_count > SCIM_MAX_PAGE_SIZE.to_i64() {
+        SCIM_MAX_PAGE_SIZE.to_i64()
+    } else {
+        mut_count
+    };
+    Result.Ok(ScimPagination {
+        start_index: start,
+        offset: start - 1u64,
+        count: bounded_count.to_u64(),
+    })
+}
+
+@derive(Eq)
+struct ScimFilterWord {
+    pub start: u64,
+    pub end: u64,
+    pub value: str,
+}
+
+pub fn scim_scan_filter_words(
+    filter: str,
+) -> Result<Vec<ScimFilterWord>, ScimQueryError> {
+    let words: Vec<ScimFilterWord> = Vec.new<ScimFilterWord>()
+    let mut_bracket: u64 = 0u64
+    let mut_quoted: bool = false
+    let mut_escaped: bool = false
+    let mut_i: u64 = 0u64
+    while mut_i < filter.len {
+        let ch: u8 = filter.byte(mut_i)
+        if mut_quoted {
+            if mut_escaped {
+                mut_escaped = false
+                mut_i += 1u64
+                continue
+            }
+            if ch == 92u8 {
+                mut_escaped = true
+                mut_i += 1u64
+                continue
+            }
+            if ch == 34u8 {
+                mut_quoted = false
+            }
+            mut_i += 1u64
+            continue
+        }
+        if ch == 34u8 {
+            mut_quoted = true
+            mut_i += 1u64
+            continue
+        }
+        if ch == 91u8 {
+            mut_bracket += 1u64
+            mut_i += 1u64
+            continue
+        }
+        if ch == 93u8 {
+            if mut_bracket == 0u64 {
+                return Result.Err(ScimQueryError {
+                    scim_type: "invalidFilter".clone(),
+                    detail: "filter contains malformed quotes or brackets".clone(),
+                })
+            }
+            mut_bracket -= 1u64
+            mut_i += 1u64
+            continue
+        }
+        if mut_bracket != 0u64 || !scim_is_ascii_letter(ch) {
+            mut_i += 1u64
+            continue
+        }
+        let start: u64 = mut_i
+        while mut_i + 1u64 < filter.len && scim_is_ascii_letter(filter.byte(mut_i + 1u64)) {
+            mut_i += 1u64
+        }
+        let end: u64 = mut_i + 1u64
+        words.push(ScimFilterWord {
+            start: start,
+            end: end,
+            value: filter[start..end].clone(),
+        })
+        mut_i += 1u64
+    }
+    if mut_quoted || mut_bracket != 0u64 {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter contains malformed quotes or brackets".clone(),
+        })
+    }
+    Result.Ok(words)
+}
+
+pub fn scim_split_filter_and(
+    filter: str,
+) -> Result<Vec<str>, ScimQueryError> {
+    let words: Vec<ScimFilterWord> = scim_scan_filter_words(filter.clone())?
+    let expressions: Vec<str> = Vec.new<str>()
+    let mut_expression_start: u64 = 0u64
+    for word in words {
+        if word.start == 0u64 || word.end >= filter.len {
+            continue
+        }
+        if scim_ascii_lower(word.value.clone()) == "and"
+            && scim_is_whitespace(filter.byte(word.start - 1u64))
+            && scim_is_whitespace(filter.byte(word.end))
+        {
+            let expression: str = filter[mut_expression_start..word.start].trim().clone()
+            if expression.is_empty() {
+                return Result.Err(ScimQueryError {
+                    scim_type: "invalidFilter".clone(),
+                    detail: "filter contains an invalid conjunction".clone(),
+                })
+            }
+            expressions.push(expression)
+            mut_expression_start = word.end
+        }
+    }
+    let final_expression: str = filter[mut_expression_start..filter.len].trim().clone()
+    if final_expression.is_empty() {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter contains an invalid conjunction".clone(),
+        })
+    }
+    if expressions.len() >= 10u64 {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter supports at most 10 equality expressions".clone(),
+        })
+    }
+    expressions.push(final_expression)
+    Result.Ok(expressions)
+}
+
+pub fn scim_canonicalize_filter_attribute(
+    resource_type: str,
+    attribute: str,
+) -> Option<str> {
+    let normalized: str = scim_strip_core_prefix(resource_type.clone(), attribute.clone())
+    let lower: str = scim_ascii_lower(normalized.clone())
+    let mut_compact: str = "".clone()
+    let mut_ci: u64 = 0u64
+    while mut_ci < lower.len {
+        let cb: u8 = lower.byte(mut_ci)
+        if !scim_is_whitespace(cb) {
+            std.text.push_byte(mut mut_compact, cb)
+        }
+        mut_ci += 1u64
+    }
+    if resource_type == "User"
+        && mut_compact == "emails[typeeq\"work\"].value".clone()
+    {
+        return Option.Some("emails.work.value".clone())
+    }
+    // Validate attr or attr.sub
+    let parts: Vec<str> = normalized.split(".")
+    if parts.len() == 0u64 || parts.len() > 2u64 {
+        return Option.None
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < parts.len() {
+        let part: str = parts[mut_i].clone()
+        if part.is_empty() || !scim_is_ascii_letter(part.byte(0u64)) {
+            return Option.None
+        }
+        let mut_j: u64 = 1u64
+        while mut_j < part.len {
+            let b: u8 = part.byte(mut_j)
+            if !scim_is_ascii_letter(b) && !scim_is_ascii_digit(b) {
+                return Option.None
+            }
+            mut_j += 1u64
+        }
+        mut_i += 1u64
+    }
+    if lower == "id" {
+        return Option.Some("id".clone())
+    }
+    if lower == "externalid" {
+        return Option.Some("externalId".clone())
+    }
+    if lower == "username" {
+        if resource_type == "User" {
+            return Option.Some("userName".clone())
+        }
+        return Option.None
+    }
+    if lower == "emails.value" {
+        if resource_type == "User" {
+            return Option.Some("emails.value".clone())
+        }
+        return Option.None
+    }
+    if lower == "displayname" {
+        if resource_type == "Group" {
+            return Option.Some("displayName".clone())
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn scim_parse_equality_expression(
+    resource_type: str,
+    expression: str,
+) -> Result<ScimFilter, ScimQueryError> {
+    let trimmed: str = expression.trim().clone()
+    let words: Vec<ScimFilterWord> = scim_scan_filter_words(trimmed.clone())?
+    let mut_operation: Option<ScimFilter> = Option.None
+    let mut_raw_operator: str = "".clone()
+    let mut_raw_attribute: str = "".clone()
+    for word in words {
+        if word.start == 0u64 || word.end >= trimmed.len {
+            continue
+        }
+        if !scim_is_whitespace(trimmed.byte(word.start - 1u64))
+            || !scim_is_whitespace(trimmed.byte(word.end))
+        {
+            continue
+        }
+        let raw_attribute: str = trimmed[0u64..word.start].trim().clone()
+        let raw_value: str = trimmed[word.end..trimmed.len].trim().clone()
+        if raw_attribute.is_empty() || raw_value.is_empty() {
+            continue
+        }
+        mut_raw_attribute = raw_attribute.clone()
+        mut_raw_operator = word.value.clone()
+        mut_operation = Option.Some(ScimFilter {
+            attribute: raw_value,
+            value: "".clone(),
+        })
+        break
+    }
+    let operation: ScimFilter = match mut_operation {
+        .Some(value) => value,
+        .None => return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter must use the form attribute eq \"value\"".clone(),
+        }),
+    };
+    let raw_value: str = operation.attribute.clone()
+    if scim_ascii_lower(mut_raw_operator.clone()) != "eq" {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter operator ${mut_raw_operator} is not supported".clone(),
+        })
+    }
+    let attribute: Option<str> =
+        scim_canonicalize_filter_attribute(resource_type.clone(), mut_raw_attribute.clone())
+    let canonical_attribute: str = match attribute {
+        .Some(value) => value,
+        .None => return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter attribute ${mut_raw_attribute} is not supported for ${resource_type}".clone(),
+        }),
+    };
+    let parsed: Option<std.json.Value> = scim_json_parse(raw_value.clone())
+    let value: str = match parsed {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter equality value must be a quoted string".clone(),
+        }),
+        .None => return Result.Err(ScimQueryError {
+            scim_type: "invalidFilter".clone(),
+            detail: "filter equality value must be a valid quoted JSON string".clone(),
+        }),
+    };
+    Result.Ok(ScimFilter {
+        attribute: canonical_attribute,
+        value: value,
+    })
+}
+
+pub fn scim_parse_filter(
+    resource_type: str,
+    filter: Option<str>,
+) -> Result<Vec<ScimFilter>, ScimQueryError> {
+    let raw: str = match filter.clone() {
+        .Some(value) => value,
+        .None => return Result.Ok(Vec.new<ScimFilter>()),
+    };
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        return Result.Ok(Vec.new<ScimFilter>())
+    }
+    let expressions: Vec<str> = scim_split_filter_and(trimmed)?
+    let filters: Vec<ScimFilter> = Vec.new<ScimFilter>()
+    for expression in expressions {
+        filters.push(scim_parse_equality_expression(
+            resource_type.clone(),
+            expression,
+        )?)
+    }
+    Result.Ok(filters)
+}
+
+pub fn scim_normalize_attribute_list(
+    resource_type: str,
+    raw: Option<str>,
+    parameter: str,
+) -> Result<Vec<str>, ScimQueryError> {
+    let value: str = match raw {
+        .Some(text) => text,
+        .None => return Result.Ok(Vec.new<str>()),
+    };
+    if value.trim().is_empty() {
+        return Result.Ok(Vec.new<str>())
+    }
+    let attributes: Vec<str> = Vec.new<str>()
+    for part in value.split(",") {
+        let attribute: str = part.trim().clone()
+        if attribute.is_empty() {
+            return Result.Err(ScimQueryError {
+                scim_type: "invalidValue".clone(),
+                detail: "${parameter} must be a comma-separated list of attribute paths".clone(),
+            })
+        }
+        let mut_has_space: bool = false
+        let mut_i: u64 = 0u64
+        while mut_i < attribute.len {
+            if scim_is_whitespace(attribute.byte(mut_i)) {
+                mut_has_space = true
+            }
+            mut_i += 1u64
+        }
+        if mut_has_space {
+            return Result.Err(ScimQueryError {
+                scim_type: "invalidValue".clone(),
+                detail: "${parameter} must be a comma-separated list of attribute paths".clone(),
+            })
+        }
+        let resolved: str =
+            scim_resolve_response_path(resource_type.clone(), attribute.clone())
+        let lower: str = scim_ascii_lower(resolved)
+        if !attributes.contains(lower.clone()) {
+            attributes.push(lower)
+        }
+    }
+    Result.Ok(attributes)
+}
+
+pub fn scim_parse_projection(
+    resource_type: str,
+    attributes_raw: Option<str>,
+    excluded_raw: Option<str>,
+) -> Result<ScimProjection, ScimQueryError> {
+    let attributes: Vec<str> =
+        scim_normalize_attribute_list(resource_type.clone(), attributes_raw, "attributes".clone())?
+    let excluded: Vec<str> = scim_normalize_attribute_list(
+        resource_type.clone(),
+        excluded_raw,
+        "excludedAttributes".clone(),
+    )?
+    if attributes.len() > 0u64 && excluded.len() > 0u64 {
+        return Result.Err(ScimQueryError {
+            scim_type: "invalidValue".clone(),
+            detail: "attributes and excludedAttributes cannot be used together".clone(),
+        })
+    }
+    if attributes.len() > 0u64 {
+        return Result.Ok(ScimProjection {
+            mode: "include".clone(),
+            attributes: attributes,
+        })
+    }
+    if excluded.len() > 0u64 {
+        return Result.Ok(ScimProjection {
+            mode: "exclude".clone(),
+            attributes: excluded,
+        })
+    }
+    Result.Ok(scim_projection_default())
+}
+
+pub fn scim_parse_collection_query(
+    resource_type: str,
+    filter: Option<str>,
+    start_index: Option<str>,
+    count: Option<str>,
+    attributes: Option<str>,
+    excluded_attributes: Option<str>,
+) -> Result<ScimCollectionQuery, ScimQueryError> {
+    let pagination: ScimPagination = scim_parse_pagination(start_index, count)?
+    let filters: Vec<ScimFilter> = scim_parse_filter(resource_type.clone(), filter)?
+    let projection: ScimProjection =
+        scim_parse_projection(resource_type, attributes, excluded_attributes)?
+    Result.Ok(ScimCollectionQuery {
+        filters: filters,
+        pagination: pagination,
+        projection: projection,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Attribute projection
+// ---------------------------------------------------------------------------
+
+pub fn scim_path_matches_prefix(lower_path: str, lower_prefix: str) -> bool {
+    if lower_path == lower_prefix {
+        return true
+    }
+    lower_path.starts_with("${lower_prefix}.".clone())
+}
+
+pub fn scim_include_value(
+    value: std.json.Value,
+    selected_paths: Vec<str>,
+    prefix: str,
+) -> Option<std.json.Value> {
+    let lower_prefix: str = scim_ascii_lower(prefix.clone())
+    let mut_exact: bool = false
+    let mut_child_paths: Vec<str> = Vec.new<str>()
+    for path in selected_paths.clone() {
+        if path == lower_prefix {
+            mut_exact = true
+        } else if lower_prefix.is_empty() {
+            mut_child_paths.push(path.clone())
+        } else if path.starts_with("${lower_prefix}.".clone()) {
+            let suffix: str = path[lower_prefix.len + 1u64..path.len].clone()
+            mut_child_paths.push(suffix)
+        }
+    }
+    if mut_exact {
+        return Option.Some(value.clone())
+    }
+    match value {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match scim_include_value(items[i].clone(), selected_paths.clone(), prefix.clone()) {
+                    .Some(selected) => std.buf.push(mut out, selected.clone()),
+                    .None => (),
+                }
+                i += 1u64
+            }
+            if out.len() > 0u64 {
+                Option.Some(std.json.Value.List { items: out })
+            } else {
+                Option.None
+            }
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let mut_first: bool = true
+            let mut_count: u64 = 0u64
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key_lower: str = scim_ascii_lower(keys[mut_i].clone())
+                let child_prefix: str = if prefix.is_empty() {
+                    key_lower.clone()
+                } else {
+                    "${lower_prefix}.${key_lower}".clone()
+                };
+                match scim_include_value(
+                    values[mut_i].clone(),
+                    selected_paths.clone(),
+                    child_prefix,
+                ) {
+                    .Some(selected) => {
+                        mut_first = json_object_entry(
+                            mut out,
+                            mut_first,
+                            keys[mut_i].clone(),
+                            selected.encode(),
+                        )
+                        mut_count += 1u64
+                    },
+                    .None => (),
+                }
+                mut_i += 1u64
+            }
+            out.push("}")
+            if mut_count > 0u64 {
+                Option.Some(std.json.Value.parse(out.clone()) ?? std.json.Value.Null)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn scim_exclude_value(
+    value: std.json.Value,
+    excluded_paths: Vec<str>,
+    prefix: str,
+) -> Option<std.json.Value> {
+    let lower_prefix: str = scim_ascii_lower(prefix.clone())
+    for path in excluded_paths.clone() {
+        if path == lower_prefix {
+            return Option.None
+        }
+    }
+    match value {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match scim_exclude_value(items[i].clone(), excluded_paths.clone(), prefix.clone()) {
+                    .Some(selected) => std.buf.push(mut out, selected.clone()),
+                    .None => (),
+                }
+                i += 1u64
+            }
+            Option.Some(std.json.Value.List { items: out })
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let mut_first: bool = true
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key_lower: str = scim_ascii_lower(keys[mut_i].clone())
+                let child_prefix: str = if prefix.is_empty() {
+                    key_lower.clone()
+                } else {
+                    "${lower_prefix}.${key_lower}".clone()
+                };
+                let mut_relevant: bool = false
+                for path in excluded_paths.clone() {
+                    if path == child_prefix || path.starts_with("${child_prefix}.".clone()) {
+                        mut_relevant = true
+                    }
+                }
+                if mut_relevant {
+                    match scim_exclude_value(
+                        values[mut_i].clone(),
+                        excluded_paths.clone(),
+                        child_prefix,
+                    ) {
+                        .Some(selected) => {
+                            mut_first = json_object_entry(
+                                mut out,
+                                mut_first,
+                                keys[mut_i].clone(),
+                                selected.encode(),
+                            )
+                        },
+                        .None => (),
+                    }
+                } else {
+                    mut_first = json_object_entry(
+                        mut out,
+                        mut_first,
+                        keys[mut_i].clone(),
+                        values[mut_i].clone().encode(),
+                    )
+                }
+                mut_i += 1u64
+            }
+            out.push("}")
+            Option.Some(std.json.Value.parse(out.clone()) ?? std.json.Value.Null)
+        },
+        _ => Option.Some(value.clone()),
+    }
+}
+
+pub fn scim_project_resource_json(
+    resource_json: str,
+    projection: ScimProjection,
+) -> str {
+    if projection.mode == "default" {
+        return resource_json.clone()
+    }
+    let parsed: Option<std.json.Value> = scim_json_parse(resource_json.clone())
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => return resource_json.clone(),
+    };
+    let keys: Vec<str> = match root.clone() {
+        .Object { keys, .. } => {
+            let out: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => return resource_json.clone(),
+    };
+    let mut_out: str = "{"
+    let mut_first: bool = true
+    // Mandatory identity fields are always retained.
+    match scim_json_field(root.clone(), "schemas".clone()) {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_out,
+                mut_first,
+                "schemas".clone(),
+                value.encode(),
+            )
+        },
+        .None => (),
+    }
+    match scim_json_field(root.clone(), "id".clone()) {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_out,
+                mut_first,
+                "id".clone(),
+                value.encode(),
+            )
+        },
+        .None => (),
+    }
+    for key in keys {
+        if key == "schemas" || key == "id" {
+            continue
+        }
+        let value: std.json.Value =
+            scim_json_field(root.clone(), key.clone()) ?? std.json.Value.Null
+        let lower_key: str = scim_ascii_lower(key.clone())
+        if projection.mode == "include" {
+            let mut_selected: bool = false
+            for path in projection.attributes.clone() {
+                if scim_path_matches_prefix(path.clone(), lower_key.clone()) {
+                    mut_selected = true
+                }
+            }
+            if !mut_selected {
+                continue
+            }
+            match scim_include_value(value, projection.attributes.clone(), lower_key) {
+                .Some(selected) => {
+                    mut_first = json_object_entry(
+                        mut mut_out,
+                        mut_first,
+                        key,
+                        selected.encode(),
+                    )
+                },
+                .None => (),
+            }
+        } else {
+            let mut_relevant: bool = false
+            for path in projection.attributes.clone() {
+                if path == lower_key || path.starts_with("${lower_key}.".clone()) {
+                    mut_relevant = true
+                }
+            }
+            if !mut_relevant {
+                mut_first = json_object_entry(
+                    mut mut_out,
+                    mut_first,
+                    key,
+                    value.encode(),
+                )
+                continue
+            }
+            match scim_exclude_value(value, projection.attributes.clone(), lower_key) {
+                .Some(selected) => {
+                    mut_first = json_object_entry(
+                        mut mut_out,
+                        mut_first,
+                        key,
+                        selected.encode(),
+                    )
+                },
+                .None => (),
+            }
+        }
+    }
+    mut_out.push("}")
+    mut_out
+}
+
+pub fn scim_projection_requests_members(projection: ScimProjection) -> bool {
+    if projection.mode == "default" {
+        return true
+    }
+    if projection.mode == "exclude" {
+        return !projection.attributes.contains("members".clone())
+    }
+    for attribute in projection.attributes {
+        if attribute == "members" || attribute.starts_with("members.".clone()) {
+            return true
+        }
+    }
+    false
+}

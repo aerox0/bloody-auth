@@ -33,6 +33,7 @@ import {
   parseMcpConfig,
   parseCimdConfig,
   parseSsoConfig,
+  parseScimConfig,
   type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
@@ -787,6 +788,130 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "organizationId",
     "domain",
     "domainVerified",
+  ],
+  scimConnectionBinding: [
+    "connectionId",
+    "connectionKey",
+    "provisioningDomainId",
+    "createdAt",
+    "decommissionedAt",
+    "decommissionStatus",
+    "decommissionCursorUserId",
+    "decommissionReconciledUserCount",
+    "decommissionBatchCount",
+    "decommissionRevision",
+    "decommissionCompletedAt",
+    "decommissionLeaseId",
+    "decommissionLeaseExpiresAt",
+  ],
+  scimIdentityTombstone: [
+    "connectionId",
+    "provisioningDomainId",
+    "externalId",
+    "externalIdKey",
+    "userId",
+    "profile",
+    "deletedAt",
+  ],
+  scimSubject: [
+    "userId",
+    "profileSourceId",
+    "revision",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimUser: [
+    "connectionId",
+    "provisioningDomainId",
+    "userId",
+    "connectionUserKey",
+    "userName",
+    "userNameKey",
+    "primaryEmail",
+    "workEmailValueIndex",
+    "emailValueIndex",
+    "displayName",
+    "formattedName",
+    "givenName",
+    "familyName",
+    "serializedEmails",
+    "serializedAttributes",
+    "externalId",
+    "externalIdKey",
+    "active",
+    "orderKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimProjectionGrant: [
+    "connectionId",
+    "provisioningDomainId",
+    "scimUserId",
+    "userId",
+    "sourceKind",
+    "sourceId",
+    "sourceValue",
+    "role",
+    "grantKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimGroup: [
+    "connectionId",
+    "provisioningDomainId",
+    "revision",
+    "displayName",
+    "displayNameKey",
+    "externalId",
+    "externalIdKey",
+    "orderKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimGroupMember: [
+    "connectionId",
+    "groupId",
+    "scimUserId",
+    "membershipKey",
+    "createdAt",
+  ],
+  scimManagedConnection: [
+    "creationRequestId",
+    "connectionId",
+    "provisioningDomainId",
+    "status",
+    "revision",
+    "createdAt",
+    "createdBy",
+    "decommissionStartedAt",
+    "decommissionStartedBy",
+    "decommissionedAt",
+    "decommissionedBy",
+  ],
+  scimManagedCredential: [
+    "connectionRecordId",
+    "credentialId",
+    "tokenDigest",
+    "hashVersion",
+    "activeSlotKey",
+    "status",
+    "serializedScopes",
+    "expiresAt",
+    "createdAt",
+    "createdBy",
+    "lastUsedAt",
+    "revokedAt",
+    "revokedBy",
+    "decommissionedAt",
+  ],
+  scimManagedConnectionEvent: [
+    "connectionRecordId",
+    "eventKey",
+    "sequence",
+    "type",
+    "actorId",
+    "credentialId",
+    "createdAt",
   ],
   deviceCode: [
     "deviceCode",
@@ -1674,6 +1799,27 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
         fields,
         additionalFields: [],
       });
+    }
+  }
+  if (profile.scim?.schema !== undefined) {
+    for (const [model, schema] of Object.entries(profile.scim.schema)) {
+      if (!schema) continue;
+      const fields =
+        schema.fields === undefined
+          ? []
+          : parseHostFieldMappings(
+              schema.fields,
+              model,
+              `scim.schema.${model}.fields`,
+            );
+      if (schema.modelName !== undefined || fields.length > 0) {
+        mappings.push({
+          model,
+          table: schema.modelName ?? model,
+          fields,
+          additionalFields: [],
+        });
+      }
     }
   }
   const ssoProviderSchema = profile.sso?.schema?.ssoProvider;
@@ -3123,6 +3269,8 @@ function hostConfigToml(
     profile.cimd !== undefined ? parseCimdConfig(profile.cimd) : undefined;
   const ssoConfig =
     profile.sso !== undefined ? parseSsoConfig(profile.sso) : undefined;
+  const scimConfig =
+    profile.scim !== undefined ? parseScimConfig(profile.scim) : undefined;
   if ((mcpConfig !== undefined || cimdConfig !== undefined) && oauthProviderConfig === undefined) {
     throw new Error("Blood host mcp/cimd requires oauthProvider configuration");
   }
@@ -3553,6 +3701,7 @@ function hostConfigToml(
     `mcp = ${mcpConfig !== undefined ? "true" : "false"}`,
     `cimd = ${cimdConfig !== undefined ? "true" : "false"}`,
     `sso = ${ssoConfig !== undefined ? "true" : "false"}`,
+    `scim = ${scimConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -4814,6 +4963,181 @@ function hostConfigToml(
                 ]
               : []),
           ]),
+          ...(ssoConfig.resolveUser !== undefined
+            ? [
+                `resolve_user_mode = ${tomlString(ssoConfig.resolveUser.mode)}`,
+                ...(ssoConfig.resolveUser.scimConnectionId !== undefined
+                  ? [
+                      `resolve_user_scim_connection_id = ${tomlString(ssoConfig.resolveUser.scimConnectionId)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.resolveUser.rejectCode !== undefined
+                  ? [
+                      `resolve_user_reject_code = ${tomlString(ssoConfig.resolveUser.rejectCode)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.resolveUser.rejectMessage !== undefined
+                  ? [
+                      `resolve_user_reject_message = ${tomlString(ssoConfig.resolveUser.rejectMessage)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ]
+      : []),
+    ...(scimConfig !== undefined
+      ? [
+          "",
+          "[auth.scim]",
+          "enabled = true",
+          ...(scimConfig.managedConnections !== undefined
+            ? [
+                "managed_connections_enabled = true",
+                ...(scimConfig.managedConnections.credentialHashSecret !== undefined
+                  ? [
+                      `managed_credential_hash_secret = ${tomlString(scimConfig.managedConnections.credentialHashSecret)}`,
+                    ]
+                  : []),
+                ...(scimConfig.managedConnections.maxActiveCredentials !== undefined
+                  ? [
+                      `managed_max_active_credentials = ${scimConfig.managedConnections.maxActiveCredentials}`,
+                    ]
+                  : []),
+                ...(scimConfig.managedConnections.lastUsedWriteIntervalSeconds !== undefined
+                  ? [
+                      `managed_last_used_write_interval_seconds = ${scimConfig.managedConnections.lastUsedWriteIntervalSeconds}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.dynamicCredentials !== undefined
+            ? ["dynamic_auth_enabled = true"]
+            : []),
+          ...(scimConfig.identity !== undefined
+            ? [
+                ...(scimConfig.identity.resolveMode !== undefined
+                  ? [
+                      `identity_resolve_mode = ${tomlString(scimConfig.identity.resolveMode)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.linkProfile !== undefined
+                  ? [
+                      `identity_link_profile = ${tomlString(scimConfig.identity.linkProfile)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.linkEmails !== undefined
+                  ? [
+                      `identity_link_emails = ${JSON.stringify(scimConfig.identity.linkEmails)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.rejectCode !== undefined
+                  ? [
+                      `identity_reject_code = ${tomlString(scimConfig.identity.rejectCode)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.rejectMessage !== undefined
+                  ? [
+                      `identity_reject_message = ${tomlString(scimConfig.identity.rejectMessage)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.organizationProjection !== undefined
+            ? [
+                `organization_projection_enabled = ${scimConfig.organizationProjection.enabled === true ? "true" : "false"}`,
+                ...(scimConfig.organizationProjection.membershipSource !== undefined
+                  ? [
+                      `organization_membership_source = ${tomlString(scimConfig.organizationProjection.membershipSource)}`,
+                    ]
+                  : []),
+                ...(scimConfig.organizationProjection.defaultRole !== undefined
+                  ? [
+                      `organization_default_role = ${tomlString(scimConfig.organizationProjection.defaultRole)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.compatibility?.microsoftEntra?.acceptLegacyGroupSchema !== undefined
+            ? [
+                `entra_accept_legacy_group_schema = ${scimConfig.compatibility.microsoftEntra.acceptLegacyGroupSchema ? "true" : "false"}`,
+              ]
+            : []),
+          ...(scimConfig.connections ?? []).flatMap((connection) => [
+            "",
+            "[[auth.scim.connections]]",
+            `id = ${tomlString(connection.id)}`,
+            ...(connection.provisioningDomainId !== undefined
+              ? [
+                  `provisioning_domain_id = ${tomlString(connection.provisioningDomainId)}`,
+                ]
+              : []),
+            ...connection.credentials.flatMap((credential) => [
+              "",
+              "[[auth.scim.connections.credentials]]",
+              `id = ${tomlString(credential.id)}`,
+              `token = ${tomlString(credential.token)}`,
+              ...(credential.scopes !== undefined
+                ? [`scopes = ${JSON.stringify(credential.scopes)}`]
+                : []),
+              ...(credential.expiresInSeconds !== undefined
+                ? [
+                    `expires_at_unix_ms = ${Date.now() + credential.expiresInSeconds * 1000}`,
+                  ]
+                : []),
+            ]),
+          ]),
+          ...(scimConfig.dynamicCredentials !== undefined
+            ? scimConfig.dynamicCredentials.flatMap((credential) => [
+                "",
+                "[[auth.scim.dynamic_credentials]]",
+                `token = ${tomlString(credential.token)}`,
+                ...(credential.kind !== undefined
+                  ? [`kind = ${tomlString(credential.kind)}`]
+                  : []),
+                ...(credential.connectionId !== undefined
+                  ? [`connection_id = ${tomlString(credential.connectionId)}`]
+                  : []),
+                ...(credential.provisioningDomainId !== undefined
+                  ? [
+                      `provisioning_domain_id = ${tomlString(credential.provisioningDomainId)}`,
+                    ]
+                  : []),
+                ...(credential.credentialId !== undefined
+                  ? [`credential_id = ${tomlString(credential.credentialId)}`]
+                  : []),
+                ...(credential.scopes !== undefined
+                  ? [`scopes = ${JSON.stringify(credential.scopes)}`]
+                  : []),
+                ...(credential.expiresInSeconds !== undefined
+                  ? [
+                      `expires_at_unix_ms = ${Date.now() + credential.expiresInSeconds * 1000}`,
+                    ]
+                  : []),
+                ...(credential.connection !== undefined
+                  ? [
+                      `resolved_connection_id = ${tomlString(credential.connection.id)}`,
+                      `resolved_provisioning_domain_id = ${tomlString(credential.connection.provisioningDomainId)}`,
+                    ]
+                  : []),
+              ])
+            : []),
+          ...(scimConfig.organizationProjection?.roleMappings ?? []).flatMap(
+            (mapping) => [
+              "",
+              "[[auth.scim.role_mappings]]",
+              ...(mapping.groupExternalId !== undefined
+                ? [
+                    `group_external_id = ${tomlString(mapping.groupExternalId)}`,
+                  ]
+                : []),
+              ...(mapping.groupDisplayName !== undefined
+                ? [
+                    `group_display_name = ${tomlString(mapping.groupDisplayName)}`,
+                  ]
+                : []),
+              `roles = ${JSON.stringify(mapping.roles)}`,
+            ],
+          ),
         ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined

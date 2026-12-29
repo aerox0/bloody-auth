@@ -4636,6 +4636,44 @@ pub fn sso_callback_link_error_reply(
     )
 }
 
+pub fn sso_resolve_user_selection(
+    config: Config,
+    provider_id: str,
+    external_id: str,
+) -> (Option<str>, Option<str>) needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    if config.sso.resolve_user_mode != "scim_active_link".clone() {
+        return (Option.None, Option.None)
+    }
+    let connection_id: str = match config.sso.resolve_user_scim_connection_id.clone() {
+        .Some(value) => value,
+        .None => return (Option.None, Option.None),
+    };
+    if provider_id != connection_id {
+        return (Option.None, Option.None)
+    }
+    match scim_acquire_active_user_link(
+        config.clone(),
+        connection_id.clone(),
+        external_id.clone(),
+    )? {
+        .Some(link) => (
+            Option.Some(link.user_id.clone()),
+            Option.Some("preserve".clone()),
+        ),
+        .None => {
+            let code: str = match config.sso.resolve_user_reject_code.clone() {
+                .Some(value) => value,
+                .None => "SCIM_USER_NOT_ACTIVE".clone(),
+            };
+            let message: str = match config.sso.resolve_user_reject_message.clone() {
+                .Some(value) => value,
+                .None => "This directory user is not active".clone(),
+            };
+            fail sso_err(403u16, code, message)
+        },
+    }
+}
+
 priv fn sso_handle_oidc_callback(
     call: Call,
     provider_id_hint: str,
@@ -5077,6 +5115,11 @@ priv fn sso_handle_oidc_callback(
                         "SSO provider changed while account linking was in progress".clone(),
                     )
                 }
+                let selection: (Option<str>, Option<str>) = sso_resolve_user_selection(
+                    config.clone(),
+                    provider_id.clone(),
+                    mut_user_id.clone(),
+                )?;
                 let result: OAuthUserResult = oauth_sso_complete_authentication(
                     call.clone(),
                     config.clone(),
@@ -5088,8 +5131,8 @@ priv fn sso_handle_oidc_callback(
                     request_sign_up,
                     true,
                     trusted_provider,
-                    Option.None,
-                    Option.None,
+                    selection.0.clone(),
+                    selection.1.clone(),
                 );
                 if result.error_code is Option.Some { .. } {
                     let code: str = result.error_code.clone() ?? "".clone()

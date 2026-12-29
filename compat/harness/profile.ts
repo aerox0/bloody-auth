@@ -641,6 +641,12 @@ export type ProfileSsoConfig = {
       overrideUserInfo?: boolean;
     };
   }>;
+  resolveUser?: {
+    mode: "default" | "scim_active_link";
+    scimConnectionId?: string;
+    rejectCode?: string;
+    rejectMessage?: string;
+  };
   schema?: {
     ssoProvider?: {
       modelName?: string;
@@ -648,6 +654,86 @@ export type ProfileSsoConfig = {
       additionalFields?: Record<string, unknown>;
     };
   };
+};
+
+export type ProfileScimCredential = {
+  id: string;
+  token: string;
+  scopes?: string[];
+  expiresInSeconds?: number;
+};
+
+export type ProfileScimConnection = {
+  id: string;
+  provisioningDomainId?: string;
+  credentials: ProfileScimCredential[];
+};
+
+export type ProfileScimManagedConnections = {
+  credentialHashSecret?: string;
+  maxActiveCredentials?: number;
+  lastUsedWriteIntervalSeconds?: number;
+};
+
+export type ProfileScimDynamicCredential = {
+  token: string;
+  kind?: "declared" | "resolved" | "invalid" | "ambiguous" | "throw" | "null";
+  connectionId?: string;
+  provisioningDomainId?: string;
+  credentialId?: string;
+  scopes?: string[];
+  expiresInSeconds?: number;
+  connection?: { id: string; provisioningDomainId: string };
+};
+
+export type ProfileScimIdentityConfig = {
+  resolveMode?: "create" | "link_by_email" | "reject";
+  linkProfile?: "manage" | "preserve";
+  linkEmails?: string[];
+  rejectCode?: string;
+  rejectMessage?: string;
+};
+
+export type ProfileScimRoleMapping = {
+  groupExternalId?: string;
+  groupDisplayName?: string;
+  roles: string[];
+};
+
+export type ProfileScimOrganizationProjection = {
+  enabled?: boolean;
+  membershipSource?: "groups";
+  defaultRole?: string;
+  roleMappings?: ProfileScimRoleMapping[];
+};
+
+export type ProfileScimModelName =
+  | "scimConnectionBinding"
+  | "scimIdentityTombstone"
+  | "scimSubject"
+  | "scimUser"
+  | "scimProjectionGrant"
+  | "scimGroup"
+  | "scimGroupMember"
+  | "scimManagedConnection"
+  | "scimManagedCredential"
+  | "scimManagedConnectionEvent";
+
+export type ProfileScimConfig = {
+  connections?: ProfileScimConnection[];
+  managedConnections?: ProfileScimManagedConnections;
+  dynamicCredentials?: ProfileScimDynamicCredential[];
+  identity?: ProfileScimIdentityConfig;
+  organizationProjection?: ProfileScimOrganizationProjection;
+  compatibility?: {
+    microsoftEntra?: { acceptLegacyGroupSchema?: boolean };
+  };
+  schema?: Partial<
+    Record<
+      ProfileScimModelName,
+      { modelName?: string; fields?: Record<string, string> }
+    >
+  >;
 };
 
 export type ProfileJwtConfig = {
@@ -1159,6 +1245,7 @@ export type Profile = {
   mcp?: ProfileMcpConfig;
   cimd?: ProfileCimdConfig;
   sso?: ProfileSsoConfig;
+  scim?: ProfileScimConfig;
   twoFactor?: ProfileTwoFactorConfig;
   organization?: ProfileOrganizationConfig;
   admin?: ProfileAdminConfig;
@@ -1220,6 +1307,7 @@ const PROFILE_KEYS = new Set([
   "mcp",
   "cimd",
   "sso",
+  "scim",
   "twoFactor",
   "organization",
   "admin",
@@ -1262,6 +1350,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "mcp",
   "cimd",
   "sso",
+  "scim",
   "twoFactor",
   "organization",
   "admin",
@@ -5051,6 +5140,7 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       "dnsResolver",
       "saml",
       "defaultSSO",
+      "resolveUser",
       "schema",
     ]),
     "sso",
@@ -5420,6 +5510,49 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
     }
     config.defaultSSO = entries;
   }
+  if (value.resolveUser !== undefined) {
+    if (!isPlainRecord(value.resolveUser)) {
+      throw new TypeError("sso.resolveUser must be a plain object");
+    }
+    assertKnownKeys(
+      value.resolveUser,
+      new Set(["mode", "scimConnectionId", "rejectCode", "rejectMessage"]),
+      "sso.resolveUser",
+    );
+    const resolveUser: NonNullable<ProfileSsoConfig["resolveUser"]> = {
+      mode: "default",
+    };
+    if (value.resolveUser.mode !== undefined) {
+      if (
+        value.resolveUser.mode !== "default" &&
+        value.resolveUser.mode !== "scim_active_link"
+      ) {
+        throw new TypeError(
+          "sso.resolveUser.mode must be default or scim_active_link",
+        );
+      }
+      resolveUser.mode = value.resolveUser.mode;
+    }
+    for (const key of ["scimConnectionId", "rejectCode", "rejectMessage"] as const) {
+      const raw = value.resolveUser[key];
+      if (raw === undefined) continue;
+      if (
+        typeof raw !== "string" ||
+        raw.length === 0 ||
+        raw.length > 255 ||
+        hasControlCharacter(raw)
+      ) {
+        throw new TypeError(`sso.resolveUser.${key} must be a bounded string`);
+      }
+      resolveUser[key] = raw;
+    }
+    if (resolveUser.mode === "scim_active_link" && resolveUser.scimConnectionId === undefined) {
+      throw new TypeError(
+        "sso.resolveUser.scimConnectionId is required for scim_active_link",
+      );
+    }
+    config.resolveUser = resolveUser;
+  }
   if (value.schema !== undefined) {
     if (!isPlainRecord(value.schema)) {
       throw new TypeError("sso.schema must be a plain object");
@@ -5502,6 +5635,569 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
         config.schema = { ssoProvider: schema };
       }
     }
+  }
+  return config;
+}
+
+const SCIM_SCOPE_VALUES = new Set([
+  "scim.users.read",
+  "scim.users.write",
+  "scim.groups.read",
+  "scim.groups.write",
+]);
+
+const SCIM_MODEL_NAMES: readonly ProfileScimModelName[] = [
+  "scimConnectionBinding",
+  "scimIdentityTombstone",
+  "scimSubject",
+  "scimUser",
+  "scimProjectionGrant",
+  "scimGroup",
+  "scimGroupMember",
+  "scimManagedConnection",
+  "scimManagedCredential",
+  "scimManagedConnectionEvent",
+];
+
+function parseScimScopes(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty array of SCIM scopes`);
+  }
+  const scopes: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || !SCIM_SCOPE_VALUES.has(entry)) {
+      throw new TypeError(`${label} contains an unsupported SCIM scope`);
+    }
+    if (scopes.includes(entry)) {
+      throw new TypeError(`${label} must not contain duplicate SCIM scopes`);
+    }
+    scopes.push(entry);
+  }
+  return scopes;
+}
+
+export function parseScimConfig(value: unknown): ProfileScimConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile scim must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "connections",
+      "managedConnections",
+      "dynamicCredentials",
+      "identity",
+      "organizationProjection",
+      "compatibility",
+      "schema",
+    ]),
+    "scim",
+  );
+  const config: ProfileScimConfig = {};
+  if (value.connections !== undefined) {
+    if (!Array.isArray(value.connections)) {
+      throw new TypeError("scim.connections must be an array");
+    }
+    const connections: ProfileScimConnection[] = [];
+    for (const [index, raw] of value.connections.entries()) {
+      const label = `scim.connections[${index}]`;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(
+        raw,
+        new Set(["id", "provisioningDomainId", "credentials"]),
+        label,
+      );
+      if (
+        typeof raw.id !== "string" ||
+        raw.id.length === 0 ||
+        raw.id.length > 255 ||
+        raw.id !== raw.id.trim() ||
+        hasControlCharacter(raw.id)
+      ) {
+        throw new TypeError(`${label}.id must be a trimmed bounded identifier`);
+      }
+      if (!Array.isArray(raw.credentials)) {
+        throw new TypeError(`${label}.credentials must be an array`);
+      }
+      const credentials: ProfileScimCredential[] = [];
+      for (const [credentialIndex, rawCredential] of raw.credentials.entries()) {
+        const credLabel = `${label}.credentials[${credentialIndex}]`;
+        if (!isPlainRecord(rawCredential)) {
+          throw new TypeError(`${credLabel} must be a plain object`);
+        }
+        assertKnownKeys(
+          rawCredential,
+          new Set(["id", "token", "scopes", "expiresInSeconds"]),
+          credLabel,
+        );
+        if (
+          typeof rawCredential.id !== "string" ||
+          rawCredential.id.length === 0 ||
+          rawCredential.id.length > 255 ||
+          rawCredential.id !== rawCredential.id.trim()
+        ) {
+          throw new TypeError(`${credLabel}.id must be a trimmed identifier`);
+        }
+        if (
+          typeof rawCredential.token !== "string" ||
+          rawCredential.token.length === 0 ||
+          /\s/.test(rawCredential.token)
+        ) {
+          throw new TypeError(`${credLabel}.token must be non-empty without whitespace`);
+        }
+        const credential: ProfileScimCredential = {
+          id: rawCredential.id,
+          token: rawCredential.token,
+        };
+        if (rawCredential.scopes !== undefined) {
+          credential.scopes = parseScimScopes(
+            rawCredential.scopes,
+            `${credLabel}.scopes`,
+          );
+        }
+        if (rawCredential.expiresInSeconds !== undefined) {
+          if (
+            typeof rawCredential.expiresInSeconds !== "number" ||
+            !Number.isFinite(rawCredential.expiresInSeconds)
+          ) {
+            throw new TypeError(
+              `${credLabel}.expiresInSeconds must be a finite number`,
+            );
+          }
+          credential.expiresInSeconds = rawCredential.expiresInSeconds;
+        }
+        credentials.push(credential);
+      }
+      const connection: ProfileScimConnection = {
+        id: raw.id,
+        credentials,
+      };
+      if (raw.provisioningDomainId !== undefined) {
+        if (
+          typeof raw.provisioningDomainId !== "string" ||
+          raw.provisioningDomainId.length === 0 ||
+          raw.provisioningDomainId.length > 255 ||
+          raw.provisioningDomainId !== raw.provisioningDomainId.trim()
+        ) {
+          throw new TypeError(
+            `${label}.provisioningDomainId must be a trimmed bounded identifier`,
+          );
+        }
+        connection.provisioningDomainId = raw.provisioningDomainId;
+      }
+      connections.push(connection);
+    }
+    config.connections = connections;
+  }
+  if (value.managedConnections !== undefined) {
+    if (!isPlainRecord(value.managedConnections)) {
+      throw new TypeError("scim.managedConnections must be a plain object");
+    }
+    assertKnownKeys(
+      value.managedConnections,
+      new Set([
+        "credentialHashSecret",
+        "maxActiveCredentials",
+        "lastUsedWriteIntervalSeconds",
+      ]),
+      "scim.managedConnections",
+    );
+    const managed: ProfileScimManagedConnections = {};
+    if (value.managedConnections.credentialHashSecret !== undefined) {
+      if (
+        typeof value.managedConnections.credentialHashSecret !== "string" ||
+        value.managedConnections.credentialHashSecret.length < 32 ||
+        hasControlCharacter(value.managedConnections.credentialHashSecret)
+      ) {
+        throw new TypeError(
+          "scim.managedConnections.credentialHashSecret must be at least 32 characters",
+        );
+      }
+      managed.credentialHashSecret = value.managedConnections.credentialHashSecret;
+    }
+    if (value.managedConnections.maxActiveCredentials !== undefined) {
+      managed.maxActiveCredentials = apiKeyInteger(
+        value.managedConnections.maxActiveCredentials,
+        "scim.managedConnections.maxActiveCredentials",
+        1,
+        100,
+      );
+    }
+    if (value.managedConnections.lastUsedWriteIntervalSeconds !== undefined) {
+      managed.lastUsedWriteIntervalSeconds = apiKeyInteger(
+        value.managedConnections.lastUsedWriteIntervalSeconds,
+        "scim.managedConnections.lastUsedWriteIntervalSeconds",
+        0,
+        86_400,
+      );
+    }
+    config.managedConnections = managed;
+  }
+  if (value.dynamicCredentials !== undefined) {
+    if (!Array.isArray(value.dynamicCredentials)) {
+      throw new TypeError("scim.dynamicCredentials must be an array");
+    }
+    const credentials: ProfileScimDynamicCredential[] = [];
+    for (const [index, raw] of value.dynamicCredentials.entries()) {
+      const label = `scim.dynamicCredentials[${index}]`;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(
+        raw,
+        new Set([
+          "token",
+          "kind",
+          "connectionId",
+          "provisioningDomainId",
+          "credentialId",
+          "scopes",
+          "expiresInSeconds",
+          "connection",
+        ]),
+        label,
+      );
+      if (
+        typeof raw.token !== "string" ||
+        raw.token.length === 0 ||
+        /\s/.test(raw.token)
+      ) {
+        throw new TypeError(`${label}.token must be non-empty without whitespace`);
+      }
+      const credential: ProfileScimDynamicCredential = { token: raw.token };
+      if (raw.kind !== undefined) {
+        const kinds = new Set([
+          "declared",
+          "resolved",
+          "invalid",
+          "ambiguous",
+          "throw",
+          "null",
+        ]);
+        if (typeof raw.kind !== "string" || !kinds.has(raw.kind)) {
+          throw new TypeError(`${label}.kind is unsupported`);
+        }
+        credential.kind = raw.kind as NonNullable<
+          ProfileScimDynamicCredential["kind"]
+        >;
+      }
+      for (const key of [
+        "connectionId",
+        "provisioningDomainId",
+        "credentialId",
+      ] as const) {
+        if (raw[key] === undefined) continue;
+        if (
+          typeof raw[key] !== "string" ||
+          raw[key].length === 0 ||
+          raw[key].length > 255 ||
+          hasControlCharacter(raw[key])
+        ) {
+          throw new TypeError(`${label}.${key} must be a bounded string`);
+        }
+        credential[key] = raw[key];
+      }
+      if (raw.scopes !== undefined) {
+        credential.scopes = parseScimScopes(raw.scopes, `${label}.scopes`);
+      }
+      if (raw.expiresInSeconds !== undefined) {
+        if (
+          typeof raw.expiresInSeconds !== "number" ||
+          !Number.isFinite(raw.expiresInSeconds)
+        ) {
+          throw new TypeError(`${label}.expiresInSeconds must be a finite number`);
+        }
+        credential.expiresInSeconds = raw.expiresInSeconds;
+      }
+      if (raw.connection !== undefined) {
+        if (!isPlainRecord(raw.connection)) {
+          throw new TypeError(`${label}.connection must be a plain object`);
+        }
+        assertKnownKeys(
+          raw.connection,
+          new Set(["id", "provisioningDomainId"]),
+          `${label}.connection`,
+        );
+        if (
+          typeof raw.connection.id !== "string" ||
+          typeof raw.connection.provisioningDomainId !== "string"
+        ) {
+          throw new TypeError(
+            `${label}.connection requires string id and provisioningDomainId`,
+          );
+        }
+        credential.connection = {
+          id: raw.connection.id,
+          provisioningDomainId: raw.connection.provisioningDomainId,
+        };
+      }
+      credentials.push(credential);
+    }
+    config.dynamicCredentials = credentials;
+  }
+  if (value.identity !== undefined) {
+    if (!isPlainRecord(value.identity)) {
+      throw new TypeError("scim.identity must be a plain object");
+    }
+    assertKnownKeys(
+      value.identity,
+      new Set([
+        "resolveMode",
+        "linkProfile",
+        "linkEmails",
+        "rejectCode",
+        "rejectMessage",
+      ]),
+      "scim.identity",
+    );
+    const identity: ProfileScimIdentityConfig = {};
+    if (value.identity.resolveMode !== undefined) {
+      if (
+        value.identity.resolveMode !== "create" &&
+        value.identity.resolveMode !== "link_by_email" &&
+        value.identity.resolveMode !== "reject"
+      ) {
+        throw new TypeError(
+          "scim.identity.resolveMode must be create, link_by_email or reject",
+        );
+      }
+      identity.resolveMode = value.identity.resolveMode;
+    }
+    if (value.identity.linkProfile !== undefined) {
+      if (
+        value.identity.linkProfile !== "manage" &&
+        value.identity.linkProfile !== "preserve"
+      ) {
+        throw new TypeError(
+          "scim.identity.linkProfile must be manage or preserve",
+        );
+      }
+      identity.linkProfile = value.identity.linkProfile;
+    }
+    if (value.identity.linkEmails !== undefined) {
+      if (
+        !Array.isArray(value.identity.linkEmails) ||
+        value.identity.linkEmails.some(
+          (entry) => typeof entry !== "string" || entry.length === 0,
+        )
+      ) {
+        throw new TypeError("scim.identity.linkEmails must be an array of emails");
+      }
+      identity.linkEmails = [...value.identity.linkEmails];
+    }
+    for (const key of ["rejectCode", "rejectMessage"] as const) {
+      const raw = value.identity[key];
+      if (raw === undefined) continue;
+      if (
+        typeof raw !== "string" ||
+        raw.length === 0 ||
+        raw.length > 255 ||
+        hasControlCharacter(raw)
+      ) {
+        throw new TypeError(`scim.identity.${key} must be a bounded string`);
+      }
+      identity[key] = raw;
+    }
+    config.identity = identity;
+  }
+  if (value.organizationProjection !== undefined) {
+    if (!isPlainRecord(value.organizationProjection)) {
+      throw new TypeError("scim.organizationProjection must be a plain object");
+    }
+    assertKnownKeys(
+      value.organizationProjection,
+      new Set([
+        "enabled",
+        "membershipSource",
+        "defaultRole",
+        "roleMappings",
+      ]),
+      "scim.organizationProjection",
+    );
+    const projection: ProfileScimOrganizationProjection = {};
+    if (value.organizationProjection.enabled !== undefined) {
+      if (typeof value.organizationProjection.enabled !== "boolean") {
+        throw new TypeError(
+          "scim.organizationProjection.enabled must be a boolean",
+        );
+      }
+      projection.enabled = value.organizationProjection.enabled;
+    }
+    if (value.organizationProjection.membershipSource !== undefined) {
+      if (value.organizationProjection.membershipSource !== "groups") {
+        throw new TypeError(
+          "scim.organizationProjection.membershipSource must be groups",
+        );
+      }
+      projection.membershipSource = "groups";
+    }
+    if (value.organizationProjection.defaultRole !== undefined) {
+      if (
+        typeof value.organizationProjection.defaultRole !== "string" ||
+        value.organizationProjection.defaultRole.length === 0 ||
+        value.organizationProjection.defaultRole.length > 64 ||
+        hasControlCharacter(value.organizationProjection.defaultRole)
+      ) {
+        throw new TypeError(
+          "scim.organizationProjection.defaultRole must be a bounded role",
+        );
+      }
+      projection.defaultRole = value.organizationProjection.defaultRole;
+    }
+    if (value.organizationProjection.roleMappings !== undefined) {
+      if (!Array.isArray(value.organizationProjection.roleMappings)) {
+        throw new TypeError(
+          "scim.organizationProjection.roleMappings must be an array",
+        );
+      }
+      const mappings: ProfileScimRoleMapping[] = [];
+      for (const [index, raw] of value.organizationProjection.roleMappings.entries()) {
+        const label = `scim.organizationProjection.roleMappings[${index}]`;
+        if (!isPlainRecord(raw)) {
+          throw new TypeError(`${label} must be a plain object`);
+        }
+        assertKnownKeys(
+          raw,
+          new Set(["groupExternalId", "groupDisplayName", "roles"]),
+          label,
+        );
+        if (
+          raw.groupExternalId === undefined &&
+          raw.groupDisplayName === undefined
+        ) {
+          throw new TypeError(
+            `${label} requires groupExternalId or groupDisplayName`,
+          );
+        }
+        const mapping: ProfileScimRoleMapping = { roles: [] };
+        for (const key of ["groupExternalId", "groupDisplayName"] as const) {
+          if (raw[key] === undefined) continue;
+          if (
+            typeof raw[key] !== "string" ||
+            raw[key].length === 0 ||
+            hasControlCharacter(raw[key])
+          ) {
+            throw new TypeError(`${label}.${key} must be a bounded string`);
+          }
+          mapping[key] = raw[key];
+        }
+        if (
+          !Array.isArray(raw.roles) ||
+          raw.roles.length === 0 ||
+          raw.roles.some(
+            (role) =>
+              typeof role !== "string" ||
+              role.length === 0 ||
+              role.length > 64 ||
+              hasControlCharacter(role),
+          )
+        ) {
+          throw new TypeError(`${label}.roles must be a non-empty string array`);
+        }
+        mapping.roles = [...raw.roles];
+        mappings.push(mapping);
+      }
+      projection.roleMappings = mappings;
+    }
+    config.organizationProjection = projection;
+  }
+  if (value.compatibility !== undefined) {
+    if (!isPlainRecord(value.compatibility)) {
+      throw new TypeError("scim.compatibility must be a plain object");
+    }
+    assertKnownKeys(
+      value.compatibility,
+      new Set(["microsoftEntra"]),
+      "scim.compatibility",
+    );
+    if (value.compatibility.microsoftEntra !== undefined) {
+      if (!isPlainRecord(value.compatibility.microsoftEntra)) {
+        throw new TypeError(
+          "scim.compatibility.microsoftEntra must be a plain object",
+        );
+      }
+      assertKnownKeys(
+        value.compatibility.microsoftEntra,
+        new Set(["acceptLegacyGroupSchema"]),
+        "scim.compatibility.microsoftEntra",
+      );
+      const entra: { acceptLegacyGroupSchema?: boolean } = {};
+      if (
+        value.compatibility.microsoftEntra.acceptLegacyGroupSchema !== undefined
+      ) {
+        if (
+          typeof value.compatibility.microsoftEntra.acceptLegacyGroupSchema !==
+          "boolean"
+        ) {
+          throw new TypeError(
+            "scim.compatibility.microsoftEntra.acceptLegacyGroupSchema must be a boolean",
+          );
+        }
+        entra.acceptLegacyGroupSchema =
+          value.compatibility.microsoftEntra.acceptLegacyGroupSchema;
+      }
+      config.compatibility = { microsoftEntra: entra };
+    }
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("scim.schema must be a plain object");
+    }
+    assertKnownKeys(value.schema, new Set(SCIM_MODEL_NAMES), "scim.schema");
+    const schema: Partial<
+      Record<
+        ProfileScimModelName,
+        { modelName?: string; fields?: Record<string, string> }
+      >
+    > = {};
+    for (const model of SCIM_MODEL_NAMES) {
+      const raw = value.schema[model];
+      if (raw === undefined) continue;
+      if (!isPlainRecord(raw)) {
+        throw new TypeError(`scim.schema.${model} must be a plain object`);
+      }
+      assertKnownKeys(
+        raw,
+        new Set(["modelName", "fields"]),
+        `scim.schema.${model}`,
+      );
+      const entry: { modelName?: string; fields?: Record<string, string> } = {};
+      if (raw.modelName !== undefined) {
+        if (
+          typeof raw.modelName !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(raw.modelName)
+        ) {
+          throw new TypeError(
+            `scim.schema.${model}.modelName must be a valid identifier`,
+          );
+        }
+        entry.modelName = raw.modelName;
+      }
+      if (raw.fields !== undefined) {
+        if (!isPlainRecord(raw.fields)) {
+          throw new TypeError(`scim.schema.${model}.fields must be a plain object`);
+        }
+        const fields: Record<string, string> = {};
+        for (const [key, rawColumn] of Object.entries(raw.fields)) {
+          if (
+            typeof rawColumn !== "string" ||
+            !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(rawColumn)
+          ) {
+            throw new TypeError(
+              `scim.schema.${model}.fields.${key} must be a valid column identifier`,
+            );
+          }
+          fields[key] = rawColumn;
+        }
+        entry.fields = fields;
+      }
+      if (Object.keys(entry).length > 0) {
+        schema[model] = entry;
+      }
+    }
+    config.schema = schema;
   }
   return config;
 }
@@ -11212,6 +11908,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.sso !== undefined) {
     reference.sso = parseSsoConfig(profile.sso);
   }
+  if (profile.scim !== undefined) {
+    reference.scim = parseScimConfig(profile.scim);
+  }
   if (profile.twoFactor !== undefined) {
     reference.twoFactor = parseTwoFactorConfig(profile.twoFactor);
   }
@@ -11296,6 +11995,7 @@ export function validateReferenceProfile(
   if (value.mcp !== undefined) parseMcpConfig(value.mcp);
   if (value.cimd !== undefined) parseCimdConfig(value.cimd);
   if (value.sso !== undefined) parseSsoConfig(value.sso);
+  if (value.scim !== undefined) parseScimConfig(value.scim);
   const twoFactor =
     value.twoFactor !== undefined
       ? parseTwoFactorConfig(value.twoFactor)

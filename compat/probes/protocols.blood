@@ -27,6 +27,8 @@ pub fn protocols_probe_handles(operation: str) -> bool {
         || operation.starts_with("mcp.direct.")
         || operation.starts_with("sso.facade.")
         || operation.starts_with("sso.direct.")
+        || operation.starts_with("scim.facade.")
+        || operation.starts_with("scim.direct.")
 }
 
 priv fn protocols_input_error(
@@ -483,6 +485,15 @@ pub fn protocols_probe_execute(
     }
     if operation.starts_with("sso.".clone()) {
         return protocols_sso_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("scim.".clone()) {
+        return protocols_scim_probe(
             auth,
             operation,
             input.clone(),
@@ -3743,5 +3754,268 @@ pub fn protocols_sso_probe(
     match outcome {
         .Ok(reply) => protocols_reply_envelope(reply, false),
         .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+
+priv fn protocols_scim_error(
+    err: bloody_auth.AuthError,
+    is_facade: bool,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let mut_scim_type: str = "".clone()
+    let mut_code: str = err.code.clone()
+    if err.code == "SCIM_ERROR".clone() {
+        mut_code = "".clone()
+    } else if err.code.starts_with("SCIM_".clone())
+        && err.code != "SCIM_MANAGED_CREATION_REQUEST_ID_CONFLICT".clone()
+    {
+        mut_scim_type = err.code["SCIM_".len..err.code.len].clone()
+        mut_code = "".clone()
+    }
+    let extra: str = if mut_scim_type.is_empty() {
+        ""
+    } else {
+        ",\"scimType\":${bloody_auth.json_quote(mut_scim_type.clone())}"
+    };
+    let text: str = if is_facade {
+        "{\"ok\":false,\"status\":${err.status},\"code\":${bloody_auth.json_quote(mut_code)},\"message\":${bloody_auth.json_quote(err.message.clone())},\"detail\":${bloody_auth.json_quote(err.message.clone())}${extra}}"
+    } else {
+        "{\"ok\":false,\"status\":${err.status},\"code\":${bloody_auth.json_quote(mut_code)},\"message\":${bloody_auth.json_quote(err.message.clone())},\"detail\":${bloody_auth.json_quote(err.message.clone())}${extra},\"headers\":[]}"
+    };
+    protocols_parse_json(text)
+}
+
+priv fn protocols_scim_ok(value: std.json.Value, is_facade: bool) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    let text: str = if is_facade {
+        "{\"ok\":true,\"status\":200,\"value\":${value.encode()}}"
+    } else {
+        "{\"ok\":true,\"status\":200,\"value\":${value.encode()},\"headers\":[]}"
+    };
+    protocols_parse_json(text)
+}
+
+priv fn protocols_scim_field_str(input: std.json.Value, key: str) -> str {
+    match protocols_field(input, key) {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+priv fn protocols_scim_http_input(input: std.json.Value, body_json: str) -> bloody_auth.ScimHttpInput {
+    let token: str = protocols_scim_field_str(input.clone(), "token".clone())
+    let mut_authorization: str = "".clone()
+    if !token.is_empty() {
+        mut_authorization = "Bearer ${token}".clone()
+    } else {
+        match protocols_field(input.clone(), "headers".clone()) {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if bloody_auth.credential_ascii_lower(keys[i].clone()) == "authorization" {
+                        match values[i].clone() {
+                            .Str { value } => mut_authorization = value,
+                            _ => (),
+                        }
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    let mut_query: str = match protocols_field(input.clone(), "query".clone()) {
+        .Some(.Str { value }) => value,
+        .Some(.Object { keys, values }) => {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if i > 0u64 {
+                    out.push("&")
+                }
+                out.push(keys[i].clone())
+                out.push("=")
+                match values[i].clone() {
+                    .Str { value } => out.push(value),
+                    .Number { .. } => {
+                        let inner: std.json.Value = values[i].clone()
+                        out.push(std.text.show(inner.as_i64() ?? 0i64))
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+            out
+        },
+        _ => "".clone(),
+    };
+    let mut_id: str = protocols_scim_field_str(input.clone(), "id".clone())
+    if mut_id.is_empty() {
+        match protocols_field(input.clone(), "params".clone()) {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    let k: str = bloody_auth.credential_ascii_lower(keys[i].clone())
+                    if k == "userid" || k == "groupid" || k == "schemaid" || k == "resourcetypeid" {
+                        match values[i].clone() {
+                            .Str { value } => mut_id = value,
+                            _ => (),
+                        }
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    bloody_auth.ScimHttpInput {
+        authorization: mut_authorization.clone(),
+        query: mut_query.clone(),
+        body_json: body_json.clone(),
+        id: mut_id.clone(),
+    }
+}
+
+pub fn protocols_scim_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let is_facade: bool = operation.starts_with("scim.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["scim.facade.".len..operation.len].clone()
+    } else {
+        operation["scim.direct.".len..operation.len].clone()
+    };
+    let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+        if suffix == "createSCIMManagedConnection" {
+            let typed: Result<bloody_auth.ScimManagedCreateInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedCreateInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedCreateInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_create(auth, ctx, value)?)
+        } else if suffix == "listSCIMManagedConnections" {
+            let typed: Result<bloody_auth.ScimManagedListInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedListInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedListInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_list(auth, ctx, value)?)
+        } else if suffix == "getSCIMManagedConnection" {
+            let typed: Result<bloody_auth.ScimManagedGetInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedGetInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedGetInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_get(auth, ctx, value)?)
+        } else if suffix == "rotateSCIMManagedCredential" {
+            let typed: Result<bloody_auth.ScimManagedRotateInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedRotateInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedRotateInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_rotate(auth, ctx, value)?)
+        } else if suffix == "revokeSCIMManagedCredential" {
+            let typed: Result<bloody_auth.ScimManagedRevokeInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedRevokeInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedRevokeInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_revoke(auth, ctx, value)?)
+        } else if suffix == "decommissionSCIMManagedConnection" {
+            let typed: Result<bloody_auth.ScimManagedDecommissionInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedDecommissionInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedDecommissionInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_decommission(auth, ctx, value)?)
+        } else if suffix == "listSCIMManagedConnectionEvents" {
+            let typed: Result<bloody_auth.ScimManagedEventsInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimManagedEventsInput>(body_json.clone())
+            let value: bloody_auth.ScimManagedEventsInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_managed_events(auth, ctx, value)?)
+        } else if suffix == "decommissionSCIMConnection" {
+            let typed: Result<bloody_auth.ScimDecommissionInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimDecommissionInput>(body_json.clone())
+            let value: bloody_auth.ScimDecommissionInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_decommission_connection(auth, ctx, value)?)
+        } else if suffix == "reconcileSCIMProjection" {
+            let typed: Result<bloody_auth.ScimReconcileInput, Result<std.json.Value, bloody_auth_server.IpcError>> =
+                protocols_api_key_parse_typed<bloody_auth.ScimReconcileInput>(body_json.clone())
+            let value: bloody_auth.ScimReconcileInput = match typed {
+                .Ok(v) => v,
+                .Err(reply) => return reply,
+            };
+            Result.Ok(bloody_auth.api_scim_reconcile_projection(auth, ctx, value)?)
+        } else {
+            let http_input: bloody_auth.ScimHttpInput = protocols_scim_http_input(input.clone(), body_json.clone())
+            if !is_facade {
+                let reply: bloody_auth.Reply =
+                    bloody_auth.api_scim_direct_http_reply(auth, ctx, suffix.clone(), http_input)?
+                return protocols_reply_envelope(reply, false)
+            }
+            if suffix == "createSCIMUser" {
+                Result.Ok(bloody_auth.api_scim_create_user(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMUser" {
+                Result.Ok(bloody_auth.api_scim_get_user(auth, ctx, http_input)?)
+            } else if suffix == "listSCIMUsers" {
+                Result.Ok(bloody_auth.api_scim_list_users(auth, ctx, http_input)?)
+            } else if suffix == "replaceSCIMUser" {
+                Result.Ok(bloody_auth.api_scim_replace_user(auth, ctx, http_input)?)
+            } else if suffix == "patchSCIMUser" {
+                Result.Ok(bloody_auth.api_scim_patch_user(auth, ctx, http_input)?)
+            } else if suffix == "deleteSCIMUser" {
+                Result.Ok(bloody_auth.api_scim_delete_user(auth, ctx, http_input)?)
+            } else if suffix == "createSCIMGroup" {
+                Result.Ok(bloody_auth.api_scim_create_group(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMGroup" {
+                Result.Ok(bloody_auth.api_scim_get_group(auth, ctx, http_input)?)
+            } else if suffix == "listSCIMGroups" {
+                Result.Ok(bloody_auth.api_scim_list_groups(auth, ctx, http_input)?)
+            } else if suffix == "replaceSCIMGroup" {
+                Result.Ok(bloody_auth.api_scim_replace_group(auth, ctx, http_input)?)
+            } else if suffix == "patchSCIMGroup" {
+                Result.Ok(bloody_auth.api_scim_patch_group(auth, ctx, http_input)?)
+            } else if suffix == "deleteSCIMGroup" {
+                Result.Ok(bloody_auth.api_scim_delete_group(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMServiceProviderConfig" {
+                Result.Ok(bloody_auth.api_scim_service_provider_config(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMSchemas" {
+                Result.Ok(bloody_auth.api_scim_schemas(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMSchema" {
+                Result.Ok(bloody_auth.api_scim_schema(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMResourceTypes" {
+                Result.Ok(bloody_auth.api_scim_resource_types(auth, ctx, http_input)?)
+            } else if suffix == "getSCIMResourceType" {
+                Result.Ok(bloody_auth.api_scim_resource_type(auth, ctx, http_input)?)
+            } else {
+                return Result.Err(protocols_input_error("unknown scim direct operation"))
+            }
+        }
+    } catch {
+        err => Result.Err(err)
+    };
+    match outcome {
+        .Ok(value) => protocols_scim_ok(value, is_facade),
+        .Err(err) => protocols_scim_error(err, is_facade),
     }
 }

@@ -28,6 +28,7 @@ import {
   type ProfileMcpConfig,
   type ProfileCimdConfig,
   type ProfileSsoConfig,
+  type ProfileScimConfig,
   type ProfileApiKeyConfiguration,
   type ProfilePhoneNumberConfig,
   type ProfileMultiSessionConfig,
@@ -957,6 +958,386 @@ async function loadReferenceCimdModule(): Promise<ReferenceCimdModule> {
   return loaded as unknown as ReferenceCimdModule;
 }
 
+type ReferenceScimModule = {
+  scim: (options: Record<string, unknown>) => unknown;
+  acquireActiveSCIMUserLink: (
+    reference: { connectionId: string; externalId: string },
+    context: { database: Record<string, unknown> },
+  ) => Promise<{ scimUserId: string; userId: string } | null>;
+};
+
+let referenceScimModuleCache: ReferenceScimModule | null = null;
+let referenceScimDynamicState: Array<Record<string, unknown>> | null = null;
+
+async function loadReferenceScimModule(): Promise<ReferenceScimModule> {
+  if (referenceScimModuleCache) return referenceScimModuleCache;
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/scim/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as Record<
+    string,
+    unknown
+  >;
+  if (
+    typeof loaded.scim !== "function" ||
+    typeof loaded.acquireActiveSCIMUserLink !== "function"
+  ) {
+    throw new Error("Reference scim plugin is unavailable");
+  }
+  referenceScimModuleCache = loaded as unknown as ReferenceScimModule;
+  return referenceScimModuleCache;
+}
+
+function initReferenceScimDynamicState(config: ProfileScimConfig): void {
+  const now = Date.now();
+  referenceScimDynamicState = (config.dynamicCredentials ?? []).map((entry) => ({
+    ...entry,
+    ...(entry.expiresInSeconds !== undefined
+      ? { expiresAtMs: now + entry.expiresInSeconds * 1000 }
+      : {}),
+  }));
+}
+
+function referenceScimPlugin(
+  scimModule: ReferenceScimModule,
+  config: ProfileScimConfig,
+): unknown {
+  const plugin = scimModule.scim(referenceScimPluginOptions(config)) as Record<
+    string,
+    unknown
+  >;
+  if (config.schema === undefined) return plugin;
+  const schema = isRecord(plugin.schema)
+    ? { ...(plugin.schema as Record<string, unknown>) }
+    : {};
+  for (const [model, override] of Object.entries(config.schema)) {
+    if (!override) continue;
+    const base = schema[model];
+    if (!isRecord(base)) continue;
+    const baseFields = isRecord(base.fields)
+      ? (base.fields as Record<string, unknown>)
+      : {};
+    const fields: Record<string, unknown> = { ...baseFields };
+    for (const [canonical, column] of Object.entries(override.fields ?? {})) {
+      const field = fields[canonical];
+      if (isRecord(field)) {
+        fields[canonical] = { ...field, fieldName: column };
+      }
+    }
+    schema[model] = {
+      ...base,
+      ...(override.modelName !== undefined
+        ? { modelName: override.modelName }
+        : {}),
+      fields,
+    };
+  }
+  plugin.schema = schema;
+  return plugin;
+}
+
+function referenceScimPluginOptions(
+  config: ProfileScimConfig,
+): Record<string, unknown> {
+  const ALL_SCOPES = [
+    "scim.users.read",
+    "scim.users.write",
+    "scim.groups.read",
+    "scim.groups.write",
+  ];
+  const options: Record<string, unknown> = {
+    connections: (config.connections ?? []).map((connection) => ({
+      id: connection.id,
+      ...(connection.provisioningDomainId !== undefined
+        ? { provisioningDomainId: connection.provisioningDomainId }
+        : {}),
+      credentials: connection.credentials.map((credential) => ({
+        type: "bearer",
+        id: credential.id,
+        token: credential.token,
+        ...(credential.scopes !== undefined
+          ? { scopes: [...credential.scopes] }
+          : {}),
+        ...(credential.expiresInSeconds !== undefined
+          ? {
+              expiresAt: new Date(
+                Date.now() + credential.expiresInSeconds * 1000,
+              ),
+            }
+          : {}),
+      })),
+    })),
+  };
+  if (config.managedConnections !== undefined) {
+    options.managedConnections = {
+      credentialHashSecret:
+        config.managedConnections.credentialHashSecret ??
+        "scim-managed-test-secret-at-least-32-characters",
+      ...(config.managedConnections.maxActiveCredentials !== undefined
+        ? {
+            maxActiveCredentials:
+              config.managedConnections.maxActiveCredentials,
+          }
+        : {}),
+      ...(config.managedConnections.lastUsedWriteIntervalSeconds !== undefined
+        ? {
+            lastUsedWriteIntervalSeconds:
+              config.managedConnections.lastUsedWriteIntervalSeconds,
+          }
+        : {}),
+    };
+  }
+  if (config.dynamicCredentials !== undefined) {
+    initReferenceScimDynamicState(config);
+    options.authentication = {
+      verifyBearerToken: async (input: Record<string, unknown>) => {
+        const token = typeof input.token === "string" ? input.token : "";
+        const entries = referenceScimDynamicState ?? [];
+        const entry = entries.find((candidate) => candidate.token === token);
+        if (!entry) return null;
+        const kind = typeof entry.kind === "string" ? entry.kind : "declared";
+        if (kind === "throw") {
+          throw new Error("SCIM bearer verifier unavailable");
+        }
+        if (kind === "null") return null;
+        if (kind === "invalid") {
+          return {
+            connectionId: "",
+            credentialId: "",
+            scopes: [],
+          };
+        }
+        const scopes = Array.isArray(entry.scopes)
+          ? entry.scopes
+          : ALL_SCOPES;
+        const expiresAtMs =
+          typeof entry.expiresAtMs === "number" ? entry.expiresAtMs : undefined;
+        const expiresAt =
+          expiresAtMs === undefined ? undefined : new Date(expiresAtMs);
+        const base = {
+          credentialId:
+            typeof entry.credentialId === "string"
+              ? entry.credentialId
+              : `dynamic-${token}`,
+          scopes,
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
+        };
+        if (kind === "ambiguous") {
+          return {
+            ...base,
+            connectionId:
+              typeof entry.connectionId === "string"
+                ? entry.connectionId
+                : "dynamic-connection",
+            connection: isRecord(entry.connection)
+              ? entry.connection
+              : {
+                  id:
+                    typeof entry.connectionId === "string"
+                      ? entry.connectionId
+                      : "dynamic-connection",
+                  provisioningDomainId:
+                    typeof entry.provisioningDomainId === "string"
+                      ? entry.provisioningDomainId
+                      : "dynamic-domain",
+                },
+          };
+        }
+        if (kind === "resolved") {
+          const connection = isRecord(entry.connection)
+            ? entry.connection
+            : {
+                id:
+                  typeof entry.connectionId === "string"
+                    ? entry.connectionId
+                    : "dynamic-connection",
+                provisioningDomainId:
+                  typeof entry.provisioningDomainId === "string"
+                    ? entry.provisioningDomainId
+                    : "dynamic-domain",
+              };
+          return { ...base, connection };
+        }
+        return {
+          ...base,
+          connectionId:
+            typeof entry.connectionId === "string"
+              ? entry.connectionId
+              : "dynamic-connection",
+        };
+      },
+    };
+  }
+  if (config.identity !== undefined) {
+    const identity: Record<string, unknown> = {};
+    const mode = config.identity.resolveMode ?? "create";
+    const linkProfile = config.identity.linkProfile ?? "preserve";
+    const linkEmails = config.identity.linkEmails;
+    if (mode !== "create") {
+      identity.resolveUser = async (
+        input: Record<string, unknown>,
+        context: { database: Record<string, unknown> },
+      ) => {
+        const resource = isRecord(input.resource) ? input.resource : {};
+        const primaryEmail =
+          typeof resource.primaryEmail === "string"
+            ? resource.primaryEmail
+            : "";
+        if (mode === "reject") {
+          throw new Error(
+            config.identity?.rejectMessage ?? "SCIM identity resolution rejected",
+          );
+        }
+        if (
+          linkEmails !== undefined &&
+          !linkEmails.includes(primaryEmail)
+        ) {
+          return { action: "create" };
+        }
+        const findOne = context.database.findOne as (
+          query: Record<string, unknown>,
+        ) => Promise<Record<string, unknown> | null>;
+        const user = await findOne({
+          model: "user",
+          where: [{ field: "email", value: primaryEmail }],
+        });
+        if (!user || typeof user.id !== "string") {
+          return { action: "create" };
+        }
+        return {
+          action: "link",
+          userId: user.id,
+          profile: linkProfile,
+        };
+      };
+    }
+    if (Object.keys(identity).length > 0) options.identity = identity;
+  }
+  if (config.organizationProjection?.enabled) {
+    const projection = config.organizationProjection;
+    const defaultRole = projection.defaultRole ?? "member";
+    const mappings = projection.roleMappings ?? [];
+    const projected = new Set<string>();
+    const mapRoles = (source: Record<string, unknown>): string[] => {
+      for (const mapping of mappings) {
+        const externalMatch =
+          mapping.groupExternalId !== undefined &&
+          source.externalId === mapping.groupExternalId;
+        const displayMatch =
+          mapping.groupDisplayName !== undefined &&
+          source.displayName === mapping.groupDisplayName;
+        if (externalMatch || displayMatch) return [...mapping.roles];
+      }
+      return [defaultRole];
+    };
+    options.projection = {
+      roles: {
+        map: ({ source }: { source: Record<string, unknown> }) => mapRoles(source),
+        exists: () => true,
+      },
+      reconcileUser: async (
+        state: Record<string, unknown>,
+        context: { database: Record<string, unknown> },
+      ) => {
+        const provisioningDomainId =
+          typeof state.provisioningDomainId === "string"
+            ? state.provisioningDomainId
+            : "";
+        const userId = typeof state.userId === "string" ? state.userId : "";
+        if (!provisioningDomainId || !userId) return;
+        const key = `${provisioningDomainId}:${userId}`;
+        const grants = Array.isArray(state.grants) ? state.grants : [];
+        const roles = [
+          ...new Set(
+            grants
+              .map((grant) =>
+                isRecord(grant) && typeof grant.role === "string"
+                  ? grant.role
+                  : "",
+              )
+              .filter((role) => role.length > 0),
+          ),
+        ].sort();
+        const database = context.database;
+        const findOne = database.findOne as (
+          query: Record<string, unknown>,
+        ) => Promise<Record<string, unknown> | null>;
+        const findMany = database.findMany as (
+          query: Record<string, unknown>,
+        ) => Promise<Array<Record<string, unknown>>>;
+        const create = database.create as (
+          query: Record<string, unknown>,
+        ) => Promise<unknown>;
+        const update = database.update as (
+          query: Record<string, unknown>,
+        ) => Promise<unknown>;
+        const deleteMany = database.deleteMany as (
+          query: Record<string, unknown>,
+        ) => Promise<unknown>;
+        const where = [
+          { field: "organizationId", value: provisioningDomainId },
+          { field: "userId", value: userId },
+        ];
+        const existing = await findOne({ model: "member", where });
+        const active = state.active === true;
+        if (active && roles.length > 0) {
+          projected.add(key);
+          if (existing && typeof existing.id === "string") {
+            await update({
+              model: "member",
+              where: [{ field: "id", value: existing.id }],
+              update: { role: roles.join(",") },
+            });
+          } else {
+            await create({
+              model: "member",
+              data: {
+                organizationId: provisioningDomainId,
+                userId,
+                role: roles.join(","),
+                createdAt: new Date(),
+              },
+            });
+          }
+          return;
+        }
+        if (existing) {
+          const scimSources = await findMany({
+            model: "scimUser",
+            where: [
+              { field: "userId", value: userId },
+              { field: "provisioningDomainId", value: provisioningDomainId },
+            ],
+            limit: 1,
+          });
+          if (scimSources.length > 0 || projected.has(key)) {
+            projected.delete(key);
+            await deleteMany({ model: "member", where });
+          }
+        }
+      },
+    };
+  }
+  if (config.compatibility !== undefined) {
+    options.compatibility = {
+      ...(config.compatibility.microsoftEntra !== undefined
+        ? { microsoftEntra: { ...config.compatibility.microsoftEntra } }
+        : {}),
+    };
+  }
+  if (config.schema !== undefined) {
+    const schema: Record<string, unknown> = {};
+    for (const [model, entry] of Object.entries(config.schema)) {
+      if (!entry) continue;
+      schema[model] = {
+        ...(entry.modelName !== undefined ? { modelName: entry.modelName } : {}),
+        ...(entry.fields !== undefined ? { fields: { ...entry.fields } } : {}),
+      };
+    }
+    if (Object.keys(schema).length > 0) options.schema = schema;
+  }
+  return options;
+}
+
 type ReferenceSsoFactory = (
   options: Record<string, unknown>,
 ) => unknown;
@@ -1160,10 +1541,35 @@ function referenceOAuthProviderSchemaOption(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function referenceSsoPluginOptions(
+async function referenceSsoPluginOptions(
   config: ProfileSsoConfig,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const options: Record<string, unknown> = {};
+  if (config.resolveUser?.mode === "scim_active_link") {
+    const scimModule = await loadReferenceScimModule();
+    const connectionId = config.resolveUser.scimConnectionId!;
+    const rejectCode = config.resolveUser.rejectCode ?? "SCIM_USER_NOT_ACTIVE";
+    const rejectMessage =
+      config.resolveUser.rejectMessage ?? "This directory user is not active";
+    options.resolveUser = async (
+      input: Record<string, unknown>,
+      context: { database: Record<string, unknown> },
+    ) => {
+      if (input.providerId !== connectionId) {
+        return { action: "continue" };
+      }
+      const accountKey = isRecord(input.accountKey) ? input.accountKey : {};
+      const accountId =
+        typeof accountKey.accountId === "string" ? accountKey.accountId : "";
+      const link = await scimModule.acquireActiveSCIMUserLink(
+        { connectionId, externalId: accountId },
+        { database: context.database },
+      );
+      return link
+        ? { action: "link", userId: link.userId, profile: "preserve" }
+        : { action: "reject", code: rejectCode, message: rejectMessage };
+    };
+  }
   if (config.domainVerification !== undefined) {
     options.domainVerification = { ...config.domainVerification };
   }
@@ -3179,7 +3585,17 @@ export async function migrateReference(
           : [];
         options.plugins = [
           ...existingPlugins,
-          ssoFactory(referenceSsoPluginOptions(config.sso)),
+          ssoFactory(await referenceSsoPluginOptions(config.sso)),
+        ];
+      }
+      if (config.scim !== undefined) {
+        const scimModule = await loadReferenceScimModule();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          referenceScimPlugin(scimModule, config.scim),
         ];
       }
       await getMigrations(options).then((migrations) =>
@@ -3271,6 +3687,18 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       ? { schema: reference.oauthProvider.schema }
       : undefined;
     const sso = reference.sso ? { schema: reference.sso.schema } : undefined;
+    const scim = reference.scim
+      ? {
+          schema: reference.scim.schema,
+          managedConnections:
+            reference.scim.managedConnections !== undefined
+              ? {
+                  maxActiveCredentials:
+                    reference.scim.managedConnections.maxActiveCredentials,
+                }
+              : undefined,
+        }
+      : undefined;
     const organization = reference.organization
       ? {
           schema: reference.organization.schema,
@@ -3324,6 +3752,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       deviceAuthorization,
       oauthProvider,
       sso,
+      scim,
       organization,
       admin,
       anonymous,
@@ -8011,6 +8440,231 @@ async function loadReferenceOAuthResourceModules(): Promise<{
   };
 }
 
+function referenceScimDateFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(referenceScimDateFields);
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "expiresAt" && typeof entry === "string") {
+      const parsed = new Date(entry);
+      out[key] = Number.isNaN(parsed.getTime()) ? entry : parsed;
+    } else {
+      out[key] = referenceScimDateFields(entry);
+    }
+  }
+  return out;
+}
+
+async function runReferenceScimDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  if (operation === "scim.direct.setDynamicCredentials") {
+    const entries = Array.isArray(input.credentials) ? input.credentials : [];
+    const now = Date.now();
+    referenceScimDynamicState = entries
+      .filter(isRecord)
+      .map((entry) => ({
+        ...entry,
+        ...(typeof entry.expiresInSeconds === "number"
+          ? { expiresAtMs: now + entry.expiresInSeconds * 1000 }
+          : {}),
+      }));
+    return { ok: true, status: 200, value: { updated: referenceScimDynamicState.length } };
+  }
+  const isFacade = operation.startsWith("scim.facade.");
+  const prefix = isFacade ? "scim.facade." : "scim.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    createSCIMManagedConnection: "createSCIMManagedConnection",
+    listSCIMManagedConnections: "listSCIMManagedConnections",
+    getSCIMManagedConnection: "getSCIMManagedConnection",
+    rotateSCIMManagedCredential: "rotateSCIMManagedCredential",
+    revokeSCIMManagedCredential: "revokeSCIMManagedCredential",
+    decommissionSCIMManagedConnection: "decommissionSCIMManagedConnection",
+    listSCIMManagedConnectionEvents: "listSCIMManagedConnectionEvents",
+    decommissionSCIMConnection: "decommissionSCIMConnection",
+    reconcileSCIMProjection: "reconcileSCIMProjection",
+    createSCIMUser: "createSCIMUser",
+    getSCIMUser: "getSCIMUser",
+    listSCIMUsers: "listSCIMUsers",
+    replaceSCIMUser: "replaceSCIMUser",
+    patchSCIMUser: "patchSCIMUser",
+    deleteSCIMUser: "deleteSCIMUser",
+    createSCIMGroup: "createSCIMGroup",
+    getSCIMGroup: "getSCIMGroup",
+    listSCIMGroups: "listSCIMGroups",
+    replaceSCIMGroup: "replaceSCIMGroup",
+    patchSCIMGroup: "patchSCIMGroup",
+    deleteSCIMGroup: "deleteSCIMGroup",
+    getSCIMServiceProviderConfig: "getSCIMServiceProviderConfig",
+    getSCIMSchemas: "getSCIMSchemas",
+    getSCIMSchema: "getSCIMSchema",
+    getSCIMResourceTypes: "getSCIMResourceTypes",
+    getSCIMResourceType: "getSCIMResourceType",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown scim direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = new Headers();
+  if (typeof input.cookie === "string" && input.cookie.length > 0) {
+    headers.set("cookie", input.cookie);
+  }
+  if (isRecord(input.headers)) {
+    for (const [key, value] of Object.entries(input.headers)) {
+      if (typeof value === "string") headers.set(key, value);
+    }
+  }
+  if (typeof input.token === "string" && input.token.length > 0) {
+    headers.set("authorization", `Bearer ${input.token}`);
+  }
+  if (!headers.has("accept")) headers.set("accept", "application/scim+json");
+  const args: Record<string, unknown> = { asResponse: true, headers };
+  const params = isRecord(input.params)
+    ? { ...input.params }
+    : {};
+  if (methodName === "getSCIMUser" || methodName === "replaceSCIMUser" ||
+      methodName === "patchSCIMUser" || methodName === "deleteSCIMUser") {
+    if (typeof params.userId !== "string" && typeof input.userId === "string") {
+      params.userId = input.userId;
+    }
+  }
+  if (methodName === "getSCIMGroup" || methodName === "replaceSCIMGroup" ||
+      methodName === "patchSCIMGroup" || methodName === "deleteSCIMGroup") {
+    if (typeof params.groupId !== "string" && typeof input.groupId === "string") {
+      params.groupId = input.groupId;
+    }
+  }
+  if (methodName === "getSCIMSchema") {
+    if (typeof params.schemaId !== "string" && typeof input.schemaId === "string") {
+      params.schemaId = input.schemaId;
+    }
+  }
+  if (methodName === "getSCIMResourceType") {
+    if (
+      typeof params.resourceTypeId !== "string" &&
+      typeof input.resourceTypeId === "string"
+    ) {
+      params.resourceTypeId = input.resourceTypeId;
+    }
+  }
+  if (Object.keys(params).length > 0) args.params = params;
+  if (isRecord(input.query)) args.query = { ...input.query };
+  if (isRecord(input.body)) {
+    args.body = referenceScimDateFields({ ...input.body });
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<unknown>
+    ).call(authApi, args)) as Response | Record<string, unknown>;
+    let status = 200;
+    let parsed: unknown = null;
+    let headerPairs: Array<[string, string]> = [];
+    if (response instanceof Response) {
+      status = response.status;
+      const text = await response.text();
+      if (text.length > 0) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = text;
+        }
+      }
+      headerPairs = referenceSessionHeaderPairs(response);
+    } else {
+      parsed = response === undefined ? null : response;
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const detail =
+        typeof errorBody.detail === "string"
+          ? errorBody.detail
+          : typeof errorBody.message === "string"
+            ? errorBody.message
+            : "";
+      const code =
+        typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : detail;
+      const scimType =
+        typeof errorBody.scimType === "string" ? errorBody.scimType : undefined;
+      if (isFacade) {
+        return {
+          ok: false,
+          status,
+          code,
+          message,
+          ...(detail ? { detail } : {}),
+          ...(scimType ? { scimType } : {}),
+        };
+      }
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        ...(detail ? { detail } : {}),
+        ...(scimType ? { scimType } : {}),
+        headers: headerPairs,
+      };
+    }
+    if (isFacade) return { ok: true, status: 200, value: parsed };
+    return { ok: true, status, value: parsed, headers: headerPairs };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : typeof error.status === "number"
+          ? error.status
+          : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const detail =
+      typeof errorBody.detail === "string"
+        ? errorBody.detail
+        : typeof errorBody.message === "string"
+          ? errorBody.message
+          : "";
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : detail;
+    const scimType =
+      typeof errorBody.scimType === "string" ? errorBody.scimType : undefined;
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) {
+      return {
+        ok: false,
+        status: statusCode,
+        code,
+        message,
+        ...(detail ? { detail } : {}),
+        ...(scimType ? { scimType } : {}),
+      };
+    }
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      ...(detail ? { detail } : {}),
+      ...(scimType ? { scimType } : {}),
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceOAuthResourceDirect(
   operation: string,
   input: Record<string, unknown>,
@@ -10413,7 +11067,18 @@ async function runReferenceWorker(): Promise<void> {
               : [];
             options.plugins = [
               ...existingPlugins,
-              ssoFactory(referenceSsoPluginOptions(ssoConfig)),
+              ssoFactory(await referenceSsoPluginOptions(ssoConfig)),
+            ];
+          }
+          const scimConfig = workerConfig.profile.scim;
+          if (scimConfig) {
+            const scimModule = await loadReferenceScimModule();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              referenceScimPlugin(scimModule, scimConfig),
             ];
           }
           // Test-only fetch routing: keep pinned provider sources and
@@ -11202,6 +11867,19 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceSsoDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("scim.facade.") ||
+              message.operation.startsWith("scim.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceScimDirect(
               authApi,
               message.operation,
               message.input,

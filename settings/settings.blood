@@ -583,6 +583,20 @@ priv fn parse_models(
     if features.sso {
         mut_models = bloody_auth.apply_sso_model_entries(mut_models)
     }
+    if features.scim {
+        let scim_defaults: bloody_auth.ScimSettings = bloody_auth.ScimSettings.default()
+        let scim_managed: bool = match auth.get("scim") {
+            .Some(table) => opt_bool(table, "managed_connections_enabled", false)?,
+            .None => false,
+        };
+        mut_models = bloody_auth.apply_scim_model_entries(
+            mut_models,
+            bloody_auth.ScimSettings {
+                managed_connections_enabled: scim_managed,
+                ..scim_defaults
+            },
+        )
+    }
     if features.organization {
         mut_models = bloody_auth.apply_organization_model_entries(mut_models, organization)
     }
@@ -2999,6 +3013,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "mcp".clone(),
                 "cimd".clone(),
                 "sso".clone(),
+                "scim".clone(),
                 "admin".clone(),
                 "anonymous".clone(),
                 "username".clone(),
@@ -3040,6 +3055,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 mcp: opt_bool(table.clone(), "mcp", defaults.mcp)?,
                 cimd: opt_bool(table.clone(), "cimd", defaults.cimd)?,
                 sso: opt_bool(table.clone(), "sso", defaults.sso)?,
+                scim: opt_bool(table.clone(), "scim", defaults.scim)?,
                 admin: opt_bool(table.clone(), "admin", defaults.admin)?,
                 anonymous: opt_bool(table.clone(), "anonymous", defaults.anonymous)?,
                 username: opt_bool(table.clone(), "username", defaults.username)?,
@@ -6238,6 +6254,10 @@ priv fn parse_sso_settings(
                 "saml_allowed_key_encryption_algorithms".clone(),
                 "saml_allowed_data_encryption_algorithms".clone(),
                 "default_sso".clone(),
+                "resolve_user_mode".clone(),
+                "resolve_user_scim_connection_id".clone(),
+                "resolve_user_reject_code".clone(),
+                "resolve_user_reject_message".clone(),
             ], "auth.sso")?
             let default_sso: Vec<bloody_auth.DefaultSsoProvider> = match table.clone().get("default_sso") {
                 .None => Vec.new<bloody_auth.DefaultSsoProvider>(),
@@ -6418,6 +6438,263 @@ priv fn parse_sso_settings(
                     "saml_allowed_data_encryption_algorithms".clone(),
                 )?.unwrap_or(defaults.saml_allowed_data_encryption_algorithms.clone()),
                 default_sso: default_sso,
+                resolve_user_mode: opt_str(
+                    table.clone(),
+                    "resolve_user_mode",
+                    defaults.resolve_user_mode.clone(),
+                )?,
+                resolve_user_scim_connection_id: opt_str_option(
+                    table.clone(),
+                    "resolve_user_scim_connection_id".clone(),
+                )?,
+                resolve_user_reject_code: opt_str_option(
+                    table.clone(),
+                    "resolve_user_reject_code".clone(),
+                )?,
+                resolve_user_reject_message: opt_str_option(
+                    table.clone(),
+                    "resolve_user_reject_message".clone(),
+                )?,
+            }
+        },
+    }
+}
+
+priv fn parse_scim_settings(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> bloody_auth.ScimSettings fails { HostError } {
+    let defaults: bloody_auth.ScimSettings = bloody_auth.ScimSettings.default()
+    match table_field(auth.clone(), "scim")? {
+        .None => bloody_auth.ScimSettings {
+            enabled: features.scim,
+            ..defaults.clone()
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "connections".clone(),
+                "managed_connections_enabled".clone(),
+                "managed_credential_hash_secret".clone(),
+                "managed_max_active_credentials".clone(),
+                "managed_last_used_write_interval_seconds".clone(),
+                "dynamic_auth_enabled".clone(),
+                "dynamic_credentials".clone(),
+                "identity_resolve_mode".clone(),
+                "identity_link_profile".clone(),
+                "identity_link_emails".clone(),
+                "identity_reject_code".clone(),
+                "identity_reject_message".clone(),
+                "organization_projection_enabled".clone(),
+                "organization_membership_source".clone(),
+                "organization_default_role".clone(),
+                "role_mappings".clone(),
+                "entra_accept_legacy_group_schema".clone(),
+            ], "auth.scim")?
+            let connections: Vec<bloody_auth.ScimConnectionConfig> =
+                Vec.new<bloody_auth.ScimConnectionConfig>()
+            match table.clone().get("connections") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "id".clone(),
+                                        "provisioning_domain_id".clone(),
+                                        "credentials".clone(),
+                                    ], "auth.scim.connections")?
+                                    let credentials: Vec<bloody_auth.ScimCredentialConfig> =
+                                        Vec.new<bloody_auth.ScimCredentialConfig>()
+                                    match item.get("credentials") {
+                                        .None => (),
+                                        .Some(credentials_value) => match credentials_value {
+                                            .Array { items: credential_items } => {
+                                                for credential_item in credential_items {
+                                                    match credential_item {
+                                                        .Table { .. } => {
+                                                            check_keys(credential_item.clone(), [
+                                                                "id".clone(),
+                                                                "token".clone(),
+                                                                "scopes".clone(),
+                                                                "expires_at_unix_ms".clone(),
+                                                            ], "auth.scim.connections.credentials")?
+                                                            let expires_at: Option<i64> = match credential_item.get("expires_at_unix_ms") {
+                                                                .None => Option.None,
+                                                                .Some(.Int { v }) => Option.Some(v),
+                                                                .Some(_) => fail invalid_config("expires_at_unix_ms must be an integer"),
+                                                            };
+                                                            credentials.push(bloody_auth.ScimCredentialConfig {
+                                                                id: required_str(credential_item.clone(), "id")?,
+                                                                token: required_str(credential_item.clone(), "token")?,
+                                                                scopes: opt_str_array(credential_item.clone(), "scopes", Vec.new<str>())?,
+                                                                expires_at_unix_ms: expires_at,
+                                                            })
+                                                        },
+                                                        _ => fail invalid_config("auth.scim.connections.credentials entries must be tables"),
+                                                    }
+                                                }
+                                            },
+                                            _ => fail invalid_config("auth.scim.connections.credentials must be an array of tables"),
+                                        },
+                                    }
+                                    connections.push(bloody_auth.ScimConnectionConfig {
+                                        id: required_str(item.clone(), "id")?,
+                                        provisioning_domain_id: opt_str_option(item.clone(), "provisioning_domain_id".clone())?,
+                                        credentials: credentials,
+                                    })
+                                },
+                                _ => fail invalid_config("auth.scim.connections entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.scim.connections must be an array of tables"),
+                },
+            }
+            let dynamic_credentials: Vec<bloody_auth.ScimDynamicCredentialConfig> =
+                Vec.new<bloody_auth.ScimDynamicCredentialConfig>()
+            match table.clone().get("dynamic_credentials") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "token".clone(),
+                                        "kind".clone(),
+                                        "connection_id".clone(),
+                                        "provisioning_domain_id".clone(),
+                                        "credential_id".clone(),
+                                        "scopes".clone(),
+                                        "expires_at_unix_ms".clone(),
+                                        "resolved_connection_id".clone(),
+                                        "resolved_provisioning_domain_id".clone(),
+                                    ], "auth.scim.dynamic_credentials")?
+                                    let expires_at: Option<i64> = match item.get("expires_at_unix_ms") {
+                                        .None => Option.None,
+                                        .Some(.Int { v }) => Option.Some(v),
+                                        .Some(_) => fail invalid_config("expires_at_unix_ms must be an integer"),
+                                    };
+                                    dynamic_credentials.push(bloody_auth.ScimDynamicCredentialConfig {
+                                        token: required_str(item.clone(), "token")?,
+                                        kind: opt_str(item.clone(), "kind", "declared".clone())?,
+                                        connection_id: opt_str_option(item.clone(), "connection_id".clone())?,
+                                        provisioning_domain_id: opt_str_option(item.clone(), "provisioning_domain_id".clone())?,
+                                        credential_id: opt_str_option(item.clone(), "credential_id".clone())?,
+                                        scopes: opt_str_array(item.clone(), "scopes", Vec.new<str>())?,
+                                        expires_at_unix_ms: expires_at,
+                                        resolved_connection_id: opt_str_option(item.clone(), "resolved_connection_id".clone())?,
+                                        resolved_provisioning_domain_id: opt_str_option(item.clone(), "resolved_provisioning_domain_id".clone())?,
+                                    })
+                                },
+                                _ => fail invalid_config("auth.scim.dynamic_credentials entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.scim.dynamic_credentials must be an array of tables"),
+                },
+            }
+            let role_mappings: Vec<bloody_auth.ScimRoleMappingConfig> =
+                Vec.new<bloody_auth.ScimRoleMappingConfig>()
+            match table.clone().get("role_mappings") {
+                .None => (),
+                .Some(value) => match value {
+                    .Array { items } => {
+                        for item in items {
+                            match item {
+                                .Table { .. } => {
+                                    check_keys(item.clone(), [
+                                        "group_external_id".clone(),
+                                        "group_display_name".clone(),
+                                        "roles".clone(),
+                                    ], "auth.scim.role_mappings")?
+                                    role_mappings.push(bloody_auth.ScimRoleMappingConfig {
+                                        group_external_id: opt_str_option(item.clone(), "group_external_id".clone())?,
+                                        group_display_name: opt_str_option(item.clone(), "group_display_name".clone())?,
+                                        roles: opt_str_array(item.clone(), "roles", Vec.new<str>())?,
+                                    })
+                                },
+                                _ => fail invalid_config("auth.scim.role_mappings entries must be tables"),
+                            }
+                        }
+                    },
+                    _ => fail invalid_config("auth.scim.role_mappings must be an array of tables"),
+                },
+            }
+            bloody_auth.ScimSettings {
+                enabled: opt_bool(table.clone(), "enabled", features.scim)?,
+                connections: connections,
+                managed_connections_enabled: opt_bool(
+                    table.clone(),
+                    "managed_connections_enabled",
+                    defaults.managed_connections_enabled,
+                )?,
+                managed_credential_hash_secret: opt_str_option(
+                    table.clone(),
+                    "managed_credential_hash_secret".clone(),
+                )?,
+                managed_max_active_credentials: opt_u64(
+                    table.clone(),
+                    "managed_max_active_credentials",
+                    defaults.managed_max_active_credentials,
+                )?,
+                managed_last_used_write_interval_seconds: opt_u64(
+                    table.clone(),
+                    "managed_last_used_write_interval_seconds",
+                    defaults.managed_last_used_write_interval_seconds,
+                )?,
+                dynamic_auth_enabled: opt_bool(
+                    table.clone(),
+                    "dynamic_auth_enabled",
+                    defaults.dynamic_auth_enabled,
+                )?,
+                dynamic_credentials: dynamic_credentials,
+                identity_resolve_mode: opt_str(
+                    table.clone(),
+                    "identity_resolve_mode",
+                    defaults.identity_resolve_mode.clone(),
+                )?,
+                identity_link_profile: opt_str(
+                    table.clone(),
+                    "identity_link_profile",
+                    defaults.identity_link_profile.clone(),
+                )?,
+                identity_link_emails: opt_str_array(
+                    table.clone(),
+                    "identity_link_emails",
+                    Vec.new<str>(),
+                )?,
+                identity_reject_code: opt_str_option(
+                    table.clone(),
+                    "identity_reject_code".clone(),
+                )?,
+                identity_reject_message: opt_str_option(
+                    table.clone(),
+                    "identity_reject_message".clone(),
+                )?,
+                organization_projection_enabled: opt_bool(
+                    table.clone(),
+                    "organization_projection_enabled",
+                    defaults.organization_projection_enabled,
+                )?,
+                organization_membership_source: opt_str(
+                    table.clone(),
+                    "organization_membership_source",
+                    defaults.organization_membership_source.clone(),
+                )?,
+                organization_default_role: opt_str(
+                    table.clone(),
+                    "organization_default_role",
+                    defaults.organization_default_role.clone(),
+                )?,
+                role_mappings: role_mappings,
+                entra_accept_legacy_group_schema: opt_bool(
+                    table,
+                    "entra_accept_legacy_group_schema",
+                    defaults.entra_accept_legacy_group_schema,
+                )?,
             }
         },
     }
@@ -8236,6 +8513,7 @@ pub fn load_settings(
         "plugins".clone(),
         "features".clone(),
         "sso".clone(),
+        "scim".clone(),
         "email_password".clone(),
         "email_verification".clone(),
         "change_email".clone(),
@@ -8304,6 +8582,8 @@ pub fn load_settings(
         parse_cimd_settings(auth.clone(), features.clone())?
     let sso: bloody_auth.SsoSettings =
         parse_sso_settings(auth.clone(), features.clone())?
+    let scim: bloody_auth.ScimSettings =
+        parse_scim_settings(auth.clone(), features.clone())?
     let session_cache: bloody_auth.SessionCacheSettings =
         parse_session_cache(auth.clone(), features.clone())?
     let parsed_cookies: bloody_auth.CookieSettings = parse_cookies(auth.clone())?
@@ -8510,6 +8790,7 @@ pub fn load_settings(
         mcp: mcp,
         cimd: cimd,
         sso: sso,
+        scim: scim,
         admin: admin,
         anonymous: anonymous,
         username: username,
