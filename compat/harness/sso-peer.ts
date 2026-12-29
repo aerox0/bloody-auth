@@ -24,6 +24,7 @@ export type SsoIdpConfig = {
   omitIdToken?: boolean;
   tokenError?: SsoIdpErrorResponse;
   discoveryError?: { status: number; body?: string };
+  discoveryDelayMs?: number;
   discoveryOverride?: Record<string, unknown>;
   jwksOverride?: Record<string, unknown>;
   authorizeError?: string;
@@ -238,6 +239,9 @@ export async function startSsoIdpPeer(): Promise<SsoIdpPeer> {
         };
         const issuer = issuerFor(split.pairingId);
         if (split.pathname === "/idp/.well-known/openid-configuration") {
+          if (config.discoveryDelayMs !== undefined && config.discoveryDelayMs > 0) {
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, config.discoveryDelayMs));
+          }
           if (config.discoveryError) {
             response.writeHead(config.discoveryError.status, {
               "content-type": "application/json",

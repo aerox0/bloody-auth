@@ -1686,12 +1686,23 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
             "ssoProvider",
             "sso.schema.ssoProvider.fields",
           );
-    if (ssoProviderSchema.modelName !== undefined || fields.length > 0) {
+    const additionalFields =
+      ssoProviderSchema.additionalFields === undefined
+        ? []
+        : parseHostAdditionalFields(
+            ssoProviderSchema.additionalFields,
+            "sso.schema.ssoProvider.additionalFields",
+          );
+    if (
+      ssoProviderSchema.modelName !== undefined ||
+      fields.length > 0 ||
+      additionalFields.length > 0
+    ) {
       mappings.push({
         model: "ssoProvider",
         table: ssoProviderSchema.modelName ?? "ssoProvider",
         fields,
-        additionalFields: [],
+        additionalFields,
       });
     }
   }
@@ -4672,6 +4683,58 @@ function hostConfigToml(
           ...(ssoConfig.dnsResolver !== undefined
             ? [`dns_resolver = ${tomlString(ssoConfig.dnsResolver)}`]
             : []),
+          ...(ssoConfig.defaultSSO ?? []).flatMap((entry) => [
+            "",
+            "[[auth.sso.default_sso]]",
+            `provider_id = ${tomlString(entry.providerId)}`,
+            `domain = ${tomlString(entry.domain)}`,
+            ...(entry.oidcConfig.issuer !== undefined
+              ? [`issuer = ${tomlString(entry.oidcConfig.issuer)}`]
+              : []),
+            ...(entry.oidcConfig.clientId !== undefined
+              ? [`client_id = ${tomlString(entry.oidcConfig.clientId)}`]
+              : []),
+            ...(entry.oidcConfig.clientSecret !== undefined
+              ? [`client_secret = ${tomlString(entry.oidcConfig.clientSecret)}`]
+              : []),
+            ...(entry.oidcConfig.authorizationEndpoint !== undefined
+              ? [
+                  `authorization_endpoint = ${tomlString(entry.oidcConfig.authorizationEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.tokenEndpoint !== undefined
+              ? [`token_endpoint = ${tomlString(entry.oidcConfig.tokenEndpoint)}`]
+              : []),
+            ...(entry.oidcConfig.jwksEndpoint !== undefined
+              ? [`jwks_endpoint = ${tomlString(entry.oidcConfig.jwksEndpoint)}`]
+              : []),
+            ...(entry.oidcConfig.userInfoEndpoint !== undefined
+              ? [
+                  `user_info_endpoint = ${tomlString(entry.oidcConfig.userInfoEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.discoveryEndpoint !== undefined
+              ? [
+                  `discovery_endpoint = ${tomlString(entry.oidcConfig.discoveryEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.tokenEndpointAuthentication !== undefined
+              ? [
+                  `token_endpoint_authentication = ${tomlString(entry.oidcConfig.tokenEndpointAuthentication)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.pkce !== undefined
+              ? [`pkce = ${entry.oidcConfig.pkce ? "true" : "false"}`]
+              : []),
+            ...(entry.oidcConfig.scopes !== undefined
+              ? [`scopes = ${JSON.stringify(entry.oidcConfig.scopes)}`]
+              : []),
+            ...(entry.oidcConfig.overrideUserInfo !== undefined
+              ? [
+                  `override_user_info = ${entry.oidcConfig.overrideUserInfo ? "true" : "false"}`,
+                ]
+              : []),
+          ]),
         ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined

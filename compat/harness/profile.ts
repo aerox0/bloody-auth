@@ -602,10 +602,29 @@ export type ProfileSsoConfig = {
   };
   redirectURI?: string;
   dnsResolver?: string;
+  defaultSSO?: Array<{
+    domain: string;
+    providerId: string;
+    oidcConfig: {
+      issuer?: string;
+      clientId?: string;
+      clientSecret?: string;
+      authorizationEndpoint?: string;
+      tokenEndpoint?: string;
+      jwksEndpoint?: string;
+      userInfoEndpoint?: string;
+      discoveryEndpoint?: string;
+      tokenEndpointAuthentication?: "client_secret_basic" | "client_secret_post";
+      pkce?: boolean;
+      scopes?: string[];
+      overrideUserInfo?: boolean;
+    };
+  }>;
   schema?: {
     ssoProvider?: {
       modelName?: string;
       fields?: Record<string, string>;
+      additionalFields?: Record<string, unknown>;
     };
   };
 };
@@ -5009,6 +5028,7 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       "organizationProvisioning",
       "redirectURI",
       "dnsResolver",
+      "defaultSSO",
       "schema",
     ]),
     "sso",
@@ -5124,6 +5144,109 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       config[key] = value[key];
     }
   }
+  if (value.defaultSSO !== undefined) {
+    if (!Array.isArray(value.defaultSSO)) {
+      throw new TypeError("sso.defaultSSO must be an array");
+    }
+    const entries: NonNullable<ProfileSsoConfig["defaultSSO"]> = [];
+    for (const [index, rawEntry] of value.defaultSSO.entries()) {
+      const label = `sso.defaultSSO[${index}]`;
+      if (!isPlainRecord(rawEntry)) {
+        throw new TypeError(`${label} must be a plain object`);
+      }
+      assertKnownKeys(rawEntry, new Set(["domain", "providerId", "oidcConfig"]), label);
+      if (typeof rawEntry.domain !== "string" || rawEntry.domain.trim().length === 0) {
+        throw new TypeError(`${label}.domain must be a non-empty string`);
+      }
+      if (
+        typeof rawEntry.providerId !== "string" ||
+        rawEntry.providerId.trim().length === 0
+      ) {
+        throw new TypeError(`${label}.providerId must be a non-empty string`);
+      }
+      if (!isPlainRecord(rawEntry.oidcConfig)) {
+        throw new TypeError(`${label}.oidcConfig must be a plain object`);
+      }
+      rejectCallbackValue(rawEntry.oidcConfig, `${label}.oidcConfig`);
+      assertKnownKeys(
+        rawEntry.oidcConfig,
+        new Set([
+          "issuer",
+          "clientId",
+          "clientSecret",
+          "authorizationEndpoint",
+          "tokenEndpoint",
+          "jwksEndpoint",
+          "userInfoEndpoint",
+          "discoveryEndpoint",
+          "tokenEndpointAuthentication",
+          "pkce",
+          "scopes",
+          "overrideUserInfo",
+        ]),
+        `${label}.oidcConfig`,
+      );
+      const oidc: NonNullable<
+        NonNullable<ProfileSsoConfig["defaultSSO"]>[number]["oidcConfig"]
+      > = {};
+      for (const key of [
+        "issuer",
+        "clientId",
+        "clientSecret",
+        "authorizationEndpoint",
+        "tokenEndpoint",
+        "jwksEndpoint",
+        "userInfoEndpoint",
+        "discoveryEndpoint",
+      ] as const) {
+        const field = rawEntry.oidcConfig[key];
+        if (field !== undefined) {
+          if (
+            typeof field !== "string" ||
+            field.length === 0 ||
+            field.length > 512 ||
+            hasControlCharacter(field)
+          ) {
+            throw new TypeError(`${label}.oidcConfig.${key} must be a non-empty string`);
+          }
+          oidc[key] = field;
+        }
+      }
+      if (rawEntry.oidcConfig.tokenEndpointAuthentication !== undefined) {
+        const method = rawEntry.oidcConfig.tokenEndpointAuthentication;
+        if (method !== "client_secret_basic" && method !== "client_secret_post") {
+          throw new TypeError(
+            `${label}.oidcConfig.tokenEndpointAuthentication must be client_secret_basic or client_secret_post`,
+          );
+        }
+        oidc.tokenEndpointAuthentication = method;
+      }
+      for (const key of ["pkce", "overrideUserInfo"] as const) {
+        const field = rawEntry.oidcConfig[key];
+        if (field !== undefined) {
+          if (typeof field !== "boolean") {
+            throw new TypeError(`${label}.oidcConfig.${key} must be a boolean`);
+          }
+          oidc[key] = field;
+        }
+      }
+      if (rawEntry.oidcConfig.scopes !== undefined) {
+        if (
+          !Array.isArray(rawEntry.oidcConfig.scopes) ||
+          rawEntry.oidcConfig.scopes.some((scope) => typeof scope !== "string")
+        ) {
+          throw new TypeError(`${label}.oidcConfig.scopes must be an array of strings`);
+        }
+        oidc.scopes = [...rawEntry.oidcConfig.scopes];
+      }
+      entries.push({
+        domain: rawEntry.domain,
+        providerId: rawEntry.providerId,
+        oidcConfig: oidc,
+      });
+    }
+    config.defaultSSO = entries;
+  }
   if (value.schema !== undefined) {
     if (!isPlainRecord(value.schema)) {
       throw new TypeError("sso.schema must be a plain object");
@@ -5135,7 +5258,7 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       }
       assertKnownKeys(
         value.schema.ssoProvider,
-        new Set(["modelName", "fields"]),
+        new Set(["modelName", "fields", "additionalFields"]),
         "sso.schema.ssoProvider",
       );
       const schema: NonNullable<NonNullable<ProfileSsoConfig["schema"]>["ssoProvider"]> = {};
@@ -5188,6 +5311,19 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
           fields[key] = raw;
         }
         schema.fields = fields;
+      }
+      if (value.schema.ssoProvider.additionalFields !== undefined) {
+        if (!isPlainRecord(value.schema.ssoProvider.additionalFields)) {
+          throw new TypeError(
+            "sso.schema.ssoProvider.additionalFields must be a plain object",
+          );
+        }
+        rejectCallbackValue(
+          value.schema.ssoProvider.additionalFields,
+          "sso.schema.ssoProvider.additionalFields",
+        );
+        schema.additionalFields = value.schema.ssoProvider
+          .additionalFields as Record<string, unknown>;
       }
       if (Object.keys(schema).length > 0) {
         config.schema = { ssoProvider: schema };
@@ -11094,6 +11230,40 @@ export function withOrigin(profile: Profile, origin: string): Profile {
     const sso = { ...profile.sso };
     if (sso.redirectURI !== undefined) sso.redirectURI = resolve(sso.redirectURI);
     if (sso.dnsResolver !== undefined) sso.dnsResolver = resolve(sso.dnsResolver);
+    if (sso.defaultSSO !== undefined) {
+      sso.defaultSSO = sso.defaultSSO.map((entry) => ({
+        ...entry,
+        oidcConfig: {
+          ...entry.oidcConfig,
+          ...(entry.oidcConfig.issuer !== undefined
+            ? { issuer: resolve(entry.oidcConfig.issuer) }
+            : {}),
+          ...(entry.oidcConfig.authorizationEndpoint !== undefined
+            ? {
+                authorizationEndpoint: resolve(
+                  entry.oidcConfig.authorizationEndpoint,
+                ),
+              }
+            : {}),
+          ...(entry.oidcConfig.tokenEndpoint !== undefined
+            ? { tokenEndpoint: resolve(entry.oidcConfig.tokenEndpoint) }
+            : {}),
+          ...(entry.oidcConfig.jwksEndpoint !== undefined
+            ? { jwksEndpoint: resolve(entry.oidcConfig.jwksEndpoint) }
+            : {}),
+          ...(entry.oidcConfig.userInfoEndpoint !== undefined
+            ? { userInfoEndpoint: resolve(entry.oidcConfig.userInfoEndpoint) }
+            : {}),
+          ...(entry.oidcConfig.discoveryEndpoint !== undefined
+            ? {
+                discoveryEndpoint: resolve(
+                  entry.oidcConfig.discoveryEndpoint,
+                ),
+              }
+            : {}),
+        },
+      }));
+    }
     next.sso = sso;
   }
   if (profile.oauthProvider !== undefined) {

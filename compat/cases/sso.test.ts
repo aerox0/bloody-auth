@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startDnsPeer } from "../harness/dns-peer.js";
+import { startGenericOAuthPeer } from "../harness/generic-oauth-peer.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseSsoConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -14,15 +15,23 @@ import { startSsoIdpPeer } from "../harness/sso-peer.js";
 import {
   SSO_DNS_ENV,
   SSO_IDP_ORIGIN_ENV,
+  SSO_SOCIAL_ENV,
+  SSO_SOCIAL_PROVIDER_ID,
   SSO_TRUST_ROOTS_ENV,
+  makeSsoDefaultSsoProfile,
+  ssoAdditionalFieldsProfile,
   ssoConfiguredProfile,
   ssoCustomTokenPrefixProfile,
+  ssoDefaultOverrideProfile,
   ssoDisabledProfile,
   ssoDisabledSignupProfile,
   ssoDomainVerificationDisabledProfile,
   ssoMappedProfile,
+  ssoMappingProfile,
   ssoOrganizationProfile,
+  ssoOrganizationSocialProfile,
   ssoProfile,
+  ssoProvidersLimitOneProfile,
   ssoProvidersLimitZeroProfile,
   ssoSerialProfile,
   ssoSharedRedirectProfile,
@@ -31,13 +40,28 @@ import {
 
 const dnsPeer = await startDnsPeer();
 const idpPeer = await startSsoIdpPeer();
+const genericPeer = await startGenericOAuthPeer({
+  clientId: "sso-social-client",
+  clientSecret: "sso-social-secret",
+  providers: { [SSO_SOCIAL_PROVIDER_ID]: {} },
+});
+const combinedCaPath = `/tmp/opencode/sso-combined-ca-${randomBytes(8).toString("hex")}.pem`;
+writeFileSync(combinedCaPath, `${idpPeer.caPem}\n${genericPeer.caPem}\n`, "utf8");
 process.env[SSO_DNS_ENV] = dnsPeer.address;
 process.env[SSO_IDP_ORIGIN_ENV] = idpPeer.origin;
-process.env[SSO_TRUST_ROOTS_ENV] = idpPeer.caPath;
+process.env[SSO_TRUST_ROOTS_ENV] = combinedCaPath;
+process.env[SSO_SOCIAL_ENV.clientId] = "sso-social-client";
+process.env[SSO_SOCIAL_ENV.clientSecret] = "sso-social-secret";
+const socialEndpoints = genericPeer.endpoints(SSO_SOCIAL_PROVIDER_ID);
+process.env[SSO_SOCIAL_ENV.authorizeUrl] = socialEndpoints.authorizeUrl;
+process.env[SSO_SOCIAL_ENV.tokenUrl] = socialEndpoints.tokenUrl;
+process.env[SSO_SOCIAL_ENV.userInfoUrl] = socialEndpoints.userInfoUrl;
 
 const hostsPath = "/etc/hosts";
 const hostsLine = `127.0.0.1 ${idpPeer.hostname}`;
-appendFileSync(hostsPath, `\n${hostsLine}\n`);
+const publicLookingHost = "sso-public-looking.example.test";
+const publicLookingLine = `127.0.0.1 ${publicLookingHost}`;
+appendFileSync(hostsPath, `\n${hostsLine}\n${publicLookingLine}\n`);
 afterAll(async () => {
   try {
     const contents = readFileSync(hostsPath, "utf8");
@@ -45,15 +69,23 @@ afterAll(async () => {
       hostsPath,
       contents
         .split("\n")
-        .filter((line) => line.trim() !== hostsLine)
+        .filter(
+          (line) => line.trim() !== hostsLine && line.trim() !== publicLookingLine,
+        )
         .join("\n"),
       "utf8",
     );
   } catch {
     // Ignore hosts cleanup failures.
   }
+  try {
+    rmSync(combinedCaPath, { force: true });
+  } catch {
+    // Ignore temp CA cleanup failures.
+  }
   await dnsPeer.close();
   await idpPeer.close();
+  await genericPeer.close();
 });
 
 function uniqueEmail(label: string): string {
@@ -461,6 +493,31 @@ scenario("sso", async (s) => {
   };
   expect(afterDomainUpdate.domain).toBe(newDomain);
   expect(afterDomainUpdate.domainVerified).toBe(false);
+  const reverifyRequest = await postJson(
+    s.a,
+    origin,
+    "/sso/request-domain-verification",
+    { providerId },
+    { cookie: owner.cookie },
+  );
+  expect(reverifyRequest.status).toBe(201);
+  const reverifyToken = ((await reverifyRequest.json()) as {
+    domainVerificationToken: string;
+  }).domainVerificationToken;
+  publishToken(providerId, newDomain, reverifyToken);
+  const reverify = await postJson(
+    s.b,
+    origin,
+    "/sso/verify-domain",
+    { providerId },
+    { cookie: owner.cookie },
+  );
+  expect(reverify.status, await reverify.clone().text()).toBe(204);
+  const reverifiedRow = await s.db.query(
+    'SELECT "domainVerified" FROM "ssoProvider" WHERE "providerId" = $1',
+    [providerId],
+  );
+  expect(reverifiedRow.rows[0].domainVerified).toBe(true);
 
   // Unauthorized / forbidden access and validation errors.
   const other = await signUp(s.b, origin, "lifecycle-other");
@@ -889,6 +946,7 @@ async function registerVerifiedProvider(
     tokenPrefix?: string;
     organizationId?: string;
     extra?: Record<string, unknown>;
+    oidcExtra?: Record<string, unknown>;
   },
 ): Promise<{ token: string }> {
   const origin = s.profile.origin;
@@ -909,6 +967,7 @@ async function registerVerifiedProvider(
         discoveryEndpoint: idpPeer.discoveryUrl(),
         pkce: true,
         scopes: ["openid", "email", "profile"],
+        ...(input.oidcExtra ?? {}),
       },
       ...(input.extra ?? {}),
     },
@@ -951,6 +1010,95 @@ async function sessionFromCookie(
   return (await response.json()) as {
     user: { id: string; email: string; emailVerified: boolean };
   };
+}
+
+async function beginSsoSignIn(
+  s: Parameters<Parameters<typeof scenario>[1]>[0],
+  side: Side,
+  body: Record<string, unknown>,
+): Promise<{ state: string; stateCookie: string; callbackPath: string; callbackUrl: URL }> {
+  const origin = s.profile.origin;
+  const signIn = await postJson(side, origin, "/sign-in/sso", body);
+  expect(signIn.status, await signIn.clone().text()).toBe(200);
+  const signInBody = (await signIn.json()) as { url: string };
+  const stateCookie = cookiesFromResponse(signIn);
+  const peerRedirect = await fetchAuthorizationRedirect(signInBody.url);
+  expect(peerRedirect.status).toBe(302);
+  const callbackUrl = new URL(peerRedirect.location);
+  const callbackPath = `${callbackUrl.pathname.replace(/^\/api\/auth/, "")}${callbackUrl.search}`;
+  return {
+    state: callbackUrl.searchParams.get("state") ?? "",
+    stateCookie,
+    callbackPath,
+    callbackUrl,
+  };
+}
+
+async function socialSignIn(
+  s: Parameters<Parameters<typeof scenario>[1]>[0],
+  input: { email: string; sub: string; name?: string },
+): Promise<{ id: string; email: string }> {
+  const origin = s.profile.origin;
+  genericPeer.setBehavior(SSO_SOCIAL_PROVIDER_ID, {
+    profileOverride: {
+      id: input.sub,
+      sub: input.sub,
+      email: input.email,
+      email_verified: true,
+      name: input.name ?? "Social User",
+    },
+  });
+  const start = await postJson(s.a, origin, "/sign-in/social", {
+    provider: SSO_SOCIAL_PROVIDER_ID,
+    callbackURL: "/done",
+    disableRedirect: true,
+  });
+  expect(start.status, await start.clone().text()).toBe(200);
+  const stateCookie = cookiesFromResponse(start);
+  const startBody = (await start.json()) as { url: string };
+  const authorization = genericPeer.authorizeFromUrl(
+    SSO_SOCIAL_PROVIDER_ID,
+    startBody.url,
+  );
+  const callback = await s.b.request(
+    `/callback/${SSO_SOCIAL_PROVIDER_ID}?code=${encodeURIComponent(authorization.code)}&state=${encodeURIComponent(authorization.state)}`,
+    {
+      method: "GET",
+      credentials: "omit",
+      redirect: "manual",
+      headers: { cookie: stateCookie, origin },
+    },
+  );
+  expect(callback.status, await callback.clone().text()).toBe(302);
+  const location = new URL(callback.headers.get("location") ?? "", origin);
+  expect(location.pathname, location.toString()).toBe("/done");
+  const rows = await s.db.query(
+    'SELECT "id", "email" FROM "user" WHERE "email" = $1',
+    [input.email],
+  );
+  expect(rows.rows, location.toString()).toHaveLength(1);
+  return {
+    id: String(rows.rows[0].id),
+    email: String(rows.rows[0].email),
+  };
+}
+
+async function createOrganization(
+  s: Parameters<Parameters<typeof scenario>[1]>[0],
+  side: Side,
+  cookie: string,
+  label: string,
+): Promise<string> {
+  const suffix = randomBytes(4).toString("hex");
+  const created = await postJson(
+    side,
+    s.profile.origin,
+    "/organization/create",
+    { name: `${label}-${suffix}`, slug: `${label}-${suffix}` },
+    { cookie },
+  );
+  expect(created.status, await created.clone().text()).toBe(200);
+  return ((await created.json()) as { id: string }).id;
 }
 
 scenario("sso oidc identity linking and validation", async (s) => {
@@ -1022,6 +1170,27 @@ scenario("sso oidc identity linking and validation", async (s) => {
   );
   expect(linkedAccounts.rows).toHaveLength(1);
   expect(linkedAccounts.rows[0].userId).toBe(localUser.user.id);
+
+  // Identity-boundary changes are rejected while linked accounts exist.
+  const boundaryUpdate = await postJson(
+    s.a,
+    origin,
+    "/sso/update-provider",
+    { providerId, oidcConfig: { clientId: `${clientId}-changed` } },
+    { cookie: owner.cookie },
+  );
+  expect(boundaryUpdate.status).toBe(409);
+  expect(((await boundaryUpdate.json()) as { message: string }).message).toBe(
+    "Cannot change SSO provider identity fields while linked accounts exist",
+  );
+  const boundaryRow = await s.db.query(
+    'SELECT "oidcConfig" FROM "ssoProvider" WHERE "providerId" = $1',
+    [providerId],
+  );
+  expect(
+    (JSON.parse(String(boundaryRow.rows[0].oidcConfig)) as { clientId?: string })
+      .clientId,
+  ).toBe(clientId);
 
   // New user provisioning and subsequent sign-in reuse.
   const newEmail = `new@${domain}`;
@@ -1843,6 +2012,69 @@ it(
     ).toThrow(TypeError);
     expect(() =>
       parseSsoConfig({
+        defaultSSO: [
+          {
+            domain: "default.example.test",
+            providerId: "default",
+            oidcConfig: { unknown: true },
+          },
+        ],
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      parseSsoConfig({
+        defaultSSO: [
+          {
+            domain: "default.example.test",
+            providerId: "default",
+            oidcConfig: {
+              issuer: "https://idp.example.test",
+              clientId: "client",
+              clientSecret: "secret",
+              tokenEndpointAuthentication: "private_key_jwt",
+            },
+          },
+        ],
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      parseSsoConfig({
+        schema: {
+          ssoProvider: {
+            additionalFields: { tier: { type: "string", transform: () => "x" } },
+          },
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      parseSsoConfig({
+        defaultSSO: [
+          {
+            domain: "default.example.test",
+            providerId: "default",
+            oidcConfig: {
+              issuer: "https://idp.example.test",
+              clientId: "client",
+              clientSecret: "secret",
+              discoveryEndpoint:
+                "https://idp.example.test/.well-known/openid-configuration",
+              pkce: true,
+              scopes: ["openid", "email"],
+              overrideUserInfo: true,
+            },
+          },
+        ],
+        schema: {
+          ssoProvider: {
+            additionalFields: {
+              tier: { type: "string", required: false, fieldName: "sso_tier" },
+            },
+          },
+        },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      parseSsoConfig({
         domainVerification: { enabled: true, tokenPrefix: "custom-token" },
         providersLimit: 5,
         disableImplicitSignUp: true,
@@ -2186,6 +2418,1565 @@ it(
       expect(validResult.status, validResult.output).toBe(0);
       expect(validResult.output).not.toContain(ssoProfile.keys.secret);
       expect(validResult.output).not.toContain(marker);
+    });
+  },
+);
+
+scenario("sso provider lock serializes callback and update", async (s) => {
+  const origin = s.profile.origin;
+  const suffix = randomBytes(4).toString("hex");
+  const domain = `lock-${suffix}.example.test`;
+  const providerId = `lock-${suffix}`;
+  const clientId = `client-${suffix}`;
+  const clientSecret = `secret-${suffix}`;
+  const owner = await signUp(s.a, origin, "lock-owner");
+  idpPeer.reset();
+  idpPeer.configure({
+    clientId,
+    clientSecret,
+    claims: {
+      sub: `lock-subject-${suffix}`,
+      email: `lock@${domain}`,
+      email_verified: true,
+      name: "Lock User",
+    },
+  });
+  await registerVerifiedProvider(s, {
+    providerId,
+    domain,
+    clientId,
+    clientSecret,
+    cookie: owner.cookie,
+  });
+  const flow = await beginSsoSignIn(s, s.a, {
+    email: `lock@${domain}`,
+    callbackURL: "/dashboard",
+  });
+  const functionName = `sso_test_block_${suffix}`;
+  const triggerName = `sso_test_block_${suffix}`;
+  const lockKey = `sso-lock-${suffix}`;
+  const lockClient = await s.db.connect();
+  let triggerCreated = false;
+  try {
+    await s.db.query(
+      `CREATE FUNCTION "${functionName}"() RETURNS trigger AS $$ BEGIN IF NEW."providerId" = '${providerId}' THEN PERFORM pg_advisory_xact_lock(hashtext('${lockKey}')::bigint); END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+    );
+    await s.db.query(
+      `CREATE TRIGGER "${triggerName}" BEFORE INSERT ON "account" FOR EACH ROW EXECUTE FUNCTION "${functionName}"()`,
+    );
+    triggerCreated = true;
+    await lockClient.query("SELECT pg_advisory_lock(hashtext($1)::bigint)", [
+      lockKey,
+    ]);
+    let callbackSettled = false;
+    const callbackPromise = s.b
+      .request(flow.callbackPath, {
+        method: "GET",
+        credentials: "omit",
+        redirect: "manual",
+        headers: { cookie: flow.stateCookie, origin },
+      })
+      .then((response) => {
+        callbackSettled = true;
+        return response;
+      });
+    const waitDeadline = Date.now() + 8000;
+    let blocked = false;
+    while (Date.now() < waitDeadline) {
+      const waiters = await s.db.query(
+        "SELECT COUNT(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%\"account\"%'",
+      );
+      if (Number(waiters.rows[0].count) > 0) {
+        blocked = true;
+        break;
+      }
+      await delay(25);
+    }
+    expect(blocked).toBe(true);
+    expect(callbackSettled).toBe(false);
+    let updateSettled = false;
+    const updatePromise = postJson(
+      s.a,
+      origin,
+      "/sso/update-provider",
+      { providerId, oidcConfig: { clientId: `${clientId}-changed` } },
+      { cookie: owner.cookie },
+    ).then((response) => {
+      updateSettled = true;
+      return response;
+    });
+    await delay(250);
+    expect(updateSettled).toBe(false);
+    expect(callbackSettled).toBe(false);
+    await lockClient.query("SELECT pg_advisory_unlock(hashtext($1)::bigint)", [
+      lockKey,
+    ]);
+    const [callbackResponse, updateResponse] = await Promise.all([
+      callbackPromise,
+      updatePromise,
+    ]);
+    expect(
+      callbackResponse.status,
+      await callbackResponse.clone().text(),
+    ).toBe(302);
+    expect(callbackResponse.headers.get("location")).toBe("/dashboard");
+    expect(updateResponse.status).toBe(409);
+    expect(((await updateResponse.json()) as { message: string }).message).toBe(
+      "Cannot change SSO provider identity fields while linked accounts exist",
+    );
+    const linked = await s.db.query(
+      'SELECT "userId" FROM "account" WHERE "providerId" = $1',
+      [providerId],
+    );
+    expect(linked.rows).toHaveLength(1);
+
+    const bloodSide =
+      s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+    if (bloodSide !== null) {
+      const hiddenTable = `account_sso_hidden_${suffix}`;
+      await s.db.query(`ALTER TABLE "account" RENAME TO "${hiddenTable}"`);
+      try {
+        const failedUpdate = await postJson(
+          bloodSide,
+          origin,
+          "/sso/update-provider",
+          { providerId, oidcConfig: { clientId: `${clientId}-failed` } },
+          { cookie: owner.cookie },
+        );
+        expect(failedUpdate.status).toBe(500);
+        const row = await s.db.query(
+          'SELECT "oidcConfig" FROM "ssoProvider" WHERE "providerId" = $1',
+          [providerId],
+        );
+        expect(
+          (JSON.parse(String(row.rows[0].oidcConfig)) as { clientId?: string })
+            .clientId,
+        ).toBe(clientId);
+      } finally {
+        await s.db.query(
+          `ALTER TABLE "${hiddenTable}" RENAME TO "account"`,
+        );
+      }
+    }
+  } finally {
+    try {
+      await lockClient.query("SELECT pg_advisory_unlock_all()");
+    } catch {
+      // Ignore unlock cleanup failures.
+    }
+    lockClient.release();
+    if (triggerCreated) {
+      try {
+        await s.db.query(
+          `DROP TRIGGER IF EXISTS "${triggerName}" ON "account"`,
+        );
+      } catch {
+        // Ignore trigger cleanup failures.
+      }
+      try {
+        await s.db.query(`DROP FUNCTION IF EXISTS "${functionName}"()`);
+      } catch {
+        // Ignore function cleanup failures.
+      }
+    }
+  }
+});
+
+it(
+  "sso discovery validation skipDiscovery validation overrideUserInfo and provider limit",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(ssoProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "discovery-owner");
+      const clientId = `discovery-client-${suffix}`;
+      const clientSecret = `discovery-secret-${suffix}`;
+      const issuer = idpPeer.issuer();
+      const registerDiscovery = async (
+        label: string,
+        discoveryOverride?: Record<string, unknown>,
+        oidcOverride?: Record<string, unknown>,
+        issuerOverride?: string,
+      ): Promise<Response> => {
+        idpPeer.reset();
+        idpPeer.configure({
+          clientId,
+          clientSecret,
+          ...(discoveryOverride !== undefined
+            ? { discoveryOverride }
+            : {}),
+        });
+        const providerId = `${label}-${suffix}`;
+        const domain = `${label}-${suffix}.example.test`;
+        return postJson(
+          s.a,
+          origin,
+          "/sso/register",
+          {
+            providerId,
+            issuer: issuerOverride ?? issuer,
+            domain,
+            oidcConfig: {
+              clientId,
+              clientSecret,
+              discoveryEndpoint: idpPeer.discoveryUrl(),
+              ...(oidcOverride ?? {}),
+            },
+          },
+          { cookie: owner.cookie },
+        );
+      };
+
+      const untrustedToken = await registerDiscovery("untrusted-token", {
+        token_endpoint: "https://evil.example.test/token",
+      });
+      expect(untrustedToken.status).toBe(400);
+      expect(((await untrustedToken.json()) as { code: string }).code).toBe(
+        "discovery_untrusted_origin",
+      );
+      for (const field of [
+        "revocation_endpoint",
+        "end_session_endpoint",
+        "introspection_endpoint",
+      ]) {
+        const response = await registerDiscovery(`untrusted-${field}`, {
+          [field]: "https://evil.example.test/ignored",
+        });
+        expect(response.status, field).toBe(400);
+        expect(((await response.json()) as { code: string }).code, field).toBe(
+          "discovery_untrusted_origin",
+        );
+      }
+
+      // Relative discovered endpoints resolve against the issuer path.
+      const relativeDomain = `relative-${suffix}.example.test`;
+      const relativeEmail = `relative@${relativeDomain}`;
+      const relativeProviderId = `relative-${suffix}`;
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        discoveryOverride: {
+          authorization_endpoint: "authorize",
+          token_endpoint: "token",
+          jwks_uri: "jwks",
+          userinfo_endpoint: "userinfo",
+        },
+        claims: {
+          sub: `relative-subject-${suffix}`,
+          email: relativeEmail,
+          email_verified: true,
+          name: "Relative User",
+        },
+      });
+      const relativeRegister = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: relativeProviderId,
+          issuer,
+          domain: relativeDomain,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+            pkce: true,
+            scopes: ["openid", "email", "profile"],
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(
+        relativeRegister.status,
+        await relativeRegister.clone().text(),
+      ).toBe(200);
+      const relativeBody = (await relativeRegister.json()) as {
+        domainVerificationToken: string;
+        oidcConfig: {
+          authorizationEndpoint?: string;
+          tokenEndpoint?: string;
+          jwksEndpoint?: string;
+          userInfoEndpoint?: string;
+        };
+      };
+      expect(relativeBody.oidcConfig.authorizationEndpoint).toBe(
+        `${issuer}/authorize`,
+      );
+      expect(relativeBody.oidcConfig.tokenEndpoint).toBe(`${issuer}/token`);
+      expect(relativeBody.oidcConfig.jwksEndpoint).toBe(`${issuer}/jwks`);
+      expect(relativeBody.oidcConfig.userInfoEndpoint).toBe(
+        `${issuer}/userinfo`,
+      );
+      publishToken(
+        relativeProviderId,
+        relativeDomain,
+        relativeBody.domainVerificationToken,
+      );
+      const relativeVerifyReq = await postJson(
+        s.b,
+        origin,
+        "/sso/request-domain-verification",
+        { providerId: relativeProviderId },
+        { cookie: owner.cookie },
+      );
+      expect(relativeVerifyReq.status).toBe(201);
+      const relativeVerify = await postJson(
+        s.a,
+        origin,
+        "/sso/verify-domain",
+        { providerId: relativeProviderId },
+        { cookie: owner.cookie },
+      );
+      expect(relativeVerify.status, await relativeVerify.clone().text()).toBe(
+        204,
+      );
+      const relativeFlow = await completeSsoFlow(s, {
+        signInSide: s.a,
+        callbackSide: s.b,
+        body: { email: relativeEmail, callbackURL: "/dashboard" },
+      });
+      const relativeSession = await sessionFromCookie(
+        s.a,
+        relativeFlow.sessionCookie,
+      );
+      expect(relativeSession.user.email).toBe(relativeEmail);
+
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        discoveryError: { status: 302, body: "" },
+      });
+      const redirectRegister = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `redirect-${suffix}`,
+          issuer,
+          domain: `redirect-${suffix}.example.test`,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(redirectRegister.status).toBe(400);
+      expect(((await redirectRegister.json()) as { code: string }).code).toBe(
+        "oidc_endpoint_redirect",
+      );
+
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        discoveryError: { status: 200, body: "not-json" },
+      });
+      const invalidJsonRegister = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `invalid-json-${suffix}`,
+          issuer,
+          domain: `invalid-json-${suffix}.example.test`,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(invalidJsonRegister.status).toBe(400);
+      expect(((await invalidJsonRegister.json()) as { code: string }).code).toBe(
+        "discovery_invalid_json",
+      );
+
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        discoveryDelayMs: 10_500,
+      });
+      const timeoutRegister = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `timeout-${suffix}`,
+          issuer,
+          domain: `timeout-${suffix}.example.test`,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(timeoutRegister.status).toBe(502);
+      expect(((await timeoutRegister.json()) as { code: string }).code).toBe(
+        "discovery_timeout",
+      );
+
+      // Runtime revalidation rejects a stored public-looking endpoint whose
+      // hostname resolves to loopback.
+      idpPeer.reset();
+      idpPeer.configure({ clientId, clientSecret });
+      const runtimeDomain = `runtime-${suffix}.example.test`;
+      const runtimeIssuer = `https://${publicLookingHost}:${idpPeer.port}`;
+      const runtimeRegister = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `runtime-${suffix}`,
+          issuer: runtimeIssuer,
+          domain: runtimeDomain,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            skipDiscovery: true,
+            authorizationEndpoint: `${runtimeIssuer}/authorize`,
+            tokenEndpoint: `${runtimeIssuer}/token`,
+            jwksEndpoint: `${runtimeIssuer}/jwks`,
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(runtimeRegister.status, await runtimeRegister.clone().text()).toBe(
+        200,
+      );
+      const runtimeToken = ((await runtimeRegister.json()) as {
+        domainVerificationToken: string;
+      }).domainVerificationToken;
+      publishToken(`runtime-${suffix}`, runtimeDomain, runtimeToken);
+      const runtimeVerifyReq = await postJson(
+        s.b,
+        origin,
+        "/sso/request-domain-verification",
+        { providerId: `runtime-${suffix}` },
+        { cookie: owner.cookie },
+      );
+      expect(runtimeVerifyReq.status).toBe(201);
+      const runtimeVerify = await postJson(
+        s.a,
+        origin,
+        "/sso/verify-domain",
+        { providerId: `runtime-${suffix}` },
+        { cookie: owner.cookie },
+      );
+      expect(runtimeVerify.status, await runtimeVerify.clone().text()).toBe(204);
+      const runtimeSignIn = await postJson(
+        s.a,
+        origin,
+        "/sign-in/sso",
+        { email: `ada@${runtimeDomain}`, callbackURL: "/dashboard" },
+      );
+      expect(runtimeSignIn.status).toBe(400);
+      expect(((await runtimeSignIn.json()) as { code: string }).code).toBe(
+        "discovery_private_host",
+      );
+
+      // skipDiscovery validation applies clientSecret and private_key_jwt rules.
+      idpPeer.reset();
+      idpPeer.configure({ clientId, clientSecret });
+      const missingSecret = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `skip-no-secret-${suffix}`,
+          issuer,
+          domain: `skip-no-secret-${suffix}.example.test`,
+          oidcConfig: {
+            clientId,
+            skipDiscovery: true,
+            authorizationEndpoint: `${issuer}/authorize`,
+            tokenEndpoint: `${issuer}/token`,
+            jwksEndpoint: `${issuer}/jwks`,
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(missingSecret.status).toBe(400);
+      expect(((await missingSecret.json()) as { message: string }).message).toBe(
+        "clientSecret is required when using client_secret_basic or client_secret_post authentication",
+      );
+      const privateKeyJwt = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `skip-pkjwt-${suffix}`,
+          issuer,
+          domain: `skip-pkjwt-${suffix}.example.test`,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            skipDiscovery: true,
+            tokenEndpointAuthentication: "private_key_jwt",
+            authorizationEndpoint: `${issuer}/authorize`,
+            tokenEndpoint: `${issuer}/token`,
+            jwksEndpoint: `${issuer}/jwks`,
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(privateKeyJwt.status).toBe(400);
+      expect(((await privateKeyJwt.json()) as { message: string }).message).toBe(
+        "private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO",
+      );
+
+      // Explicit top-level overrideUserInfo true/false behavior.
+      const runOverrideCase = async (
+        label: string,
+        explicitOverride: boolean | undefined,
+        expectedStored: boolean,
+        expectNameUpdated: boolean,
+      ): Promise<void> => {
+        const domain = `${label}-${suffix}.example.test`;
+        const email = `user@${domain}`;
+        const providerId = `${label}-${suffix}`;
+        const password = syntheticPassword();
+        idpPeer.reset();
+        idpPeer.configure({
+          clientId,
+          clientSecret,
+          claims: {
+            sub: `override-${label}-${suffix}`,
+            email,
+            email_verified: true,
+            name: "IdP Initial",
+          },
+        });
+        const register = await postJson(
+          s.a,
+          origin,
+          "/sso/register",
+          {
+            providerId,
+            issuer,
+            domain,
+            ...(explicitOverride !== undefined
+              ? { overrideUserInfo: explicitOverride }
+              : {}),
+            oidcConfig: {
+              clientId,
+              clientSecret,
+              discoveryEndpoint: idpPeer.discoveryUrl(),
+              pkce: true,
+              scopes: ["openid", "email", "profile"],
+            },
+          },
+          { cookie: owner.cookie },
+        );
+        expect(register.status, await register.clone().text()).toBe(200);
+        const registerBody = (await register.json()) as {
+          oidcConfig: { overrideUserInfo?: boolean };
+        };
+        expect(registerBody.oidcConfig.overrideUserInfo).toBe(expectedStored);
+        const verifyReq = await postJson(
+          s.b,
+          origin,
+          "/sso/request-domain-verification",
+          { providerId },
+          { cookie: owner.cookie },
+        );
+        expect(verifyReq.status).toBe(201);
+        const token = ((await verifyReq.json()) as { domainVerificationToken: string })
+          .domainVerificationToken;
+        publishToken(providerId, domain, token);
+        const verify = await postJson(
+          s.b,
+          origin,
+          "/sso/verify-domain",
+          { providerId },
+          { cookie: owner.cookie },
+        );
+        expect(verify.status, await verify.clone().text()).toBe(204);
+        const signup = await postJson(s.a, origin, "/sign-up/email", {
+          name: "Local Name",
+          email,
+          password,
+        });
+        expect(signup.status, await signup.clone().text()).toBe(200);
+        const userId = ((await signup.json()) as { user: { id: string } }).user.id;
+        await s.db.query('UPDATE "user" SET "emailVerified" = true WHERE id = $1', [
+          userId,
+        ]);
+        const linked = await completeSsoFlow(s, {
+          signInSide: s.a,
+          callbackSide: s.b,
+          body: { email, callbackURL: "/dashboard" },
+        });
+        expect(linked.callback.headers.get("location")).toBe("/dashboard");
+        idpPeer.configure({
+          clientId,
+          clientSecret,
+          claims: {
+            sub: `override-${label}-${suffix}`,
+            email,
+            email_verified: true,
+            name: "IdP Updated",
+          },
+        });
+        const second = await completeSsoFlow(s, {
+          signInSide: s.b,
+          callbackSide: s.a,
+          body: { email, callbackURL: "/dashboard" },
+        });
+        expect(second.callback.headers.get("location")).toBe("/dashboard");
+        const row = await s.db.query('SELECT "name" FROM "user" WHERE id = $1', [
+          userId,
+        ]);
+        expect(row.rows[0].name).toBe(
+          expectNameUpdated ? "IdP Updated" : "Local Name",
+        );
+      };
+      await runOverrideCase("override-true", true, true, true);
+      await runOverrideCase("override-false", false, false, false);
+    });
+
+    await runPair(ssoDefaultOverrideProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "default-override-owner");
+      const clientId = `default-override-client-${suffix}`;
+      const clientSecret = `default-override-secret-${suffix}`;
+      const issuer = idpPeer.issuer();
+      const domain = `default-override-${suffix}.example.test`;
+      const email = `user@${domain}`;
+      const providerId = `default-override-${suffix}`;
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        claims: {
+          sub: `default-override-sub-${suffix}`,
+          email,
+          email_verified: true,
+          name: "IdP Initial",
+        },
+      });
+      const register = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId,
+          issuer,
+          domain,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+            pkce: true,
+            scopes: ["openid", "email", "profile"],
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(register.status, await register.clone().text()).toBe(200);
+      const registerBody = (await register.json()) as {
+        oidcConfig: { overrideUserInfo?: boolean };
+      };
+      expect(registerBody.oidcConfig.overrideUserInfo).toBe(true);
+      const verifyReq = await postJson(
+        s.b,
+        origin,
+        "/sso/request-domain-verification",
+        { providerId },
+        { cookie: owner.cookie },
+      );
+      expect(verifyReq.status).toBe(201);
+      const token = ((await verifyReq.json()) as { domainVerificationToken: string })
+        .domainVerificationToken;
+      publishToken(providerId, domain, token);
+      const verify = await postJson(
+        s.a,
+        origin,
+        "/sso/verify-domain",
+        { providerId },
+        { cookie: owner.cookie },
+      );
+      expect(verify.status, await verify.clone().text()).toBe(204);
+      const password = syntheticPassword();
+      const signup = await postJson(s.a, origin, "/sign-up/email", {
+        name: "Local Default",
+        email,
+        password,
+      });
+      expect(signup.status).toBe(200);
+      const userId = ((await signup.json()) as { user: { id: string } }).user.id;
+      await s.db.query('UPDATE "user" SET "emailVerified" = true WHERE id = $1', [
+        userId,
+      ]);
+      await completeSsoFlow(s, {
+        signInSide: s.a,
+        callbackSide: s.b,
+        body: { email, callbackURL: "/dashboard" },
+      });
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        claims: {
+          sub: `default-override-sub-${suffix}`,
+          email,
+          email_verified: true,
+          name: "IdP Updated",
+        },
+      });
+      const second = await completeSsoFlow(s, {
+        signInSide: s.b,
+        callbackSide: s.a,
+        body: { email, callbackURL: "/dashboard" },
+      });
+      expect(second.callback.headers.get("location")).toBe("/dashboard");
+      const row = await s.db.query('SELECT "name" FROM "user" WHERE id = $1', [
+        userId,
+      ]);
+      expect(row.rows[0].name).toBe("IdP Updated");
+
+      const explicitFalse = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId: `default-override-false-${suffix}`,
+          issuer,
+          domain: `default-override-false-${suffix}.example.test`,
+          overrideUserInfo: false,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            discoveryEndpoint: idpPeer.discoveryUrl(),
+            pkce: true,
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(explicitFalse.status).toBe(200);
+      expect(
+        ((await explicitFalse.json()) as { oidcConfig: { overrideUserInfo?: boolean } })
+          .oidcConfig.overrideUserInfo,
+      ).toBe(true);
+    });
+
+    await runPair(ssoProvidersLimitOneProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "limit-one-owner");
+      const registerProvider = (providerId: string) =>
+        postJson(
+          s.a,
+          origin,
+          "/sso/register",
+          {
+            providerId,
+            issuer: "https://idp.example.test",
+            domain: `limit-one-${providerId}.example.test`,
+            oidcConfig: {
+              clientId: "limit-client",
+              clientSecret: "limit-secret",
+              skipDiscovery: true,
+              authorizationEndpoint: "https://idp.example.test/authorize",
+              tokenEndpoint: "https://idp.example.test/token",
+              jwksEndpoint: "https://idp.example.test/jwks",
+            },
+          },
+          { cookie: owner.cookie },
+        );
+      const first = await registerProvider(`first-${suffix}`);
+      expect(first.status, await first.clone().text()).toBe(200);
+      const second = await registerProvider(`second-${suffix}`);
+      expect(second.status).toBe(403);
+      expect(((await second.json()) as { message: string }).message).toBe(
+        "You have reached the maximum number of SSO providers",
+      );
+    });
+  },
+);
+
+it(
+  "sso organization membership and by-domain assignment",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(ssoOrganizationSocialProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "org-sso-owner");
+      const clientId = `org-client-${suffix}`;
+      const clientSecret = `org-secret-${suffix}`;
+      idpPeer.reset();
+      idpPeer.configure({ clientId, clientSecret });
+
+      const singleOrg = await createOrganization(s, s.b, owner.cookie, "single");
+      const singleDomain = `single-${suffix}.example.test`;
+      await registerVerifiedProvider(s, {
+        providerId: `single-${suffix}`,
+        domain: singleDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        organizationId: singleOrg,
+      });
+      const singleEmail = `member@${singleDomain}`;
+      const singleUser = await socialSignIn(s, {
+        email: singleEmail,
+        sub: `social-single-${suffix}`,
+        name: "Single Member",
+      });
+      const singleMembership = await s.db.query(
+        'SELECT "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+        [singleOrg, singleUser.id],
+      );
+      expect(singleMembership.rows).toHaveLength(1);
+      expect(singleMembership.rows[0].role).toBe("admin");
+
+      // Already-member users keep their existing membership role.
+      const existingEmail = `existing@${singleDomain}`;
+      const existingPassword = syntheticPassword();
+      const existingSignup = await postJson(s.a, origin, "/sign-up/email", {
+        name: "Existing Member",
+        email: existingEmail,
+        password: existingPassword,
+      });
+      expect(existingSignup.status, await existingSignup.clone().text()).toBe(
+        200,
+      );
+      const existingUserId = ((await existingSignup.json()) as {
+        user: { id: string };
+      }).user.id;
+      await s.db.query('UPDATE "user" SET "emailVerified" = true WHERE id = $1', [
+        existingUserId,
+      ]);
+      const existingMemberId = randomBytes(12).toString("hex");
+      await s.db.query(
+        'INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ($1, $2, $3, $4, $5)',
+        [
+          existingMemberId,
+          singleOrg,
+          existingUserId,
+          "member",
+          new Date().toISOString(),
+        ],
+      );
+      const existingSocial = await socialSignIn(s, {
+        email: existingEmail,
+        sub: `social-existing-${suffix}`,
+        name: "Existing Member",
+      });
+      expect(existingSocial.id).toBe(existingUserId);
+      const existingMembership = await s.db.query(
+        'SELECT "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+        [singleOrg, existingUserId],
+      );
+      expect(existingMembership.rows).toHaveLength(1);
+      expect(existingMembership.rows[0].role).toBe("member");
+
+      // Pending invitations block automatic verified-domain membership.
+      const inviteOrg = await createOrganization(s, s.a, owner.cookie, "invite");
+      const inviteDomain = `invite-${suffix}.example.test`;
+      await registerVerifiedProvider(s, {
+        providerId: `invite-${suffix}`,
+        domain: inviteDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        organizationId: inviteOrg,
+      });
+      const inviteEmail = `invited@${inviteDomain}`;
+      const invitationId = randomBytes(12).toString("hex");
+      const now = new Date();
+      await s.db.query(
+        'INSERT INTO "invitation" ("id", "organizationId", "email", "role", "status", "expiresAt", "createdAt", "inviterId") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [
+          invitationId,
+          inviteOrg,
+          inviteEmail,
+          "member",
+          "pending",
+          new Date(now.getTime() + 3_600_000).toISOString(),
+          now.toISOString(),
+          owner.id,
+        ],
+      );
+      const inviteUser = await socialSignIn(s, {
+        email: inviteEmail,
+        sub: `social-invite-${suffix}`,
+        name: "Invited User",
+      });
+      const inviteMembership = await s.db.query(
+        'SELECT "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+        [inviteOrg, inviteUser.id],
+      );
+      expect(inviteMembership.rows).toHaveLength(0);
+      const invitationRow = await s.db.query(
+        'SELECT "status" FROM "invitation" WHERE "id" = $1',
+        [invitationId],
+      );
+      expect(invitationRow.rows[0].status).toBe("pending");
+
+      // Ambiguous verified-domain mapping to two organizations is skipped.
+      const orgA = await createOrganization(s, s.b, owner.cookie, "ambig-a");
+      const orgB = await createOrganization(s, s.a, owner.cookie, "ambig-b");
+      const ambiguousDomain = `ambiguous-${suffix}.example.test`;
+      await registerVerifiedProvider(s, {
+        providerId: `ambig-a-${suffix}`,
+        domain: ambiguousDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        organizationId: orgA,
+      });
+      await registerVerifiedProvider(s, {
+        providerId: `ambig-b-${suffix}`,
+        domain: ambiguousDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        organizationId: orgB,
+      });
+      const ambiguousUser = await socialSignIn(s, {
+        email: `user@${ambiguousDomain}`,
+        sub: `social-ambiguous-${suffix}`,
+        name: "Ambiguous User",
+      });
+      for (const orgId of [orgA, orgB]) {
+        const memberships = await s.db.query(
+          'SELECT "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+          [orgId, ambiguousUser.id],
+        );
+        expect(memberships.rows, orgId).toHaveLength(0);
+      }
+
+      // SSO callback performs only provider-bound assignment, not verified-domain
+      // auto-join from a sibling provider with the same domain.
+      const extraOrg = await createOrganization(s, s.b, owner.cookie, "extra");
+      const extraDomain = `extra-${suffix}.example.test`;
+      await registerVerifiedProvider(s, {
+        providerId: `extra-org-${suffix}`,
+        domain: extraDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        organizationId: extraOrg,
+      });
+      const noOrgProviderId = `extra-noorg-${suffix}`;
+      await registerVerifiedProvider(s, {
+        providerId: noOrgProviderId,
+        domain: extraDomain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+      });
+      const extraEmail = `user@${extraDomain}`;
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        claims: {
+          sub: `extra-sso-sub-${suffix}`,
+          email: extraEmail,
+          email_verified: true,
+          name: "Extra SSO",
+        },
+      });
+      const extraFlow = await completeSsoFlow(s, {
+        signInSide: s.a,
+        callbackSide: s.b,
+        body: { providerId: noOrgProviderId, callbackURL: "/dashboard" },
+      });
+      expect(extraFlow.callback.headers.get("location")).toBe("/dashboard");
+      const extraUser = await s.db.query(
+        'SELECT "id" FROM "user" WHERE "email" = $1',
+        [extraEmail],
+      );
+      expect(extraUser.rows).toHaveLength(1);
+      const extraMembership = await s.db.query(
+        'SELECT "role" FROM "member" WHERE "organizationId" = $1 AND "userId" = $2',
+        [extraOrg, String(extraUser.rows[0].id)],
+      );
+      expect(extraMembership.rows).toHaveLength(0);
+    });
+  },
+);
+
+it(
+  "sso defaultSSO providers additionalFields and mapping extraFields",
+  { timeout: 900_000 },
+  async () => {
+    const defaultIssuer = `${idpPeer.origin}/idp`;
+    const defaultDomain = "default-sso.example.test";
+    const defaultEmail = `ada@${defaultDomain}`;
+    const defaultClientId = "default-sso-client";
+    const defaultClientSecret = "default-sso-secret";
+    idpPeer.reset();
+    idpPeer.configure({
+      clientId: defaultClientId,
+      clientSecret: defaultClientSecret,
+      claims: {
+        sub: "default-sso-subject",
+        email: defaultEmail,
+        email_verified: true,
+        name: "Default SSO User",
+      },
+    });
+    const defaultSsoProfile = makeSsoDefaultSsoProfile({
+      id: "sso-default-sso",
+      issuer: defaultIssuer,
+      discoveryEndpoint: `${defaultIssuer}/.well-known/openid-configuration`,
+      clientId: defaultClientId,
+      clientSecret: defaultClientSecret,
+      providerId: "default-sso-provider",
+      domain: defaultDomain,
+      pkce: true,
+      scopes: ["openid", "email", "profile"],
+    });
+    await runPair(defaultSsoProfile, async (s) => {
+      const byProvider = await completeSsoFlow(s, {
+        signInSide: s.a,
+        callbackSide: s.b,
+        body: {
+          providerId: "default-sso-provider",
+          callbackURL: "/dashboard",
+        },
+      });
+      expect(byProvider.callback.headers.get("location")).toBe("/dashboard");
+      const providerSession = await sessionFromCookie(
+        s.b,
+        byProvider.sessionCookie,
+      );
+      expect(providerSession.user.email).toBe(defaultEmail);
+      const byDomain = await completeSsoFlow(s, {
+        signInSide: s.b,
+        callbackSide: s.a,
+        body: { email: defaultEmail, callbackURL: "/dashboard" },
+      });
+      expect(byDomain.callback.headers.get("location")).toBe("/dashboard");
+      const domainSession = await sessionFromCookie(
+        s.a,
+        byDomain.sessionCookie,
+      );
+      expect(domainSession.user.email).toBe(defaultEmail);
+      const rows = await s.db.query(
+        'SELECT COUNT(*)::int AS count FROM "ssoProvider"',
+      );
+      expect(Number(rows.rows[0].count)).toBe(0);
+    });
+
+    await runPair(ssoAdditionalFieldsProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "additional-fields-owner");
+      const providerId = `additional-${suffix}`;
+      const register = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId,
+          issuer: "https://idp.example.test",
+          domain: `additional-${suffix}.example.test`,
+          tier: "gold",
+          oidcConfig: {
+            clientId: "additional-client",
+            clientSecret: "additional-secret",
+            skipDiscovery: true,
+            authorizationEndpoint: "https://idp.example.test/authorize",
+            tokenEndpoint: "https://idp.example.test/token",
+            jwksEndpoint: "https://idp.example.test/jwks",
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(register.status, await register.clone().text()).toBe(200);
+      expect(((await register.json()) as { tier?: string }).tier).toBe("gold");
+      const stored = await s.db.query(
+        'SELECT "sso_tier" FROM "ssoProvider" WHERE "providerId" = $1',
+        [providerId],
+      );
+      expect(stored.rows[0].sso_tier).toBe("gold");
+      const list = await s.a.request("/sso/providers", {
+        method: "GET",
+        credentials: "omit",
+        headers: { cookie: owner.cookie },
+      });
+      expect(list.status).toBe(200);
+      const listBody = (await list.json()) as {
+        providers: Array<{ providerId: string; tier?: string }>;
+      };
+      expect(
+        listBody.providers.find((entry) => entry.providerId === providerId)?.tier,
+      ).toBe("gold");
+      const get = await s.a.request(
+        `/sso/get-provider?providerId=${encodeURIComponent(providerId)}`,
+        {
+          method: "GET",
+          credentials: "omit",
+          headers: { cookie: owner.cookie },
+        },
+      );
+      expect(get.status).toBe(200);
+      expect(((await get.json()) as { tier?: string }).tier).toBe("gold");
+      const update = await postJson(
+        s.b,
+        origin,
+        "/sso/update-provider",
+        { providerId, tier: "platinum" },
+        { cookie: owner.cookie },
+      );
+      expect(update.status, await update.clone().text()).toBe(200);
+      expect(((await update.json()) as { tier?: string }).tier).toBe(
+        "platinum",
+      );
+      const updatedRow = await s.db.query(
+        'SELECT "sso_tier" FROM "ssoProvider" WHERE "providerId" = $1',
+        [providerId],
+      );
+      expect(updatedRow.rows[0].sso_tier).toBe("platinum");
+      const updateOther = await postJson(
+        s.a,
+        origin,
+        "/sso/update-provider",
+        { providerId, oidcConfig: { scopes: ["openid", "email"] } },
+        { cookie: owner.cookie },
+      );
+      expect(updateOther.status, await updateOther.clone().text()).toBe(200);
+      expect(((await updateOther.json()) as { tier?: string }).tier).toBe(
+        "platinum",
+      );
+    });
+
+    await runPair(ssoMappingProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "mapping-owner");
+      const domain = `mapping-${suffix}.example.test`;
+      const email = `mapping@${domain}`;
+      const providerId = `mapping-${suffix}`;
+      const clientId = `mapping-client-${suffix}`;
+      const clientSecret = `mapping-secret-${suffix}`;
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        claims: {
+          sub: `mapping-subject-${suffix}`,
+          email,
+          email_verified: true,
+          name: "Mapping User",
+          dept: "Engineering",
+        },
+      });
+      await registerVerifiedProvider(s, {
+        providerId,
+        domain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+        oidcExtra: {
+          mapping: { extraFields: { department: "dept" } },
+        },
+      });
+      const flow = await completeSsoFlow(s, {
+        signInSide: s.a,
+        callbackSide: s.b,
+        body: { email, callbackURL: "/dashboard" },
+      });
+      expect(flow.callback.headers.get("location")).toBe("/dashboard");
+      const row = await s.db.query(
+        'SELECT "department" FROM "user" WHERE "email" = $1',
+        [email],
+      );
+      expect(row.rows).toHaveLength(1);
+      expect(row.rows[0].department).toBe("Engineering");
+    });
+  },
+);
+
+it(
+  "sso typed facades callbacks and registry metadata",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(ssoProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "facade-callback-owner");
+      const clientId = `facade-callback-client-${suffix}`;
+      const clientSecret = `facade-callback-secret-${suffix}`;
+      const domain = `facade-callback-${suffix}.example.test`;
+      const providerId = `facade-callback-${suffix}`;
+      const issuer = idpPeer.issuer();
+      idpPeer.reset();
+      idpPeer.configure({ clientId, clientSecret });
+      const register = await postJson(
+        s.a,
+        origin,
+        "/sso/register",
+        {
+          providerId,
+          issuer,
+          domain,
+          oidcConfig: {
+            clientId,
+            clientSecret,
+            skipDiscovery: true,
+            authorizationEndpoint: `${issuer}/authorize`,
+            tokenEndpoint: `${issuer}/token`,
+            jwksEndpoint: `${issuer}/jwks`,
+          },
+        },
+        { cookie: owner.cookie },
+      );
+      expect(register.status, await register.clone().text()).toBe(200);
+      const registered = (await register.json()) as {
+        domainVerificationToken: string;
+      };
+      const bloodSide =
+        s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+      if (bloodSide !== null) {
+        const direct = (operation: string, input: object) =>
+          bloodSide.direct(operation, input) as Promise<{
+            ok: boolean;
+            status?: number;
+            code?: string;
+            message?: string;
+            value?: any;
+          }>;
+        const requested = await direct("sso.facade.requestDomainVerification", {
+          cookie: owner.cookie,
+          body: { providerId },
+        });
+        expect(requested, JSON.stringify(requested)).toMatchObject({
+          ok: true,
+        });
+        expect(requested.value.domainVerificationToken).toBe(
+          registered.domainVerificationToken,
+        );
+        publishToken(
+          providerId,
+          domain,
+          requested.value.domainVerificationToken,
+        );
+        const verified = await direct("sso.facade.verifyDomain", {
+          cookie: owner.cookie,
+          body: { providerId },
+        });
+        expect(verified, JSON.stringify(verified)).toMatchObject({ ok: true });
+        const verifiedRow = await s.db.query(
+          'SELECT "domainVerified" FROM "ssoProvider" WHERE "providerId" = $1',
+          [providerId],
+        );
+        expect(verifiedRow.rows[0].domainVerified).toBe(true);
+        const listed = await direct("sso.facade.listSSOProviders", {
+          cookie: owner.cookie,
+        });
+        expect(listed.ok).toBe(true);
+        expect(
+          listed.value.providers.some(
+            (entry: { providerId: string }) => entry.providerId === providerId,
+          ),
+        ).toBe(true);
+        const fetched = await direct("sso.facade.getSSOProvider", {
+          cookie: owner.cookie,
+          body: { providerId },
+        });
+        expect(fetched.ok).toBe(true);
+        expect(fetched.value.providerId).toBe(providerId);
+        const updated = await direct("sso.facade.updateSSOProvider", {
+          cookie: owner.cookie,
+          body: {
+            providerId,
+            oidcConfig: { scopes: ["openid", "email", "profile"] },
+          },
+        });
+        expect(updated.ok).toBe(true);
+        expect(updated.value.providerId).toBe(providerId);
+
+        const email = `facade-callback@${domain}`;
+        idpPeer.reset();
+        idpPeer.configure({
+          clientId,
+          clientSecret,
+          claims: {
+            sub: `facade-callback-sub-${suffix}`,
+            email,
+            email_verified: true,
+            name: "Facade Callback",
+          },
+        });
+        const facadeSignIn = await direct("sso.facade.signInSSO", {
+          body: { email, callbackURL: "/dashboard" },
+        });
+        expect(facadeSignIn, JSON.stringify(facadeSignIn)).toMatchObject({
+          ok: true,
+        });
+        expect(facadeSignIn.value.redirect).toBe(true);
+        expect(String(facadeSignIn.value.url)).toContain("/authorize");
+
+        const flow = await beginSsoSignIn(s, s.a, {
+          email,
+          callbackURL: "/dashboard",
+        });
+        const code = flow.callbackUrl.searchParams.get("code") ?? "";
+        const facadeCallback = await direct("sso.facade.callbackSSO", {
+          cookie: flow.stateCookie,
+          body: { providerId, code, state: flow.state },
+        });
+        expect(
+          facadeCallback,
+          JSON.stringify(facadeCallback),
+        ).toMatchObject({ ok: true });
+        const callbackUser = await s.db.query(
+          'SELECT "email" FROM "user" WHERE "email" = $1',
+          [email],
+        );
+        expect(callbackUser.rows).toHaveLength(1);
+
+        const unknownGet = await direct("sso.facade.getSSOProvider", {
+          cookie: owner.cookie,
+          body: { providerId: `missing-${suffix}` },
+        });
+        expect(unknownGet).toEqual({
+          ok: false,
+          status: 404,
+          code: "NOT_FOUND",
+          message: "Provider not found",
+        });
+        const invalidRegister = await direct("sso.facade.registerSSOProvider", {
+          cookie: owner.cookie,
+          body: { issuer, domain },
+        });
+        expect(invalidRegister.ok).toBe(false);
+        expect(invalidRegister.status).toBe(400);
+        expect(invalidRegister.code).toBe("VALIDATION_ERROR");
+        const invalidSignIn = await direct("sso.facade.signInSSO", {
+          body: { callbackURL: "/dashboard" },
+        });
+        expect(invalidSignIn).toMatchObject({
+          ok: false,
+          status: 400,
+          code: "BAD_REQUEST",
+          message:
+            "email, organizationSlug, domain or providerId is required",
+        });
+        const unknownRequest = await direct(
+          "sso.facade.requestDomainVerification",
+          {
+            cookie: owner.cookie,
+            body: { providerId: `missing-${suffix}` },
+          },
+        );
+        expect(unknownRequest).toMatchObject({
+          ok: false,
+          status: 404,
+          code: "NOT_FOUND",
+        });
+        const deleted = await direct("sso.facade.deleteSSOProvider", {
+          cookie: owner.cookie,
+          body: { providerId },
+        });
+        expect(deleted.ok).toBe(true);
+        expect(deleted.value.success).toBe(true);
+
+        const summary = (await bloodSide.direct("registry.inventory", {})) as {
+          features: string[];
+          operations: Array<{
+            id: string;
+            method: string;
+            path: string;
+            visibility: string;
+            policy: string;
+            errors: string[];
+            input_type: string;
+            output_type: string;
+          }>;
+        };
+        expect(summary.features).toContain("sso");
+        const expectedOps: Record<
+          string,
+          {
+            method: string;
+            path: string;
+            policy: string;
+            input: string;
+            output: string;
+          }
+        > = {
+          registerSSOProvider: {
+            method: "POST",
+            path: "/sso/register",
+            policy: "session",
+            input: "SsoRegisterInput",
+            output: "SsoProviderOutput",
+          },
+          listSSOProviders: {
+            method: "GET",
+            path: "/sso/providers",
+            policy: "session",
+            input: "SsoEmptyInput",
+            output: "SsoProviderListOutput",
+          },
+          getSSOProvider: {
+            method: "GET",
+            path: "/sso/get-provider",
+            policy: "session",
+            input: "SsoGetProviderInput",
+            output: "SsoProviderOutput",
+          },
+          updateSSOProvider: {
+            method: "POST",
+            path: "/sso/update-provider",
+            policy: "session",
+            input: "SsoUpdateProviderInput",
+            output: "SsoProviderOutput",
+          },
+          deleteSSOProvider: {
+            method: "POST",
+            path: "/sso/delete-provider",
+            policy: "session",
+            input: "SsoProviderIdInput",
+            output: "SsoDeleteOutput",
+          },
+          requestDomainVerification: {
+            method: "POST",
+            path: "/sso/request-domain-verification",
+            policy: "session",
+            input: "SsoProviderIdInput",
+            output: "SsoDomainVerificationOutput",
+          },
+          verifyDomain: {
+            method: "POST",
+            path: "/sso/verify-domain",
+            policy: "session",
+            input: "SsoProviderIdInput",
+            output: "SsoEmptyOutput",
+          },
+          signInSSO: {
+            method: "POST",
+            path: "/sign-in/sso",
+            policy: "public",
+            input: "SsoSignInInput",
+            output: "SsoSignInOutput",
+          },
+          callbackSSO: {
+            method: "GET",
+            path: "/sso/callback/:providerId",
+            policy: "public",
+            input: "SsoCallbackQuery",
+            output: "SsoEmptyOutput",
+          },
+          callbackSSOShared: {
+            method: "GET",
+            path: "/sso/callback",
+            policy: "public",
+            input: "SsoCallbackQuery",
+            output: "SsoEmptyOutput",
+          },
+        };
+        for (const [id, expected] of Object.entries(expectedOps)) {
+          const op = summary.operations.find((entry) => entry.id === id);
+          expect(op, id).toMatchObject({
+            id,
+            method: expected.method,
+            path: expected.path,
+            visibility: "public",
+            policy: expected.policy,
+            input_type: expected.input,
+            output_type: expected.output,
+          });
+          expect(op?.errors, id).toEqual(
+            expect.arrayContaining([
+              "UNAUTHORIZED",
+              "FORBIDDEN",
+              "NOT_FOUND",
+              "BAD_REQUEST",
+              "VALIDATION_ERROR",
+              "CONFLICT",
+              "UNPROCESSABLE_ENTITY",
+              "INTERNAL_SERVER_ERROR",
+              "FAILED_TO_CREATE_VERIFICATION",
+              "DOMAIN_VERIFIED",
+              "DOMAIN_VERIFICATION_FAILED",
+              "SSO_PROVIDER_CHANGED",
+              "IDENTIFIER_TOO_LONG",
+              "NO_PENDING_VERIFICATION",
+              "INVALID_DOMAIN",
+              "discovery_timeout",
+              "discovery_untrusted_origin",
+              "discovery_private_host",
+              "discovery_invalid_json",
+              "issuer_mismatch",
+              "oidc_endpoint_redirect",
+              "invalid_provider",
+              "invalid_state",
+              "token_not_verified",
+              "user_info_endpoint_not_found",
+              "dns_lookup_failed",
+            ]),
+          );
+        }
+      }
+    });
+
+    await runPair(ssoSharedRedirectProfile, async (s) => {
+      const origin = s.profile.origin;
+      const suffix = randomBytes(4).toString("hex");
+      const owner = await signUp(s.a, origin, "shared-facade-owner");
+      const clientId = `shared-facade-client-${suffix}`;
+      const clientSecret = `shared-facade-secret-${suffix}`;
+      const domain = `shared-facade-${suffix}.example.test`;
+      const providerId = `shared-facade-${suffix}`;
+      const email = `shared-facade@${domain}`;
+      idpPeer.reset();
+      idpPeer.configure({
+        clientId,
+        clientSecret,
+        claims: {
+          sub: `shared-facade-sub-${suffix}`,
+          email,
+          email_verified: true,
+          name: "Shared Facade",
+        },
+      });
+      await registerVerifiedProvider(s, {
+        providerId,
+        domain,
+        clientId,
+        clientSecret,
+        cookie: owner.cookie,
+      });
+      const bloodSide =
+        s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
+      if (bloodSide !== null) {
+        const flow = await beginSsoSignIn(s, s.a, {
+          email,
+          callbackURL: "/dashboard",
+        });
+        const code = flow.callbackUrl.searchParams.get("code") ?? "";
+        const sharedCallback = (await bloodSide.direct(
+          "sso.facade.callbackSSOShared",
+          {
+            cookie: flow.stateCookie,
+            body: { code, state: flow.state },
+          },
+        )) as { ok: boolean; status?: number; code?: string; message?: string };
+        expect(sharedCallback, JSON.stringify(sharedCallback)).toMatchObject({
+          ok: true,
+        });
+        const rows = await s.db.query(
+          'SELECT "email" FROM "user" WHERE "email" = $1',
+          [email],
+        );
+        expect(rows.rows).toHaveLength(1);
+      }
     });
   },
 );

@@ -251,3 +251,137 @@ export const ssoProvidersLimitZeroProfile: Profile = ssoProfileFor({
   id: "sso-providers-limit-zero",
   sso: defaultSso({ providersLimit: 0 }),
 });
+
+export const ssoProvidersLimitOneProfile: Profile = ssoProfileFor({
+  id: "sso-providers-limit-one",
+  sso: defaultSso({ providersLimit: 1 }),
+});
+
+export const SSO_SOCIAL_PROVIDER_ID = "sso-social";
+export const SSO_SOCIAL_ENV = {
+  clientId: "BLOOD_TEST_SSO_SOCIAL_CLIENT_ID",
+  clientSecret: "BLOOD_TEST_SSO_SOCIAL_CLIENT_SECRET",
+  authorizeUrl: "BLOOD_TEST_SSO_SOCIAL_AUTHORIZE_URL",
+  tokenUrl: "BLOOD_TEST_SSO_SOCIAL_TOKEN_URL",
+  userInfoUrl: "BLOOD_TEST_SSO_SOCIAL_USER_INFO_URL",
+} as const;
+
+export const ssoDefaultOverrideProfile: Profile = ssoProfileFor({
+  id: "sso-default-override",
+  sso: defaultSso({ defaultOverrideUserInfo: true }),
+});
+
+export const ssoMappingProfile: Profile = ssoProfileFor({
+  id: "sso-mapping",
+  sso: defaultSso(),
+  options: {
+    user: {
+      additionalFields: {
+        department: {
+          type: "string",
+          required: false,
+          input: true,
+          returned: true,
+        },
+      },
+    },
+  },
+});
+
+export const ssoAdditionalFieldsProfile: Profile = ssoProfileFor({
+  id: "sso-additional-fields",
+  sso: defaultSso({
+    schema: {
+      ssoProvider: {
+        additionalFields: {
+          tier: {
+            type: "string",
+            required: false,
+            input: true,
+            returned: true,
+            fieldName: "sso_tier",
+          },
+        },
+      },
+    },
+  }),
+});
+
+export const ssoOrganizationSocialProfile: Profile = {
+  ...ssoProfileFor({
+    id: "sso-organization-social",
+    sso: defaultSso({
+      organizationProvisioning: { defaultRole: "admin" },
+    }),
+  }),
+  organization: {},
+  genericOAuth: {
+    providers: [
+      {
+        providerId: SSO_SOCIAL_PROVIDER_ID,
+        clientIdEnv: SSO_SOCIAL_ENV.clientId,
+        clientSecretEnv: SSO_SOCIAL_ENV.clientSecret,
+        authorizationUrlEnv: SSO_SOCIAL_ENV.authorizeUrl,
+        tokenUrlEnv: SSO_SOCIAL_ENV.tokenUrl,
+        userInfoUrlEnv: SSO_SOCIAL_ENV.userInfoUrl,
+      },
+    ],
+  },
+};
+
+export function makeSsoDefaultSsoProfile(input: {
+  id: string;
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  providerId?: string;
+  domain?: string;
+  discoveryEndpoint?: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  jwksEndpoint?: string;
+  userInfoEndpoint?: string;
+  pkce?: boolean;
+  scopes?: string[];
+  overrideUserInfo?: boolean;
+}): Profile {
+  const oidcConfig: NonNullable<
+    NonNullable<Profile["sso"]>["defaultSSO"]
+  >[number]["oidcConfig"] = {
+    issuer: input.issuer,
+    clientId: input.clientId,
+    clientSecret: input.clientSecret,
+    ...(input.discoveryEndpoint !== undefined
+      ? { discoveryEndpoint: input.discoveryEndpoint }
+      : {}),
+    ...(input.authorizationEndpoint !== undefined
+      ? { authorizationEndpoint: input.authorizationEndpoint }
+      : {}),
+    ...(input.tokenEndpoint !== undefined
+      ? { tokenEndpoint: input.tokenEndpoint }
+      : {}),
+    ...(input.jwksEndpoint !== undefined
+      ? { jwksEndpoint: input.jwksEndpoint }
+      : {}),
+    ...(input.userInfoEndpoint !== undefined
+      ? { userInfoEndpoint: input.userInfoEndpoint }
+      : {}),
+    ...(input.pkce !== undefined ? { pkce: input.pkce } : {}),
+    ...(input.scopes !== undefined ? { scopes: input.scopes } : {}),
+    ...(input.overrideUserInfo !== undefined
+      ? { overrideUserInfo: input.overrideUserInfo }
+      : {}),
+  };
+  return ssoProfileFor({
+    id: input.id,
+    sso: defaultSso({
+      defaultSSO: [
+        {
+          providerId: input.providerId ?? "default-sso-provider",
+          domain: input.domain ?? "default-sso.example.test",
+          oidcConfig,
+        },
+      ],
+    }),
+  });
+}

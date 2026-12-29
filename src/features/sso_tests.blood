@@ -131,6 +131,83 @@ test "sso_config_validation_enabled_disabled_and_bounds" {
         e => e.code == "invalid_config"
     };
     assert rejected_disabled_model
+
+    let default_provider: DefaultSsoProvider = DefaultSsoProvider {
+        provider_id: "default-provider".clone(),
+        domain: "default.example.test".clone(),
+        issuer: "https://idp.example.test".clone(),
+        client_id: "default-client".clone(),
+        client_secret: Option.Some("default-secret".clone()),
+        authorization_endpoint: Option.None,
+        token_endpoint: Option.None,
+        jwks_endpoint: Option.None,
+        user_info_endpoint: Option.None,
+        discovery_endpoint: Option.None,
+        token_endpoint_authentication: Option.None,
+        pkce: Option.Some(true),
+        scopes: Option.Some(["openid".clone(), "email".clone()].to_vec()),
+        override_user_info: Option.Some(false),
+    };
+    let valid_default: Config = Config {
+        sso: SsoSettings {
+            default_sso: [default_provider.clone()].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    validate_config(valid_default.clone())?
+    let missing_secret: Config = Config {
+        sso: SsoSettings {
+            default_sso: [
+                DefaultSsoProvider {
+                    client_secret: Option.None,
+                    ..default_provider.clone()
+                },
+            ].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_missing_secret: bool = try {
+        validate_config(missing_secret)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_missing_secret
+    let duplicate_default: Config = Config {
+        sso: SsoSettings {
+            default_sso: [default_provider.clone(), default_provider.clone()].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_duplicate_default: bool = try {
+        validate_config(duplicate_default)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_duplicate_default
+    let bad_endpoint: Config = Config {
+        sso: SsoSettings {
+            default_sso: [
+                DefaultSsoProvider {
+                    token_endpoint: Option.Some("/relative".clone()),
+                    ..default_provider.clone()
+                },
+            ].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_bad_endpoint: bool = try {
+        validate_config(bad_endpoint)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_bad_endpoint
 }
 
 test "sso_provider_domain_parsing_matching_and_masking" {
@@ -199,59 +276,129 @@ test "sso_provider_reference_ignores_secrets_and_binds_row" {
     assert !sso_is_current_reference(row_a.clone(), configured_ref)
 }
 
+priv fn sso_test_txt_response(
+    id: u16,
+    question_name: str,
+    question_type: u16,
+    question_class: u16,
+    flags: u16,
+) -> Vec<u8> {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    msg.push_u16_be(id)
+    msg.push_u16_be(flags)
+    msg.push_u16_be(1u16)
+    let has_answer: bool = (flags & 15u16) == 0u16
+    if has_answer {
+        msg.push_u16_be(1u16)
+    } else {
+        msg.push_u16_be(0u16)
+    }
+    msg.push_u16_be(0u16)
+    msg.push_u16_be(0u16)
+    for label in question_name.split(".") {
+        msg.push_byte(label.len.to_u8())
+        msg.push_str(label)
+    }
+    msg.push_byte(0u8)
+    msg.push_u16_be(question_type)
+    msg.push_u16_be(question_class)
+    if has_answer {
+        msg.push_u16_be(0xc00cu16)
+        msg.push_u16_be(16u16)
+        msg.push_u16_be(1u16)
+        msg.push_u32_be(60u32)
+        msg.push_u16_be(11u16)
+        msg.push_byte(6u8)
+        msg.push_str("token=")
+        msg.push_byte(3u8)
+        msg.push_str("abc")
+    }
+    msg.into_vec()
+}
+
+priv fn sso_test_dns_rejected(bytes: Vec<u8>, id: u16, name: str) -> bool {
+    try {
+        let _ = sso_dns_parse_txt_response(bytes.view_of(), id, name)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
 test "sso_dns_query_and_txt_segment_join" {
-    let query: Vec<u8> = sso_dns_build_query("_better-auth-token-workforce.example.com".clone())?
+    let query: Vec<u8> = sso_dns_build_query(
+        "_better-auth-token-workforce.example.com".clone(),
+        0x1234u16,
+    )?
     assert query.len() > 12u64
-    assert query[0u8] == 0x53u8 && query[1u8] == 0x53u8
+    assert query[0u8] == 0x12u8 && query[1u8] == 0x34u8
     assert query[2u8] == 0x01u8 && query[3u8] == 0x00u8
     assert query[4u8] == 0u8 && query[5u8] == 1u8
     let bad: bool = try {
-        let _ = sso_dns_build_query("bad name.example.com".clone())?
+        let _ = sso_dns_build_query("bad name.example.com".clone(), 0x1234u16)?
         false
     } catch {
         _ => true
     };
     assert bad
 
-    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    msg.push_u16_be(0x5353u16)
-    msg.push_u16_be(0x8180u16)
-    msg.push_u16_be(1u16)
-    msg.push_u16_be(1u16)
-    msg.push_u16_be(0u16)
-    msg.push_u16_be(0u16)
-    // question: _t.example.com TXT IN
-    msg.push_byte(2u8)
-    msg.push_byte(95u8)
-    msg.push_byte(116u8)
-    msg.push_byte(7u8)
-    msg.push_str("example")
-    msg.push_byte(3u8)
-    msg.push_str("com")
-    msg.push_byte(0u8)
-    msg.push_u16_be(16u16)
-    msg.push_u16_be(1u16)
-    // answer: pointer, TXT, IN, TTL, rdlen 11, segments "token=" "abc"
-    msg.push_u16_be(0xc00cu16)
-    msg.push_u16_be(16u16)
-    msg.push_u16_be(1u16)
-    msg.push_u32_be(60u32)
-    msg.push_u16_be(11u16)
-    msg.push_byte(6u8)
-    msg.push_str("token=")
-    msg.push_byte(3u8)
-    msg.push_str("abc")
-    let records: Vec<str> = sso_dns_parse_txt_response(msg.view_of())?
+    let valid: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_t.example.com".clone(),
+        16u16,
+        1u16,
+        0x8180u16,
+    )
+    let records: Vec<str> = sso_dns_parse_txt_response(
+        valid.view_of(),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )?
     assert records.len() == 1u64
     assert records[0u64] == "token=abc"
 
-    let nx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    nx.push_u16_be(1u16)
-    nx.push_u16_be(0x8183u16)
-    nx.push_u16_be(1u16)
-    nx.push_u16_be(0u16)
-    nx.push_u16_be(0u16)
-    nx.push_u16_be(0u16)
-    let empty: Vec<str> = sso_dns_parse_txt_response(nx.view_of())?
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x8180u16),
+        0x9999u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_u.example.com".clone(), 16u16, 1u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 1u16, 1u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 3u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x0180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x8380u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+
+    let nx: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_t.example.com".clone(),
+        16u16,
+        1u16,
+        0x8183u16,
+    )
+    let empty: Vec<str> = sso_dns_parse_txt_response(
+        nx.view_of(),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )?
     assert empty.len() == 0u64
 }

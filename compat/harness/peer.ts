@@ -1180,6 +1180,13 @@ function referenceSsoPluginOptions(
     options.organizationProvisioning = { ...config.organizationProvisioning };
   }
   if (config.redirectURI !== undefined) options.redirectURI = config.redirectURI;
+  if (config.defaultSSO !== undefined) {
+    options.defaultSSO = config.defaultSSO.map((entry) => ({
+      domain: entry.domain,
+      providerId: entry.providerId,
+      oidcConfig: { ...entry.oidcConfig },
+    }));
+  }
   if (config.schema?.ssoProvider !== undefined) {
     const schema = config.schema.ssoProvider;
     options.schema = {
@@ -1188,6 +1195,9 @@ function referenceSsoPluginOptions(
           ? { modelName: schema.modelName }
           : {}),
         ...(schema.fields !== undefined ? { fields: { ...schema.fields } } : {}),
+        ...(schema.additionalFields !== undefined
+          ? { additionalFields: { ...schema.additionalFields } }
+          : {}),
       },
     };
   }

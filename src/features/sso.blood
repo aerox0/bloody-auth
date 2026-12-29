@@ -107,7 +107,7 @@ priv fn sso_json_bool(value: std.json.Value, key: str) -> Option<bool> {
 
 priv fn sso_json_opt_str(value: std.json.Value, key: str) -> Option<Option<str>> {
     match sso_json_field(value, key) {
-        .None | .Some(.Null) => Option.Some(Option.None),
+        .None => Option.Some(Option.None),
         .Some(.Str { value }) => Option.Some(Option.Some(value)),
         _ => Option.None,
     }
@@ -376,7 +376,7 @@ pub fn sso_validate_email_domain(email: str, domain: str) -> bool {
     if parts.len() < 2u64 {
         return false
     }
-    let email_domain: str = sso_ascii_lower(parts[parts.len() - 1u64].clone())
+    let email_domain: str = sso_ascii_lower(parts[1u64].clone())
     if email_domain.is_empty() || domain.is_empty() {
         return false
     }
@@ -451,7 +451,7 @@ priv fn sso_row_get_by_id(config: Config, record_id: str) -> Option<std.json.Val
     }
 }
 
-priv fn sso_rows_list(config: Config) -> Vec<std.json.Value> needs { sql.Db } {
+priv fn sso_rows_list(config: Config) -> Result<Vec<std.json.Value>, AuthError> needs { sql.Db } {
     let columns: str = sso_provider_columns(config.clone())
     let table: str = sso_provider_table(config.clone())
     let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table}) t"
@@ -469,10 +469,10 @@ priv fn sso_rows_list(config: Config) -> Vec<std.json.Value> needs { sql.Db } {
                     .None => (),
                 }
             }
+            Result.Ok(out)
         },
-        .Err(_) => (),
+        .Err(_) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
-    out
 }
 
 priv fn sso_rows_by_user(config: Config, user_id: str) -> Vec<std.json.Value> needs { sql.Db } {
@@ -506,7 +506,7 @@ priv fn sso_rows_by_user(config: Config, user_id: str) -> Vec<std.json.Value> ne
     out
 }
 
-priv fn sso_provider_count_for_user(config: Config, user_id: str) -> u64 needs { sql.Db } {
+priv fn sso_provider_count_for_user(config: Config, user_id: str) -> Result<u64, AuthError> needs { sql.Db } {
     let table: str = sso_provider_table(config.clone())
     let col: str = sso_provider_col(config.clone(), "userId".clone())
     let bind: sql.Val = sso_bind_text(
@@ -529,15 +529,15 @@ priv fn sso_provider_count_for_user(config: Config, user_id: str) -> u64 needs {
                 _ => Option.None,
             };
             match parsed {
-                .Some(value) => value,
-                .None => 0u64,
+                .Some(value) => Result.Ok(value),
+                .None => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
             }
         },
-        _ => 0u64,
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
 }
 
-priv fn sso_provider_insert(config: Config, row_json: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Random } {
+priv fn sso_provider_insert(config: Config, row_json: str) -> Result<std.json.Value, AuthError> needs { sql.Db, std.sys.Random } {
     let explicit_result: Result<Option<str>, AuthError> = try {
         Result.Ok(explicit_insert_id(config.clone(), "ssoProvider".clone())?)
     } catch {
@@ -545,14 +545,14 @@ priv fn sso_provider_insert(config: Config, row_json: str) -> Option<std.json.Va
     };
     let explicit_id: Option<str> = match explicit_result {
         .Ok(value) => value,
-        .Err(_) => return Option.None,
+        .Err(err) => return Result.Err(err),
     };
     let include_id: bool = explicit_id is Option.Some { .. }
     let mut_canonical: str = row_json.clone()
     if include_id {
         let parsed_row: std.json.Value = match sso_json_parse(row_json.clone()) {
             .Some(value) if value is .Object { .. } => value,
-            _ => return Option.None,
+            _ => return Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
         };
         let explicit_text: str = explicit_id.clone() ?? "".clone()
         let with_id: str = "{"
@@ -566,7 +566,7 @@ priv fn sso_provider_insert(config: Config, row_json: str) -> Option<std.json.Va
                     i += 1u64
                 }
             },
-            _ => return Option.None,
+            _ => return Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
         }
         with_id.push("}")
         let _ = mut_first;
@@ -579,7 +579,7 @@ priv fn sso_provider_insert(config: Config, row_json: str) -> Option<std.json.Va
     };
     let create_json: str = match create_json_result {
         .Ok(value) => value,
-        .Err(_) => return Option.None,
+        .Err(err) => return Result.Err(err),
     };
     let built_result: Result<(str, Vec<sql.Val>), AuthError> = try {
         Result.Ok(build_insert(config.clone(), "ssoProvider".clone(), create_json.clone(), include_id)?)
@@ -588,18 +588,23 @@ priv fn sso_provider_insert(config: Config, row_json: str) -> Option<std.json.Va
     };
     let built: (str, Vec<sql.Val>) = match built_result {
         .Ok(value) => value,
-        .Err(_) => return Option.None,
+        .Err(err) => return Result.Err(err),
     };
     let id_col: str = sso_provider_col(config.clone(), "id".clone())
     let statement: str = "${built.0} RETURNING ${quote_ident(id_col)}::text AS \"id\""
     let result: Result<Option<IdRow>, sql.Error> = try {
         Result.Ok(sql.returning_opt<IdRow>(statement, built.1.view_of())?)
     } catch {
-        _ => Result.Err(sql.Error.Internal),
+        err => Result.Err(err),
     };
     match result {
-        .Ok(.Some(row)) => sso_row_get_by_id(config.clone(), row.id.clone()),
-        _ => Option.None,
+        .Ok(.Some(row)) => match sso_row_get_by_id(config.clone(), row.id.clone()) {
+            .Some(value) => Result.Ok(value),
+            .None => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+        },
+        .Ok(.None) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+        .Err(sql.Error.UniqueViolation) => Result.Err(sso_err(422u16, "UNPROCESSABLE_ENTITY".clone(), "SSO provider with this providerId already exists".clone())),
+        .Err(_) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
 }
 
@@ -636,7 +641,7 @@ priv fn sso_provider_update(config: Config, provider_id: str, update_json: str) 
     }
 }
 
-priv fn sso_provider_delete(config: Config, provider_id: str) -> bool needs { sql.Db } {
+priv fn sso_provider_delete(config: Config, provider_id: str) -> Result<bool, AuthError> needs { sql.Db } {
     let table: str = sso_provider_table(config.clone())
     let col: str = sso_provider_col(config.clone(), "providerId".clone())
     let bind: sql.Val = sso_bind_text(
@@ -652,12 +657,12 @@ priv fn sso_provider_delete(config: Config, provider_id: str) -> bool needs { sq
         _ => Result.Err(sql.Error.Internal),
     };
     match result {
-        .Ok(changes) => changes > 0i64,
-        .Err(_) => false,
+        .Ok(changes) => Result.Ok(changes > 0i64),
+        .Err(_) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
 }
 
-priv fn sso_provider_delete_accounts(config: Config, provider_id: str) -> bool needs { sql.Db } {
+priv fn sso_provider_delete_accounts(config: Config, provider_id: str) -> Result<bool, AuthError> needs { sql.Db } {
     let table: str = oauthp_table(config.clone(), "account".clone())
     let provider_col: str = oauthp_column(config.clone(), "account".clone(), "providerId".clone(), "providerId".clone())
     let bind: sql.Val = sso_bind_text(
@@ -673,32 +678,27 @@ priv fn sso_provider_delete_accounts(config: Config, provider_id: str) -> bool n
         _ => Result.Err(sql.Error.Internal),
     };
     match result {
-        .Ok(_) => true,
-        .Err(_) => false,
+        .Ok(_) => Result.Ok(true),
+        .Err(_) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
 }
 
 priv fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) -> Option<std.json.Value> needs { sql.Db } {
+    let columns: str = sso_provider_columns(config.clone())
     let table: str = sso_provider_table(config.clone())
     let id_col: str = sso_provider_col(config.clone(), "id".clone())
     let pid_col: str = sso_provider_col(config.clone(), "providerId".clone())
     let id_bind: sql.Val = sso_bind_text(config.clone(), "ssoProvider".clone(), "id".clone(), record_id.clone());
     let pid_bind: sql.Val = sso_bind_text(config.clone(), "ssoProvider".clone(), "providerId".clone(), provider_id.clone());
-    // Conditional no-op update locks the exact row and verifies it still
-    // exists with the same providerId.
-    let statement: str = "UPDATE ${table} SET ${quote_ident(pid_col)} = ? WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(pid_col)} = ?"
-    let result: Result<i64, sql.Error> = try {
-        Result.Ok(sql.exec(statement, [pid_bind.clone(), id_bind, pid_bind])?)
+    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(pid_col)} = ? LIMIT 1 FOR UPDATE) t"
+    let result: Result<Option<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_opt<RowJson>(statement, [id_bind, pid_bind])?)
     } catch {
         _ => Result.Err(sql.Error.Internal),
     };
     match result {
-        .Ok(changes) => if changes == 0i64 {
-            Option.None
-        } else {
-            sso_row_get_by_id(config.clone(), record_id)
-        },
-        .Err(_) => Option.None,
+        .Ok(.Some(row)) => sso_json_parse(row.row_json.clone()),
+        _ => Option.None,
     }
 }
 
@@ -783,6 +783,7 @@ priv fn sso_oidc_input_to_config(
     issuer: str,
     settings: SsoSettings,
     existing: Option<std.json.Value>,
+    override_override: Option<bool>,
 ) -> Result<str, str> {
     if !(input is .Object { .. }) {
         return Result.Err("oidcConfig must be an object".clone())
@@ -888,6 +889,9 @@ priv fn sso_oidc_input_to_config(
         if mut_discovery is Option.None {
             mut_discovery = Option.Some(sso_compute_discovery_url(issuer.clone()))
         }
+        if mut_auth is Option.None {
+            mut_auth = Option.Some("client_secret_basic".clone())
+        }
         if mut_authorization is Option.None || mut_token is Option.None || mut_jwks is Option.None {
             return Result.Err("authorizationEndpoint, tokenEndpoint and jwksEndpoint are required when skipDiscovery is true".clone())
         }
@@ -899,30 +903,64 @@ priv fn sso_oidc_input_to_config(
             .None => (),
         }
     }
+    match override_override.clone() {
+        .Some(value) => mut_override = Option.Some(value),
+        .None => (),
+    }
     let _ = settings;
     let out: str = "{"
     let mut_first: bool = true
     mut_first = json_object_entry(mut out, mut_first, "issuer".clone(), json_quote(issuer.clone()))
     mut_first = json_object_entry(mut out, mut_first, "clientId".clone(), json_quote(client_id.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "clientSecret".clone(), sso_json_opt_text(mut_secret.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "authorizationEndpoint".clone(), sso_json_opt_text(mut_authorization.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "tokenEndpoint".clone(), sso_json_opt_text(mut_token.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "tokenEndpointAuthentication".clone(), sso_json_opt_text(mut_auth.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "privateKeyId".clone(), sso_json_opt_text(mut_private_key_id.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "privateKeyAlgorithm".clone(), sso_json_opt_text(mut_private_key_alg.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "jwksEndpoint".clone(), sso_json_opt_text(mut_jwks.clone()))
+    match mut_secret.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "clientSecret".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_authorization.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "authorizationEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_token.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "tokenEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_auth.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "tokenEndpointAuthentication".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_private_key_id.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "privateKeyId".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_private_key_alg.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "privateKeyAlgorithm".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_jwks.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "jwksEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
     mut_first = json_object_entry(mut out, mut_first, "pkce".clone(), if mut_pkce { "true".clone() } else { "false".clone() })
-    mut_first = json_object_entry(mut out, mut_first, "discoveryEndpoint".clone(), sso_json_opt_text(mut_discovery.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "mapping".clone(), match mut_mapping.clone() { .Some(text) => text, .None => "null".clone() })
-    mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), match mut_scopes.clone() {
-        .Some(list) => oauthp_encode_string_array(list),
-        .None => "null".clone(),
-    })
-    mut_first = json_object_entry(mut out, mut_first, "userInfoEndpoint".clone(), sso_json_opt_text(mut_userinfo.clone()))
-    mut_first = json_object_entry(mut out, mut_first, "overrideUserInfo".clone(), match mut_override.clone() {
-        .Some(flag) => if flag { "true".clone() } else { "false".clone() },
-        .None => "null".clone(),
-    })
+    match mut_discovery.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "discoveryEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_mapping.clone() {
+        .Some(text) => mut_first = json_object_entry(mut out, mut_first, "mapping".clone(), text),
+        .None => (),
+    }
+    match mut_scopes.clone() {
+        .Some(list) => mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match mut_userinfo.clone() {
+        .Some(value) => mut_first = json_object_entry(mut out, mut_first, "userInfoEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match mut_override.clone() {
+        .Some(flag) => mut_first = json_object_entry(mut out, mut_first, "overrideUserInfo".clone(), if flag { "true".clone() } else { "false".clone() }),
+        .None => (),
+    }
     out.push("}")
     let _ = existing;
     let _ = mut_first;
@@ -979,9 +1017,7 @@ priv fn sso_merge_oidc_config(
             .Some(v) => {
                 mut_first = json_object_entry(mut out, mut_first, key.clone(), v.encode())
             },
-            .None => {
-                mut_first = json_object_entry(mut out, mut_first, key.clone(), "null".clone())
-            },
+            .None => (),
         }
     }
     out.push("}")
@@ -991,7 +1027,7 @@ priv fn sso_merge_oidc_config(
         .Some(value) => value,
         .None => return Result.Err("invalid OIDC configuration".clone()),
     };
-    let validated: Result<str, str> = sso_oidc_input_to_config(parsed, issuer, settings, Option.Some(current.clone()));
+    let validated: Result<str, str> = sso_oidc_input_to_config(parsed, issuer, settings, Option.Some(current.clone()), Option.None);
     match validated {
         .Ok(text) => {
             // Preserve exact merged secret/fields (parser normalized types).
@@ -1008,7 +1044,11 @@ priv fn sso_oidc_parse_row(row: std.json.Value) -> Option<std.json.Value> {
     }
 }
 
-priv fn sso_sanitize_provider(row: std.json.Value, base_url: str) -> str {
+priv fn sso_sanitize_provider(
+    config: Config,
+    row: std.json.Value,
+    base_url: str,
+) -> str {
     let provider_id: str = sso_json_str(row.clone(), "providerId".clone()) ?? "".clone()
     let issuer: str = sso_json_str(row.clone(), "issuer".clone()) ?? "".clone()
     let domain: str = sso_json_str(row.clone(), "domain".clone()) ?? "".clone()
@@ -1022,29 +1062,40 @@ priv fn sso_sanitize_provider(row: std.json.Value, base_url: str) -> str {
     let mut_oidc_json: str = "null".clone()
     match sso_oidc_parse_row(row.clone()) {
         .Some(oidc) => {
-            let discovery: str = sso_json_str(oidc.clone(), "discoveryEndpoint".clone()) ?? "".clone()
             let client_id: str = sso_json_str(oidc.clone(), "clientId".clone()) ?? "".clone()
             let pkce: bool = sso_json_bool(oidc.clone(), "pkce".clone()) ?? true
-            let auth: str = sso_json_str(oidc.clone(), "authorizationEndpoint".clone()) ?? "".clone()
-            let token: str = sso_json_str(oidc.clone(), "tokenEndpoint".clone()) ?? "".clone()
-            let userinfo: str = sso_json_str(oidc.clone(), "userInfoEndpoint".clone()) ?? "".clone()
-            let jwks: str = sso_json_str(oidc.clone(), "jwksEndpoint".clone()) ?? "".clone()
-            let scopes: Vec<str> = match sso_json_array_strings(oidc.clone(), "scopes".clone()) {
-                .Some(list) => list,
-                .None => Vec.new<str>(),
-            };
-            let auth_method: str = sso_json_str(oidc.clone(), "tokenEndpointAuthentication".clone()) ?? "".clone()
             let out: str = "{"
             let mut_first: bool = true
-            mut_first = json_object_entry(mut out, mut_first, "discoveryEndpoint".clone(), sso_json_opt_text(if discovery.is_empty() { Option.None } else { Option.Some(discovery) }))
+            let discovery: Option<str> = sso_json_str(oidc.clone(), "discoveryEndpoint".clone())
+            match discovery {
+                .Some(value) => if !value.is_empty() {
+                    mut_first = json_object_entry(mut out, mut_first, "discoveryEndpoint".clone(), json_quote(value))
+                },
+                .None => (),
+            }
             mut_first = json_object_entry(mut out, mut_first, "clientIdLastFour".clone(), json_quote(sso_mask_client_id(client_id)))
             mut_first = json_object_entry(mut out, mut_first, "pkce".clone(), if pkce { "true".clone() } else { "false".clone() })
-            mut_first = json_object_entry(mut out, mut_first, "authorizationEndpoint".clone(), sso_json_opt_text(if auth.is_empty() { Option.None } else { Option.Some(auth) }))
-            mut_first = json_object_entry(mut out, mut_first, "tokenEndpoint".clone(), sso_json_opt_text(if token.is_empty() { Option.None } else { Option.Some(token) }))
-            mut_first = json_object_entry(mut out, mut_first, "userInfoEndpoint".clone(), sso_json_opt_text(if userinfo.is_empty() { Option.None } else { Option.Some(userinfo) }))
-            mut_first = json_object_entry(mut out, mut_first, "jwksEndpoint".clone(), sso_json_opt_text(if jwks.is_empty() { Option.None } else { Option.Some(jwks) }))
-            mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), if scopes.len() > 0u64 { oauthp_encode_string_array(scopes) } else { "null".clone() })
-            mut_first = json_object_entry(mut out, mut_first, "tokenEndpointAuthentication".clone(), sso_json_opt_text(if auth_method.is_empty() { Option.None } else { Option.Some(auth_method) }))
+            for key in [
+                "authorizationEndpoint".clone(),
+                "tokenEndpoint".clone(),
+                "userInfoEndpoint".clone(),
+                "jwksEndpoint".clone(),
+                "tokenEndpointAuthentication".clone(),
+            ] {
+                match sso_json_str(oidc.clone(), key.clone()) {
+                    .Some(value) => if !value.is_empty() {
+                        mut_first = json_object_entry(mut out, mut_first, key.clone(), json_quote(value))
+                    },
+                    .None => (),
+                }
+            }
+            match sso_json_field(oidc.clone(), "scopes".clone()) {
+                .Some(.List { .. }) => {
+                    let scopes: Vec<str> = sso_json_array_strings(oidc.clone(), "scopes".clone()) ?? Vec.new<str>()
+                    mut_first = json_object_entry(mut out, mut_first, "scopes".clone(), oauthp_encode_string_array(scopes))
+                },
+                _ => (),
+            }
             out.push("}")
             let _ = mut_first;
             mut_oidc_json = out
@@ -1060,11 +1111,25 @@ priv fn sso_sanitize_provider(row: std.json.Value, base_url: str) -> str {
     mut_first = json_object_entry(mut out, mut_first, "domain".clone(), json_quote(domain))
     mut_first = json_object_entry(mut out, mut_first, "organizationId".clone(), sso_json_opt_text(if org_id.is_empty() { Option.None } else { Option.Some(org_id) }))
     mut_first = json_object_entry(mut out, mut_first, "domainVerified".clone(), if domain_verified { "true".clone() } else { "false".clone() })
-    mut_first = json_object_entry(mut out, mut_first, "oidcConfig".clone(), mut_oidc_json)
+    if mut_oidc_json != "null" {
+        mut_first = json_object_entry(mut out, mut_first, "oidcConfig".clone(), mut_oidc_json)
+    }
     mut_first = json_object_entry(mut out, mut_first, "spMetadataUrl".clone(), json_quote(sp_metadata_url))
     out.push("}")
     let _ = mut_first;
-    out
+    let extra_result: Result<str, AuthError> = try {
+        Result.Ok(project_canonical_additional_output(
+            row.encode(),
+            "ssoProvider".clone(),
+            config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match extra_result {
+        .Ok(extra) => merge_json_objects(out.clone(), extra) ?? out.clone(),
+        .Err(_) => out,
+    }
 }
 
 priv fn sso_register_response(row: std.json.Value, base_url: str, settings: SsoSettings, token: Option<str>) -> str {
@@ -1268,7 +1333,12 @@ priv fn sso_strip_oidc_secret(config_json: str) -> Option<str> {
 pub fn sso_provider_fingerprint(row: std.json.Value) -> str {
     let domain: str = sso_json_str(row.clone(), "domain".clone()) ?? "".clone()
     let issuer: str = sso_json_str(row.clone(), "issuer".clone()) ?? "".clone()
-    let org_id: str = sso_json_str(row.clone(), "organizationId".clone()) ?? "".clone()
+    let org_id_value: Option<std.json.Value> = match sso_json_field(row.clone(), "organizationId".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { Option.Some(.Null) } else { Option.Some(.Str { value: value }) },
+        .Some(.Null) => Option.Some(.Null),
+        .None => Option.None,
+        .Some(_) => Option.Some(.Null),
+    };
     let domain_verified_value: Option<std.json.Value> = match sso_json_field(row.clone(), "domainVerified".clone()) {
         .Some(.Bool { value }) => Option.Some(std.json.Value.Bool { value: value }),
         .Some(.Null) => Option.Some(.Null),
@@ -1296,7 +1366,10 @@ pub fn sso_provider_fingerprint(row: std.json.Value) -> str {
         .None => (),
     }
     mut_first = json_object_entry(mut assembled, mut_first, "issuer".clone(), json_quote(issuer))
-    mut_first = json_object_entry(mut assembled, mut_first, "organizationId".clone(), if org_id.is_empty() { "null".clone() } else { json_quote(org_id) })
+    match org_id_value {
+        .Some(value) => mut_first = json_object_entry(mut assembled, mut_first, "organizationId".clone(), value.encode()),
+        .None => (),
+    }
     match oidc_clean {
         .Some(text) => {
             mut_first = json_object_entry(mut assembled, mut_first, "oidcConfig".clone(), text)
@@ -1429,8 +1502,18 @@ priv fn sso_dns_read_resolv_conf() -> Option<str> needs { std.sys.Fs } {
                 let line: str = raw_line.trim().clone()
                 if line.starts_with("nameserver ".clone()) {
                     let rest: str = line["nameserver ".len..line.len].trim().clone()
-                    if !rest.is_empty() {
-                        return Option.Some("${rest}:53".clone())
+                    let tokens: Vec<str> = rest.split(" ")
+                    if tokens.len() > 0u64 {
+                        let token: str = tokens[0u64].trim().clone()
+                        let valid_ipv4: bool = try {
+                            let _ = std.sys.Ipv4Addr.parse(token.clone())?
+                            true
+                        } catch {
+                            _ => false
+                        };
+                        if valid_ipv4 {
+                            return Option.Some("${token}:53".clone())
+                        }
                     }
                 }
             }
@@ -1440,12 +1523,12 @@ priv fn sso_dns_read_resolv_conf() -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-pub fn sso_dns_build_query(name: str) -> Result<Vec<u8>, AuthError> {
+pub fn sso_dns_build_query(name: str, id: u16) -> Result<Vec<u8>, AuthError> {
     if name.is_empty() || name.len > 253u64 {
         return Result.Err(sso_dns_failure("DNS name is invalid".clone()))
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    out.push_u16_be(0x5353u16)
+    out.push_u16_be(id)
     out.push_u16_be(0x0100u16)
     out.push_u16_be(1u16)
     out.push_u16_be(0u16)
@@ -1503,33 +1586,115 @@ priv fn sso_dns_skip_name(message: [u8], start: u64) -> Option<u64> {
     Option.None
 }
 
-pub fn sso_dns_parse_txt_response(message: [u8]) -> Result<Vec<str>, AuthError> {
+priv fn sso_dns_decode_name(message: [u8], start: u64) -> Option<(str, u64)> {
+    let mut_pos: u64 = start
+    let mut_next: u64 = 0u64
+    let mut_steps: u64 = 0u64
+    let mut_out: str = ""
+    let mut_first: bool = true
+    while mut_pos < message.len && mut_steps < 128u64 {
+        let length: u8 = message[mut_pos]
+        if length == 0u8 {
+            if mut_next == 0u64 {
+                mut_next = mut_pos + 1u64
+            }
+            return Option.Some((mut_out, mut_next))
+        }
+        if (length & 0xc0u8) == 0xc0u8 {
+            if mut_pos + 1u64 >= message.len {
+                return Option.None
+            }
+            let pointer: u64 = ((length & 0x3fu8).to_u64() << 8u8)
+                | message[mut_pos + 1u64].to_u64()
+            if mut_next == 0u64 {
+                mut_next = mut_pos + 2u64
+            }
+            if pointer >= message.len {
+                return Option.None
+            }
+            mut_pos = pointer
+            mut_steps += 1u64
+            continue
+        }
+        if (length & 0xc0u8) != 0u8 || length > 63u8
+            || mut_pos + 1u64 + length.to_u64() > message.len
+        {
+            return Option.None
+        }
+        if !mut_first {
+            mut_out.push(".")
+        }
+        mut_first = false
+        let seg_opt: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(message[mut_pos + 1u64..mut_pos + 1u64 + length.to_u64()])?)
+        } catch {
+            _ => Option.None,
+        };
+        let seg: str = match seg_opt {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        mut_out.push(seg)
+        mut_pos += 1u64 + length.to_u64()
+        mut_steps += 1u64
+    }
+    Option.None
+}
+
+pub fn sso_dns_parse_txt_response(
+    message: [u8],
+    expected_id: u16,
+    expected_name: str,
+) -> Result<Vec<str>, AuthError> {
     if message.len < 12u64 {
         return Result.Err(sso_dns_failure("DNS response is invalid".clone()))
     }
+    let response_id: u16 = (message[0u8].to_u16() << 8u16) | message[1u8].to_u16()
+    if response_id != expected_id {
+        return Result.Err(sso_dns_failure("DNS response ID mismatch".clone()))
+    }
     let flags: u16 = (message[2u8].to_u16() << 8u16) | message[3u8].to_u16()
+    if (flags & 0x8000u16) == 0u16 {
+        return Result.Err(sso_dns_failure("DNS response is not a response".clone()))
+    }
+    if (flags & 0x0200u16) != 0u16 {
+        return Result.Err(sso_dns_failure("DNS response was truncated".clone()))
+    }
     let rcode: u16 = flags & 15u16
+    let qdcount: u16 = (message[4u8].to_u16() << 8u16) | message[5u8].to_u16()
+    let ancount: u16 = (message[6u8].to_u16() << 8u16) | message[7u8].to_u16()
+    if qdcount != 1u16 {
+        return Result.Err(sso_dns_failure("DNS response question count mismatch".clone()))
+    }
+    if ancount.to_u64() > SSO_MAX_DNS_RECORDS {
+        return Result.Err(sso_dns_failure("DNS response has too many records".clone()))
+    }
+    let decoded: (str, u64) = match sso_dns_decode_name(message, 12u64) {
+        .Some(value) => value,
+        .None => return Result.Err(sso_dns_failure("DNS response is invalid".clone())),
+    };
+    let question_name: str = sso_ascii_lower(decoded.0.trim().clone())
+    let expected_question: str = sso_ascii_lower(expected_name.trim().clone())
+    let mut_pos: u64 = decoded.1
+    if mut_pos + 4u64 > message.len {
+        return Result.Err(sso_dns_failure("DNS response is invalid".clone()))
+    }
+    let question_type: u16 = (message[mut_pos].to_u16() << 8u16)
+        | message[mut_pos + 1u64].to_u16()
+    let question_class: u16 = (message[mut_pos + 2u64].to_u16() << 8u16)
+        | message[mut_pos + 3u64].to_u16()
+    if question_name != expected_question || question_type != 16u16
+        || question_class != 1u16
+    {
+        return Result.Err(sso_dns_failure("DNS response question mismatch".clone()))
+    }
+    mut_pos += 4u64
     if rcode != 0u16 {
         return Result.Ok(Vec.new<str>())
     }
-    let qdcount: u16 = (message[4u8].to_u16() << 8u16) | message[5u8].to_u16()
-    let ancount: u16 = (message[6u8].to_u16() << 8u16) | message[7u8].to_u16()
-    let mut_pos: u64 = 12u64
-    let mut_i: u64 = 0u64
-    while mut_i < qdcount.to_u64() {
-        match sso_dns_skip_name(message, mut_pos) {
-            .Some(next) => mut_pos = next,
-            .None => return Result.Err(sso_dns_failure("DNS response is invalid".clone())),
-        }
-        if mut_pos + 4u64 > message.len {
-            return Result.Err(sso_dns_failure("DNS response is invalid".clone()))
-        }
-        mut_pos += 4u64
-        mut_i += 1u64
-    }
     let records: Vec<str> = Vec.new<str>()
     let mut_a: u64 = 0u64
-    while mut_a < ancount.to_u64() && mut_a < SSO_MAX_DNS_RECORDS {
+    while mut_a < ancount.to_u64() {
         match sso_dns_skip_name(message, mut_pos) {
             .Some(next) => mut_pos = next,
             .None => return Result.Err(sso_dns_failure("DNS response is invalid".clone())),
@@ -1548,7 +1713,10 @@ pub fn sso_dns_parse_txt_response(message: [u8]) -> Result<Vec<str>, AuthError> 
             let joined: str = ""
             let mut_cursor: u64 = mut_pos
             let mut_segments: u64 = 0u64
-            while mut_cursor < rdata_end && mut_segments < 256u64 {
+            while mut_cursor < rdata_end {
+                if mut_segments >= 256u64 {
+                    return Result.Err(sso_dns_failure("DNS TXT record has too many segments".clone()))
+                }
                 let seg_len: u8 = message[mut_cursor]
                 mut_cursor += 1u64
                 if mut_cursor + seg_len.to_u64() > rdata_end {
@@ -1582,7 +1750,7 @@ pub fn sso_dns_parse_txt_response(message: [u8]) -> Result<Vec<str>, AuthError> 
 priv fn sso_dns_lookup_live(
     name: str,
     resolver: Option<str>,
-) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { AuthError } {
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { AuthError } {
     let normalized: str = sso_ascii_lower(name.trim().clone())
     let trimmed_name: str = if normalized.ends_with(".".clone()) {
         normalized[0u64..normalized.len - 1u64].clone()
@@ -1621,7 +1789,21 @@ priv fn sso_dns_lookup_live(
         .Ok(value) => value,
         .Err(_) => fail sso_dns_failure("DNS resolver is invalid".clone()),
     };
-    let query: Vec<u8> = sso_dns_build_query(trimmed_name.clone())?
+    let random_result: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(std.sys.Random.bytes(2u64)?)
+    } catch {
+        _ => Result.Err(sso_dns_failure("DNS lookup failed".clone())),
+    };
+    let random_bytes: Vec<u8> = match random_result {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    if random_bytes.len() < 2u64 {
+        fail sso_dns_failure("DNS lookup failed".clone())
+    }
+    let transaction_id: u16 = (random_bytes[0u64].to_u16() << 8u16)
+        | random_bytes[1u64].to_u16()
+    let query: Vec<u8> = sso_dns_build_query(trimmed_name.clone(), transaction_id)?
     let fd_result: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.dial_udp(std.sys.SocketAddr.v4(ipv4, resolver_port))?)
     } catch {
@@ -1695,16 +1877,33 @@ priv fn sso_dns_lookup_live(
     if received == 0u64 || received > 4096u64 {
         fail sso_dns_failure("DNS lookup failed".clone())
     }
-    sso_dns_parse_txt_response(response.view_of())?
+    sso_dns_parse_txt_response(
+        response.view_of(),
+        transaction_id,
+        trimmed_name.clone(),
+    )?
 }
 
 pub layer SsoDnsService.Live(resolver: Option<str>): SsoDnsService needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
+    std.sys.Random,
+    std.sys.Dns,
 } {
     fn lookup_txt(name: str) -> Vec<str> fails { AuthError } {
         sso_dns_lookup_live(name, resolver.clone())?
+    }
+    fn resolve_host(name: str) -> Vec<str> fails { AuthError } {
+        let result: Result<Vec<str>, std.sys.IoError> = try {
+            Result.Ok(std.sys.Dns.resolve(name.clone())?)
+        } catch {
+            _ => Result.Err(std.sys.io_of(std.os.EINVAL, "".clone())),
+        };
+        match result {
+            .Ok(value) => value,
+            .Err(_) => fail sso_dns_failure("DNS lookup failed".clone()),
+        }
     }
 }
 
@@ -1794,6 +1993,134 @@ priv fn sso_validate_endpoint_url(config: Config, name: str, url: str, discovery
     ))
 }
 
+priv fn sso_normalize_endpoint_url(
+    name: str,
+    endpoint: str,
+    issuer: str,
+) -> Result<str, AuthError> {
+    let trimmed: str = endpoint.trim().clone()
+    if trimmed.is_empty() {
+        return Result.Err(sso_map_discovery_error(
+            "discovery_invalid_url".clone(),
+            "The url \"${name}\" must be valid: ${endpoint}".clone(),
+        ))
+    }
+    match oauthp_url_parse(trimmed.clone()) {
+        .Some(parts) => {
+            if parts.scheme != "http" && parts.scheme != "https" {
+                return Result.Err(sso_map_discovery_error(
+                    "discovery_invalid_url".clone(),
+                    "The url \"${name}\" must use the http or https supported protocols: ${endpoint}".clone(),
+                ))
+            }
+            return Result.Ok(parts.href)
+        },
+        .None => (),
+    }
+    let issuer_parts: OAuthUrlParts = match oauthp_url_parse(issuer.clone()) {
+        .Some(parts) => parts,
+        .None => return Result.Err(sso_map_discovery_error(
+            "discovery_invalid_url".clone(),
+            "The url \"${name}\" must be valid: ${endpoint}".clone(),
+        )),
+    };
+    let mut_base_path: str = issuer_parts.path.clone()
+    while mut_base_path.len > 0u64 && mut_base_path.ends_with("/".clone()) {
+        mut_base_path = mut_base_path[0u64..mut_base_path.len - 1u64].clone()
+    }
+    let mut_endpoint_path: str = trimmed
+    while mut_endpoint_path.len > 0u64 && mut_endpoint_path.starts_with("/".clone()) {
+        mut_endpoint_path = mut_endpoint_path[1u64..mut_endpoint_path.len].clone()
+    }
+    let combined: str = "${issuer_parts.origin}${mut_base_path}/${mut_endpoint_path}".clone()
+    match oauthp_url_parse(combined) {
+        .Some(parts) => if parts.scheme == "http" || parts.scheme == "https" {
+            Result.Ok(parts.href)
+        } else {
+            Result.Err(sso_map_discovery_error(
+                "discovery_invalid_url".clone(),
+                "The url \"${name}\" must use the http or https supported protocols: ${endpoint}".clone(),
+            ))
+        },
+        .None => Result.Err(sso_map_discovery_error(
+            "discovery_invalid_url".clone(),
+            "The url \"${name}\" must be valid: ${endpoint}".clone(),
+        )),
+    }
+}
+
+priv fn sso_validate_discovered_endpoint(
+    config: Config,
+    name: str,
+    endpoint: str,
+    issuer: str,
+) -> Result<str, AuthError> {
+    let normalized: str = sso_normalize_endpoint_url(name.clone(), endpoint, issuer)?
+    if !oauthp_trusted_jwks_origin(config.clone(), normalized.clone()) {
+        return Result.Err(sso_map_discovery_error(
+            "discovery_untrusted_origin".clone(),
+            "The ${name} \"${normalized}\" is not trusted by your trusted origins configuration.".clone(),
+        ))
+    }
+    Result.Ok(normalized)
+}
+
+priv fn sso_revalidate_runtime_endpoint(
+    config: Config,
+    name: str,
+    url: str,
+) -> Result<(), AuthError> needs { SsoDnsService } {
+    sso_validate_endpoint_url(config.clone(), name.clone(), url.clone(), false)?
+    let parsed: OAuthUrlParts = match oauthp_url_parse(url.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(sso_map_discovery_error(
+            "discovery_invalid_url".clone(),
+            "The url \"${name}\" must be valid: ${url}".clone(),
+        )),
+    };
+    if oauthp_trusted_jwks_origin(config.clone(), parsed.href.clone()) {
+        return Result.Ok(())
+    }
+    let resolved_result: Result<Vec<str>, AuthError> = try {
+        Result.Ok(SsoDnsService.resolve_host(parsed.hostname.clone())?)
+    } catch {
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    match resolved_result {
+        .Ok(addresses) => {
+            for address in addresses {
+                if oauthp_is_private_hostname(address.clone()) {
+                    return Result.Err(sso_map_discovery_error(
+                        "discovery_private_host".clone(),
+                        "The ${name} host \"${parsed.hostname}\" resolves to a non-publicly-routable address (${address}). If this is an internal IdP, add its origin to trustedOrigins.".clone(),
+                    ))
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    Result.Ok(())
+}
+
+priv fn sso_revalidate_runtime_endpoints(
+    config: Config,
+    oidc: std.json.Value,
+) -> Result<(), AuthError> needs { SsoDnsService } {
+    for pair in [
+        ("tokenEndpoint".clone(), sso_json_str(oidc.clone(), "tokenEndpoint".clone())),
+        ("userInfoEndpoint".clone(), sso_json_str(oidc.clone(), "userInfoEndpoint".clone())),
+        ("jwksEndpoint".clone(), sso_json_str(oidc.clone(), "jwksEndpoint".clone())),
+    ] {
+        match pair.1 {
+            .Some(url) => if !url.is_empty() {
+                sso_revalidate_runtime_endpoint(config.clone(), pair.0.clone(), url)?
+            },
+            .None => (),
+        }
+    }
+    Result.Ok(())
+}
+
 priv fn sso_validate_oidc_endpoint_urls(config: Config, oidc: std.json.Value) -> Result<(), AuthError> {
     for pair in [
         ("authorizationEndpoint".clone(), sso_json_str(oidc.clone(), "authorizationEndpoint".clone())),
@@ -1854,9 +2181,13 @@ priv fn sso_fetch_discovery_document(
     sso_validate_endpoint_url(config.clone(), "discoveryEndpoint".clone(), url.clone(), true)?
     let provider: Provider = sso_http_provider(config.clone(), SSO_DISCOVERY_TIMEOUT_MS, SSO_DISCOVERY_MAX_RESPONSE_BYTES)
     let response_result: Result<http.ClientResponse, AuthError> = try {
-        Result.Ok(social_http_get(provider, url.clone(), Vec.new<KeyValue>())?)
+        Result.Ok(social_http_get_discovery(provider, url.clone(), Vec.new<KeyValue>())?)
     } catch {
-        _ => Result.Err(sso_map_discovery_error("discovery_unexpected_error".clone(), "Unexpected error during discovery".clone())),
+        err => if err.code == "oauth_request_timeout" {
+            Result.Err(sso_map_discovery_error("discovery_timeout".clone(), "Discovery request timed out".clone()))
+        } else {
+            Result.Err(sso_map_discovery_error("discovery_unexpected_error".clone(), "Unexpected error during discovery".clone()))
+        },
     };
     let response: http.ClientResponse = match response_result {
         .Ok(value) => value,
@@ -1928,23 +2259,59 @@ priv fn sso_discover_oidc(
             "Discovered issuer \"${discovered_issuer}\" does not match configured issuer \"${issuer}\"".clone(),
         ))
     }
-    let auth_endpoint: str = sso_json_str(doc.clone(), "authorization_endpoint".clone()) ?? "".clone()
-    let token_endpoint: str = sso_json_str(doc.clone(), "token_endpoint".clone()) ?? "".clone()
-    let jwks_uri: str = sso_json_str(doc.clone(), "jwks_uri".clone()) ?? "".clone()
-    let userinfo_endpoint: Option<str> = sso_json_str(doc.clone(), "userinfo_endpoint".clone())
-    for pair in [
-        ("authorization_endpoint".clone(), auth_endpoint.clone()),
-        ("token_endpoint".clone(), token_endpoint.clone()),
-        ("jwks_uri".clone(), jwks_uri.clone()),
-    ] {
-        sso_validate_endpoint_url(config.clone(), pair.0.clone(), pair.1.clone(), false)?
-    }
-    match userinfo_endpoint.clone() {
+    let raw_auth_endpoint: str = sso_json_str(doc.clone(), "authorization_endpoint".clone()) ?? "".clone()
+    let raw_token_endpoint: str = sso_json_str(doc.clone(), "token_endpoint".clone()) ?? "".clone()
+    let raw_jwks_uri: str = sso_json_str(doc.clone(), "jwks_uri".clone()) ?? "".clone()
+    let auth_endpoint: str = sso_validate_discovered_endpoint(
+        config.clone(),
+        "authorization_endpoint".clone(),
+        raw_auth_endpoint,
+        issuer.clone(),
+    )?
+    let token_endpoint: str = sso_validate_discovered_endpoint(
+        config.clone(),
+        "token_endpoint".clone(),
+        raw_token_endpoint,
+        issuer.clone(),
+    )?
+    let jwks_uri: str = sso_validate_discovered_endpoint(
+        config.clone(),
+        "jwks_uri".clone(),
+        raw_jwks_uri,
+        issuer.clone(),
+    )?
+    let raw_userinfo_endpoint: Option<str> = sso_json_str(doc.clone(), "userinfo_endpoint".clone())
+    let mut_userinfo_endpoint: Option<str> = Option.None
+    match raw_userinfo_endpoint {
         .Some(url) => if !url.is_empty() {
-            sso_validate_endpoint_url(config.clone(), "userinfo_endpoint".clone(), url, false)?
+            let normalized: str = sso_validate_discovered_endpoint(
+                config.clone(),
+                "userinfo_endpoint".clone(),
+                url,
+                issuer.clone(),
+            )?
+            mut_userinfo_endpoint = Option.Some(normalized)
         },
         .None => (),
     }
+    for optional_name in [
+        "revocation_endpoint".clone(),
+        "end_session_endpoint".clone(),
+        "introspection_endpoint".clone(),
+    ] {
+        match sso_json_str(doc.clone(), optional_name.clone()) {
+            .Some(url) => if !url.is_empty() {
+                let _validated: str = sso_validate_discovered_endpoint(
+                    config.clone(),
+                    optional_name.clone(),
+                    url,
+                    issuer.clone(),
+                )?
+            },
+            .None => (),
+        }
+    }
+    let userinfo_endpoint: Option<str> = mut_userinfo_endpoint
     let auth_method: str = match sso_json_str(existing.clone(), "tokenEndpointAuthentication".clone()) {
         .Some(value) => if !value.is_empty() {
             value
@@ -2021,7 +2388,7 @@ priv fn sso_ensure_runtime_discovery(
     config: Config,
     oidc: std.json.Value,
     issuer: str,
-) -> Result<std.json.Value, AuthError> needs { http.Client } {
+) -> Result<std.json.Value, AuthError> needs { http.Client, SsoDnsService } {
     let needs: bool = match sso_json_str(oidc.clone(), "tokenEndpoint".clone()) {
         .Some(value) => value.is_empty(),
         .None => true,
@@ -2033,9 +2400,11 @@ priv fn sso_ensure_runtime_discovery(
         .None => true,
     };
     if !needs {
-        return Result.Ok(oidc.clone())
+        let resolved_existing: std.json.Value = oidc.clone()
+        sso_revalidate_runtime_endpoints(config.clone(), resolved_existing.clone())?
+        return Result.Ok(resolved_existing)
     }
-    let hydrated: std.json.Value = sso_discover_oidc(config, issuer, oidc.clone())?
+    let hydrated: std.json.Value = sso_discover_oidc(config.clone(), issuer, oidc.clone())?
     let out: str = "{"
     let mut_first: bool = true
     match oidc {
@@ -2072,7 +2441,9 @@ priv fn sso_ensure_runtime_discovery(
     }
     out.push("}")
     let _ = mut_first;
-    Result.Ok(social_parse_json(out) ?? .Null)
+    let resolved: std.json.Value = social_parse_json(out) ?? .Null
+    sso_revalidate_runtime_endpoints(config.clone(), resolved.clone())?
+    Result.Ok(resolved)
 }
 
 priv fn sso_oidc_config_value(oidc: std.json.Value, key: str) -> Option<str> {
@@ -2384,7 +2755,10 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
     if settings.providers_limit == 0u64 {
         return sso_forbidden("SSO provider registration is disabled".clone())
     }
-    let count: u64 = sso_provider_count_for_user(call.config.clone(), ctx.user.id.clone())
+    let count: u64 = match sso_provider_count_for_user(call.config.clone(), ctx.user.id.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
     if count >= settings.providers_limit {
         return sso_forbidden("You have reached the maximum number of SSO providers".clone())
     }
@@ -2500,11 +2874,13 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
         _ => false,
     };
     // Validate endpoint URLs early (before discovery).
+    let effective_override: bool = override_user_info || call.config.sso.default_override_user_info
     let raw_config_result: Result<str, str> = sso_oidc_input_to_config(
         oidc_input_value.clone(),
         issuer.clone(),
         settings.clone(),
         Option.None,
+        Option.Some(effective_override),
     );
     let raw_config_text: str = match raw_config_result {
         .Ok(value) => value,
@@ -2552,23 +2928,25 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
             } else {
                 sso_json_field(raw_config.clone(), key.clone())
             };
-            let value: std.json.Value = match mut_value {
-                .Some(v) => v,
-                .None => .Null,
-            };
-            mut_first = json_object_entry(mut out, mut_first, key.clone(), value.encode())
+            match mut_value {
+                .Some(value) => {
+                    mut_first = json_object_entry(mut out, mut_first, key.clone(), value.encode())
+                },
+                .None => (),
+            }
         }
         out.push("}")
         let _ = mut_first;
         mut_final_config = social_parse_json(out) ?? raw_config.clone()
-        // Ensure clientSecret is present for non-private_key_jwt.
-        let auth_method: str = sso_oidc_config_value(mut_final_config.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
-        if auth_method != "private_key_jwt" && sso_oidc_config_value(mut_final_config.clone(), "clientSecret".clone()) is Option.None {
-            return sso_bad_request("clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
-        }
-        if auth_method == "private_key_jwt" {
-            return sso_bad_request("private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
-        }
+    }
+    // Ensure clientSecret is present and reject private_key_jwt for both
+    // discovery and skipDiscovery registrations.
+    let auth_method: str = sso_oidc_config_value(mut_final_config.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
+    if auth_method != "private_key_jwt" && sso_oidc_config_value(mut_final_config.clone(), "clientSecret".clone()) is Option.None {
+        return sso_bad_request("clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
+    }
+    if auth_method == "private_key_jwt" {
+        return sso_bad_request("private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
     }
     let token_prefix: str = if settings.domain_verification_token_prefix.is_empty() {
         SSO_DEFAULT_TOKEN_PREFIX.clone()
@@ -2599,43 +2977,94 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
     }
     create_row.push("}")
     let _ = mut_first2;
-    let created: Option<std.json.Value> = sso_provider_insert(call.config.clone(), create_row.clone())
-    let provider_row: std.json.Value = match created {
-        .Some(value) => value,
-        .None => return credential_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
+    let additional_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_input(
+            body.encode(),
+            "ssoProvider".clone(),
+            call.config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
     };
-    if settings.domain_verification_enabled {
-        let token: str = mut_verification_token.clone() ?? "".clone()
-        let expires_at: str = oauthp_iso_from_ms(oauthp_now_ms() + 3600i64 * 24i64 * 7i64 * 1000i64)
-        let saved_result: Result<Option<Verification>, AuthError> = try {
-            Result.Ok(save_verification_with_config(
-                call.config.clone(),
-                Verification {
-                    id: "".clone(),
-                    identifier: identifier.clone(),
-                    value: token.clone(),
-                    expires_at: expires_at,
-                    created_at: "".clone(),
-                    updated_at: "".clone(),
-                },
-            )?)
-        } catch {
-            _ => Result.Err(sso_err(500u16, "FAILED_TO_CREATE_VERIFICATION".clone(), "Failed to create verification".clone())),
-        };
-        match saved_result {
-            .Ok(.Some(_)) => (),
-            _ => {
-                let _ = sso_provider_delete(call.config.clone(), provider_id.clone());
-                return credential_error(500u16, "FAILED_TO_CREATE_VERIFICATION".clone(), "Failed to create verification".clone())
-            },
-        }
-    }
-    let body_text: str = sso_register_response(
+    let additional_json: str = match additional_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let create_row_merged_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(create_row.clone(), additional_json.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let create_row_merged: str = match create_row_merged_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let tx_result: Result<std.json.Value, AuthError> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> std.json.Value {
+            provide { sql.InTx(tx.id()) } {
+                let provider_row: std.json.Value = sso_provider_insert(call.config.clone(), create_row_merged.clone())?;
+                if settings.domain_verification_enabled {
+                    let token: str = mut_verification_token.clone() ?? "".clone()
+                    let expires_at: str = oauthp_iso_from_ms(oauthp_now_ms() + 3600i64 * 24i64 * 7i64 * 1000i64)
+                    let saved: Option<Verification> = save_verification_with_config(
+                        call.config.clone(),
+                        Verification {
+                            id: "".clone(),
+                            identifier: identifier.clone(),
+                            value: token.clone(),
+                            expires_at: expires_at,
+                            created_at: "".clone(),
+                            updated_at: "".clone(),
+                        },
+                    )?
+                    if saved is Option.None {
+                        fail sso_err(500u16, "FAILED_TO_CREATE_VERIFICATION".clone(), "Failed to create verification".clone())
+                    }
+                }
+                provider_row
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    let provider_row: std.json.Value = match tx_result {
+        .Ok(row) => row,
+        .Err(err) => return error_reply(err),
+    };
+    let response_extra_result: Result<str, AuthError> = try {
+        Result.Ok(project_canonical_additional_output(
+            provider_row.encode(),
+            "ssoProvider".clone(),
+            call.config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let response_extra: str = match response_extra_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let response_base: str = sso_register_response(
         provider_row,
         auth_base_url(call.config.clone()),
         settings,
         mut_verification_token,
     );
+    let response_merged_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(response_base.clone(), response_extra.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let body_text: str = match response_merged_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
     oauthp_json_reply(200u16, body_text)
 }
 
@@ -2649,7 +3078,10 @@ pub fn sso_handle_list(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let all: Vec<std.json.Value> = sso_rows_list(call.config.clone())
+    let all: Vec<std.json.Value> = match sso_rows_list(call.config.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
     let mut_accessible: Vec<std.json.Value> = Vec.new<std.json.Value>()
     for row in all {
         let owner: str = sso_json_str(row.clone(), "userId".clone()) ?? "".clone()
@@ -2673,7 +3105,7 @@ pub fn sso_handle_list(call: Call) -> Reply needs {
             body.push(",")
         }
         mut_first = false
-        body.push(sso_sanitize_provider(row, auth_base_url(call.config.clone())))
+        body.push(sso_sanitize_provider(call.config.clone(), row, auth_base_url(call.config.clone())))
     }
     body.push("]}")
     oauthp_json_reply(200u16, body)
@@ -2705,7 +3137,7 @@ pub fn sso_handle_get(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    oauthp_json_reply(200u16, sso_sanitize_provider(provider, auth_base_url(call.config.clone())))
+    oauthp_json_reply(200u16, sso_sanitize_provider(call.config.clone(), provider, auth_base_url(call.config.clone())))
 }
 
 pub fn sso_handle_update(call: Call) -> Reply needs {
@@ -2740,6 +3172,12 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
         .None | .Some(.Null) => Option.None,
         .Some(value) => Option.Some(value),
     };
+    if oidc_input is Option.Some { .. } {
+        let oidc_value: std.json.Value = oidc_input.clone() ?? .Null
+        if !(oidc_value is .Object { .. }) {
+            return sso_validation_error("[body.oidcConfig] Invalid input: expected object".clone())
+        }
+    }
     let has_saml: bool = match sso_json_field(body.clone(), "samlConfig".clone()) {
         .None | .Some(.Null) => false,
         .Some(_) => true,
@@ -2747,126 +3185,168 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
     if has_saml {
         return sso_bad_request("Cannot update SAML config for a provider without SAML configured".clone())
     }
-    if issuer_opt is Option.None && domain_opt is Option.None && oidc_input is Option.None {
+    let body_text: str = body.encode()
+    let additional_update_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_update(
+            body_text.clone(),
+            "ssoProvider".clone(),
+            call.config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let additional_update: str = match additional_update_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    if issuer_opt is Option.None && domain_opt is Option.None && oidc_input is Option.None && additional_update == "{}" {
         return sso_bad_request("No fields provided for update".clone())
     }
-    let provider: std.json.Value = match sso_check_provider_access(call.config.clone(), ctx.user.id.clone(), provider_id.clone()) {
+    let initial_provider: std.json.Value = match sso_check_provider_access(call.config.clone(), ctx.user.id.clone(), provider_id.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let existing_id: str = sso_json_str(provider.clone(), "id".clone()) ?? "".clone()
-    let existing_issuer: str = sso_json_str(provider.clone(), "issuer".clone()) ?? "".clone()
-    let existing_domain: str = sso_json_str(provider.clone(), "domain".clone()) ?? "".clone()
-    let existing_oidc: Option<std.json.Value> = sso_oidc_parse_row(provider.clone())
-    let mut_update: str = "{"
-    let mut_first: bool = true
-    let mut_identity_changed: bool = false
-    if issuer_opt is Option.Some { .. } {
-        let new_issuer: str = issuer_opt.clone() ?? "".clone()
-        let parts: Option<OAuthUrlParts> = oauthp_url_parse(new_issuer.clone())
-        let valid: bool = match parts {
-            .Some(parsed) => (parsed.scheme == "http" || parsed.scheme == "https") && parsed.hostname.len > 0u64,
-            .None => false,
-        };
-        if !valid {
-            return sso_validation_error("[body.issuer] Invalid input: expected URL".clone())
-        }
-        if new_issuer != existing_issuer {
-            mut_identity_changed = true
-        }
-        mut_first = json_object_entry(mut mut_update, mut_first, "issuer".clone(), json_quote(new_issuer))
-    }
-    if domain_opt is Option.Some { .. } {
-        let new_domain: str = domain_opt.clone() ?? "".clone()
-        mut_first = json_object_entry(mut mut_update, mut_first, "domain".clone(), json_quote(new_domain.clone()))
-        if new_domain != existing_domain {
-            if call.config.sso.domain_verification_enabled {
-                mut_first = json_object_entry(mut mut_update, mut_first, "domainVerified".clone(), "false".clone())
-            }
-        }
-    }
-    if oidc_input is Option.Some { .. } {
-        let current_oidc: std.json.Value = match existing_oidc.clone() {
-            .Some(value) => value,
-            .None => return sso_bad_request("Cannot update OIDC config for a provider that doesn't have OIDC configured".clone()),
-        };
-        let updates: std.json.Value = oidc_input.clone() ?? .Null
-        let target_issuer: str = match issuer_opt.clone() {
-            .Some(value) => value,
-            .None => match sso_json_str(current_oidc.clone(), "issuer".clone()) {
-                .Some(value) => if value.is_empty() { existing_issuer.clone() } else { value },
-                .None => existing_issuer.clone(),
-            },
-        };
-        let merged_result: Result<str, str> = sso_merge_oidc_config(
-            current_oidc.encode(),
-            updates,
-            target_issuer,
-            call.config.sso.clone(),
-        );
-        let merged_text: str = match merged_result {
-            .Ok(value) => value,
-            .Err(message) => return sso_bad_request(message),
-        };
-        let merged: std.json.Value = match social_parse_json(merged_text.clone()) {
-            .Some(value) => value,
-            .None => return sso_bad_request("Invalid OIDC configuration".clone()),
-        };
-        match sso_validate_oidc_endpoint_urls(call.config.clone(), merged.clone()) {
-            .Ok(()) => (),
-            .Err(err) => return error_reply(err),
-        }
-        let auth_method: str = sso_oidc_config_value(merged.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
-        if auth_method != "private_key_jwt" && sso_oidc_config_value(merged.clone(), "clientSecret".clone()) is Option.None {
-            return sso_bad_request("clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
-        }
-        if auth_method == "private_key_jwt" {
-            return sso_bad_request("private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
-        }
-        for field in ["authorizationEndpoint".clone(), "clientId".clone(), "discoveryEndpoint".clone(), "jwksEndpoint".clone(), "tokenEndpoint".clone(), "userInfoEndpoint".clone()] {
-            if sso_json_str(current_oidc.clone(), field.clone()) != sso_json_str(merged.clone(), field.clone()) {
-                mut_identity_changed = true
-            }
-        }
-        mut_first = json_object_entry(mut mut_update, mut_first, "oidcConfig".clone(), json_quote(merged.encode()))
-    }
-    mut_update.push("}")
-    let _ = mut_first;
-    if mut_identity_changed {
-        // Reject identity boundary changes while linked accounts exist.
-        let account_table: str = oauthp_table(call.config.clone(), "account".clone())
-        let provider_col: str = oauthp_column(call.config.clone(), "account".clone(), "providerId".clone(), "providerId".clone())
-        let bind: sql.Val = sso_bind_text(call.config.clone(), "account".clone(), "providerId".clone(), provider_id.clone());
-        let statement: str = "SELECT COUNT(*)::text AS id FROM ${account_table} WHERE ${quote_ident(provider_col)} = ?"
-        let count_result: Result<Option<IdRow>, sql.Error> = try {
-            Result.Ok(sql.query_opt<IdRow>(statement, [bind])?)
-        } catch {
-            _ => Result.Err(sql.Error.Internal),
-        };
-        match count_result {
-            .Ok(.Some(row)) => {
-                let parsed_count: Option<u64> = try {
-                    Option.Some(std.num.parse_u64(row.id.clone())?)
-                } catch {
-                    _ => Option.None,
+    let initial_id: str = sso_json_str(initial_provider, "id".clone()) ?? "".clone()
+    let tx_result: Result<std.json.Value, AuthError> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> std.json.Value {
+            provide { sql.InTx(tx.id()) } {
+                let locked_opt: Option<std.json.Value> = sso_provider_lock_row(
+                    call.config.clone(),
+                    initial_id.clone(),
+                    provider_id.clone(),
+                );
+                let provider: std.json.Value = match locked_opt {
+                    .Some(value) => value,
+                    .None => fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone()),
                 };
-                match parsed_count {
-                    .Some(number) => if number > 0u64 {
-                        return credential_error(409u16, "CONFLICT".clone(), "Cannot change SSO provider identity fields while linked accounts exist".clone())
-                    },
-                    .None => (),
+                let existing_issuer: str = sso_json_str(provider.clone(), "issuer".clone()) ?? "".clone()
+                let existing_domain: str = sso_json_str(provider.clone(), "domain".clone()) ?? "".clone()
+                let existing_oidc: Option<std.json.Value> = sso_oidc_parse_row(provider.clone())
+                let mut_update: str = "{"
+                let mut_first: bool = true
+                let mut_identity_changed: bool = false
+                if issuer_opt is Option.Some { .. } {
+                    let new_issuer: str = issuer_opt.clone() ?? "".clone()
+                    let parts: Option<OAuthUrlParts> = oauthp_url_parse(new_issuer.clone())
+                    let valid: bool = match parts {
+                        .Some(parsed) => (parsed.scheme == "http" || parsed.scheme == "https") && parsed.hostname.len > 0u64,
+                        .None => false,
+                    };
+                    if !valid {
+                        fail sso_err(400u16, "VALIDATION_ERROR".clone(), "[body.issuer] Invalid input: expected URL".clone())
+                    }
+                    if new_issuer != existing_issuer {
+                        mut_identity_changed = true
+                    }
+                    mut_first = json_object_entry(mut mut_update, mut_first, "issuer".clone(), json_quote(new_issuer))
                 }
-            },
-            _ => (),
-        }
-    }
-    let _ = existing_id;
-    if !sso_provider_update(call.config.clone(), provider_id.clone(), mut_update) {
-        return sso_not_found("Provider not found".clone())
-    }
-    match sso_row_get(call.config.clone(), provider_id) {
-        .Some(updated) => oauthp_json_reply(200u16, sso_sanitize_provider(updated, auth_base_url(call.config.clone()))),
-        .None => sso_not_found("Provider not found".clone()),
+                if domain_opt is Option.Some { .. } {
+                    let new_domain: str = domain_opt.clone() ?? "".clone()
+                    mut_first = json_object_entry(mut mut_update, mut_first, "domain".clone(), json_quote(new_domain.clone()))
+                    if new_domain != existing_domain {
+                        if call.config.sso.domain_verification_enabled {
+                            mut_first = json_object_entry(mut mut_update, mut_first, "domainVerified".clone(), "false".clone())
+                        }
+                    }
+                }
+                if oidc_input is Option.Some { .. } {
+                    let current_oidc: std.json.Value = match existing_oidc.clone() {
+                        .Some(value) => value,
+                        .None => fail sso_err(400u16, "BAD_REQUEST".clone(), "Cannot update OIDC config for a provider that doesn't have OIDC configured".clone()),
+                    };
+                    let updates: std.json.Value = oidc_input.clone() ?? .Null
+                    let target_issuer: str = match issuer_opt.clone() {
+                        .Some(value) => value,
+                        .None => match sso_json_str(current_oidc.clone(), "issuer".clone()) {
+                            .Some(value) => if value.is_empty() { existing_issuer.clone() } else { value },
+                            .None => existing_issuer.clone(),
+                        },
+                    };
+                    let merged_result: Result<str, str> = sso_merge_oidc_config(
+                        current_oidc.encode(),
+                        updates,
+                        target_issuer,
+                        call.config.sso.clone(),
+                    );
+                    let merged_text: str = match merged_result {
+                        .Ok(value) => value,
+                        .Err(message) => fail sso_err(400u16, "BAD_REQUEST".clone(), message),
+                    };
+                    let merged: std.json.Value = match social_parse_json(merged_text.clone()) {
+                        .Some(value) => value,
+                        .None => fail sso_err(400u16, "BAD_REQUEST".clone(), "Invalid OIDC configuration".clone()),
+                    };
+                    match sso_validate_oidc_endpoint_urls(call.config.clone(), merged.clone()) {
+                        .Ok(()) => (),
+                        .Err(err) => fail err,
+                    }
+                    let auth_method: str = sso_oidc_config_value(merged.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
+                    if auth_method != "private_key_jwt" && sso_oidc_config_value(merged.clone(), "clientSecret".clone()) is Option.None {
+                        fail sso_err(400u16, "BAD_REQUEST".clone(), "clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
+                    }
+                    if auth_method == "private_key_jwt" {
+                        fail sso_err(400u16, "BAD_REQUEST".clone(), "private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
+                    }
+                    for field in ["authorizationEndpoint".clone(), "clientId".clone(), "discoveryEndpoint".clone(), "jwksEndpoint".clone(), "tokenEndpoint".clone(), "userInfoEndpoint".clone()] {
+                        if sso_json_str(current_oidc.clone(), field.clone()) != sso_json_str(merged.clone(), field.clone()) {
+                            mut_identity_changed = true
+                        }
+                    }
+                    mut_first = json_object_entry(mut mut_update, mut_first, "oidcConfig".clone(), json_quote(merged.encode()))
+                }
+                mut_update.push("}")
+                let _ = mut_first;
+                let merged_update: str = merge_json_objects(mut_update.clone(), additional_update.clone())?
+                if mut_identity_changed {
+                    // Fail closed on DB/count errors; check and update inside the
+                    // same transaction while the provider row is locked.
+                    let account_table: str = oauthp_table(call.config.clone(), "account".clone())
+                    let provider_col: str = oauthp_column(call.config.clone(), "account".clone(), "providerId".clone(), "providerId".clone())
+                    let bind: sql.Val = sso_bind_text(call.config.clone(), "account".clone(), "providerId".clone(), provider_id.clone());
+                    let statement: str = "SELECT COUNT(*)::text AS id FROM ${account_table} WHERE ${quote_ident(provider_col)} = ?"
+                    let count_result: Result<Option<IdRow>, sql.Error> = try {
+                        Result.Ok(sql.query_opt<IdRow>(statement, [bind])?)
+                    } catch {
+                        _ => Result.Err(sql.Error.Internal),
+                    };
+                    let count_row: IdRow = match count_result {
+                        .Ok(.Some(row)) => row,
+                        _ => fail sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
+                    };
+                    let parsed_count: Option<u64> = try {
+                        Option.Some(std.num.parse_u64(count_row.id.clone())?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    let linked_count: u64 = match parsed_count {
+                        .Some(number) => number,
+                        .None => fail sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone()),
+                    };
+                    if linked_count > 0u64 {
+                        fail sso_err(409u16, "CONFLICT".clone(), "Cannot change SSO provider identity fields while linked accounts exist".clone())
+                    }
+                }
+                if !sso_provider_update(call.config.clone(), provider_id.clone(), merged_update) {
+                    fail sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())
+                }
+                match sso_row_get(call.config.clone(), provider_id.clone()) {
+                    .Some(updated) => updated,
+                    .None => fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone()),
+                }
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    match tx_result {
+        .Ok(updated) => oauthp_json_reply(200u16, sso_sanitize_provider(call.config.clone(), updated, auth_base_url(call.config.clone()))),
+        .Err(err) => error_reply(err),
     }
 }
 
@@ -2888,15 +3368,43 @@ pub fn sso_handle_delete(call: Call) -> Reply needs {
         .Some(value) => value,
         .None => return sso_validation_error("[body.providerId] Invalid input: expected string, received undefined".clone()),
     };
-    match sso_check_provider_access(call.config.clone(), ctx.user.id.clone(), provider_id.clone()) {
-        .Ok(_) => (),
+    let initial_provider: std.json.Value = match sso_check_provider_access(call.config.clone(), ctx.user.id.clone(), provider_id.clone()) {
+        .Ok(value) => value,
         .Err(reply) => return reply,
     };
-    let _ = sso_provider_delete_accounts(call.config.clone(), provider_id.clone());
-    if !sso_provider_delete(call.config.clone(), provider_id) {
-        return sso_not_found("Provider not found".clone())
+    let initial_id: str = sso_json_str(initial_provider, "id".clone()) ?? "".clone()
+    let tx_result: Result<bool, AuthError> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                let locked: Option<std.json.Value> = sso_provider_lock_row(
+                    call.config.clone(),
+                    initial_id.clone(),
+                    provider_id.clone(),
+                );
+                if locked is Option.None {
+                    fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone())
+                }
+                let _ = sso_provider_delete_accounts(call.config.clone(), provider_id.clone())?;
+                let deleted: bool = sso_provider_delete(call.config.clone(), provider_id.clone())?;
+                if !deleted {
+                    fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone())
+                }
+                true
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    match tx_result {
+        .Ok(_) => oauthp_json_reply(200u16, "{\"success\":true}".clone()),
+        .Err(err) => error_reply(err),
     }
-    oauthp_json_reply(200u16, "{\"success\":true}".clone())
 }
 
 pub fn sso_handle_request_domain_verification(call: Call) -> Reply needs {
@@ -3233,10 +3741,11 @@ pub fn sso_assign_organization_by_domain(
         .None => return,
     };
     let domain: str = parsed_domains[0u64].clone()
-    let all: Vec<std.json.Value> = sso_rows_list(config.clone())
+    let all: Vec<std.json.Value> = match sso_rows_list(config.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return,
+    };
     let mut_org_ids: Vec<str> = Vec.new<str>()
-    let mut_selected_provider: Option<std.json.Value> = Option.None
-    let mut_selected_pid: str = "".clone()
     for row in all {
         let verified: bool = sso_json_bool(row.clone(), "domainVerified".clone()) ?? false
         if !verified {
@@ -3253,19 +3762,10 @@ pub fn sso_assign_organization_by_domain(
         if !mut_org_ids.contains(org_id.clone()) {
             mut_org_ids.push(org_id.clone())
         }
-        let pid: str = sso_json_str(row.clone(), "providerId".clone()) ?? "".clone()
-        if mut_selected_provider is Option.None || pid < mut_selected_pid {
-            mut_selected_provider = Option.Some(row.clone())
-            mut_selected_pid = pid
-        }
     }
     if mut_org_ids.len() != 1u64 {
         return
     }
-    let selected: std.json.Value = match mut_selected_provider {
-        .Some(value) => value,
-        .None => return,
-    };
     let org_id: str = mut_org_ids[0u64].clone()
     let member_result: Result<Option<MemberRow>, AuthError> = try {
         Result.Ok(org_find_member_by_org_user(config.clone(), org_id.clone(), canonical.id.clone())?)
@@ -3279,7 +3779,6 @@ pub fn sso_assign_organization_by_domain(
     if sso_invitation_pending(config.clone(), org_id.clone(), canonical.email.clone()) {
         return
     }
-    let _ = selected;
     let role: str = if settings.organization_provisioning_default_role == "admin" {
         "admin".clone()
     } else {
@@ -3299,6 +3798,104 @@ priv fn sso_provider_type(row: std.json.Value) -> str {
     }
 }
 
+priv fn sso_default_provider_build(
+    config: Config,
+    entry: DefaultSsoProvider,
+) -> std.json.Value {
+    let oidc_json: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut oidc_json, mut_first, "issuer".clone(), json_quote(entry.issuer.clone()))
+    mut_first = json_object_entry(mut oidc_json, mut_first, "clientId".clone(), json_quote(entry.client_id.clone()))
+    match entry.client_secret.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "clientSecret".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.authorization_endpoint.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "authorizationEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.token_endpoint.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.jwks_endpoint.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "jwksEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.user_info_endpoint.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "userInfoEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.discovery_endpoint.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "discoveryEndpoint".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.token_endpoint_authentication.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpointAuthentication".clone(), json_quote(value)),
+        .None => (),
+    }
+    match entry.pkce.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "pkce".clone(), if value { "true".clone() } else { "false".clone() }),
+        .None => (),
+    }
+    match entry.scopes.clone() {
+        .Some(list) => mut_first = json_object_entry(mut oidc_json, mut_first, "scopes".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match entry.override_user_info.clone() {
+        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "overrideUserInfo".clone(), if value { "true".clone() } else { "false".clone() }),
+        .None => (),
+    }
+    oidc_json.push("}")
+    let _ = mut_first;
+    let row: str = "{"
+    let mut_row_first: bool = true
+    mut_row_first = json_object_entry(mut row, mut_row_first, "providerId".clone(), json_quote(entry.provider_id.clone()))
+    mut_row_first = json_object_entry(mut row, mut_row_first, "issuer".clone(), json_quote(entry.issuer.clone()))
+    mut_row_first = json_object_entry(mut row, mut_row_first, "domain".clone(), json_quote(entry.domain.clone()))
+    mut_row_first = json_object_entry(mut row, mut_row_first, "oidcConfig".clone(), json_quote(oidc_json))
+    if config.sso.domain_verification_enabled {
+        mut_row_first = json_object_entry(mut row, mut_row_first, "domainVerified".clone(), "true".clone())
+    }
+    row.push("}")
+    let _ = mut_row_first;
+    sso_json_parse(row) ?? .Null
+}
+
+priv fn sso_default_provider_by_id(
+    config: Config,
+    provider_id: str,
+) -> Option<std.json.Value> {
+    for entry in config.sso.default_sso.clone() {
+        if entry.provider_id == provider_id {
+            return Option.Some(sso_default_provider_build(config.clone(), entry))
+        }
+    }
+    Option.None
+}
+
+priv fn sso_default_provider_by_domain(
+    config: Config,
+    domain: str,
+) -> Option<std.json.Value> {
+    for entry in config.sso.default_sso.clone() {
+        if sso_domain_matches(domain.clone(), entry.domain.clone()) {
+            return Option.Some(sso_default_provider_build(config.clone(), entry))
+        }
+    }
+    Option.None
+}
+
+priv fn sso_resolve_provider(
+    config: Config,
+    provider_id: str,
+) -> Option<std.json.Value> needs { sql.Db } {
+    match sso_default_provider_by_id(config.clone(), provider_id.clone()) {
+        .Some(value) => Option.Some(value),
+        .None => sso_row_get(config, provider_id),
+    }
+}
+
 pub fn sso_handle_sign_in(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -3309,6 +3906,7 @@ pub fn sso_handle_sign_in(call: Call) -> Reply needs {
     OAuthContext,
     VerificationHooks,
     VerificationCleanup,
+    SsoDnsService,
 } {
     let body: std.json.Value = match sso_parse_body_for_trusted(call.clone()) {
         .Ok(value) => value,
@@ -3431,40 +4029,63 @@ pub fn sso_handle_sign_in(call: Call) -> Reply needs {
     }
     let mut_provider: Option<std.json.Value> = Option.None
     match provider_id_opt.clone() {
-        .Some(pid) => mut_provider = sso_row_get(call.config.clone(), pid),
-        .None => if !mut_org_id.is_empty() {
-            let all: Vec<std.json.Value> = sso_rows_list(call.config.clone())
-            for row in all {
-                if sso_json_str(row.clone(), "organizationId".clone()) == Option.Some(mut_org_id.clone()) {
-                    mut_provider = Option.Some(row.clone())
-                    break
+        .Some(pid) => {
+            match sso_default_provider_by_id(call.config.clone(), pid.clone()) {
+                .Some(value) => mut_provider = Option.Some(value),
+                .None => mut_provider = sso_row_get(call.config.clone(), pid),
+            }
+        },
+        .None => {
+            match domain_opt.clone() {
+                .Some(domain) => {
+                    match sso_default_provider_by_domain(call.config.clone(), domain.clone()) {
+                        .Some(value) => mut_provider = Option.Some(value),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            if mut_provider is Option.None {
+                if !mut_org_id.is_empty() {
+                    let all: Vec<std.json.Value> = match sso_rows_list(call.config.clone()) {
+                        .Ok(value) => value,
+                        .Err(err) => return error_reply(err),
+                    };
+                    for row in all {
+                        if sso_json_str(row.clone(), "organizationId".clone()) == Option.Some(mut_org_id.clone()) {
+                            mut_provider = Option.Some(row.clone())
+                            break
+                        }
+                    }
+                } else {
+                    match domain_opt.clone() {
+                        .Some(domain) => {
+                            let all: Vec<std.json.Value> = match sso_rows_list(call.config.clone()) {
+                                .Ok(value) => value,
+                                .Err(err) => return error_reply(err),
+                            };
+                            let mut_exact: Option<std.json.Value> = Option.None
+                            let mut_match: Option<std.json.Value> = Option.None
+                            for row in all {
+                                let row_domain: str = sso_json_str(row.clone(), "domain".clone()) ?? "".clone()
+                                if row_domain == domain {
+                                    mut_exact = Option.Some(row.clone())
+                                    break
+                                }
+                                if mut_match is Option.None && sso_domain_matches(domain.clone(), row_domain) {
+                                    mut_match = Option.Some(row.clone())
+                                }
+                            }
+                            match mut_exact {
+                                .Some(value) => mut_provider = Option.Some(value),
+                                .None => mut_provider = mut_match,
+                            }
+                        },
+                        .None => (),
+                    }
                 }
             }
         },
-    }
-    if mut_provider is Option.None {
-        match domain_opt.clone() {
-            .Some(domain) => {
-                let all: Vec<std.json.Value> = sso_rows_list(call.config.clone())
-                let mut_exact: Option<std.json.Value> = Option.None
-                let mut_match: Option<std.json.Value> = Option.None
-                for row in all {
-                    let row_domain: str = sso_json_str(row.clone(), "domain".clone()) ?? "".clone()
-                    if row_domain == domain {
-                        mut_exact = Option.Some(row.clone())
-                        break
-                    }
-                    if mut_match is Option.None && sso_domain_matches(domain.clone(), row_domain) {
-                        mut_match = Option.Some(row.clone())
-                    }
-                }
-                match mut_exact {
-                    .Some(value) => mut_provider = Option.Some(value),
-                    .None => mut_provider = mut_match,
-                }
-            },
-            .None => (),
-        }
     }
     let provider: std.json.Value = match mut_provider {
         .Some(value) => value,
@@ -3524,15 +4145,10 @@ pub fn sso_handle_sign_in(call: Call) -> Reply needs {
         .Err(err) => return error_reply(err),
     };
     let scopes: Vec<str> = match scopes_opt.clone() {
-        .Some(list) => if list.len() > 0u64 { list } else {
-            match sso_json_array_strings(oidc.clone(), "scopes".clone()) {
-                .Some(list2) => if list2.len() > 0u64 { list2 } else { SSO_DEFAULT_SCOPES.to_vec() },
-                .None => SSO_DEFAULT_SCOPES.to_vec(),
-            }
-        },
-        .None => match sso_json_array_strings(oidc.clone(), "scopes".clone()) {
-            .Some(list) => if list.len() > 0u64 { list } else { SSO_DEFAULT_SCOPES.to_vec() },
-            .None => SSO_DEFAULT_SCOPES.to_vec(),
+        .Some(list) => list,
+        .None => match sso_json_field(oidc.clone(), "scopes".clone()) {
+            .Some(.List { .. }) => sso_json_array_strings(oidc.clone(), "scopes".clone()) ?? SSO_DEFAULT_SCOPES.to_vec(),
+            _ => SSO_DEFAULT_SCOPES.to_vec(),
         },
     };
     let pkce: bool = sso_json_bool(oidc.clone(), "pkce".clone()) ?? true
@@ -3670,23 +4286,24 @@ priv fn sso_user_info_from_claims(
     };
     let out: str = "{"
     let mut_first: bool = true
-    mut_first = json_object_entry(mut out, mut_first, "id".clone(), sso_json_opt_text(mut_id))
-    mut_first = json_object_entry(mut out, mut_first, "email".clone(), sso_json_opt_text(mut_email))
-    mut_first = json_object_entry(mut out, mut_first, "emailVerified".clone(), if mut_verified { "true".clone() } else { "false".clone() })
-    mut_first = json_object_entry(mut out, mut_first, "name".clone(), sso_json_opt_text(mut_name))
-    mut_first = json_object_entry(mut out, mut_first, "image".clone(), sso_json_opt_text(mut_image))
     match sso_json_field(mapping, "extraFields".clone()) {
         .Some(.Object { keys, values }) => {
+            let reserved: Vec<str> = [
+                "id".clone(), "email".clone(), "emailVerified".clone(),
+                "name".clone(), "image".clone(),
+            ].to_vec()
             let i: u64 = 0u64
             while i < keys.len() && i < values.len() {
                 match values[i].clone() {
                     .Str { value: claim_key } => {
-                        let mapped: Option<std.json.Value> = sso_json_field(raw.clone(), claim_key.clone())
-                        match mapped {
-                            .Some(v) => {
-                                mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), v.encode())
-                            },
-                            .None => (),
+                        if !reserved.contains(keys[i].clone()) {
+                            let mapped: Option<std.json.Value> = sso_json_field(raw.clone(), claim_key.clone())
+                            match mapped {
+                                .Some(v) => {
+                                    mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), v.encode())
+                                },
+                                .None => (),
+                            }
                         }
                     },
                     _ => (),
@@ -3696,6 +4313,11 @@ priv fn sso_user_info_from_claims(
         },
         _ => (),
     }
+    mut_first = json_object_entry(mut out, mut_first, "id".clone(), sso_json_opt_text(mut_id))
+    mut_first = json_object_entry(mut out, mut_first, "email".clone(), sso_json_opt_text(mut_email))
+    mut_first = json_object_entry(mut out, mut_first, "emailVerified".clone(), if mut_verified { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "name".clone(), sso_json_opt_text(mut_name))
+    mut_first = json_object_entry(mut out, mut_first, "image".clone(), sso_json_opt_text(mut_image))
     out.push("}")
     let _ = mut_first;
     social_parse_json(out)
@@ -3719,6 +4341,36 @@ priv fn sso_upstream_link_error_code(code: str) -> str {
     }
 }
 
+priv fn sso_callback_link_error_reply(
+    config: Config,
+    state: OAuthSsoState,
+    err: AuthError,
+) -> Reply {
+    let code: str = err.code.clone()
+    if code == "SSO_PROVIDER_CHANGED" {
+        return sso_redirect_uri_error(config, state, code, Option.Some(err.message.clone()))
+    }
+    if code == "internal_server_error" || code == "unable_to_create_session" || code == "unable_to_create_user" {
+        return sso_redirect_uri_error(config, state, code, Option.None)
+    }
+    let description: Option<str> = if err.status < 500u16 && !err.message.is_empty() {
+        Option.Some(err.message.clone())
+    } else {
+        Option.None
+    };
+    let error_url: Option<str> = match state.error_url.clone() {
+        .Some(value) => Option.Some(value),
+        .None => Option.Some(oauth_default_error_url(config.clone())),
+    };
+    oauth_error_redirect_reply(
+        config,
+        error_url,
+        sso_upstream_link_error_code(code),
+        description,
+        state.headers.clone(),
+    )
+}
+
 priv fn sso_handle_oidc_callback(
     call: Call,
     provider_id_hint: str,
@@ -3736,6 +4388,7 @@ priv fn sso_handle_oidc_callback(
     OAuthProviderService,
     OAuthContext,
     OrganizationServices,
+    SsoDnsService,
 } {
     let config: Config = call.config.clone()
     let query: Vec<OAuthParam> = sso_callback_query_map(call.clone())
@@ -3781,7 +4434,7 @@ priv fn sso_handle_oidc_callback(
             .None => {
                 let base: Option<str> = match state.error_url.clone() {
                     .Some(value) => Option.Some(value),
-                    .None => Option.Some(state.callback_url.clone()),
+                    .None => Option.Some(oauth_default_error_url(config.clone())),
                 };
                 return oauth_error_redirect_reply(
                     config,
@@ -3824,7 +4477,7 @@ priv fn sso_handle_oidc_callback(
             ),
         }
     }
-    let provider: std.json.Value = match sso_row_get(config.clone(), mut_provider_id.clone()) {
+    let provider: std.json.Value = match sso_resolve_provider(config.clone(), mut_provider_id.clone()) {
         .Some(value) => value,
         .None => return sso_redirect_uri_error(
             config,
@@ -4069,53 +4722,9 @@ priv fn sso_handle_oidc_callback(
     let mut_image: Option<str> = sso_json_str(user_info.clone(), "image".clone())
     let mut_email_verified: bool = sso_json_bool(user_info.clone(), "emailVerified".clone()) ?? false
     let raw_profile: std.json.Value = mut_raw_profile.clone() ?? .Null
-    let provider_user_attrs: str = "{"
-    let mut_first: bool = true
-    match user_info {
-        .Object { keys, values } => {
-            let i: u64 = 0u64
-            while i < keys.len() && i < values.len() {
-                if keys[i] != "id" {
-                    mut_first = json_object_entry(mut provider_user_attrs, mut_first, keys[i].clone(), values[i].clone().encode())
-                }
-                i += 1u64
-            }
-        },
-        _ => (),
-    }
-    let _ = mut_first;
-    provider_user_attrs.push("}")
-    let provider_user_json: str = "{\"email\":${json_quote(mut_email.clone())},\"name\":${json_quote(mut_name.clone())},\"image\":${sso_json_opt_text(mut_image.clone())},\"emailVerified\":${if mut_email_verified { "true".clone() } else { "false".clone() }},\"data_json\":${json_quote(raw_profile.encode())},\"attributes\":${provider_user_attrs}}".clone()
-    let account_issuer: str = match mut_verified_payload.clone() {
-        .Some(payload) => sso_json_str(payload, "iss".clone()).unwrap_or(provider_issuer.clone()),
-        .None => provider_issuer.clone(),
-    };
     let trusted_provider: bool = (sso_json_bool(provider.clone(), "domainVerified".clone()) ?? false)
         && sso_validate_email_domain(mut_email.clone(), sso_json_str(provider.clone(), "domain".clone()) ?? "".clone())
     let record_id: str = sso_json_str(provider.clone(), "id".clone()) ?? "".clone()
-    let locked: Option<std.json.Value> = sso_provider_lock_row(
-        config.clone(),
-        record_id,
-        provider_id.clone(),
-    );
-    match locked {
-        .Some(locked_row) => {
-            if !sso_is_current_reference(locked_row, reference.clone()) {
-                return sso_redirect_uri_error(
-                    config,
-                    state.clone(),
-                    "SSO_PROVIDER_CHANGED".clone(),
-                    Option.Some("SSO provider changed while account linking was in progress".clone()),
-                )
-            }
-        },
-        .None => return sso_redirect_uri_error(
-            config,
-            state.clone(),
-            "SSO_PROVIDER_CHANGED".clone(),
-            Option.Some("SSO provider changed while account linking was in progress".clone()),
-        ),
-    }
     let profile_obj: Profile = Profile {
         name: mut_name.clone(),
         email: Option.Some(mut_email.clone()),
@@ -4123,7 +4732,7 @@ priv fn sso_handle_oidc_callback(
         email_verified: mut_email_verified,
         data_json: raw_profile.encode(),
         account_subject: mut_user_id.clone(),
-        user_fields_json: "{}".clone(),
+        user_fields_json: user_info.encode(),
         account_fields_json: "{}".clone(),
     }
     let account_data: OAuthAccountData = OAuthAccountData {
@@ -4172,39 +4781,76 @@ priv fn sso_handle_oidc_callback(
             ..ProviderOptions.default()
         },
     }
-    let result: OAuthUserResult = oauth_sso_complete_authentication(
-        call.clone(),
-        config.clone(),
-        auth_provider,
-        profile_obj,
-        account_data,
-        Option.None,
-        Option.Some(state.callback_url.clone()),
-        request_sign_up,
-        true,
-        trusted_provider,
-        Option.None,
-        Option.None,
-    );
-    if result.error_code is Option.Some { .. } {
-        let code: str = result.error_code.clone() ?? "".clone()
-        if code == "internal_server_error" || code == "unable_to_create_session" || code == "unable_to_create_user" {
-            return sso_redirect_uri_error(config, state.clone(), code, Option.None)
-        }
-        let description: Option<str> = match result.error_status.clone() {
-            .Some(status) => if status < 500u16 { result.error_description.clone() } else { Option.None },
-            .None => Option.None,
-        };
-        let mut_headers: Vec<Header> = state.headers.clone()
-        for header in result.account_headers.clone() {
-            mut_headers.push(header.clone())
-        }
-        let error_url: Option<str> = match state.error_url.clone() {
-            .Some(value) => Option.Some(value),
-            .None => Option.Some(state.callback_url.clone()),
-        };
-        return oauth_error_redirect_reply(config, error_url, sso_upstream_link_error_code(code), description, mut_headers)
-    }
+    let tx_result: Result<OAuthUserResult, AuthError> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> OAuthUserResult {
+            provide { sql.InTx(tx.id()) } {
+                if !record_id.is_empty() {
+                    let locked: Option<std.json.Value> = sso_provider_lock_row(
+                        config.clone(),
+                        record_id.clone(),
+                        provider_id.clone(),
+                    );
+                    let locked_row: std.json.Value = match locked {
+                        .Some(value) => value,
+                        .None => fail sso_err(
+                            409u16,
+                            "SSO_PROVIDER_CHANGED".clone(),
+                            "SSO provider changed while account linking was in progress".clone(),
+                        ),
+                    };
+                    if !sso_is_current_reference(locked_row, reference.clone()) {
+                        fail sso_err(
+                            409u16,
+                            "SSO_PROVIDER_CHANGED".clone(),
+                            "SSO provider changed while account linking was in progress".clone(),
+                        )
+                    }
+                } else if !sso_is_current_reference(provider.clone(), reference.clone()) {
+                    fail sso_err(
+                        409u16,
+                        "SSO_PROVIDER_CHANGED".clone(),
+                        "SSO provider changed while account linking was in progress".clone(),
+                    )
+                }
+                let result: OAuthUserResult = oauth_sso_complete_authentication(
+                    call.clone(),
+                    config.clone(),
+                    auth_provider.clone(),
+                    profile_obj.clone(),
+                    account_data.clone(),
+                    Option.None,
+                    Option.Some(state.callback_url.clone()),
+                    request_sign_up,
+                    true,
+                    trusted_provider,
+                    Option.None,
+                    Option.None,
+                );
+                if result.error_code is Option.Some { .. } {
+                    let code: str = result.error_code.clone() ?? "".clone()
+                    let status: u16 = match result.error_status.clone() {
+                        .Some(value) => value,
+                        .None => 400u16,
+                    };
+                    let message: str = result.error_description.clone() ?? "".clone()
+                    fail sso_err(status, code, message)
+                }
+                result
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    let result: OAuthUserResult = match tx_result {
+        .Ok(value) => value,
+        .Err(err) => return sso_callback_link_error_reply(config, state.clone(), err),
+    };
     let session: Session = match result.session.clone() {
         .Some(value) => value,
         .None => return sso_redirect_uri_error(config, state.clone(), "unable_to_create_session".clone(), Option.None),
@@ -4214,7 +4860,6 @@ priv fn sso_handle_oidc_callback(
         .None => return sso_redirect_uri_error(config, state.clone(), "unable_to_create_user".clone(), Option.None),
     };
     sso_assign_organization_from_provider(config.clone(), user.clone(), provider.clone())
-    sso_assign_organization_by_domain(config.clone(), user.clone())
     let headers_result: Result<Vec<Header>, AuthError> = oauth_session_headers(
         call.clone(),
         config.clone(),
@@ -4257,6 +4902,7 @@ pub fn sso_handle_callback(call: Call) -> Reply needs {
     OAuthProviderService,
     OAuthContext,
     OrganizationServices,
+    SsoDnsService,
 } {
     let mut_provider_id: str = "".clone()
     for param in call.route_params.clone() {
@@ -4296,6 +4942,7 @@ pub fn sso_handle_callback_shared(call: Call) -> Reply needs {
     OAuthProviderService,
     OAuthContext,
     OrganizationServices,
+    SsoDnsService,
 } {
     sso_handle_oidc_callback(call, "".clone(), true)
 }
@@ -4411,11 +5058,55 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         ErrorSpec { code: "FORBIDDEN".clone(), status: 403u16, message: "Forbidden".clone() },
         ErrorSpec { code: "NOT_FOUND".clone(), status: 404u16, message: "Not found".clone() },
         ErrorSpec { code: "BAD_REQUEST".clone(), status: 400u16, message: "Invalid JSON in request body".clone() },
+        ErrorSpec { code: "VALIDATION_ERROR".clone(), status: 400u16, message: "Validation Error".clone() },
         ErrorSpec { code: "CONFLICT".clone(), status: 409u16, message: "Conflict".clone() },
+        ErrorSpec { code: "UNPROCESSABLE_ENTITY".clone(), status: 422u16, message: "Unprocessable Entity".clone() },
+        ErrorSpec { code: "INTERNAL_SERVER_ERROR".clone(), status: 500u16, message: "Internal Server Error".clone() },
+        ErrorSpec { code: "FAILED_TO_CREATE_VERIFICATION".clone(), status: 500u16, message: "Unable to create verification".clone() },
         ErrorSpec { code: "DOMAIN_VERIFIED".clone(), status: 409u16, message: "Domain has already been verified".clone() },
         ErrorSpec { code: "DOMAIN_VERIFICATION_FAILED".clone(), status: 502u16, message: "Domain verification failed".clone() },
         ErrorSpec { code: "SSO_PROVIDER_CHANGED".clone(), status: 409u16, message: "SSO provider changed".clone() },
-        ErrorSpec { code: "UNPROCESSABLE_ENTITY".clone(), status: 422u16, message: "Unprocessable Entity".clone() },
+        ErrorSpec { code: "IDENTIFIER_TOO_LONG".clone(), status: 400u16, message: "Verification identifier exceeds the DNS label limit".clone() },
+        ErrorSpec { code: "NO_PENDING_VERIFICATION".clone(), status: 404u16, message: "No pending domain verification exists".clone() },
+        ErrorSpec { code: "INVALID_DOMAIN".clone(), status: 400u16, message: "Invalid domain".clone() },
+        ErrorSpec { code: "discovery_timeout".clone(), status: 502u16, message: "OIDC discovery timed out".clone() },
+        ErrorSpec { code: "discovery_unexpected_error".clone(), status: 502u16, message: "OIDC discovery failed".clone() },
+        ErrorSpec { code: "discovery_not_found".clone(), status: 400u16, message: "OIDC discovery endpoint not found".clone() },
+        ErrorSpec { code: "discovery_invalid_url".clone(), status: 400u16, message: "Invalid OIDC endpoint URL".clone() },
+        ErrorSpec { code: "discovery_untrusted_origin".clone(), status: 400u16, message: "Untrusted OIDC endpoint origin".clone() },
+        ErrorSpec { code: "discovery_private_host".clone(), status: 400u16, message: "OIDC endpoint host is not publicly routable".clone() },
+        ErrorSpec { code: "discovery_invalid_json".clone(), status: 400u16, message: "OIDC discovery returned invalid data".clone() },
+        ErrorSpec { code: "discovery_incomplete".clone(), status: 400u16, message: "OIDC discovery document is missing required fields".clone() },
+        ErrorSpec { code: "issuer_mismatch".clone(), status: 400u16, message: "OIDC issuer mismatch".clone() },
+        ErrorSpec { code: "oidc_endpoint_redirect".clone(), status: 400u16, message: "OIDC endpoint returned a redirect".clone() },
+        ErrorSpec { code: "invalid_provider".clone(), status: 400u16, message: "Invalid SSO provider".clone() },
+        ErrorSpec { code: "invalid_state".clone(), status: 400u16, message: "Invalid SSO state".clone() },
+        ErrorSpec { code: "invalid_request".clone(), status: 400u16, message: "Invalid SSO request".clone() },
+        ErrorSpec { code: "state_mismatch".clone(), status: 400u16, message: "SSO state mismatch".clone() },
+        ErrorSpec { code: "state_not_found".clone(), status: 400u16, message: "SSO state not found".clone() },
+        ErrorSpec { code: "state_security_mismatch".clone(), status: 400u16, message: "SSO state security mismatch".clone() },
+        ErrorSpec { code: "authorization_code_not_found".clone(), status: 400u16, message: "Authorization code not found".clone() },
+        ErrorSpec { code: "missing_user_info".clone(), status: 400u16, message: "Missing user info".clone() },
+        ErrorSpec { code: "token_not_verified".clone(), status: 400u16, message: "Token not verified".clone() },
+        ErrorSpec { code: "id_token_subject_missing".clone(), status: 400u16, message: "ID token subject missing".clone() },
+        ErrorSpec { code: "id_token_userinfo_subject_mismatch".clone(), status: 400u16, message: "ID token and UserInfo subject mismatch".clone() },
+        ErrorSpec { code: "token_endpoint_not_found".clone(), status: 400u16, message: "Token endpoint not found".clone() },
+        ErrorSpec { code: "jwks_endpoint_not_found".clone(), status: 400u16, message: "JWKS endpoint not found".clone() },
+        ErrorSpec { code: "jwks_fetch_failed".clone(), status: 400u16, message: "JWKS fetch failed".clone() },
+        ErrorSpec { code: "user_info_endpoint_not_found".clone(), status: 400u16, message: "UserInfo endpoint not found".clone() },
+        ErrorSpec { code: "no_private_key_available".clone(), status: 400u16, message: "No private key available".clone() },
+        ErrorSpec { code: "dns_lookup_failed".clone(), status: 502u16, message: "DNS lookup failed".clone() },
+        ErrorSpec { code: "oauth_exchange_failed".clone(), status: 400u16, message: "OAuth token exchange failed".clone() },
+        ErrorSpec { code: "oauth_redirect_refused".clone(), status: 400u16, message: "OAuth redirect refused".clone() },
+        ErrorSpec { code: "discovery_failed".clone(), status: 400u16, message: "OIDC discovery failed".clone() },
+        ErrorSpec { code: "unexpected_discovery_error".clone(), status: 400u16, message: "Unexpected discovery error".clone() },
+        ErrorSpec { code: "internal_server_error".clone(), status: 500u16, message: "Internal Server Error".clone() },
+        ErrorSpec { code: "unable_to_create_session".clone(), status: 400u16, message: "Unable to create session".clone() },
+        ErrorSpec { code: "unable_to_create_user".clone(), status: 400u16, message: "Unable to create user".clone() },
+        ErrorSpec { code: "unable_to_link_account".clone(), status: 400u16, message: "Unable to link account".clone() },
+        ErrorSpec { code: "unable_to_update_account".clone(), status: 400u16, message: "Unable to update account".clone() },
+        ErrorSpec { code: "account_not_linked".clone(), status: 400u16, message: "Account not linked".clone() },
+        ErrorSpec { code: "signup_disabled".clone(), status: 400u16, message: "Sign up disabled".clone() },
     ].to_vec()
     let ops: Vec<Operation> = Vec.new<Operation>()
     ops.push(Operation {
@@ -4435,6 +5126,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         policy: .Session,
         input_type: "SsoEmptyInput".clone(),
         output_type: "SsoProviderListOutput".clone(),
+        errors: errors.clone(),
         ..Operation.default("listSSOProviders", .Get, "/sso/providers")
     })
     ops.push(Operation {
@@ -4444,6 +5136,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         policy: .Session,
         input_type: "SsoGetProviderInput".clone(),
         output_type: "SsoProviderOutput".clone(),
+        errors: errors.clone(),
         ..Operation.default("getSSOProvider", .Get, "/sso/get-provider")
     })
     ops.push(Operation {
@@ -4505,6 +5198,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         policy: .Public,
         input_type: "SsoCallbackQuery".clone(),
         output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
         ..Operation.default("callbackSSO", .Get, "/sso/callback/:providerId")
     })
     ops.push(Operation {
@@ -4514,6 +5208,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         policy: .Public,
         input_type: "SsoCallbackQuery".clone(),
         output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
         ..Operation.default("callbackSSOShared", .Get, "/sso/callback")
     })
     let types: Vec<PublicType> = [
@@ -4616,7 +5311,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         capabilities: [.Database, .Clock, .Random],
         public_types: types,
         operations: ops,
-        errors: Vec.new<ErrorSpec>(),
+        errors: errors.clone(),
         ..Feature.new("sso")
     }
 }
