@@ -364,18 +364,23 @@ async function runPairing(
         let bodyFailed = false;
         let bodyError: unknown;
         try {
-          let peerA = await startSide(
-            pairing.a,
-            pairing.bloodMode,
-            runProfile,
-            url,
-          );
-          let peerB = await startSide(
-            pairing.b,
-            pairing.bloodMode,
-            runProfile,
-            url,
-          );
+          const [resA, resB] = await Promise.allSettled([
+            startSide(pairing.a, pairing.bloodMode, runProfile, url),
+            startSide(pairing.b, pairing.bloodMode, runProfile, url),
+          ]);
+          if (resA.status === "rejected" || resB.status === "rejected") {
+            if (resA.status === "fulfilled") {
+              await resA.value.close().catch(() => {});
+            }
+            if (resB.status === "fulfilled") {
+              await resB.value.close().catch(() => {});
+            }
+            throw resA.status === "rejected"
+              ? resA.reason
+              : (resB as PromiseRejectedResult).reason;
+          }
+          let peerA = resA.value;
+          let peerB = resB.value;
           proxy.setUpstreams({ a: peerA.url, b: peerB.url });
 
           db = new Pool({ connectionString: url, max: 3 });
@@ -479,24 +484,26 @@ async function runPairing(
                 };
               }
               const rotated: Profile = { ...runProfile, keys: nextKeys };
-              const nextA = await startSide(
-                pairing.a,
-                pairing.bloodMode,
-                rotated,
-                url,
-              );
-              let nextB: Peer;
-              try {
-                nextB = await startSide(
-                  pairing.b,
-                  pairing.bloodMode,
-                  rotated,
-                  url,
-                );
-              } catch (error) {
-                await nextA.close().catch(() => {});
-                throw error;
+              const [nextResA, nextResB] = await Promise.allSettled([
+                startSide(pairing.a, pairing.bloodMode, rotated, url),
+                startSide(pairing.b, pairing.bloodMode, rotated, url),
+              ]);
+              if (
+                nextResA.status === "rejected" ||
+                nextResB.status === "rejected"
+              ) {
+                if (nextResA.status === "fulfilled") {
+                  await nextResA.value.close().catch(() => {});
+                }
+                if (nextResB.status === "fulfilled") {
+                  await nextResB.value.close().catch(() => {});
+                }
+                throw nextResA.status === "rejected"
+                  ? nextResA.reason
+                  : (nextResB as PromiseRejectedResult).reason;
               }
+              const nextA = nextResA.value;
+              const nextB = nextResB.value;
               const previousA = peerA;
               const previousB = peerB;
               peerA = nextA;
@@ -562,6 +569,7 @@ async function runPairing(
       {
         migrate: (url: string) => migrateReference(runProfile, url),
         ...(templateKey ? { templateKey } : {}),
+        retainDatabase: false,
       },
     );
   } catch (error) {

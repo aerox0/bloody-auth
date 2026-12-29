@@ -451,8 +451,15 @@ export async function withDatabase<T>(
         options.migrate,
       );
       let cloned = false;
+      const cloneClient = await active.adminPool.connect();
+      let cloneLocked = false;
       try {
-        await active.adminPool.query(
+        await cloneClient.query(
+          "SELECT pg_advisory_lock(hashtext($1)::bigint)",
+          [`clone:${templateName}`],
+        );
+        cloneLocked = true;
+        await cloneClient.query(
           `CREATE DATABASE "${database}" TEMPLATE "${templateName}"`,
         );
         ownedDatabases.add(database);
@@ -461,9 +468,18 @@ export async function withDatabase<T>(
         // Fall back to a fresh database migrated directly when template
         // cloning is unavailable (for example if the template has a
         // lingering connection).
-        await active.adminPool
+        await cloneClient
           .query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
           .catch(() => {});
+      } finally {
+        if (cloneLocked) {
+          await cloneClient
+            .query("SELECT pg_advisory_unlock(hashtext($1)::bigint)", [
+              `clone:${templateName}`,
+            ])
+            .catch(() => {});
+        }
+        cloneClient.release();
       }
       if (!cloned) {
         await active.adminPool.query(`CREATE DATABASE "${database}"`);
@@ -502,11 +518,12 @@ export async function withDatabase<T>(
 
   const cleanupErrors: unknown[] = [];
   const newPeers = [...owner.peers].reverse();
-  for (const peer of newPeers) {
-    try {
-      await peer.close();
-    } catch (error) {
-      cleanupErrors.push(error);
+  const closeResults = await Promise.allSettled(
+    newPeers.map((peer) => peer.close()),
+  );
+  for (const outcome of closeResults) {
+    if (outcome.status === "rejected") {
+      cleanupErrors.push(outcome.reason);
     }
   }
   if (options?.retainDatabase === false) {

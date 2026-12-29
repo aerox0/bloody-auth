@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   mkdir,
@@ -116,7 +116,10 @@ async function collectSourceFiles(root: string, path: string): Promise<string[]>
   return files;
 }
 
+let cachedBloodVersion: string | null = null;
+
 function bloodVersion(): string {
+  if (cachedBloodVersion !== null) return cachedBloodVersion;
   const run = spawnSync("blood", ["--version"], {
     cwd: REPO_ROOT,
     encoding: "utf8",
@@ -137,6 +140,7 @@ function bloodVersion(): string {
   if (version.length === 0) {
     throw new Error("blood --version returned an empty version");
   }
+  cachedBloodVersion = version;
   return version;
 }
 
@@ -156,7 +160,8 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     .map((path) => path.split(sep).join("/"))
     .sort();
   const hash = createHash("sha256");
-  hash.update("bloody-auth-probe-v1\n");
+  hash.update("bloody-auth-probe-v2\n");
+  hash.update(`mode=${process.env.BLOOD_BUILD_RELEASE === "1" ? "release" : "dev"}\n`);
   hash.update(`${bloodVersion()}\n`);
   for (const file of files) {
     const content = await readFile(join(REPO_ROOT, file));
@@ -270,33 +275,67 @@ async function buildProbe(
     `.${name}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
   );
   try {
-    const run = spawnSync(
-      "blood",
-      ["build", definition.entry, "-o", temporary],
-      {
+    const run = await new Promise<{
+      status: number | null;
+      signal: NodeJS.Signals | null;
+      stdout: string;
+      stderr: string;
+      timedOut: boolean;
+    }>((resolveRun, rejectRun) => {
+      const buildArgs = [
+        "build",
+        definition.entry,
+        ...(process.env.BLOOD_BUILD_RELEASE === "1" ? [] : ["--dev"]),
+        "-o",
+        temporary,
+      ];
+      const child = spawn("blood", buildArgs, {
         cwd: REPO_ROOT,
-        encoding: "utf8",
-        timeout: BUILD_TIMEOUT_MS,
-        maxBuffer: 4 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
-          BLOOD_JOBS: process.env.BLOOD_JOBS ?? "2",
+          BLOOD_JOBS: process.env.BLOOD_JOBS ?? "1",
           BLOOD_NO_VERDICT_CACHE:
             process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
         },
-      },
-    );
-    if (run.error) {
+      });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      const appendBounded = (current: string, chunk: Buffer): string =>
+        (current + chunk.toString("utf8")).slice(-16384);
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout = appendBounded(stdout, chunk);
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr = appendBounded(stderr, chunk);
+      });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }, BUILD_TIMEOUT_MS);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        rejectRun(error);
+      });
+      child.once("exit", (status, signal) => {
+        clearTimeout(timer);
+        resolveRun({ status, signal, stdout, stderr, timedOut });
+      });
+    });
+    if (run.timedOut) {
       throw new Error(
-        `Failed to start Blood while building ${definition.entry}: ${run.error.message}`,
+        `Blood build timed out for ${definition.entry} after ${String(BUILD_TIMEOUT_MS)}ms`,
       );
     }
     if (run.status !== 0) {
-      const outputText = `${run.stdout ?? ""}\n${run.stderr ?? ""}`
-        .trim()
-        .slice(-2048);
+      const outputText = `${run.stdout}\n${run.stderr}`.trim().slice(-2048);
       throw new Error(
-        `Blood build failed for ${definition.entry} (status ${String(run.status)}): ${outputText}`,
+        `Blood build failed for ${definition.entry} (status ${String(run.status ?? run.signal)}): ${outputText}`,
       );
     }
     await rename(temporary, output);
