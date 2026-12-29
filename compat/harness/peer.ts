@@ -4363,9 +4363,9 @@ const referenceIdleWorkers = new Map<string, ReferenceWorkerHandle[]>();
 const liveReferenceWorkers = new Set<ReferenceWorkerHandle>();
 const REFERENCE_POOL_MAX_IDLE = (() => {
   const raw = process.env.BLOODY_REFERENCE_POOL_SIZE;
-  if (raw === undefined || raw === "") return 4;
+  if (raw === undefined || raw === "") return 2;
   const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 4;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 2;
 })();
 let closingReferencePool = false;
 
@@ -4391,15 +4391,15 @@ function spawnReferenceWorker(
   envKey: string,
   workerEnv: NodeJS.ProcessEnv,
 ): ReferenceWorkerHandle {
-  const child = spawn(
-    process.execPath,
-    [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"],
-    {
-      cwd: COMPAT_ROOT,
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-      env: workerEnv,
-    },
-  );
+  const isBun = typeof process.versions.bun === "string";
+  const workerArgs = isBun
+    ? ["--smol", fileURLToPath(import.meta.url), "--reference-worker"]
+    : [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"];
+  const child = spawn(process.execPath, workerArgs, {
+    cwd: COMPAT_ROOT,
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    env: workerEnv,
+  });
 
   let exited = false;
   let stderr = "";
@@ -9731,7 +9731,7 @@ async function runReferenceWorker(): Promise<void> {
           };
           pool = new Pool({
             connectionString: workerConfig.databaseUrl,
-            max: 5,
+            max: 4,
           });
           pool.on("error", () => {});
           const database = databaseOption(

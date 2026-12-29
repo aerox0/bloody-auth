@@ -1,4 +1,4 @@
-import { createDecipheriv, createPrivateKey, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
+import { createDecipheriv, createHash, createPrivateKey, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
 import { createRequire as createModuleRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,87 @@ import type { Vector } from "./vectors.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BETTER_AUTH_ROOT = resolve(COMPAT_ROOT, "..", "..", "better-auth");
+
+function rsaModPow(base: bigint, exp: bigint, mod: bigint): bigint {
+  let result = 1n;
+  let b = base % mod;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    e >>= 1n;
+    b = (b * b) % mod;
+  }
+  return result;
+}
+
+function bytesToBigIntBE(bytes: Buffer): bigint {
+  return bytes.length === 0 ? 0n : BigInt(`0x${bytes.toString("hex")}`);
+}
+
+function bigIntToBytesBE(value: bigint, length: number): Buffer {
+  const hex = value.toString(16).padStart(length * 2, "0");
+  return Buffer.from(hex, "hex");
+}
+
+function mgf1(seed: Buffer, length: number, hashAlg: string): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (let counter = 0; total < length; counter += 1) {
+    const c = Buffer.alloc(4);
+    c.writeUInt32BE(counter, 0);
+    const digest = createHash(hashAlg).update(seed).update(c).digest();
+    chunks.push(digest);
+    total += digest.length;
+  }
+  return Buffer.concat(chunks).subarray(0, length);
+}
+
+function rsaPrivateDecryptCompat(
+  keyPem: string,
+  ciphertext: Buffer,
+  mode: "pkcs1" | "oaep",
+  oaepHash = "sha1",
+  mgf1Hash = "sha1",
+): Buffer {
+  const jwk = createPrivateKey(keyPem).export({ format: "jwk" }) as {
+    n?: string;
+    d?: string;
+  };
+  if (!jwk.n || !jwk.d) throw new Error("RSA private key JWK missing n/d");
+  const nBytes = Buffer.from(jwk.n, "base64url");
+  const k = nBytes.length;
+  if (ciphertext.length !== k) throw new Error("RSA ciphertext length mismatch");
+  const em = bigIntToBytesBE(
+    rsaModPow(
+      bytesToBigIntBE(ciphertext),
+      bytesToBigIntBE(Buffer.from(jwk.d, "base64url")),
+      bytesToBigIntBE(nBytes),
+    ),
+    k,
+  );
+  if (mode === "pkcs1") {
+    if (em[0] !== 0x00 || em[1] !== 0x02) throw new Error("RSA PKCS#1 v1.5 invalid header");
+    const sep = em.indexOf(0x00, 2);
+    if (sep < 10) throw new Error("RSA PKCS#1 v1.5 invalid padding");
+    return em.subarray(sep + 1);
+  }
+  const lHash = createHash(oaepHash).update(Buffer.alloc(0)).digest();
+  const hLen = lHash.length;
+  if (em[0] !== 0x00 || k < 2 * hLen + 2) throw new Error("RSA OAEP decoding error");
+  const maskedSeed = em.subarray(1, 1 + hLen);
+  const maskedDb = em.subarray(1 + hLen);
+  const seedMask = mgf1(maskedDb, hLen, mgf1Hash);
+  const seed = Buffer.alloc(hLen);
+  for (let i = 0; i < hLen; i += 1) seed[i] = maskedSeed[i]! ^ seedMask[i]!;
+  const dbMask = mgf1(seed, k - hLen - 1, mgf1Hash);
+  const db = Buffer.alloc(k - hLen - 1);
+  for (let i = 0; i < db.length; i += 1) db[i] = maskedDb[i]! ^ dbMask[i]!;
+  if (!db.subarray(0, hLen).equals(lHash)) throw new Error("RSA OAEP lHash mismatch");
+  let idx = hLen;
+  while (idx < db.length && db[idx] === 0x00) idx += 1;
+  if (idx >= db.length || db[idx] !== 0x01) throw new Error("RSA OAEP separator missing");
+  return db.subarray(idx + 1);
+}
 
 type XmlCryptoModule = {
   SignedXml: new (options: Record<string, unknown>) => {
@@ -416,23 +497,37 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
     const keyPem = String(vector.parameters.privateKeyPem ?? "");
     let cek: Buffer;
     if (encKeyAlg === "http://www.w3.org/2001/04/xmlenc#rsa-1_5") {
-      cek = privateDecrypt(
-        { key: createPrivateKey(keyPem), padding: constants.RSA_PKCS1_PADDING },
-        Buffer.from(encKeyCipher, "base64"),
-      );
+      try {
+        cek = privateDecrypt(
+          { key: createPrivateKey(keyPem), padding: constants.RSA_PKCS1_PADDING },
+          Buffer.from(encKeyCipher, "base64"),
+        );
+      } catch {
+        cek = rsaPrivateDecryptCompat(keyPem, Buffer.from(encKeyCipher, "base64"), "pkcs1");
+      }
     } else {
       if (encKeyAlg === "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p" && mgfHash !== "sha1") {
         throw new Error(`saml rsa-oaep-mgf1p MGF mismatch for ${vector.name}`);
       }
-      cek = privateDecrypt(
-        {
-          key: createPrivateKey(keyPem),
-          padding: constants.RSA_PKCS1_OAEP_PADDING,
-          oaepHash: digestHash,
-          mgf1Hash: mgfHash,
-        } as unknown as Parameters<typeof privateDecrypt>[0],
-        Buffer.from(encKeyCipher, "base64"),
-      );
+      try {
+        cek = privateDecrypt(
+          {
+            key: createPrivateKey(keyPem),
+            padding: constants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: digestHash,
+            mgf1Hash: mgfHash,
+          } as unknown as Parameters<typeof privateDecrypt>[0],
+          Buffer.from(encKeyCipher, "base64"),
+        );
+      } catch {
+        cek = rsaPrivateDecryptCompat(
+          keyPem,
+          Buffer.from(encKeyCipher, "base64"),
+          "oaep",
+          digestHash,
+          mgfHash,
+        );
+      }
     }
     const cipherBytes = Buffer.from(dataCipher, "base64");
     let plaintext: string;

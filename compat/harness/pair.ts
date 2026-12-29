@@ -267,7 +267,7 @@ function caseTraits(casePath: string): CaseTraits {
 
 function pairingConcurrency(): number {
   const raw = process.env.BLOODY_PAIR_CONCURRENCY;
-  if (raw === undefined || raw === "") return 4;
+  if (raw === undefined || raw === "") return 2;
   if (!/^\d+$/.test(raw)) {
     throw new Error(`Unsupported BLOODY_PAIR_CONCURRENCY: ${raw}`);
   }
@@ -378,7 +378,7 @@ async function runPairing(
           );
           proxy.setUpstreams({ a: peerA.url, b: peerB.url });
 
-          db = new Pool({ connectionString: url, max: 4 });
+          db = new Pool({ connectionString: url, max: 3 });
           db.on("error", () => {});
           let page: Page | undefined;
           if (usesBrowser) {

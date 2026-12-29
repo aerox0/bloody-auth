@@ -15,6 +15,7 @@ const PINNED_VERSION = "1.7.31";
 const PINNED_LOCKFILE_SHA256 =
   "438ac013c7b69588b8db05c9d12544c7fbd0d30e92cb45fc6694895a1eef6c37";
 const PINNED_NODE_MAJOR = 26;
+const PINNED_BUN_MAJOR = 1;
 const PINNED_SDK_VERSION = "1.7.31";
 
 export type Pin = {
@@ -184,12 +185,21 @@ export function validatePin(p: Pin): void {
       `Better Auth lockfile drift: expected ${PINNED_LOCKFILE_SHA256}, got ${p.lockfileSha256}`,
     );
   }
-  if (
-    p.nodeVersion !== process.version ||
-    !p.nodeVersion.startsWith(`v${PINNED_NODE_MAJOR}.`)
-  ) {
+  const bunVersion =
+    typeof process.versions.bun === "string" ? process.versions.bun : undefined;
+  const runtimeOk =
+    bunVersion !== undefined
+      ? p.nodeVersion === process.version &&
+        bunVersion.startsWith(`${PINNED_BUN_MAJOR}.`)
+      : p.nodeVersion === process.version &&
+        p.nodeVersion.startsWith(`v${PINNED_NODE_MAJOR}.`);
+  if (!runtimeOk) {
+    const expected =
+      bunVersion !== undefined
+        ? `Bun v${PINNED_BUN_MAJOR}.x (${process.version})`
+        : `v${PINNED_NODE_MAJOR} at ${process.version}`;
     throw new Error(
-      `Node version drift: expected v${PINNED_NODE_MAJOR} at ${process.version}, got ${p.nodeVersion}`,
+      `Node version drift: expected ${expected}, got ${p.nodeVersion}`,
     );
   }
   if (p.sdkVersion !== PINNED_SDK_VERSION) {

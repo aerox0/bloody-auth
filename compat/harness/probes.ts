@@ -281,6 +281,7 @@ async function buildProbe(
         maxBuffer: 4 * 1024 * 1024,
         env: {
           ...process.env,
+          BLOOD_JOBS: process.env.BLOOD_JOBS ?? "2",
           BLOOD_NO_VERDICT_CACHE:
             process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
         },
