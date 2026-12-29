@@ -8,7 +8,6 @@ import type {
   CaseOutcome,
   HostMode,
   PairingLabel,
-  PublicCase,
   PublicReport,
 } from "./report.js";
 
@@ -61,6 +60,7 @@ export type InteractionsContract = {
 export type ExpectedProvenance = {
   betterAuthCommit?: string;
   betterAuthVersion?: string;
+  betterAuthLockfileSha256?: string;
   repositoryCommit?: string;
   bloodVersion?: string;
   bloodCommit?: string;
@@ -73,6 +73,7 @@ export type Conflict = {
   key: CaseKey;
   outcomes: CaseOutcome[];
   profileIds: string[];
+  required?: boolean;
 };
 
 export type StaleReasonCode =
@@ -82,10 +83,14 @@ export type StaleReasonCode =
   | "pin_commit_mismatch"
   | "pin_version_mismatch"
   | "pin_sdk_mismatch"
+  | "pin_node_mismatch"
   | "outcome_count_mismatch"
   | "stale_better_auth_commit"
   | "stale_better_auth_version"
+  | "stale_better_auth_lockfile"
   | "mismatched_better_auth_commit"
+  | "mismatched_better_auth_lockfile"
+  | "mismatched_node_version"
   | "stale_repository_commit"
   | "mismatched_repository_commit"
   | "stale_blood_version"
@@ -190,6 +195,59 @@ const VALID_PAIRINGS = new Set<PairingLabel>([
   "blood/upstream:standalone",
 ]);
 
+const ALLOWED_PUBLISHED_VISIBILITIES = new Set([
+  "public",
+  "server-only",
+  "internal",
+  "private",
+  "client",
+  "package",
+  "option",
+  "provider",
+  "preset",
+  "security-test",
+]);
+
+const ALLOWED_PUBLISHED_METHODS = new Set([
+  "",
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+  "MATRIX",
+  "PAIR",
+  "REJECT",
+  "RACE",
+  "HOST",
+  "REGRESSION",
+]);
+
+const ALLOWED_PUBLISHED_MODES = new Set([
+  "http",
+  "library",
+  "provider",
+  "preset",
+  "option",
+  "allowed-value",
+  "package",
+  "package-subpath",
+  "package-export",
+  "plugin-export",
+  "client-plugin-export",
+  "security-test",
+  "cache-matrix",
+  "cache-matrix-base",
+  "id-naming",
+  "interacting-pair",
+  "rejection-pair",
+  "mixed-race",
+  "host-mode",
+  "regression",
+]);
+
 const SAFE_COMMIT = /^[0-9a-f]{7,64}$/i;
 const SAFE_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const SAFE_POSTGRES_VERSION =
@@ -200,6 +258,22 @@ let cachedInteractions: InteractionsContract | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidCaseKey(value: unknown): value is CaseKey {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.feature === "string" &&
+    typeof value.operation === "string" &&
+    typeof value.visibility === "string" &&
+    typeof value.method === "string" &&
+    typeof value.path === "string" &&
+    typeof value.mode === "string"
+  );
 }
 
 function assertStringArray(
@@ -345,21 +419,8 @@ export function loadInteractions(
 }
 
 export function sanitizeCaseKey(key: CaseKey): CaseKey {
-  if (!isRecord(key)) {
-    throw new TypeError("case key must be an object");
-  }
-  const fields = [
-    "feature",
-    "operation",
-    "visibility",
-    "method",
-    "path",
-    "mode",
-  ] as const;
-  for (const field of fields) {
-    if (typeof key[field] !== "string") {
-      throw new TypeError(`case key field ${field} must be a string`);
-    }
+  if (!isValidCaseKey(key)) {
+    throw new TypeError("case key must be an object with string fields");
   }
   return {
     feature: key.feature,
@@ -571,36 +632,57 @@ function sanitizePublishedValue(
   return pattern.test(value) ? value : placeholder;
 }
 
+function sanitizeExtraConflictKey(key: CaseKey): CaseKey {
+  const clean = sanitizeCaseKey(key);
+  return {
+    feature: "<redacted-extra-key>",
+    operation: "<redacted-extra-key>",
+    visibility: ALLOWED_PUBLISHED_VISIBILITIES.has(clean.visibility)
+      ? clean.visibility
+      : "<redacted-extra-key>",
+    method: ALLOWED_PUBLISHED_METHODS.has(clean.method)
+      ? clean.method
+      : "<redacted-extra-key>",
+    path: "<redacted-extra-key>",
+    mode: ALLOWED_PUBLISHED_MODES.has(clean.mode)
+      ? clean.mode
+      : "<redacted-extra-key>",
+  };
+}
+
 function isValidPublicReportShape(candidate: unknown): candidate is PublicReport {
   if (!isRecord(candidate)) return false;
   if (candidate.schemaVersion !== 1) return false;
-  if (typeof candidate.profileId !== "string" || candidate.profileId.length === 0) {
+  if (!isNonEmptyString(candidate.profileId)) {
     return false;
   }
   if (
     !isRecord(candidate.commits) ||
-    typeof candidate.commits.betterAuth !== "string" ||
-    typeof candidate.commits.repository !== "string" ||
+    !isNonEmptyString(candidate.commits.betterAuth) ||
+    !isNonEmptyString(candidate.commits.repository) ||
+    // Blood 0.0.25 stage-1 archives may omit `#commit`, so "" is allowed.
     typeof candidate.commits.blood !== "string"
   ) {
     return false;
   }
   if (
     !isRecord(candidate.versions) ||
-    typeof candidate.versions.node !== "string" ||
-    typeof candidate.versions.sdk !== "string" ||
-    typeof candidate.versions.betterAuth !== "string" ||
-    typeof candidate.versions.blood !== "string" ||
-    typeof candidate.versions.postgres !== "string"
+    !isNonEmptyString(candidate.versions.node) ||
+    !isNonEmptyString(candidate.versions.sdk) ||
+    !isNonEmptyString(candidate.versions.betterAuth) ||
+    !isNonEmptyString(candidate.versions.blood) ||
+    !isNonEmptyString(candidate.versions.postgres)
   ) {
     return false;
   }
   if (
     !isRecord(candidate.pins) ||
     !isRecord(candidate.pins.betterAuth) ||
-    typeof candidate.pins.betterAuth.commit !== "string" ||
-    typeof candidate.pins.betterAuth.version !== "string" ||
-    typeof candidate.pins.betterAuth.sdkVersion !== "string"
+    !isNonEmptyString(candidate.pins.betterAuth.commit) ||
+    !isNonEmptyString(candidate.pins.betterAuth.version) ||
+    !isNonEmptyString(candidate.pins.betterAuth.lockfileSha256) ||
+    !isNonEmptyString(candidate.pins.betterAuth.nodeVersion) ||
+    !isNonEmptyString(candidate.pins.betterAuth.sdkVersion)
   ) {
     return false;
   }
@@ -637,6 +719,8 @@ export function qualify(
 
   const betterAuthCommits = new Set<string>();
   const betterAuthVersions = new Set<string>();
+  const betterAuthLockfiles = new Set<string>();
+  const nodeVersions = new Set<string>();
   const repositoryCommits = new Set<string>();
   const bloodVersions = new Set<string>();
   const bloodCommits = new Set<string>();
@@ -682,19 +766,36 @@ export function qualify(
     observedProfiles.add(profileId);
     betterAuthCommits.add(rawReport.commits.betterAuth);
     betterAuthVersions.add(rawReport.versions.betterAuth);
+    betterAuthLockfiles.add(rawReport.pins.betterAuth.lockfileSha256);
+    nodeVersions.add(rawReport.versions.node);
     repositoryCommits.add(rawReport.commits.repository);
     bloodVersions.add(rawReport.versions.blood);
     bloodCommits.add(rawReport.commits.blood);
     postgresVersions.add(rawReport.versions.postgres);
 
-    if (rawReport.host !== undefined && VALID_HOSTS.has(rawReport.host)) {
-      observedHosts.add(rawReport.host);
+    let reportHost: HostMode | undefined;
+    if (rawReport.host !== undefined) {
+      if (VALID_HOSTS.has(rawReport.host)) {
+        reportHost = rawReport.host;
+        observedHosts.add(rawReport.host);
+      } else {
+        stale.push({
+          code: "invalid_report_schema",
+          detail: "report contains unrecognized host value",
+          profileIds: [profileId],
+        });
+      }
     }
-    if (
-      rawReport.pairing !== undefined &&
-      VALID_PAIRINGS.has(rawReport.pairing)
-    ) {
-      observedPairings.add(rawReport.pairing);
+    if (rawReport.pairing !== undefined) {
+      if (VALID_PAIRINGS.has(rawReport.pairing)) {
+        observedPairings.add(rawReport.pairing);
+      } else {
+        stale.push({
+          code: "invalid_report_schema",
+          detail: "report contains unrecognized pairing value",
+          profileIds: [profileId],
+        });
+      }
     }
 
     if (rawReport.commits.betterAuth !== rawReport.pins.betterAuth.commit) {
@@ -718,6 +819,13 @@ export function qualify(
         profileIds: [profileId],
       });
     }
+    if (rawReport.versions.node !== rawReport.pins.betterAuth.nodeVersion) {
+      stale.push({
+        code: "pin_node_mismatch",
+        detail: "report versions.node disagrees with pins.betterAuth.nodeVersion",
+        profileIds: [profileId],
+      });
+    }
 
     if (rawReport.commits.betterAuth !== expectedBetterAuthCommit) {
       stale.push({
@@ -730,6 +838,17 @@ export function qualify(
       stale.push({
         code: "stale_better_auth_version",
         detail: "report Better Auth version does not match expected pin",
+        profileIds: [profileId],
+      });
+    }
+    if (
+      expectedProvenance?.betterAuthLockfileSha256 !== undefined &&
+      rawReport.pins.betterAuth.lockfileSha256 !==
+        expectedProvenance.betterAuthLockfileSha256
+    ) {
+      stale.push({
+        code: "stale_better_auth_lockfile",
+        detail: "report Better Auth lockfileSha256 does not match expected pin",
         profileIds: [profileId],
       });
     }
@@ -765,7 +884,7 @@ export function qualify(
     }
     if (
       rawReport.suiteVersion === undefined ||
-      rawReport.suiteVersion.length === 0
+      rawReport.suiteVersion.trim().length === 0
     ) {
       reportsWithoutSuiteVersion += 1;
       stale.push({
@@ -799,38 +918,98 @@ export function qualify(
     let diffCount = 0;
     let errorCount = 0;
     let skipCount = 0;
+    let recordedInvalidCaseSchema = false;
+    const markInvalidCaseSchema = (detail: string): void => {
+      if (recordedInvalidCaseSchema) return;
+      recordedInvalidCaseSchema = true;
+      stale.push({
+        code: "invalid_report_schema",
+        detail,
+        profileIds: [profileId],
+      });
+    };
 
-    for (const rawCase of rawReport.cases as readonly PublicCase[]) {
+    for (const rawCase of rawReport.cases as readonly unknown[]) {
+      if (!isRecord(rawCase) || !isValidCaseKey(rawCase.key)) {
+        markInvalidCaseSchema("report contains malformed case entry");
+        continue;
+      }
       const cleanKey = sanitizeCaseKey(rawCase.key);
       const id = caseKeyId(cleanKey);
-      const validOutcome = VALID_OUTCOMES.has(rawCase.outcome);
-      const outcome: CaseOutcome = validOutcome ? rawCase.outcome : "error";
+
+      const rawOutcome = rawCase.outcome;
+      const validOutcome =
+        typeof rawOutcome === "string" &&
+        VALID_OUTCOMES.has(rawOutcome as CaseOutcome);
+      if (!validOutcome) {
+        markInvalidCaseSchema("report case contains unrecognized outcome");
+      }
+      const outcome: CaseOutcome = validOutcome
+        ? (rawOutcome as CaseOutcome)
+        : "error";
+
+      const differences = Array.isArray(rawCase.differences)
+        ? rawCase.differences
+        : null;
+      if (differences === null) {
+        markInvalidCaseSchema("report case is missing differences array");
+      }
+      const hasValidError =
+        rawCase.error === null || typeof rawCase.error === "string";
+      if (!hasValidError) {
+        markInvalidCaseSchema("report case has invalid error field");
+      }
+
       const lyingMatch =
-        outcome === "match" &&
-        ((Array.isArray(rawCase.differences) && rawCase.differences.length > 0) ||
-          rawCase.error !== null);
+        !validOutcome ||
+        (outcome === "match" &&
+          (differences === null ||
+            differences.length > 0 ||
+            rawCase.error !== null));
 
       if (outcome === "match") matchCount += 1;
       else if (outcome === "difference") diffCount += 1;
       else if (outcome === "skipped") skipCount += 1;
       else errorCount += 1;
 
+      let caseHost: HostMode | undefined;
+      if (rawCase.host !== undefined) {
+        if (
+          typeof rawCase.host === "string" &&
+          VALID_HOSTS.has(rawCase.host as HostMode)
+        ) {
+          caseHost = rawCase.host as HostMode;
+          observedHosts.add(caseHost);
+        } else {
+          markInvalidCaseSchema("report case contains unrecognized host");
+        }
+      }
+
+      let casePairing: PairingLabel | undefined;
+      if (rawCase.pairing !== undefined) {
+        if (
+          typeof rawCase.pairing === "string" &&
+          VALID_PAIRINGS.has(rawCase.pairing as PairingLabel)
+        ) {
+          casePairing = rawCase.pairing as PairingLabel;
+          observedPairings.add(casePairing);
+        } else {
+          markInvalidCaseSchema("report case contains unrecognized pairing");
+        }
+      }
+
+      const effectiveHost = caseHost ?? reportHost;
       const obs: Observation = {
         key: cleanKey,
         outcome,
         profileId,
         lyingMatch,
       };
-      if (rawCase.host !== undefined && VALID_HOSTS.has(rawCase.host)) {
-        obs.host = rawCase.host;
-        observedHosts.add(rawCase.host);
+      if (effectiveHost !== undefined) {
+        obs.host = effectiveHost;
       }
-      if (
-        rawCase.pairing !== undefined &&
-        VALID_PAIRINGS.has(rawCase.pairing)
-      ) {
-        obs.pairing = rawCase.pairing;
-        observedPairings.add(rawCase.pairing);
+      if (casePairing !== undefined) {
+        obs.pairing = casePairing;
       }
 
       const list = observations.get(id);
@@ -862,6 +1041,20 @@ export function qualify(
     stale.push({
       code: "mismatched_better_auth_commit",
       detail: "reports span multiple Better Auth commits",
+      profileIds: allProfiles,
+    });
+  }
+  if (betterAuthLockfiles.size > 1) {
+    stale.push({
+      code: "mismatched_better_auth_lockfile",
+      detail: "reports span multiple Better Auth lockfile hashes",
+      profileIds: allProfiles,
+    });
+  }
+  if (nodeVersions.size > 1) {
+    stale.push({
+      code: "mismatched_node_version",
+      detail: "reports span multiple Node runtime versions",
       profileIds: allProfiles,
     });
   }
@@ -903,8 +1096,34 @@ export function qualify(
       profileIds: allProfiles,
     });
   }
+
+  const seenRequiredIds = new Set<string>();
+  const uniqueRequired: CaseKey[] = [];
+  const derivedRequiredHosts = new Set<"embedded" | "standalone">();
+  for (const rawReq of required) {
+    const clean = sanitizeCaseKey(rawReq);
+    const id = caseKeyId(clean);
+    if (seenRequiredIds.has(id)) continue;
+    seenRequiredIds.add(id);
+    uniqueRequired.push(clean);
+    if (clean.mode === "host-mode" && clean.operation.startsWith("host:")) {
+      const targetHost = clean.operation.slice("host:".length);
+      if (targetHost === "embedded" || targetHost === "standalone") {
+        derivedRequiredHosts.add(targetHost);
+      }
+    }
+  }
+
+  const requiredHostsToVerify = new Set<"embedded" | "standalone">(
+    derivedRequiredHosts,
+  );
   if (expectedProvenance?.requireHosts !== undefined) {
     for (const host of expectedProvenance.requireHosts) {
+      requiredHostsToVerify.add(host);
+    }
+  }
+  if (reports.length > 0) {
+    for (const host of requiredHostsToVerify) {
       if (!observedHosts.has(host)) {
         stale.push({
           code: "missing_host_evidence",
@@ -937,16 +1156,6 @@ export function qualify(
     map[name] = bucket;
   };
 
-  const seenRequiredIds = new Set<string>();
-  const uniqueRequired: CaseKey[] = [];
-  for (const rawReq of required) {
-    const clean = sanitizeCaseKey(rawReq);
-    const id = caseKeyId(clean);
-    if (seenRequiredIds.has(id)) continue;
-    seenRequiredIds.add(id);
-    uniqueRequired.push(clean);
-  }
-
   for (const key of uniqueRequired) {
     const id = caseKeyId(key);
     const obsList = observations.get(id);
@@ -962,10 +1171,28 @@ export function qualify(
       obsList.map((entry) => entry.outcome),
     );
     const hasSkip = distinctOutcomes.has("skipped");
+    let hostAttestationFailed = false;
+    if (key.mode === "host-mode" && key.operation.startsWith("host:")) {
+      const targetHost = key.operation.slice("host:".length);
+      const hasMatchingHost = obsList.some(
+        (entry) =>
+          entry.outcome === "match" &&
+          !entry.lyingMatch &&
+          entry.host === targetHost,
+      );
+      const hasWrongMatchHost = obsList.some(
+        (entry) => entry.outcome === "match" && entry.host !== targetHost,
+      );
+      if (!hasMatchingHost || hasWrongMatchHost) {
+        hostAttestationFailed = true;
+      }
+    }
+
     const hasFailure =
       distinctOutcomes.has("difference") ||
       distinctOutcomes.has("error") ||
-      obsList.some((entry) => entry.lyingMatch);
+      obsList.some((entry) => entry.lyingMatch) ||
+      hostAttestationFailed;
 
     if (distinctOutcomes.size > 1) {
       conflictIds.add(id);
@@ -973,6 +1200,7 @@ export function qualify(
         key,
         outcomes: [...distinctOutcomes].sort() as CaseOutcome[],
         profileIds: sortedUnique(obsList.map((entry) => entry.profileId)),
+        required: true,
       });
     }
 
@@ -1002,12 +1230,13 @@ export function qualify(
         key: obsList[0]!.key,
         outcomes: [...distinctOutcomes].sort() as CaseOutcome[],
         profileIds: sortedUnique(obsList.map((entry) => entry.profileId)),
+        required: false,
       });
     }
   }
 
   const complete =
-    required.length > 0 &&
+    uniqueRequired.length > 0 &&
     reports.length > 0 &&
     gaps.length === 0 &&
     skipped.length === 0 &&
@@ -1095,7 +1324,10 @@ export function publishUncovered(verdict: Verdict): PublishedUncoveredReport {
       skipped: verdict.skipped.map(sanitizeCaseKey),
       failed: verdict.failed.map(sanitizeCaseKey),
       conflicts: verdict.conflicts.map((entry) => ({
-        key: sanitizeCaseKey(entry.key),
+        key:
+          entry.required === true
+            ? sanitizeCaseKey(entry.key)
+            : sanitizeExtraConflictKey(entry.key),
         outcomes: [...entry.outcomes],
         profileIds: safeProfileIds(entry.profileIds),
       })),
@@ -1107,11 +1339,33 @@ export function publishUncovered(verdict: Verdict): PublishedUncoveredReport {
   };
 }
 
+function parseRequireHostsArg(raw: string): ("embedded" | "standalone")[] {
+  const parts = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (parts.length === 0) {
+    throw new Error("--require-hosts must specify at least one host");
+  }
+  const hosts: ("embedded" | "standalone")[] = [];
+  for (const part of parts) {
+    if (part !== "embedded" && part !== "standalone") {
+      throw new Error(
+        `Invalid host in --require-hosts: ${part} (expected embedded or standalone)`,
+      );
+    }
+    hosts.push(part);
+  }
+  return hosts;
+}
+
 async function runCli(argv: readonly string[]): Promise<void> {
   let inventoryPath = resolve(COMPAT_ROOT, "contracts/1.7.31.json");
   let reportsDir: string | undefined;
   let outPath: string | undefined;
   let strict = false;
+  const expected: ExpectedProvenance = {};
+  let hasExpected = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -1121,6 +1375,24 @@ async function runCli(argv: readonly string[]): Promise<void> {
       reportsDir = resolve(argv[++i]!);
     } else if (arg === "--out" && i + 1 < argv.length) {
       outPath = resolve(argv[++i]!);
+    } else if (arg === "--repository-commit" && i + 1 < argv.length) {
+      expected.repositoryCommit = argv[++i]!;
+      hasExpected = true;
+    } else if (arg === "--blood-version" && i + 1 < argv.length) {
+      expected.bloodVersion = argv[++i]!;
+      hasExpected = true;
+    } else if (arg === "--blood-commit" && i + 1 < argv.length) {
+      expected.bloodCommit = argv[++i]!;
+      hasExpected = true;
+    } else if (arg === "--postgres-version" && i + 1 < argv.length) {
+      expected.postgresVersion = argv[++i]!;
+      hasExpected = true;
+    } else if (arg === "--suite-version" && i + 1 < argv.length) {
+      expected.suiteVersion = argv[++i]!;
+      hasExpected = true;
+    } else if (arg === "--require-hosts" && i + 1 < argv.length) {
+      expected.requireHosts = parseRequireHostsArg(argv[++i]!);
+      hasExpected = true;
     } else if (arg === "--strict") {
       strict = true;
     } else {
@@ -1160,7 +1432,11 @@ async function runCli(argv: readonly string[]): Promise<void> {
     }
   }
 
-  const verdict = qualify(required, reports);
+  const verdict = qualify(
+    required,
+    reports,
+    hasExpected ? expected : undefined,
+  );
   const published = publishUncovered(verdict);
   const serialized = `${JSON.stringify(published, null, 2)}\n`;
 

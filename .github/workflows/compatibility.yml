@@ -1,3 +1,5 @@
+# Runner prerequisite: Blood 0.0.25 must be pre-provisioned on PATH
+# (for example via a self-hosted runner or toolchain image carrying blood 0.0.25).
 name: Compatibility Qualification
 
 on:
@@ -16,6 +18,7 @@ env:
   BETTER_AUTH_VERSION: "1.7.31"
   BETTER_AUTH_COMMIT: "4428f08025f4183537a6c29fc924d994a9f974a1"
   BLOOD_VERSION: "0.0.25"
+  POSTGRES_IMAGE: "postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
   BLOOD_NO_VERDICT_CACHE: "1"
   BLOOD_JOBS: "1"
   BLOODY_PAIR_MODE: "all"
@@ -28,7 +31,7 @@ jobs:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
 
-      - name: Verify Blood toolchain
+      - name: Verify Blood 0.0.25 toolchain prerequisite
         run: |
           command -v blood
           blood --version
@@ -43,20 +46,6 @@ jobs:
     name: Compatibility suite, probes, bindings & coverage aggregation
     runs-on: ubuntu-latest
     needs: blood-build-and-unit
-    services:
-      postgres:
-        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ci-ephemeral-postgres-password
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
@@ -89,10 +78,19 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Verify Blood toolchain and PostgreSQL version
+      - name: Provision oxlint for compat lint
         run: |
+          bun add -g oxlint
+          command -v oxlint
+
+      - name: Verify Blood toolchain and pre-pull pinned PostgreSQL 16 image
+        run: |
+          command -v blood
           blood --version
-          PGPASSWORD=ci-ephemeral-postgres-password psql -h 127.0.0.1 -U postgres -d postgres -c "SHOW server_version;" || true
+          docker pull "$POSTGRES_IMAGE"
+          pg_version="$(docker run --rm "$POSTGRES_IMAGE" postgres -V | sed 's/^postgres (PostgreSQL) //')"
+          echo "POSTGRES_VERSION=$pg_version" >> "$GITHUB_ENV"
+          echo "Pinned PostgreSQL server_version: $pg_version"
 
       - name: Install and build pinned Better Auth reference
         working-directory: better-auth
@@ -105,12 +103,6 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
-
-      - name: Clean Blood check and unit tests
-        working-directory: bloody-auth
-        run: |
-          blood check
-          blood test
 
       - name: Lint and typecheck compat harness
         working-directory: bloody-auth/compat
@@ -146,6 +138,10 @@ jobs:
           bun harness/coverage.ts \
             --inventory contracts/1.7.31.json \
             --reports-dir reports/public-reports \
+            --repository-commit "${{ github.sha }}" \
+            --blood-version "$BLOOD_VERSION" \
+            --postgres-version "$POSTGRES_VERSION" \
+            --require-hosts "embedded,standalone" \
             --out reports/coverage-summary.json
 
       - name: Upload redacted compatibility summary

@@ -611,6 +611,177 @@ describe("compatibility coverage qualification", () => {
         (reason) => reason.code === "missing_host_evidence",
       ),
     ).toBe(true);
+
+    // Even WITHOUT expectedProvenance, embedded-only reports cannot attest
+    // host:standalone or pass required host-mode checks.
+    const defaultHostVerdict = qualify(required, embeddedOnly);
+    expect(defaultHostVerdict.complete).toBe(false);
+    expect(
+      defaultHostVerdict.stale.some(
+        (reason) => reason.code === "missing_host_evidence",
+      ),
+    ).toBe(true);
+    expect(
+      defaultHostVerdict.failed.some(
+        (entry) =>
+          entry.mode === "host-mode" && entry.operation === "host:standalone",
+      ),
+    ).toBe(true);
+  });
+
+  it("fails closed on empty provenance, malformed case entries, missing differences, and unrecognized enums", async () => {
+    const inventory = await loadSavedInventory();
+    const required = requiredCases(inventory);
+    const complete = makeCompleteReports(required);
+
+    // Empty commits.blood is allowed (Blood 0.0.25 stage-1 archives omit #commit).
+    const emptyBloodCommit = complete.map((entry) =>
+      makeReport(entry.cases, {
+        profileId: entry.profileId,
+        bloodCommit: "",
+        ...(entry.host !== undefined ? { host: entry.host } : {}),
+        ...(entry.pairing !== undefined ? { pairing: entry.pairing } : {}),
+      }),
+    );
+    expect(qualify(required, emptyBloodCommit).complete).toBe(true);
+
+    // Empty provenance fields must fail closed even without expectedProvenance.
+    const emptyProvenanceVariants: PublicReport[][] = [
+      complete.map((entry) =>
+        makeReport(entry.cases, {
+          profileId: entry.profileId,
+          repositoryCommit: "",
+        }),
+      ),
+      complete.map((entry) =>
+        makeReport(entry.cases, {
+          profileId: entry.profileId,
+          bloodVersion: "",
+        }),
+      ),
+      complete.map((entry) =>
+        makeReport(entry.cases, {
+          profileId: entry.profileId,
+          postgresVersion: "",
+        }),
+      ),
+      complete.map((entry) =>
+        makeReport(entry.cases, {
+          profileId: entry.profileId,
+          pinOverrides: { lockfileSha256: "" },
+        }),
+      ),
+      complete.map((entry) =>
+        makeReport(entry.cases, {
+          profileId: entry.profileId,
+          pinOverrides: { nodeVersion: "" },
+        }),
+      ),
+    ];
+    for (const variant of emptyProvenanceVariants) {
+      const verdict = qualify(required, variant);
+      expect(verdict.complete).toBe(false);
+      expect(
+        verdict.stale.some((reason) => reason.code === "invalid_report_schema"),
+      ).toBe(true);
+    }
+
+    // Mismatched lockfileSha256 across reports must fail closed without expectedProvenance.
+    const mismatchedLockfile = [
+      complete[0]!,
+      makeReport(complete[1]!.cases, {
+        profileId: complete[1]!.profileId,
+        host: "standalone",
+        pairing: "upstream/blood:standalone",
+        pinOverrides: { lockfileSha256: "f".repeat(64) },
+      }),
+    ];
+    const lockfileVerdict = qualify(required, mismatchedLockfile);
+    expect(lockfileVerdict.complete).toBe(false);
+    expect(
+      lockfileVerdict.stale.some(
+        (reason) => reason.code === "mismatched_better_auth_lockfile",
+      ),
+    ).toBe(true);
+
+    // Null / malformed case entry must record invalid_report_schema instead of throwing TypeError.
+    const withNullCase = complete.map((entry, idx) =>
+      idx === 0
+        ? ({
+            ...entry,
+            cases: [null as unknown as PublicCase, ...entry.cases],
+            outcomes: {
+              ...entry.outcomes,
+              total: entry.outcomes.total + 1,
+            },
+          } satisfies PublicReport)
+        : entry,
+    );
+    const nullCaseVerdict = qualify(required, withNullCase);
+    expect(nullCaseVerdict.complete).toBe(false);
+    expect(
+      nullCaseVerdict.stale.some(
+        (reason) => reason.code === "invalid_report_schema",
+      ),
+    ).toBe(true);
+
+    // Match case with missing/non-array differences must fail closed.
+    const withMissingDifferences = complete.map((entry, idx) => {
+      if (idx !== 0) return entry;
+      const cases = entry.cases.map((item, caseIdx) =>
+        caseIdx === 0
+          ? ({
+              ...item,
+              outcome: "match",
+              differences: undefined as unknown as PublicCase["differences"],
+            } satisfies PublicCase)
+          : item,
+      );
+      return makeReport(cases, {
+        profileId: entry.profileId,
+        ...(entry.host !== undefined ? { host: entry.host } : {}),
+        ...(entry.pairing !== undefined ? { pairing: entry.pairing } : {}),
+      });
+    });
+    const missingDiffVerdict = qualify(required, withMissingDifferences);
+    expect(missingDiffVerdict.complete).toBe(false);
+    expect(missingDiffVerdict.failed).toHaveLength(1);
+    expect(
+      missingDiffVerdict.stale.some(
+        (reason) => reason.code === "invalid_report_schema",
+      ),
+    ).toBe(true);
+
+    // Unrecognized outcome, host, and pairing values record invalid_report_schema.
+    const withBadEnums = complete.map((entry, idx) => {
+      if (idx !== 0) return entry;
+      const cases = entry.cases.map((item, caseIdx) =>
+        caseIdx === 0
+          ? ({
+              ...item,
+              outcome: "unknown_outcome" as PublicCase["outcome"],
+              host: "rogue-host" as HostMode,
+              pairing: "rogue/pairing" as PairingLabel,
+            } satisfies PublicCase)
+          : item,
+      );
+      return {
+        ...makeReport(cases, {
+          profileId: entry.profileId,
+          ...(entry.host !== undefined ? { host: entry.host } : {}),
+          ...(entry.pairing !== undefined ? { pairing: entry.pairing } : {}),
+        }),
+        host: "rogue-report-host" as HostMode,
+        pairing: "rogue/report-pairing" as PairingLabel,
+      };
+    });
+    const badEnumsVerdict = qualify(required, withBadEnums);
+    expect(badEnumsVerdict.complete).toBe(false);
+    expect(
+      badEnumsVerdict.stale.some(
+        (reason) => reason.code === "invalid_report_schema",
+      ),
+    ).toBe(true);
   });
 
   it("publishes uncovered keys without secrets or raw data payloads", async () => {
@@ -620,7 +791,16 @@ describe("compatibility coverage qualification", () => {
 
     const secretMarker = "postgresql://user:super_secret_pw@db.internal/auth";
     const cookieMarker = "better-auth.session_token=secret-cookie-value";
-    const partial = complete.map((entry) => {
+    const extraSecretToken = "untrusted_alphanumeric_secret_token_987654";
+    const extraConflictKey: CaseKey = {
+      feature: extraSecretToken,
+      operation: `${extraSecretToken}_${cookieMarker}`,
+      visibility: "untrusted-vis",
+      method: "EVIL",
+      path: `/${secretMarker}`,
+      mode: "untrusted-mode",
+    };
+    const partial = complete.map((entry, idx) => {
       const reduced = entry.cases.slice(2).map((item) => ({
         ...item,
         key: {
@@ -628,6 +808,22 @@ describe("compatibility coverage qualification", () => {
           leakedPayload: cookieMarker,
         } as CaseKey,
       }));
+      reduced.push({
+        key: extraConflictKey,
+        outcome: idx === 0 ? "match" : "difference",
+        differences:
+          idx === 0
+            ? []
+            : [
+                {
+                  action: 0,
+                  path: "actions/0/status",
+                  kind: "status",
+                  detail: "conflict",
+                },
+              ],
+        error: null,
+      });
       return makeReport(reduced, {
         profileId: entry.profileId,
         postgresVersion: secretMarker,
@@ -637,6 +833,7 @@ describe("compatibility coverage qualification", () => {
     const verdict = qualify(required, partial, expectedProvenance());
     expect(verdict.complete).toBe(false);
     expect(verdict.gaps.length).toBeGreaterThan(0);
+    expect(verdict.conflicts.length).toBeGreaterThan(0);
 
     const published = publishUncovered(verdict);
     const serialized = JSON.stringify(published);
@@ -644,8 +841,20 @@ describe("compatibility coverage qualification", () => {
     expect(serialized).not.toContain("super_secret_pw");
     expect(serialized).not.toContain(cookieMarker);
     expect(serialized).not.toContain("leakedPayload");
+    expect(serialized).not.toContain(extraSecretToken);
+    expect(serialized).not.toContain("untrusted-vis");
+    expect(serialized).not.toContain("untrusted-mode");
     expect(published.complete).toBe(false);
     expect(published.uncovered.gaps.length).toBe(verdict.gaps.length);
+    expect(published.uncovered.conflicts).toHaveLength(1);
+    expect(published.uncovered.conflicts[0]!.key).toEqual({
+      feature: "<redacted-extra-key>",
+      operation: "<redacted-extra-key>",
+      visibility: "<redacted-extra-key>",
+      method: "<redacted-extra-key>",
+      path: "<redacted-extra-key>",
+      mode: "<redacted-extra-key>",
+    });
     for (const gap of published.uncovered.gaps) {
       expect(Object.keys(gap).sort()).toEqual([
         "feature",
