@@ -3053,8 +3053,9 @@ it("user lifecycle freshAge zero deletes stale sessions", { timeout: 600_000 }, 
 // Chunked session_data/account_data cookies are all expired on deletion.
 it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }, async () => {
   await runPair(userLifecycleChunkedProfile, async (s) => {
-    const email = uniqueEmail("chunked");
-    const bigNote = "n".repeat(5000);
+    // 1. Chunked session_data cookies fit within Blood's 8 KiB MAX_HEAD and are all expired on delete.
+    const email = uniqueEmail("chunked-session");
+    const bigNote = "n".repeat(3600);
     const user = await signUp(s, s.a, email, "Chunked-Pass-123", {
       publicNote: bigNote,
     });
@@ -3065,13 +3066,36 @@ it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }
     );
     expect(sessionChunks.length).toBeGreaterThanOrEqual(2);
 
+    const deletedSessionUser = await jsonPost(
+      s.a,
+      s.profile.origin,
+      "/delete-user",
+      {},
+      { cookie: cookieHeaderFrom(user.cookies) },
+    );
+    expect(deletedSessionUser.status, deletedSessionUser.text).toBe(200);
+    expect(deletedSessionUser.body).toEqual({
+      success: true,
+      message: "User deleted",
+    });
+    expectExpiredSessionCookies(deletedSessionUser.cookies);
+    for (const chunkName of sessionChunks) {
+      expectExpiredCookie(deletedSessionUser.cookies, chunkName);
+    }
+    expect(await physicalUser(s, s.profile, email)).toBeUndefined();
+
+    // 2. Chunked account_data cookies fit within Blood's 8 KiB MAX_HEAD and are all expired on delete.
+    const accountEmail = uniqueEmail("chunked-account");
+    const accountUser = await signUp(s, s.a, accountEmail, "Chunked-Pass-123", {
+      publicNote: "short",
+    });
     const accountSet = (await s.a.direct("accountCookie.set", {
       data: {
         id: "synthetic-chunk-account",
         accountId: "synthetic-chunk-account-id",
         providerId: "github",
-        userId: user.userId,
-        payload: "z".repeat(5000),
+        userId: accountUser.userId,
+        payload: "z".repeat(3600),
       },
     })) as { headers: string[] };
     expect(accountSet.headers.length).toBeGreaterThanOrEqual(2);
@@ -3085,7 +3109,7 @@ it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }
       (pair) => pair.slice(0, pair.indexOf("=")),
     );
     expect(accountChunkNames.some((name) => name.startsWith("better-auth.account_data."))).toBe(true);
-    const combinedCookie = `${cookieHeaderFrom(user.cookies)}; ${accountChunks.join("; ")}`;
+    const combinedCookie = `${cookieHeaderFrom(accountUser.cookies)}; ${accountChunks.join("; ")}`;
 
     const deleted = await jsonPost(
       s.a,
@@ -3100,13 +3124,10 @@ it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }
       message: "User deleted",
     });
     expectExpiredSessionCookies(deleted.cookies);
-    for (const chunkName of sessionChunks) {
-      expectExpiredCookie(deleted.cookies, chunkName);
-    }
     for (const chunkName of accountChunkNames) {
       expectExpiredCookie(deleted.cookies, chunkName);
     }
-    expect(await physicalUser(s, s.profile, email)).toBeUndefined();
+    expect(await physicalUser(s, s.profile, accountEmail)).toBeUndefined();
   });
 });
 

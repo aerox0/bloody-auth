@@ -118,7 +118,7 @@ function startupToml(overrides: {
     `id_generation = ${JSON.stringify(idGeneration)}`,
     "session_expires_in = 604800",
     "max_body_bytes = 1048576",
-    `max_header_bytes = ${overrides.maxHeaderBytes ?? 16384}`,
+    `max_header_bytes = ${overrides.maxHeaderBytes ?? 8192}`,
     ...pluginLines,
     ...(overrides.authExtra ?? []),
     "",
@@ -261,10 +261,10 @@ describe("host startup validation", () => {
   );
 
   it(
-    "rejects configured header caps other than the fixed 16384-byte host cap",
+    "rejects configured header caps other than the fixed 8192-byte host cap",
     { timeout: 120_000 },
     async () => {
-      for (const maxHeaderBytes of [4096, 8192, 16385]) {
+      for (const maxHeaderBytes of [4096, 8193, 16384]) {
         const result = await runStartup(
           startupToml({ maxHeaderBytes }),
           startupEnv(),
@@ -281,11 +281,11 @@ describe("host startup validation", () => {
   );
 
   it(
-    "accepts the documented 16384-byte header cap past configuration validation",
+    "accepts the documented 8192-byte header cap past configuration validation",
     { timeout: 120_000 },
     async () => {
       const result = await runStartup(
-        startupToml({ maxHeaderBytes: 16384 }),
+        startupToml({ maxHeaderBytes: 8192 }),
         startupEnv(),
       );
       expect(result.exitCode).not.toBeNull();

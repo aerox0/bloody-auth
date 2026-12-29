@@ -151,7 +151,6 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     ...(await collectSourceFiles(REPO_ROOT, "server")),
     ...(await collectSourceFiles(REPO_ROOT, "settings")),
     ...(await collectSourceFiles(REPO_ROOT, "tools")),
-    ...(await collectSourceFiles(REPO_ROOT, "vendor/http")),
     ...(await collectSourceFiles(REPO_ROOT, "compat/probes")),
   ]
     .map((path) => path.split(sep).join("/"))
