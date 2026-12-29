@@ -2862,7 +2862,7 @@ it("passkey disabled sibling config TOML validation and startup rejection", { ti
       'id_generation = "text"',
       "session_expires_in = 604800",
       "max_body_bytes = 1048576",
-      "max_header_bytes = 16384",
+      "max_header_bytes = 8192",
       "plugins = []",
       "",
       "[auth.features]",

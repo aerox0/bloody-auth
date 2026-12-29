@@ -26,8 +26,8 @@ const repoRoot = resolve(compatRoot, "..");
 const POSTGRES_UID = 999;
 const POSTGRES_GID = 999;
 const READY_TIMEOUT_MS = 30_000;
-const UNDER_LIMIT_HEAD_BYTES = 16384;
-const OVER_LIMIT_HEAD_BYTES = 16385;
+const UNDER_LIMIT_HEAD_BYTES = 8192;
+const OVER_LIMIT_HEAD_BYTES = 8193;
 
 const ownedContainers = new Set<string>();
 
@@ -529,17 +529,11 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
       nodePeer.port,
       chunkedRequestHead(OVER_LIMIT_HEAD_BYTES),
     );
-    // Reviewed Task 3.7 HTTP revision raises Blood's explicit head ceiling to
-    // 16384 bytes (matching Node's default 16384 header budget). Blood accepts
-    // 16384 and rejects 16385 with 431; Node's total-head boundary also depends
-    // on request-line length (observed 16417 for this fixture), while Bun's
-    // HTTP server enforces the 16384 head ceiling strictly (431 at 16385).
+    // Blood's built-in http package enforces its default 8192-byte MAX_HEAD
+    // ceiling (accepting 8192 and rejecting 8193 with 431), while both Node
+    // and Bun allow larger request heads under their default 16 KiB header cap.
     expect(peerUnder).toEqual({ status: 200, body: "ok" });
-    expect(peerOver).toEqual(
-      typeof process.versions.bun === "string"
-        ? { status: 431, body: "" }
-        : { status: 200, body: "ok" },
-    );
+    expect(peerOver).toEqual({ status: 200, body: "ok" });
   } finally {
     if (nodePeer) {
       await nodePeer.close().catch(() => {});

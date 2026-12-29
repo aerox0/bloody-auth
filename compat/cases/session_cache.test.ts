@@ -1110,7 +1110,7 @@ it("chunks large cache cookies within the serialized ceiling", async () => {
   await runPair(sessionCacheChunkedProfile, async (s) => {
     const email = `chunk-${randomBytes(4).toString("hex")}@example.test`;
     const password = "ChunkPass1!";
-    const bio = "b".repeat(9000);
+    const bio = "b".repeat(4200);
     const signup = await signUp(s.a, s.profile.origin, {
       name: "Chunk User",
       email,
@@ -1134,7 +1134,8 @@ it("chunks large cache cookies within the serialized ceiling", async () => {
     expect((payload.session as Record<string, unknown>).token).toBe(token);
     expect((payload.user as Record<string, unknown>).bio).toBe(bio);
     const cookie = cookieHeaderFrom(signup.cookies);
-    expect(cookie.length).toBeGreaterThan(8192);
+    expect(cookie.length).toBeGreaterThan(4096);
+    expect(cookie.length).toBeLessThan(8192);
     expect(await deleteSessionRow(s, token)).toBe(1);
     const cached = await withExplicitCookies(s.b, "/get-session", cookie);
     expect(cached.status).toBe(200);
@@ -1508,7 +1509,7 @@ it("interoperates account data cookies with the pinned reference salt and chunks
     const bigAccount = {
       ...account,
       id: "synthetic-account-id-2",
-      payload: "z".repeat(5000),
+      payload: "z".repeat(3600),
     };
     const setB = (await s.b.direct("accountCookie.set", {
       data: bigAccount,

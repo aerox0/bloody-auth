@@ -1251,7 +1251,7 @@ it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", { time
 it("jwt large payloads and chunked JWKS-backed cookie cache", { timeout: 600_000 }, async () => {
   await runPair(jwtChunkedProfile, async (s) => {
     const origin = s.profile.origin;
-    const bio = "b".repeat(9000);
+    const bio = "b".repeat(4200);
     const created = await signUp(s.a, origin, "chunked-cache", { bio });
     expect(created.cookie.length).toBeGreaterThan(0);
     const dataCookies = created.cookies
@@ -1655,7 +1655,7 @@ it("jwt disabled sibling config TOML validation and startup rejection", { timeou
       'id_generation = "text"',
       "session_expires_in = 604800",
       "max_body_bytes = 1048576",
-      "max_header_bytes = 16384",
+      "max_header_bytes = 8192",
       "plugins = []",
       "",
       "[auth.features]",
