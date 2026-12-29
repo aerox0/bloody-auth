@@ -32,12 +32,12 @@ Complete every check below before shifting live traffic or deploying a new host 
    - Confirm you can restore the backup into an isolated scratch instance.
 
 4. **Run Non-Mutating Preflight CLI Checks**
-   - Validate configuration, environment references, and PostgreSQL connectivity without binding any public listener or running migrations:
+   - Validate configuration, environment references, and `DATABASE_URL` syntax without opening network sockets, binding any public listener, or running migrations:
      ```sh
      bloody_auth_admin check /etc/bloody-auth/config.toml
      ```
      Expected: exit status `0` with a JSON `CheckSummary` (`ok: true`, `basePath`, `schema`, `idGeneration`, `adminEnabled`, `publicOperations`) and zero secrets in stdout/stderr.
-   - Inspect PostgreSQL schema alignment and confirm zero pending drift:
+   - Verify live PostgreSQL connectivity, inspect schema alignment, and confirm zero pending drift:
      ```sh
      bloody_auth_schema check /etc/bloody-auth/config.toml
      bloody_auth_schema preview /etc/bloody-auth/config.toml

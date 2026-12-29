@@ -2418,7 +2418,7 @@ describe("rolling deployment and rollback rehearsals", () => {
             // immediately occupy the sole connection slot for roleName so the
             // next checkout hits real PostgreSQL connection exhaustion.
             await adminPool.query(
-              `SELECT pg_terminate_backend(pid)
+              `SELECT pg_terminate_backend(pid, 2000)
                  FROM pg_stat_activity
                 WHERE datname = current_database()
                   AND usename = $1`,
