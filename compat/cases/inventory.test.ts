@@ -776,6 +776,32 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/allow_private_ips/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/direct\/facade|direct and facade/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/MCP\/CIMD/i);
+    expect(matrix.claimBoundary.oauthProvider).toMatch(/Plan 05 Tasks 5\.9\/5\.10/i);
+    expect(matrix.claimBoundary.oauthProvider).not.toMatch(
+      /CIMD remains uncovered|resources\/CIMD remain uncovered|CIMD\/backchannel-logout behavior is not implemented/i,
+    );
+    const matrixText = JSON.stringify(matrix);
+    for (const stale of [
+      /CIMD remains uncovered/i,
+      /CIMD remain uncovered/i,
+      /resources\/CIMD remain uncovered/i,
+      /CIMD\/backchannel-logout behavior is not implemented/i,
+      /CIMD[^.]{0,40}uncovered\/not claimed/i,
+    ]) {
+      expect(matrixText, String(stale)).not.toMatch(stale);
+    }
+    const oauth2CoveredRows = matrix.rows.filter(
+      (row) =>
+        row.feature === "oauth-provider" &&
+        row.operation.startsWith("oauth2") &&
+        row.status === "covered",
+    );
+    expect(oauth2CoveredRows.length).toBeGreaterThanOrEqual(8);
+    for (const row of oauth2CoveredRows) {
+      expect(row.notes, row.operation).toMatch(/Task 5\.9/i);
+      expect(row.notes, row.operation).toMatch(/Task 5\.10/i);
+      expect(row.notes, row.operation).not.toMatch(/resources\/CIMD remain uncovered/i);
+    }
     const mcpCimdRows = matrix.rows.filter((row) => row.feature === "mcp" || row.feature === "cimd");
     expect(mcpCimdRows.length).toBeGreaterThanOrEqual(14);
     for (const row of mcpCimdRows) {
