@@ -106,6 +106,7 @@ type NextJsIntegrationModule = {
     PUT(request: Request): Promise<Response>;
     DELETE(request: Request): Promise<Response>;
   };
+  nextCookies(): { id: string };
 };
 
 type SvelteKitIntegrationModule = {
@@ -128,6 +129,7 @@ type SvelteKitIntegrationModule = {
     url: string,
     options: { baseURL?: string; basePath?: string },
   ): boolean;
+  sveltekitCookies(getRequestEvent: () => unknown): { id: string };
 };
 
 type SolidStartIntegrationModule = {
@@ -216,6 +218,16 @@ async function loadIntegrations(): Promise<LoadedIntegrations> {
           pathToFileURL(compatRequire.resolve("react-dom/server")).href
         ) as Promise<LoadedIntegrations["reactDomServer"]>,
       ]);
+      if (nextJs.nextCookies().id !== "next-cookies") {
+        throw new Error("Unexpected better-auth/next-js nextCookies plugin id");
+      }
+      if (
+        svelteKit.sveltekitCookies(() => undefined).id !== "sveltekit-cookies"
+      ) {
+        throw new Error(
+          "Unexpected better-auth/svelte-kit sveltekitCookies plugin id",
+        );
+      }
       if (tanstack.tanstackStartCookies().id !== "tanstack-start-cookies") {
         throw new Error("Unexpected better-auth/tanstack-start plugin id");
       }
@@ -572,7 +584,7 @@ export async function createSsrFixture(
         };
       },
       async renderPage(cookieHeader, options) {
-        const headers = new Headers({ RSC: "1" });
+        const headers = new Headers();
         if (cookieHeader) headers.set("cookie", cookieHeader);
         const { session, setCookies } = await fetchSsrSession(
           headers,

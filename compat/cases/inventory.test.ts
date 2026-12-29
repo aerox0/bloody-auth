@@ -1014,7 +1014,10 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.bindings).toMatch(/node.*next-js.*svelte-kit.*solid-start.*tanstack-start.*tanstack-start-solid/i);
     expect(matrix.claimBoundary.bindings).toMatch(/Set-Cookie/i);
     expect(matrix.claimBoundary.bindings).toMatch(/without comma-combining/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/parseSetCookieHeader/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/without installing full framework server runtimes/i);
     expect(matrix.claimBoundary.bindings).toMatch(/compat\/cases\/bindings\.test\.ts/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Bindings\/SSR disclosures:/i);
     expect(matrix.claimBoundary.bindings).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.bindings).not.toMatch(/later Plan|later protocol|deferred to later/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/openAPI/i);

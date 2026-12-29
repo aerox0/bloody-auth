@@ -452,6 +452,7 @@ scenario(
       );
       expect(pendingMfa.user).toBeNull();
       expect(pendingMfa.twoFactorPending).toBe(true);
+      expect(pendingMfa.twoFactorMethods.length).toBeGreaterThan(0);
 
       // Complete 2FA challenge against s.b to verify cross-host two_factor cookie interop.
       await routeBrowser(s, s.b);
@@ -501,12 +502,36 @@ scenario(
     ).toBe(true);
 
     // D. Hydration and refetch timing across backend switches (s.a -> s.b).
+    //    Reset browser state and establish a fresh session cleanly so this
+    //    step is completely self-contained and independent of Step C.
+    await resetBrowserContext(s);
+    const hydrationSignInRes = await postJson(s.a, origin, "/sign-in/email", {
+      email: regularFixture.user.email,
+      password: regularFixture.user.password,
+    });
+    expect(hydrationSignInRes.status).toBe(200);
+    const hydrationSetCookies = hydrationSignInRes.headers.getSetCookie();
+    const hydrationCookieHeader =
+      cookieHeaderFromSetCookies(hydrationSetCookies);
+    await s.page.context().addCookies(
+      hydrationSetCookies.map((raw) => {
+        const pair = raw.split(";")[0] ?? "";
+        const eq = pair.indexOf("=");
+        return {
+          name: pair.slice(0, eq).trim(),
+          value: pair.slice(eq + 1).trim(),
+          url: origin,
+          httpOnly: /;\s*httponly\b/i.test(raw),
+        };
+      }),
+    );
+
     await routeBrowser(s, s.b);
     const ssrSessionRes = await getJson(
       s.b,
       origin,
       "/get-session",
-      regularUser.cookie,
+      hydrationCookieHeader,
     );
     expect(ssrSessionRes.status).toBe(200);
     const ssrSession = (await ssrSessionRes.json()) as {
@@ -528,7 +553,7 @@ scenario(
       origin,
       "/update-user",
       { name: updatedName },
-      regularUser.cookie,
+      hydrationCookieHeader,
     );
     expect(updateRes.status).toBe(200);
 
@@ -548,6 +573,13 @@ scenario(
     const origin = s.profile.origin;
     const fixture = s.profile.fixture();
     const seeded = await createUserViaHttp(s.a, origin, fixture.user);
+
+    const cookieForwardingIntegrations = new Set<SsrIntegrationName>([
+      "next-js",
+      "svelte-kit",
+      "tanstack-start",
+      "tanstack-start-solid",
+    ]);
 
     for (const integration of SSR_INTEGRATIONS) {
       const ssr = await createSsrFixture(integration as SsrIntegrationName, s);
@@ -575,14 +607,15 @@ scenario(
           "better-auth.session_data",
           "better-auth.dont_remember",
         ]);
-        if (signInRes.forwardedCookies) {
+        if (cookieForwardingIntegrations.has(integration)) {
+          expect(signInRes.forwardedCookies).toBeDefined();
           const expectedOrder = signInRes.setCookies.map(
             (header) => header.split("=")[0]?.trim() ?? "",
           );
-          expect(signInRes.forwardedCookies.map((c) => c.name)).toEqual(
+          expect(signInRes.forwardedCookies!.map((c) => c.name)).toEqual(
             expectedOrder,
           );
-          for (const forwarded of signInRes.forwardedCookies) {
+          for (const forwarded of signInRes.forwardedCookies!) {
             expect(forwarded.value.length).toBeGreaterThan(0);
             expect(forwarded.options.httpOnly).toBe(true);
             expect(forwarded.options.path).toBe("/");
@@ -639,6 +672,12 @@ scenario(
           { description: `${integration}: client stays in sync after refetch` },
         );
         expect(synced.user?.email).toBe(fixture.user.email);
+        if (integration === "svelte-kit") {
+          const svelteDomUser = await s.page
+            .locator("[data-svelte-user]")
+            .getAttribute("data-svelte-user");
+          expect(svelteDomUser).toBe(fixture.user.email);
+        }
         await clientBinding.unmount();
 
         // 4. Sign out through the SSR integration hitting s.b and prove all three
@@ -662,6 +701,18 @@ scenario(
         ]);
         for (const cookie of signOutRes.setCookies) {
           expect(cookie.toLowerCase()).toContain("max-age=0");
+        }
+        if (cookieForwardingIntegrations.has(integration)) {
+          expect(signOutRes.forwardedCookies).toBeDefined();
+          const expectedSignOutOrder = signOutRes.setCookies.map(
+            (header) => header.split("=")[0]?.trim() ?? "",
+          );
+          expect(signOutRes.forwardedCookies!.map((c) => c.name)).toEqual(
+            expectedSignOutOrder,
+          );
+          for (const forwarded of signOutRes.forwardedCookies!) {
+            expect(forwarded.options.maxAge).toBe(0);
+          }
         }
 
         // 5. After sign-out, applying the cleared cookies or bypassing cookie cache

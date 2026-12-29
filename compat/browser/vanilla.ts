@@ -486,12 +486,6 @@ function createBindingController(bindingName, createAuthClient, organizationClie
       if (res?.data && res.data.redirect && typeof res.data.url === "string") {
         meta.redirectUrl = res.data.url;
       }
-      if (res?.data && res.data.twoFactorRedirect) {
-        meta.twoFactorPending = true;
-        if (Array.isArray(res.data.twoFactorMethods)) {
-          meta.twoFactorMethods = res.data.twoFactorMethods.map((m) => String(m));
-        }
-      }
       publish();
       return { data: res?.data ?? null, error: null };
     },
