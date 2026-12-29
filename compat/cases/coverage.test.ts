@@ -782,6 +782,23 @@ describe("compatibility coverage qualification", () => {
         (reason) => reason.code === "invalid_report_schema",
       ),
     ).toBe(true);
+
+    // Non-string suiteVersion must fail closed as invalid_report_schema instead of throwing.
+    const withNonStringSuiteVersion = complete.map((entry, idx) =>
+      idx === 0
+        ? ({
+            ...entry,
+            suiteVersion: 12345 as unknown as string,
+          } satisfies PublicReport)
+        : entry,
+    );
+    const nonStringSuiteVerdict = qualify(required, withNonStringSuiteVersion);
+    expect(nonStringSuiteVerdict.complete).toBe(false);
+    expect(
+      nonStringSuiteVerdict.stale.some(
+        (reason) => reason.code === "invalid_report_schema",
+      ),
+    ).toBe(true);
   });
 
   it("publishes uncovered keys without secrets or raw data payloads", async () => {

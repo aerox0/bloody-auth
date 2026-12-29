@@ -264,6 +264,15 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+const CASE_KEY_FIELDS = [
+  "feature",
+  "operation",
+  "visibility",
+  "method",
+  "path",
+  "mode",
+] as const;
+
 function isValidCaseKey(value: unknown): value is CaseKey {
   if (!isRecord(value)) return false;
   return (
@@ -274,6 +283,16 @@ function isValidCaseKey(value: unknown): value is CaseKey {
     typeof value.path === "string" &&
     typeof value.mode === "string"
   );
+}
+
+function isCleanCaseKey(value: unknown): value is CaseKey {
+  if (!isValidCaseKey(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== CASE_KEY_FIELDS.length) return false;
+  for (const field of CASE_KEY_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(value, field)) return false;
+  }
+  return true;
 }
 
 function assertStringArray(
@@ -702,6 +721,12 @@ function isValidPublicReportShape(candidate: unknown): candidate is PublicReport
   ) {
     return false;
   }
+  if (
+    candidate.suiteVersion !== undefined &&
+    typeof candidate.suiteVersion !== "string"
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -1101,7 +1126,7 @@ export function qualify(
   const uniqueRequired: CaseKey[] = [];
   const derivedRequiredHosts = new Set<"embedded" | "standalone">();
   for (const rawReq of required) {
-    const clean = sanitizeCaseKey(rawReq);
+    const clean = isCleanCaseKey(rawReq) ? rawReq : sanitizeCaseKey(rawReq);
     const id = caseKeyId(clean);
     if (seenRequiredIds.has(id)) continue;
     seenRequiredIds.add(id);
