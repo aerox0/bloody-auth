@@ -1,0 +1,291 @@
+namespace bloody_auth
+
+// Pure Blood XML Encryption decryption for SAML EncryptedAssertion:
+// RSA-PKCS1v1.5 / RSA-OAEP (SHA-1 and SHA-256) key transport and
+// AES-128/192/256-CBC or AES-128/256-GCM content encryption. Unsupported
+// algorithms fail closed. Functional interoperability only; crypto unaudited.
+
+pub const SAML_XENC_NS: str = "http://www.w3.org/2001/04/xmlenc#"
+pub const SAML_XENC11_NS: str = "http://www.w3.org/2009/xmlenc11#"
+
+pub const SAML_XENC_RSA_PKCS1: str =
+    "http://www.w3.org/2001/04/xmlenc#rsa-1_5"
+pub const SAML_XENC_RSA_OAEP: str =
+    "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"
+pub const SAML_XENC_RSA_OAEP_SHA256: str =
+    "http://www.w3.org/2009/xmlenc11#rsa-oaep"
+pub const SAML_XENC_AES128_CBC: str =
+    "http://www.w3.org/2001/04/xmlenc#aes128-cbc"
+pub const SAML_XENC_AES192_CBC: str =
+    "http://www.w3.org/2001/04/xmlenc#aes192-cbc"
+pub const SAML_XENC_AES256_CBC: str =
+    "http://www.w3.org/2001/04/xmlenc#aes256-cbc"
+pub const SAML_XENC_AES128_GCM: str =
+    "http://www.w3.org/2009/xmlenc11#aes128-gcm"
+pub const SAML_XENC_AES192_GCM: str =
+    "http://www.w3.org/2009/xmlenc11#aes192-gcm"
+pub const SAML_XENC_AES256_GCM: str =
+    "http://www.w3.org/2009/xmlenc11#aes256-gcm"
+
+priv fn saml_xmlenc_find_descendant(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    local: str,
+    ns: str,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    for child in node.children {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if child_node.kind == 1u8 && child_node.local == local && child_node.ns == ns {
+            out.push(child)
+        }
+        let nested: Vec<u64> = saml_xmlenc_find_descendant(doc.clone(), child, local.clone(), ns.clone())
+        for entry in nested {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+pub fn saml_xmlenc_decrypt_assertion(
+    response_xml: str,
+    private_key_pem: str,
+    max_bytes: u64,
+) -> Result<str, str> {
+    let doc: SamlXmlDoc = match saml_xml_parse(response_xml, max_bytes, 64u64) {
+        .Ok(value) => value,
+        .Err(message) => return Result.Err(message),
+    };
+    let root: SamlXmlNode = doc.nodes[doc.root].clone()
+    if root.local != "Response".clone() || root.ns != "urn:oasis:names:tc:SAML:2.0:protocol".clone() {
+        return Result.Err("SAML response root is invalid".clone())
+    }
+    let encrypted_assertions: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        doc.root,
+        "EncryptedAssertion".clone(),
+        "urn:oasis:names:tc:SAML:2.0:assertion".clone(),
+    );
+    if encrypted_assertions.len() != 1u64 {
+        return Result.Err("SAML EncryptedAssertion is missing or duplicated".clone())
+    }
+    let encrypted_idx: u64 = encrypted_assertions[0u64].clone()
+    let encrypted_data_nodes: Vec<u64> = saml_xmlenc_find_descendant(
+        doc.clone(),
+        encrypted_idx,
+        "EncryptedData".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if encrypted_data_nodes.len() != 1u64 {
+        return Result.Err("SAML EncryptedData is missing or duplicated".clone())
+    }
+    let encrypted_data_idx: u64 = encrypted_data_nodes[0u64].clone()
+    let data_methods: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        encrypted_data_idx,
+        "EncryptionMethod".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if data_methods.len() != 1u64 {
+        return Result.Err("SAML EncryptedData EncryptionMethod is invalid".clone())
+    }
+    let data_alg: str = match saml_xml_attr(doc.nodes[data_methods[0u64].clone()].clone(), "Algorithm".clone()) {
+        .Some(value) => value,
+        .None => return Result.Err("SAML data encryption algorithm is missing".clone()),
+    };
+    let data_cipher_nodes: Vec<u64> = saml_xmlenc_find_descendant(
+        doc.clone(),
+        encrypted_data_idx,
+        "CipherValue".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    // The first CipherValue under EncryptedData may be the EncryptedKey's
+    // ciphertext; find the CipherValue that is a direct child of the
+    // EncryptedData/CipherData element instead.
+    let data_cipher_data: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        encrypted_data_idx,
+        "CipherData".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if data_cipher_data.len() != 1u64 {
+        return Result.Err("SAML EncryptedData CipherData is invalid".clone())
+    }
+    let data_cipher_value_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        data_cipher_data[0u64].clone(),
+        "CipherValue".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if data_cipher_value_nodes.len() != 1u64 {
+        return Result.Err("SAML EncryptedData CipherValue is invalid".clone())
+    }
+    let data_ciphertext: Vec<u8> = match saml_b64_decode(saml_xml_text(doc.clone(), data_cipher_value_nodes[0u64].clone())) {
+        .Some(value) => value,
+        .None => return Result.Err("SAML encrypted data is not valid base64".clone()),
+    };
+    let encrypted_keys: Vec<u64> = saml_xmlenc_find_descendant(
+        doc.clone(),
+        encrypted_data_idx,
+        "EncryptedKey".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if encrypted_keys.len() != 1u64 {
+        return Result.Err("SAML EncryptedKey is missing or duplicated".clone())
+    }
+    let encrypted_key_idx: u64 = encrypted_keys[0u64].clone()
+    let key_methods: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        encrypted_key_idx,
+        "EncryptionMethod".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if key_methods.len() != 1u64 {
+        return Result.Err("SAML EncryptedKey EncryptionMethod is invalid".clone())
+    }
+    let key_alg: str = match saml_xml_attr(doc.nodes[key_methods[0u64].clone()].clone(), "Algorithm".clone()) {
+        .Some(value) => value,
+        .None => return Result.Err("SAML key encryption algorithm is missing".clone()),
+    };
+    let key_cipher_data: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        encrypted_key_idx,
+        "CipherData".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if key_cipher_data.len() != 1u64 {
+        return Result.Err("SAML EncryptedKey CipherData is invalid".clone())
+    }
+    let key_cipher_values: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        key_cipher_data[0u64].clone(),
+        "CipherValue".clone(),
+        SAML_XENC_NS.clone(),
+    );
+    if key_cipher_values.len() != 1u64 {
+        return Result.Err("SAML EncryptedKey CipherValue is invalid".clone())
+    }
+    let encrypted_cek: Vec<u8> = match saml_b64_decode(saml_xml_text(doc.clone(), key_cipher_values[0u64].clone())) {
+        .Some(value) => value,
+        .None => return Result.Err("SAML encrypted key is not valid base64".clone()),
+    };
+    let rsa_key: SamlRsaPrivateKey = match saml_rsa_private_key_parse(private_key_pem) {
+        .Some(value) => value,
+        .None => return Result.Err("SAML encryption private key is unavailable".clone()),
+    };
+    let cek: Vec<u8> = if key_alg == SAML_XENC_RSA_PKCS1.clone() {
+        match saml_rsa_decrypt_pkcs1_v15(rsa_key, encrypted_cek.view_of()) {
+            .Some(value) => value,
+            .None => return Result.Err("SAML RSA key decryption failed".clone()),
+        }
+    } else if key_alg == SAML_XENC_RSA_OAEP.clone() {
+        let empty: Vec<u8> = Vec.new<u8>()
+        match saml_rsa_decrypt_oaep(
+            rsa_key,
+            "sha1".clone(),
+            "sha1".clone(),
+            empty.view_of(),
+            encrypted_cek.view_of(),
+        ) {
+            .Some(value) => value,
+            .None => return Result.Err("SAML RSA-OAEP key decryption failed".clone()),
+        }
+    } else if key_alg == SAML_XENC_RSA_OAEP_SHA256.clone() {
+        let empty: Vec<u8> = Vec.new<u8>()
+        match saml_rsa_decrypt_oaep(
+            rsa_key,
+            "sha256".clone(),
+            "sha256".clone(),
+            empty.view_of(),
+            encrypted_cek.view_of(),
+        ) {
+            .Some(value) => value,
+            .None => return Result.Err("SAML RSA-OAEP key decryption failed".clone()),
+        }
+    } else {
+        return Result.Err("SAML key encryption algorithm is not supported".clone())
+    };
+    let plain: Vec<u8> = if data_alg == SAML_XENC_AES128_CBC.clone()
+        || data_alg == SAML_XENC_AES192_CBC.clone()
+        || data_alg == SAML_XENC_AES256_CBC.clone()
+    {
+        let key_len: u64 = if data_alg == SAML_XENC_AES128_CBC.clone() {
+            16u64
+        } else if data_alg == SAML_XENC_AES192_CBC.clone() {
+            24u64
+        } else {
+            32u64
+        };
+        if cek.len() != key_len || data_ciphertext.len() < 32u64 {
+            return Result.Err("SAML AES-CBC key or ciphertext is invalid".clone())
+        }
+        let iv: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        let mut_i: u64 = 0u64
+        while mut_i < 16u64 {
+            iv.push(data_ciphertext[mut_i])
+            mut_i += 1u64
+        }
+        let ct: Vec<u8> = Vec.with_capacity<u8>(data_ciphertext.len() - 16u64)
+        let mut_j: u64 = 16u64
+        while mut_j < data_ciphertext.len() {
+            ct.push(data_ciphertext[mut_j])
+            mut_j += 1u64
+        }
+        let decrypted: Vec<u8> = try {
+            aes_cbc_pkcs7_decrypt_generic(cek.view_of(), iv.view_of(), ct.view_of())?
+        } catch {
+            _ => return Result.Err("SAML AES-CBC decryption failed".clone()),
+        };
+        decrypted
+    } else if data_alg == SAML_XENC_AES128_GCM.clone()
+        || data_alg == SAML_XENC_AES256_GCM.clone()
+    {
+        let key_len: u64 = if data_alg == SAML_XENC_AES128_GCM.clone() { 16u64 } else { 32u64 };
+        if cek.len() != key_len || data_ciphertext.len() < 12u64 + 16u64 {
+            return Result.Err("SAML AES-GCM key or ciphertext is invalid".clone())
+        }
+        let nonce: Vec<u8> = Vec.with_capacity<u8>(12u64)
+        let mut_i: u64 = 0u64
+        while mut_i < 12u64 {
+            nonce.push(data_ciphertext[mut_i])
+            mut_i += 1u64
+        }
+        let sealed: Vec<u8> = Vec.with_capacity<u8>(data_ciphertext.len() - 12u64)
+        let mut_j: u64 = 12u64
+        while mut_j < data_ciphertext.len() {
+            sealed.push(data_ciphertext[mut_j])
+            mut_j += 1u64
+        }
+        let aad: Vec<u8> = Vec.new<u8>()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - 16u64)
+        let opened: bool = try {
+            std.crypto.aes_gcm_open(
+                cek.view_of(),
+                nonce.view_of(),
+                aad.view_of(),
+                sealed.view_of(),
+                mut out,
+            )?;
+            true
+        } catch {
+            _ => false,
+        };
+        if !opened {
+            return Result.Err("SAML AES-GCM decryption failed".clone())
+        }
+        out.into_vec()
+    } else {
+        return Result.Err("SAML data encryption algorithm is not supported".clone())
+    };
+    let _ = data_cipher_nodes;
+    if plain.len() == 0u64 || plain.len() > max_bytes {
+        return Result.Err("SAML decrypted assertion size is invalid".clone())
+    }
+    let text_opt: Option<str> = try { Option.Some(std.bytes.to_str(plain.view_of())?) } catch { _ => Option.None };
+    let text: str = match text_opt {
+        .Some(value) => value,
+        .None => return Result.Err("SAML decrypted assertion is not UTF-8".clone()),
+    };
+    Result.Ok(text)
+}

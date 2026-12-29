@@ -1171,6 +1171,179 @@ priv fn dispatch_operation(
     }
 }
 
+
+priv fn probe_saml(case: FormatCase) -> FormatsResult fails { FormatsFailure } {
+    let operation: str = field_str(case.parameters, "operation")?
+    let result: FormatsResult = base_result(case.name, case.family)
+    result.operation = operation.clone()
+    result.status = "compared"
+    if operation == "xml_c14n" {
+        let expected: str = field_str(case.expected, "canonicalXml")?
+        let parsed: Result<bloody_auth.SamlXmlDoc, str> = bloody_auth.saml_xml_parse(case.bytes.clone(), 262144u64, 64u64)
+        match parsed {
+            .Ok(doc) => {
+                let canonical: str = bloody_auth.saml_xml_c14n_node(doc.clone(), doc.root, false)
+                result.computedPayload = canonical.clone()
+                result.structureMatched = true
+                result.verified = true
+                result.matched = ct_str_eq(canonical, expected)
+            },
+            .Err(_) => {
+                result.errorCode = "parse_error".clone()
+            },
+        }
+    } else if operation == "xml_signature" {
+        let cert_pem: str = field_str(case.parameters, "certPem")?
+        let now_s: i64 = field_u64(case.parameters, "nowSeconds")?.to_i64()
+        let expected_sig: str = field_str(case.expected, "signatureValue")?
+        let expected_digest: str = field_str(case.expected, "digestValue")?
+        let expected_verified: bool = opt_bool(case.expected, "verified", true)?
+        let cert: Option<bloody_auth.SamlX509Cert> = bloody_auth.saml_x509_parse_pem(cert_pem)
+        let doc_result: Result<bloody_auth.SamlXmlDoc, str> = bloody_auth.saml_xml_parse(case.bytes.clone(), 262144u64, 64u64)
+        match cert {
+            .Some(parsed_cert) => {
+                match doc_result {
+                    .Ok(doc) => {
+                        let verified: bool = bloody_auth.saml_dsig_verify_node(doc.clone(), doc.root, [parsed_cert].to_vec(), now_s)
+                        let sig_text: str = match bloody_auth.saml_xml_find_local_any_ns(doc.clone(), "SignatureValue".clone()) {
+                            .Some(idx) => bloody_auth.saml_xml_text(doc.clone(), idx),
+                            .None => "",
+                        };
+                        let digest_text: str = match bloody_auth.saml_xml_find_local_any_ns(doc.clone(), "DigestValue".clone()) {
+                            .Some(idx) => bloody_auth.saml_xml_text(doc.clone(), idx),
+                            .None => "",
+                        };
+                        result.computedSignature = sig_text.clone()
+                        result.computedHash = digest_text.clone()
+                        result.verified = verified
+                        result.structureMatched = verified
+                        result.matched = verified && verified == expected_verified && ct_str_eq(sig_text, expected_sig) && ct_str_eq(digest_text, expected_digest)
+                    },
+                    .Err(_) => {
+                        result.errorCode = "parse_error".clone()
+                    },
+                }
+            },
+            .None => {
+                result.errorCode = "cert_error".clone()
+            },
+        }
+    } else if operation == "redirect_binding" {
+        let cert_pem: str = field_str(case.parameters, "certPem")?
+        let signed_input: str = field_str(case.parameters, "signedInput")?
+        let signature: str = field_str(case.parameters, "signature")?
+        let sig_alg: str = field_str(case.parameters, "sigAlg")?
+        let now_s: i64 = field_u64(case.parameters, "nowSeconds")?.to_i64()
+        let expected_xml: str = field_str(case.expected, "xml")?
+        let expected_verified: bool = opt_bool(case.expected, "verified", true)?
+        let cert_opt: Option<bloody_auth.SamlX509Cert> = bloody_auth.saml_x509_parse_pem(cert_pem)
+        let decoded: Option<Vec<u8>> = bloody_auth.saml_b64_decode(case.bytes.clone())
+        match decoded {
+            .Some(raw) => {
+                match bloody_auth.saml_deflate_raw_decompress(raw.view_of(), 4194304u64) {
+                    .Ok(bytes) => {
+                        let xml_opt: Option<str> = try { Option.Some(std.bytes.to_str(bytes.view_of())?) } catch { _ => Option.None };
+                        match xml_opt {
+                            .Some(xml) => {
+                                let verified: bool = match cert_opt {
+                                    .Some(cert) => bloody_auth.saml_verify_redirect_signature(sig_alg, signed_input, signature, [cert].to_vec(), now_s),
+                                    .None => false,
+                                };
+                                result.computedPayload = xml.clone()
+                                result.verified = verified
+                                result.structureMatched = true
+                                result.matched = verified && verified == expected_verified && ct_str_eq(xml, expected_xml)
+                            },
+                            .None => {
+                                result.errorCode = "utf8_error".clone()
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        result.errorCode = "inflate_error".clone()
+                    },
+                }
+            },
+            .None => {
+                result.errorCode = "base64_error".clone()
+            },
+        }
+    } else if operation == "xml_encryption" {
+        let private_key_pem: str = field_str(case.parameters, "privateKeyPem")?
+        let expected_assertion: str = field_str(case.expected, "assertionXml")?
+        let expected_key_alg: str = field_str(case.expected, "encryptedKeyAlgorithm")?
+        let expected_data_alg: str = field_str(case.expected, "dataAlgorithm")?
+        let doc_result: Result<bloody_auth.SamlXmlDoc, str> = bloody_auth.saml_xml_parse(case.bytes.clone(), 262144u64, 64u64)
+        let mut_key_alg: str = ""
+        let mut_data_alg: str = ""
+        match doc_result {
+            .Ok(doc) => {
+                match bloody_auth.saml_xml_find_local(doc.clone(), "EncryptedKey".clone(), bloody_auth.SAML_XENC_NS.clone()) {
+                    .Some(key_idx) => {
+                        let methods: Vec<u64> = bloody_auth.saml_xml_child_elements(doc.clone(), key_idx, "EncryptionMethod".clone(), bloody_auth.SAML_XENC_NS.clone())
+                        if methods.len() == 1u64 {
+                            mut_key_alg = match bloody_auth.saml_xml_attr(doc.nodes[methods[0u64].clone()].clone(), "Algorithm".clone()) {
+                                .Some(value) => value,
+                                .None => "",
+                            };
+                        }
+                    },
+                    .None => (),
+                }
+                match bloody_auth.saml_xml_find_local(doc.clone(), "EncryptedData".clone(), bloody_auth.SAML_XENC_NS.clone()) {
+                    .Some(data_idx) => {
+                        let methods: Vec<u64> = bloody_auth.saml_xml_child_elements(doc.clone(), data_idx, "EncryptionMethod".clone(), bloody_auth.SAML_XENC_NS.clone())
+                        if methods.len() == 1u64 {
+                            mut_data_alg = match bloody_auth.saml_xml_attr(doc.nodes[methods[0u64].clone()].clone(), "Algorithm".clone()) {
+                                .Some(value) => value,
+                                .None => "",
+                            };
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .Err(_) => (),
+        }
+        result.computedSignature = mut_key_alg.clone()
+        result.computedValue = mut_data_alg.clone()
+        match bloody_auth.saml_xmlenc_decrypt_assertion(case.bytes.clone(), private_key_pem, 262144u64) {
+            .Ok(plaintext) => {
+                result.computedPayload = plaintext.clone()
+                result.structureMatched = true
+                result.verified = true
+                result.matched = ct_str_eq(plaintext, expected_assertion) && ct_str_eq(mut_key_alg, expected_key_alg) && ct_str_eq(mut_data_alg, expected_data_alg)
+            },
+            .Err(message) => {
+                result.errorCode = message
+            },
+        }
+    } else if operation == "certificate" {
+        let now_s: i64 = field_u64(case.parameters, "nowSeconds")?.to_i64()
+        let expected_fp: str = field_str(case.expected, "fingerprintSha256")?
+        let expected_alg: str = field_str(case.expected, "publicKeyAlgorithm")?
+        let expected_valid: bool = opt_bool(case.expected, "valid", true)?
+        match bloody_auth.saml_x509_parse_pem(case.bytes.clone()) {
+            .Some(cert) => {
+                let valid: bool = bloody_auth.saml_x509_valid_at(cert.clone(), now_s)
+                let fingerprint: str = bloody_auth.saml_x509_fingerprint_sha256(cert.clone())
+                let algorithm: str = bloody_auth.saml_x509_public_key_algorithm(cert.clone())
+                result.computedHash = fingerprint.clone()
+                result.computedValue = algorithm.clone()
+                result.verified = valid
+                result.structureMatched = true
+                result.matched = valid == expected_valid && ct_str_eq(fingerprint, expected_fp) && ct_str_eq(algorithm, expected_alg)
+            },
+            .None => {
+                result.errorCode = "cert_error".clone()
+            },
+        }
+    } else {
+        fail FormatsFailure { msg: "unknown saml probe operation ${operation}" }
+    }
+    result
+}
+
 priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock, bloody_auth.CacheSigner, sql.Db } fails { FormatsFailure } {
     if case.family == "password" {
         probe_password(case)?
@@ -1186,6 +1359,8 @@ priv fn dispatch(case: FormatCase) -> FormatsResult needs { std.sys.Clock, blood
         probe_versioned(case)?
     } else if case.family == "oauth-purpose" {
         probe_oauth_purpose(case)?
+    } else if case.family == "saml" {
+        probe_saml(case)?
     } else {
         fail FormatsFailure { msg: "unknown format family ${case.family}" }
     }

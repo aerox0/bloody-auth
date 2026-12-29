@@ -5,6 +5,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { pin, validatePin, type Pin } from "./reference.js";
+import { samlVectors, verifySamlReference } from "./saml-vectors.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -69,7 +70,8 @@ export type VectorFamily =
   | "jwe"
   | "signed-cookie"
   | "versioned-encryption"
-  | "oauth-purpose";
+  | "oauth-purpose"
+  | "saml";
 
 export type Vector = {
   name: string;
@@ -986,6 +988,7 @@ export async function vectors(): Promise<Vector[]> {
         nonceHex: purposeNonce.toString("hex"),
       },
     },
+    ...samlVectors(),
   ];
 }
 
@@ -1355,6 +1358,10 @@ export async function verifyReference(vector: Vector): Promise<{
         throw new Error(`purpose envelope mismatch for ${vector.name}`);
       }
       detail = "better-auth derivePurposeKey + symmetricDecrypt verified purpose envelope";
+      break;
+    }
+    case "saml": {
+      detail = await verifySamlReference(vector);
       break;
     }
   }

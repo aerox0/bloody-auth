@@ -1180,6 +1180,59 @@ function referenceSsoPluginOptions(
     options.organizationProvisioning = { ...config.organizationProvisioning };
   }
   if (config.redirectURI !== undefined) options.redirectURI = config.redirectURI;
+  if (config.saml !== undefined) {
+    const saml: Record<string, unknown> = {};
+    for (const key of [
+      "enableSingleLogout",
+      "allowIdpInitiated",
+      "enableInResponseToValidation",
+      "requestTTL",
+      "logoutRequestTTL",
+      "clockSkew",
+      "requireTimestamps",
+      "maxResponseSize",
+      "maxMetadataSize",
+      "wantLogoutRequestSigned",
+      "wantLogoutResponseSigned",
+      "idpInitiatedCallbackUrl",
+    ] as const) {
+      if (config.saml[key] !== undefined) saml[key] = config.saml[key];
+    }
+    if (config.saml.algorithms !== undefined) {
+      saml.algorithms = {
+        ...config.saml.algorithms,
+        ...(config.saml.algorithms.allowedSignatureAlgorithms !== undefined
+          ? {
+              allowedSignatureAlgorithms: [
+                ...config.saml.algorithms.allowedSignatureAlgorithms,
+              ],
+            }
+          : {}),
+        ...(config.saml.algorithms.allowedDigestAlgorithms !== undefined
+          ? {
+              allowedDigestAlgorithms: [
+                ...config.saml.algorithms.allowedDigestAlgorithms,
+              ],
+            }
+          : {}),
+        ...(config.saml.algorithms.allowedKeyEncryptionAlgorithms !== undefined
+          ? {
+              allowedKeyEncryptionAlgorithms: [
+                ...config.saml.algorithms.allowedKeyEncryptionAlgorithms,
+              ],
+            }
+          : {}),
+        ...(config.saml.algorithms.allowedDataEncryptionAlgorithms !== undefined
+          ? {
+              allowedDataEncryptionAlgorithms: [
+                ...config.saml.algorithms.allowedDataEncryptionAlgorithms,
+              ],
+            }
+          : {}),
+      };
+    }
+    options.saml = saml;
+  }
   if (config.defaultSSO !== undefined) {
     options.defaultSSO = config.defaultSSO.map((entry) => ({
       domain: entry.domain,
@@ -7755,6 +7808,12 @@ async function runReferenceSsoDirect(
     callback: "callbackSSO",
     callbackSSOShared: "callbackSSOShared",
     callbackShared: "callbackSSOShared",
+    spMetadata: "spMetadata",
+    acsEndpoint: "acsEndpoint",
+    acsEndpointPost: "acsEndpoint",
+    sloEndpoint: "sloEndpoint",
+    sloEndpointPost: "sloEndpoint",
+    initiateSLO: "initiateSLO",
   };
   const methodName = methodBySuffix[suffix];
   if (!methodName) {
@@ -7781,6 +7840,41 @@ async function runReferenceSsoDirect(
     const params = isRecord(input.params) ? input.params : {};
     if (typeof params.providerId !== "string" && typeof input.providerId === "string") {
       args.params = { providerId: input.providerId };
+    }
+  }
+  if (
+    methodName === "spMetadata" ||
+    methodName === "acsEndpoint" ||
+    methodName === "sloEndpoint" ||
+    methodName === "initiateSLO"
+  ) {
+    if (!isRecord(args.params) && typeof input.providerId === "string") {
+      args.params = { providerId: input.providerId };
+    }
+    if (methodName === "spMetadata") {
+      const query = isRecord(input.query) ? { ...input.query } : {};
+      if (typeof input.providerId === "string") query.providerId = input.providerId;
+      args.query = query;
+      delete args.params;
+      delete args.body;
+    } else if (methodName === "acsEndpoint" || methodName === "sloEndpoint") {
+      const isPost =
+        suffix.endsWith("Post") ||
+        input.method === "POST" ||
+        isRecord(input.body) ||
+        (isRecord(input.headers) &&
+          String(input.headers["content-type"] ?? "").includes("form"));
+      args.method = isPost ? "POST" : "GET";
+      if (!isPost) {
+        const query = isRecord(input.query) ? { ...input.query } : {};
+        if (isRecord(input.body)) {
+          for (const [key, value] of Object.entries(input.body)) {
+            if (typeof value === "string") query[key] = value;
+          }
+        }
+        args.query = query;
+        delete args.body;
+      }
     }
   }
   if (

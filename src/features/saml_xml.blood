@@ -1,0 +1,999 @@
+namespace bloody_auth
+
+// Bounded namespace-aware XML parser and W3C Exclusive XML Canonicalization
+// (exc-c14n) for SAML 2.0 responses and XMLDSig. Rejects DTD/ENTITY/PI,
+// external entities, oversized documents and excessive depth. Pure Blood;
+// functional interoperability only, not an audited production parser.
+
+pub const SAML_XML_NS_XML: str = "http://www.w3.org/XML/1998/namespace"
+pub const SAML_XML_NS_XMLNS: str = "http://www.w3.org/2000/xmlns/"
+pub const SAML_XML_MAX_DEPTH: u64 = 64u64
+pub const SAML_XML_MAX_ATTRS: u64 = 256u64
+pub const SAML_XML_MAX_NODES: u64 = 200_000u64
+
+@derive(Eq)
+pub struct SamlXmlAttr {
+    pub name: str,
+    pub prefix: str,
+    pub local: str,
+    pub ns: str,
+    pub value: str,
+}
+
+@derive(Eq)
+pub struct SamlXmlNsDecl {
+    pub prefix: str,
+    pub uri: str,
+}
+
+@derive(Eq)
+pub struct SamlXmlNode {
+    pub kind: u8,
+    pub name: str,
+    pub prefix: str,
+    pub local: str,
+    pub ns: str,
+    pub attrs: Vec<SamlXmlAttr>,
+    pub ns_decls: Vec<SamlXmlNsDecl>,
+    pub children: Vec<u64>,
+    pub parent: i64,
+    pub text: str,
+}
+
+@derive(Eq)
+pub struct SamlXmlDoc {
+    pub nodes: Vec<SamlXmlNode>,
+    pub root: u64,
+}
+
+@derive(Eq)
+struct SamlXmlScope {
+    pub bindings: Vec<SamlXmlNsDecl>,
+}
+
+@derive(Eq)
+struct SamlXmlParser {
+    pub input: str,
+    pub pos: u64,
+    pub nodes: Vec<SamlXmlNode>,
+    pub max_depth: u64,
+}
+
+pub fn saml_xml_utf8_codepoint(cp: u32) -> Option<str> {
+    if cp == 0u32 || cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+        return Option.None
+    }
+    let out: str = ""
+    if cp <= 0x7fu32 {
+        std.text.push_byte(mut out, cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        std.text.push_byte(mut out, (0xc0u32 | (cp >> 6u32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        std.text.push_byte(mut out, (0xe0u32 | (cp >> 12u32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        std.text.push_byte(mut out, (0xf0u32 | (cp >> 18u32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        std.text.push_byte(mut out, (0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+    Option.Some(out)
+}
+
+priv fn saml_xml_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn saml_xml_is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        || b == 58u8 || b >= 128u8
+}
+
+priv fn saml_xml_is_name_char(b: u8) -> bool {
+    saml_xml_is_name_start(b) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        || b == 46u8
+}
+
+priv fn saml_xml_starts_with_at(input: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len > input.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len {
+        if input.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn saml_xml_find_from(input: str, start: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return Option.Some(start)
+    }
+    let mut_pos: u64 = start
+    while mut_pos + needle.len <= input.len {
+        if saml_xml_starts_with_at(input, mut_pos, needle.clone()) {
+            return Option.Some(mut_pos)
+        }
+        mut_pos += 1u64
+    }
+    Option.None
+}
+
+priv fn saml_xml_decode_entities(raw: str) -> Result<str, str> {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b != 38u8 {
+            std.text.push_byte(mut out, b)
+            i += 1u64
+            continue
+        }
+        let semi: Option<u64> = saml_xml_find_from(raw.clone(), i + 1u64, ";".clone())
+        let end: u64 = match semi {
+            .Some(value) => if value - i > 16u64 {
+                return Result.Err("XML entity reference is too long".clone())
+            } else {
+                value
+            },
+            .None => return Result.Err("XML entity reference is not terminated".clone()),
+        };
+        let name: str = raw[i + 1u64..end].clone()
+        if name == "amp" {
+            std.text.push_byte(mut out, 38u8)
+        } else if name == "lt" {
+            std.text.push_byte(mut out, 60u8)
+        } else if name == "gt" {
+            std.text.push_byte(mut out, 62u8)
+        } else if name == "quot" {
+            std.text.push_byte(mut out, 34u8)
+        } else if name == "apos" {
+            std.text.push_byte(mut out, 39u8)
+        } else if name.starts_with("#".clone()) {
+            let cp: Option<u32> = if name.starts_with("#x".clone()) {
+                let hex: str = name[2u64..name.len].clone()
+                if hex.is_empty() || hex.len > 8u64 {
+                    Option.None
+                } else {
+                    try {
+                        let parsed: u64 = std.num.parse_u64_radix(hex, 16u8)?
+                        if parsed > 0x10ffffu64 {
+                            Option.None
+                        } else {
+                            Option.Some(parsed.to_u32())
+                        }
+                    } catch {
+                        _ => Option.None,
+                    }
+                }
+            } else {
+                let dec: str = name[1u64..name.len].clone()
+                if dec.is_empty() || dec.len > 10u64 {
+                    Option.None
+                } else {
+                    try {
+                        Option.Some(std.num.parse_u32(dec)?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                }
+            };
+            let codepoint: u32 = match cp {
+                .Some(value) => value,
+                .None => return Result.Err("XML numeric character reference is invalid".clone()),
+            };
+            let encoded: str = match saml_xml_utf8_codepoint(codepoint) {
+                .Some(value) => value,
+                .None => return Result.Err("XML numeric character reference is invalid".clone()),
+            };
+            out.push(encoded.clone())
+        } else {
+            return Result.Err("XML entity is not allowed".clone())
+        }
+        i = end + 1u64
+    }
+    Result.Ok(out)
+}
+
+priv fn saml_xml_scope_lookup(scope: SamlXmlScope, prefix: str) -> Option<str> {
+    let i: u64 = scope.bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if scope.bindings[i].prefix == prefix {
+            return Option.Some(scope.bindings[i].uri.clone())
+        }
+    }
+    if prefix == "xml" {
+        return Option.Some(SAML_XML_NS_XML.clone())
+    }
+    Option.None
+}
+
+priv fn saml_xml_scope_extend(
+    parent: SamlXmlScope,
+    decls: Vec<SamlXmlNsDecl>,
+) -> SamlXmlScope {
+    let out: Vec<SamlXmlNsDecl> = parent.bindings.clone()
+    for decl in decls {
+        out.push(decl.clone())
+    }
+    SamlXmlScope { bindings: out }
+}
+
+priv fn saml_xml_split_qname(qname: str) -> (str, str) {
+    let mut_colon: i64 = -1i64
+    let i: u64 = 0u64
+    while i < qname.len {
+        if qname.byte(i) == 58u8 {
+            mut_colon = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if mut_colon < 0i64 {
+        ("".clone(), qname.clone())
+    } else {
+        let at: u64 = mut_colon.to_u64()
+        (qname[0u64..at].clone(), qname[at + 1u64..qname.len].clone())
+    }
+}
+
+priv fn saml_xml_read_name(parser: SamlXmlParser) -> Result<(str, u64), str> {
+    let start: u64 = parser.pos
+    if start >= parser.input.len || !saml_xml_is_name_start(parser.input.byte(start)) {
+        return Result.Err("XML name is invalid".clone())
+    }
+    let mut_pos: u64 = start + 1u64
+    while mut_pos < parser.input.len && saml_xml_is_name_char(parser.input.byte(mut_pos)) {
+        mut_pos += 1u64
+    }
+    Result.Ok((parser.input[start..mut_pos].clone(), mut_pos))
+}
+
+priv fn saml_xml_skip_space(input: str, pos: u64) -> u64 {
+    let mut_pos: u64 = pos
+    while mut_pos < input.len && saml_xml_is_space(input.byte(mut_pos)) {
+        mut_pos += 1u64
+    }
+    mut_pos
+}
+
+priv fn saml_xml_parse_text(
+    mut parser: SamlXmlParser,
+    parent_idx: i64,
+    stop: str,
+) -> Result<(Option<u64>, u64), str> {
+    let start: u64 = parser.pos
+    let mut_pos: u64 = start
+    while mut_pos < parser.input.len {
+        if parser.input.byte(mut_pos) == 60u8 {
+            break
+        }
+        mut_pos += 1u64
+    }
+    if mut_pos > start {
+        let raw: str = parser.input[start..mut_pos].clone()
+        let decoded: str = saml_xml_decode_entities(raw)?;
+        let idx: u64 = parser.nodes.len()
+        if idx >= SAML_XML_MAX_NODES {
+            return Result.Err("XML node limit exceeded".clone())
+        }
+        let node: SamlXmlNode = SamlXmlNode {
+            kind: 3u8,
+            name: "".clone(),
+            prefix: "".clone(),
+            local: "".clone(),
+            ns: "".clone(),
+            attrs: Vec.new<SamlXmlAttr>(),
+            ns_decls: Vec.new<SamlXmlNsDecl>(),
+            children: Vec.new<u64>(),
+            parent: parent_idx,
+            text: decoded,
+        }
+        parser.nodes.push(node)
+        return Result.Ok((Option.Some(idx), mut_pos))
+    }
+    Result.Ok((Option.None, mut_pos))
+}
+
+priv fn saml_xml_parse_element(
+    mut parser: SamlXmlParser,
+    scope: SamlXmlScope,
+    parent_idx: i64,
+    depth: u64,
+) -> Result<u64, str> {
+    if depth > parser.max_depth {
+        return Result.Err("XML depth limit exceeded".clone())
+    }
+    if parser.pos >= parser.input.len || parser.input.byte(parser.pos) != 60u8 {
+        return Result.Err("XML element is invalid".clone())
+    }
+    parser.pos += 1u64
+    let name_result: (str, u64) = saml_xml_read_name(parser.clone())?
+    let qname: str = name_result.0
+    parser.pos = name_result.1
+    let attrs: Vec<SamlXmlAttr> = Vec.new<SamlXmlAttr>()
+    let ns_decls: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
+    let mut_self_closing: bool = false
+    loop {
+        parser.pos = saml_xml_skip_space(parser.input.clone(), parser.pos)
+        if parser.pos >= parser.input.len {
+            return Result.Err("XML element is not terminated".clone())
+        }
+        let b: u8 = parser.input.byte(parser.pos)
+        if b == 62u8 {
+            parser.pos += 1u64
+            break
+        }
+        if b == 47u8 {
+            if parser.pos + 1u64 >= parser.input.len
+                || parser.input.byte(parser.pos + 1u64) != 62u8
+            {
+                return Result.Err("XML empty element is invalid".clone())
+            }
+            parser.pos += 2u64
+            mut_self_closing = true
+            break
+        }
+        if attrs.len() + ns_decls.len() >= SAML_XML_MAX_ATTRS {
+            return Result.Err("XML attribute limit exceeded".clone())
+        }
+        let attr_name_result: (str, u64) = saml_xml_read_name(parser.clone())?
+        let attr_name: str = attr_name_result.0
+        parser.pos = saml_xml_skip_space(parser.input.clone(), attr_name_result.1)
+        if parser.pos >= parser.input.len || parser.input.byte(parser.pos) != 61u8 {
+            return Result.Err("XML attribute is missing '='".clone())
+        }
+        parser.pos = saml_xml_skip_space(parser.input.clone(), parser.pos + 1u64)
+        if parser.pos >= parser.input.len {
+            return Result.Err("XML attribute value is missing".clone())
+        }
+        let quote: u8 = parser.input.byte(parser.pos)
+        if quote != 34u8 && quote != 39u8 {
+            return Result.Err("XML attribute value must be quoted".clone())
+        }
+        parser.pos += 1u64
+        let value_start: u64 = parser.pos
+        while parser.pos < parser.input.len && parser.input.byte(parser.pos) != quote {
+            if parser.input.byte(parser.pos) == 60u8 {
+                return Result.Err("XML attribute value contains '<'".clone())
+            }
+            parser.pos += 1u64
+        }
+        if parser.pos >= parser.input.len {
+            return Result.Err("XML attribute value is not terminated".clone())
+        }
+        let raw_value: str = parser.input[value_start..parser.pos].clone()
+        parser.pos += 1u64
+        let value: str = saml_xml_decode_entities(raw_value)?;
+        if attr_name == "xmlns" {
+            ns_decls.push(SamlXmlNsDecl { prefix: "".clone(), uri: value })
+        } else if attr_name.starts_with("xmlns:".clone()) {
+            let prefix: str = attr_name[6u64..attr_name.len].clone()
+            if prefix.is_empty() {
+                return Result.Err("XML namespace declaration is invalid".clone())
+            }
+            ns_decls.push(SamlXmlNsDecl { prefix: prefix, uri: value })
+        } else {
+            let parts: (str, str) = saml_xml_split_qname(attr_name.clone())
+            let mut_attr_ns: str = ""
+            if !parts.0.is_empty() {
+                match saml_xml_scope_lookup(scope.clone(), parts.0.clone()) {
+                    .Some(uri) => mut_attr_ns = uri,
+                    .None => match saml_xml_scope_lookup(
+                        saml_xml_scope_extend(scope.clone(), ns_decls.clone()),
+                        parts.0.clone(),
+                    ) {
+                        .Some(uri) => mut_attr_ns = uri,
+                        .None => return Result.Err("XML attribute namespace is unbound".clone()),
+                    },
+                }
+            }
+            attrs.push(SamlXmlAttr {
+                name: attr_name,
+                prefix: parts.0,
+                local: parts.1,
+                ns: mut_attr_ns,
+                value: value,
+            })
+        }
+    }
+    let element_scope: SamlXmlScope = saml_xml_scope_extend(scope, ns_decls.clone())
+    let parts: (str, str) = saml_xml_split_qname(qname.clone())
+    let mut_element_ns: str = ""
+    match saml_xml_scope_lookup(element_scope.clone(), parts.0.clone()) {
+        .Some(uri) => mut_element_ns = uri,
+        .None => if parts.0.is_empty() {
+            mut_element_ns = ""
+        } else {
+            return Result.Err("XML element namespace is unbound".clone())
+        },
+    }
+    let children: Vec<u64> = Vec.new<u64>()
+    if !mut_self_closing {
+        loop {
+            if parser.pos >= parser.input.len {
+                return Result.Err("XML element is not closed".clone())
+            }
+            if parser.input.byte(parser.pos) == 60u8 {
+                if saml_xml_starts_with_at(parser.input.clone(), parser.pos, "</".clone()) {
+                    parser.pos += 2u64
+                    let close_result: (str, u64) = saml_xml_read_name(parser.clone())?
+                    if close_result.0 != qname {
+                        return Result.Err("XML close tag does not match".clone())
+                    }
+                    parser.pos = saml_xml_skip_space(parser.input.clone(), close_result.1)
+                    if parser.pos >= parser.input.len || parser.input.byte(parser.pos) != 62u8 {
+                        return Result.Err("XML close tag is not terminated".clone())
+                    }
+                    parser.pos += 1u64
+                    break
+                }
+                if saml_xml_starts_with_at(parser.input.clone(), parser.pos, "<!--".clone()) {
+                    match saml_xml_find_from(parser.input.clone(), parser.pos + 4u64, "-->".clone()) {
+                        .Some(end) => {
+                            parser.pos = end + 3u64
+                            continue
+                        },
+                        .None => return Result.Err("XML comment is not terminated".clone()),
+                    }
+                }
+                if saml_xml_starts_with_at(parser.input.clone(), parser.pos, "<![CDATA[".clone()) {
+                    match saml_xml_find_from(parser.input.clone(), parser.pos + 9u64, "]]>".clone()) {
+                        .Some(end) => {
+                            let text: str = parser.input[parser.pos + 9u64..end].clone()
+                            let idx: u64 = parser.nodes.len()
+                            if idx >= SAML_XML_MAX_NODES {
+                                return Result.Err("XML node limit exceeded".clone())
+                            }
+                            parser.nodes.push(SamlXmlNode {
+                                kind: 3u8,
+                                name: "".clone(),
+                                prefix: "".clone(),
+                                local: "".clone(),
+                                ns: "".clone(),
+                                attrs: Vec.new<SamlXmlAttr>(),
+                                ns_decls: Vec.new<SamlXmlNsDecl>(),
+                                children: Vec.new<u64>(),
+                                parent: -1i64,
+                                text: text,
+                            })
+                            children.push(idx)
+                            parser.pos = end + 3u64
+                            continue
+                        },
+                        .None => return Result.Err("XML CDATA is not terminated".clone()),
+                    }
+                }
+                if saml_xml_starts_with_at(parser.input.clone(), parser.pos, "<?".clone()) {
+                    return Result.Err("XML processing instruction is not allowed".clone())
+                }
+                if saml_xml_starts_with_at(parser.input.clone(), parser.pos, "<!".clone()) {
+                    return Result.Err("XML declaration is not allowed".clone())
+                }
+                let child_idx: u64 = saml_xml_parse_element(
+                    mut parser,
+                    element_scope.clone(),
+                    -1i64,
+                    depth + 1u64,
+                )?;
+                children.push(child_idx)
+                continue
+            }
+            let text_result: (Option<u64>, u64) = saml_xml_parse_text(
+                mut parser,
+                -1i64,
+                "".clone(),
+            )?
+            match text_result.0 {
+                .Some(idx) => children.push(idx),
+                .None => (),
+            }
+            parser.pos = text_result.1
+        }
+    }
+    let node_idx: u64 = parser.nodes.len()
+    if node_idx >= SAML_XML_MAX_NODES {
+        return Result.Err("XML node limit exceeded".clone())
+    }
+    parser.nodes.push(SamlXmlNode {
+        kind: 1u8,
+        name: qname,
+        prefix: parts.0,
+        local: parts.1,
+        ns: mut_element_ns,
+        attrs: attrs,
+        ns_decls: ns_decls,
+        children: children.clone(),
+        parent: parent_idx,
+        text: "".clone(),
+    })
+    // Patch parent links now that the parent index is known.
+    for child in children {
+        parser.nodes[child].parent = node_idx.to_i64()
+    }
+    Result.Ok(node_idx)
+}
+
+pub fn saml_xml_parse(
+    input: str,
+    max_bytes: u64,
+    max_depth: u64,
+) -> Result<SamlXmlDoc, str> {
+    if input.is_empty() || input.len > max_bytes {
+        return Result.Err("XML document is empty or exceeds size limit".clone())
+    }
+    // Reject DTD/ENTITY declarations and other declarations early.
+    if input.contains("<!DOCTYPE".clone()) || input.contains("<!ENTITY".clone())
+        || input.contains("<!ELEMENT".clone()) || input.contains("<!ATTLIST".clone())
+    {
+        return Result.Err("XML DTD declarations are not allowed".clone())
+    }
+    let mut_parser: SamlXmlParser = SamlXmlParser {
+        input: input.clone(),
+        pos: 0u64,
+        nodes: Vec.new<SamlXmlNode>(),
+        max_depth: max_depth,
+    }
+    let root_scope: SamlXmlScope = SamlXmlScope { bindings: Vec.new<SamlXmlNsDecl>() }
+    // Allow one leading XML declaration, reject any other processing instruction.
+    mut_parser.pos = saml_xml_skip_space(mut_parser.input.clone(), mut_parser.pos)
+    if saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<?xml".clone()) {
+        match saml_xml_find_from(mut_parser.input.clone(), mut_parser.pos + 5u64, "?>".clone()) {
+            .Some(end) => mut_parser.pos = end + 2u64,
+            .None => return Result.Err("XML declaration is not terminated".clone()),
+        }
+    }
+    mut_parser.pos = saml_xml_skip_space(mut_parser.input.clone(), mut_parser.pos)
+    if mut_parser.pos >= mut_parser.input.len {
+        return Result.Err("XML document has no root element".clone())
+    }
+    if mut_parser.input.byte(mut_parser.pos) != 60u8
+        || saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<!--".clone())
+        || saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<?".clone())
+        || saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<!".clone())
+    {
+        return Result.Err("XML document has no root element".clone())
+    }
+    let root_idx: u64 = saml_xml_parse_element(mut mut_parser, root_scope, -1i64, 1u64)?
+    // Skip trailing whitespace/comments; reject any extra content.
+    loop {
+        mut_parser.pos = saml_xml_skip_space(mut_parser.input.clone(), mut_parser.pos)
+        if mut_parser.pos >= mut_parser.input.len {
+            break
+        }
+        if saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<!--".clone()) {
+            match saml_xml_find_from(mut_parser.input.clone(), mut_parser.pos + 4u64, "-->".clone()) {
+                .Some(end) => {
+                    mut_parser.pos = end + 3u64
+                    continue
+                },
+                .None => return Result.Err("XML comment is not terminated".clone()),
+            }
+        }
+        return Result.Err("XML document has trailing content".clone())
+    }
+    mut_parser.nodes[root_idx].parent = -1i64
+    Result.Ok(SamlXmlDoc { nodes: mut_parser.nodes, root: root_idx })
+}
+
+pub fn saml_xml_attr(node: SamlXmlNode, local: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < node.attrs.len() {
+        if node.attrs[i].local == local && node.attrs[i].ns.is_empty() {
+            return Option.Some(node.attrs[i].value.clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn saml_xml_attr_ns(node: SamlXmlNode, ns: str, local: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < node.attrs.len() {
+        if node.attrs[i].local == local && node.attrs[i].ns == ns {
+            return Option.Some(node.attrs[i].value.clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn saml_xml_child_elements(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    local: str,
+    ns: str,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    for child in node.children {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if child_node.kind == 1u8 && child_node.local == local && child_node.ns == ns {
+            out.push(child)
+        }
+    }
+    out
+}
+
+pub fn saml_xml_child_elements_local(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    local: str,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    for child in node.children {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if child_node.kind == 1u8 && child_node.local == local {
+            out.push(child)
+        }
+    }
+    out
+}
+
+pub fn saml_xml_text(doc: SamlXmlDoc, node_idx: u64) -> str {
+    let out: str = ""
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    for child in node.children {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if child_node.kind == 3u8 {
+            out.push(child_node.text.clone())
+        }
+    }
+    out
+}
+
+pub fn saml_xml_count_local(doc: SamlXmlDoc, local: str) -> u64 {
+    let mut_count: u64 = 0u64
+    for node in doc.nodes {
+        if node.kind == 1u8 && node.local == local {
+            mut_count += 1u64
+        }
+    }
+    mut_count
+}
+
+pub fn saml_xml_find_local(doc: SamlXmlDoc, local: str, ns: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        let node: SamlXmlNode = doc.nodes[i].clone()
+        if node.kind == 1u8 && node.local == local && node.ns == ns {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn saml_xml_find_local_any_ns(doc: SamlXmlDoc, local: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        let node: SamlXmlNode = doc.nodes[i].clone()
+        if node.kind == 1u8 && node.local == local {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn saml_xml_find_by_id(doc: SamlXmlDoc, id: str) -> (Option<u64>, u64) {
+    let mut_found: Option<u64> = Option.None
+    let mut_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        let node: SamlXmlNode = doc.nodes[i].clone()
+        if node.kind == 1u8 {
+            match saml_xml_attr(node, "ID".clone()) {
+                .Some(value) => if value == id {
+                    mut_count += 1u64
+                    if mut_found is Option.None {
+                        mut_found = Option.Some(i)
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    (mut_found, mut_count)
+}
+
+pub fn saml_xml_ancestor_path(doc: SamlXmlDoc, node_idx: u64) -> Vec<u64> {
+    let path: Vec<u64> = Vec.new<u64>()
+    let mut_current: i64 = node_idx.to_i64()
+    let mut_guard: u64 = 0u64
+    while mut_current >= 0i64 && mut_guard < 1024u64 {
+        path.push(mut_current.to_u64())
+        let node: SamlXmlNode = doc.nodes[mut_current.to_u64()].clone()
+        mut_current = node.parent
+        mut_guard += 1u64
+    }
+    // Reverse into root..node order.
+    let reversed: Vec<u64> = Vec.new<u64>()
+    let mut_i: u64 = path.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        reversed.push(path[mut_i].clone())
+    }
+    reversed
+}
+
+pub fn saml_xml_in_scope_bindings(doc: SamlXmlDoc, node_idx: u64) -> Vec<SamlXmlNsDecl> {
+    let out: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
+    let path: Vec<u64> = saml_xml_ancestor_path(doc.clone(), node_idx)
+    for idx in path {
+        let node: SamlXmlNode = doc.nodes[idx].clone()
+        for decl in node.ns_decls {
+            out.push(decl.clone())
+        }
+    }
+    out
+}
+
+priv fn saml_xml_escape_text(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 38u8 {
+            out.push("&amp;".clone())
+        } else if b == 60u8 {
+            out.push("&lt;".clone())
+        } else if b == 62u8 {
+            out.push("&gt;".clone())
+        } else if b == 13u8 {
+            out.push("&#xD;".clone())
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn saml_xml_escape_attr(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 38u8 {
+            out.push("&amp;".clone())
+        } else if b == 60u8 {
+            out.push("&lt;".clone())
+        } else if b == 34u8 {
+            out.push("&quot;".clone())
+        } else if b == 9u8 {
+            out.push("&#x9;".clone())
+        } else if b == 10u8 {
+            out.push("&#xA;".clone())
+        } else if b == 13u8 {
+            out.push("&#xD;".clone())
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn saml_xml_rendered_lookup(rendered: Vec<SamlXmlNsDecl>, prefix: str) -> Option<str> {
+    let i: u64 = rendered.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rendered[i].prefix == prefix {
+            return Option.Some(rendered[i].uri.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn saml_xml_rendered_set(
+    rendered: Vec<SamlXmlNsDecl>,
+    prefix: str,
+    uri: str,
+) -> Vec<SamlXmlNsDecl> {
+    let out: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
+    for entry in rendered {
+        if entry.prefix != prefix {
+            out.push(entry.clone())
+        }
+    }
+    out.push(SamlXmlNsDecl { prefix: prefix.clone(), uri: uri.clone() })
+    out
+}
+
+priv fn saml_xml_scope_lookup_list(bindings: Vec<SamlXmlNsDecl>, prefix: str) -> Option<str> {
+    let i: u64 = bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bindings[i].prefix == prefix {
+            return Option.Some(bindings[i].uri.clone())
+        }
+    }
+    if prefix == "xml" {
+        return Option.Some(SAML_XML_NS_XML.clone())
+    }
+    Option.None
+}
+
+priv fn saml_xml_sort_attrs(attrs: Vec<SamlXmlAttr>) -> Vec<SamlXmlAttr> {
+    let out: Vec<SamlXmlAttr> = attrs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let mut_j: u64 = i + 1u64
+        while mut_j < n {
+            let a: SamlXmlAttr = out[i].clone()
+            let b: SamlXmlAttr = out[mut_j].clone()
+            let key_a: str = "${a.ns}\u{0}${a.local}".clone()
+            let key_b: str = "${b.ns}\u{0}${b.local}".clone()
+            if key_b < key_a {
+                out[i] = b
+                out[mut_j] = a
+            }
+            mut_j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn saml_xml_sort_decls(decls: Vec<SamlXmlNsDecl>) -> Vec<SamlXmlNsDecl> {
+    let out: Vec<SamlXmlNsDecl> = decls.clone()
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let mut_j: u64 = i + 1u64
+        while mut_j < n {
+            let a: SamlXmlNsDecl = out[i].clone()
+            let b: SamlXmlNsDecl = out[mut_j].clone()
+            // Default namespace (empty prefix) sorts first, then prefixes.
+            let a_rank: str = if a.prefix.is_empty() { " ".clone() } else { a.prefix.clone() }
+            let b_rank: str = if b.prefix.is_empty() { " ".clone() } else { b.prefix.clone() }
+            if b_rank < a_rank {
+                out[i] = b
+                out[mut_j] = a
+            }
+            mut_j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn saml_xml_c14n_render(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    inherited: Vec<SamlXmlNsDecl>,
+    rendered: Vec<SamlXmlNsDecl>,
+    exclude_node: i64,
+) -> (str, Vec<SamlXmlNsDecl>) {
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    if node.kind == 3u8 {
+        return (saml_xml_escape_text(node.text.clone()), rendered.clone())
+    }
+    // In-scope namespaces for this element.
+    let mut_in_scope: Vec<SamlXmlNsDecl> = inherited.clone()
+    for decl in node.ns_decls.clone() {
+        mut_in_scope.push(decl.clone())
+    }
+    // Determine visibly utilized prefixes.
+    let mut_utilized: Vec<str> = Vec.new<str>()
+    let element_prefix: str = node.prefix.clone()
+    if element_prefix.is_empty() {
+        mut_utilized.push("".clone())
+    } else {
+        mut_utilized.push(element_prefix.clone())
+    }
+    for attr in node.attrs.clone() {
+        if !attr.prefix.is_empty() && !mut_utilized.contains(attr.prefix.clone()) {
+            mut_utilized.push(attr.prefix.clone())
+        }
+    }
+    let declarations: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
+    let mut_rendered: Vec<SamlXmlNsDecl> = rendered.clone()
+    for prefix in mut_utilized {
+        if prefix == "xml" {
+            continue
+        }
+        let target_uri: str = if prefix.is_empty() {
+            node.ns.clone()
+        } else {
+            match saml_xml_scope_lookup_list(mut_in_scope.clone(), prefix.clone()) {
+                .Some(uri) => uri,
+                .None => "".clone(),
+            }
+        };
+        let prior: Option<str> = saml_xml_rendered_lookup(mut_rendered.clone(), prefix.clone())
+        let needs: bool = match prior.clone() {
+            .Some(value) => value != target_uri,
+            .None => if prefix.is_empty() { !target_uri.is_empty() } else { !target_uri.is_empty() },
+        };
+        if needs {
+            declarations.push(SamlXmlNsDecl { prefix: prefix.clone(), uri: target_uri.clone() })
+            mut_rendered = saml_xml_rendered_set(mut_rendered.clone(), prefix, target_uri)
+        }
+    }
+    let sorted_decls: Vec<SamlXmlNsDecl> = saml_xml_sort_decls(declarations)
+    let sorted_attrs: Vec<SamlXmlAttr> = saml_xml_sort_attrs(node.attrs.clone())
+    let out: str = "<"
+    out.push(node.name.clone())
+    for decl in sorted_decls {
+        if decl.prefix.is_empty() {
+            out.push(" xmlns=\"")
+        } else {
+            out.push(" xmlns:${decl.prefix}=\"")
+        }
+        out.push(saml_xml_escape_attr(decl.uri))
+        out.push("\"")
+    }
+    for attr in sorted_attrs {
+        out.push(" ")
+        out.push(attr.name)
+        out.push("=\"")
+        out.push(saml_xml_escape_attr(attr.value))
+        out.push("\"")
+    }
+    out.push(">")
+    for child in node.children.clone() {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if exclude_node >= 0i64 && child == exclude_node.to_u64() {
+            continue
+        }
+        let rendered_child: (str, Vec<SamlXmlNsDecl>) = saml_xml_c14n_render(
+            doc.clone(),
+            child,
+            mut_in_scope.clone(),
+            mut_rendered.clone(),
+            exclude_node,
+        );
+        out.push(rendered_child.0)
+    }
+    out.push("</")
+    out.push(node.name)
+    out.push(">")
+    (out.clone(), mut_rendered.clone())
+}
+
+pub fn saml_xml_c14n_node_excluding(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    exclude_node: i64,
+) -> str {
+    let in_scope: Vec<SamlXmlNsDecl> = saml_xml_in_scope_bindings(doc.clone(), node_idx)
+    let rendered: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
+    let result: (str, Vec<SamlXmlNsDecl>) = saml_xml_c14n_render(
+        doc,
+        node_idx,
+        in_scope,
+        rendered,
+        exclude_node,
+    )
+    result.0
+}
+
+pub fn saml_xml_c14n_node(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    exclude_signature: bool,
+) -> str {
+    let exclude: i64 = if exclude_signature {
+        let sigs: Vec<u64> = saml_xml_child_elements(
+            doc.clone(),
+            node_idx,
+            "Signature".clone(),
+            "http://www.w3.org/2000/09/xmldsig#".clone(),
+        );
+        if sigs.len() > 0u64 { sigs[0u64].to_i64() } else { -1i64 }
+    } else {
+        -1i64
+    };
+    saml_xml_c14n_node_excluding(doc, node_idx, exclude)
+}

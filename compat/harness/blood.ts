@@ -4683,6 +4683,85 @@ function hostConfigToml(
           ...(ssoConfig.dnsResolver !== undefined
             ? [`dns_resolver = ${tomlString(ssoConfig.dnsResolver)}`]
             : []),
+          ...(ssoConfig.saml !== undefined
+            ? [
+                ...(ssoConfig.saml.enableSingleLogout !== undefined
+                  ? [
+                      `saml_enable_single_logout = ${ssoConfig.saml.enableSingleLogout ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.allowIdpInitiated !== undefined
+                  ? [
+                      `saml_allow_idp_initiated = ${ssoConfig.saml.allowIdpInitiated ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.enableInResponseToValidation !== undefined
+                  ? [
+                      `saml_enable_in_response_to_validation = ${ssoConfig.saml.enableInResponseToValidation ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.requestTTL !== undefined
+                  ? [`saml_request_ttl = ${ssoConfig.saml.requestTTL}`]
+                  : []),
+                ...(ssoConfig.saml.logoutRequestTTL !== undefined
+                  ? [`saml_logout_request_ttl = ${ssoConfig.saml.logoutRequestTTL}`]
+                  : []),
+                ...(ssoConfig.saml.clockSkew !== undefined
+                  ? [`saml_clock_skew = ${ssoConfig.saml.clockSkew}`]
+                  : []),
+                ...(ssoConfig.saml.requireTimestamps !== undefined
+                  ? [
+                      `saml_require_timestamps = ${ssoConfig.saml.requireTimestamps ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.maxResponseSize !== undefined
+                  ? [`saml_max_response_size = ${ssoConfig.saml.maxResponseSize}`]
+                  : []),
+                ...(ssoConfig.saml.maxMetadataSize !== undefined
+                  ? [`saml_max_metadata_size = ${ssoConfig.saml.maxMetadataSize}`]
+                  : []),
+                ...(ssoConfig.saml.wantLogoutRequestSigned !== undefined
+                  ? [
+                      `saml_want_logout_request_signed = ${ssoConfig.saml.wantLogoutRequestSigned ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.wantLogoutResponseSigned !== undefined
+                  ? [
+                      `saml_want_logout_response_signed = ${ssoConfig.saml.wantLogoutResponseSigned ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.idpInitiatedCallbackUrl !== undefined
+                  ? [
+                      `saml_idp_initiated_callback_url = ${tomlString(ssoConfig.saml.idpInitiatedCallbackUrl)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.onDeprecated !== undefined
+                  ? [
+                      `saml_algorithms_on_deprecated = ${tomlString(ssoConfig.saml.algorithms.onDeprecated)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedSignatureAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_signature_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedSignatureAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedDigestAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_digest_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedDigestAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedKeyEncryptionAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_key_encryption_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedKeyEncryptionAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedDataEncryptionAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_data_encryption_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedDataEncryptionAlgorithms)}`,
+                    ]
+                  : []),
+              ]
+            : []),
           ...(ssoConfig.defaultSSO ?? []).flatMap((entry) => [
             "",
             "[[auth.sso.default_sso]]",

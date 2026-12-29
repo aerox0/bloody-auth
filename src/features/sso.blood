@@ -407,7 +407,7 @@ priv fn sso_provider_col(config: Config, canonical: str) -> str {
     oauthp_column(config, "ssoProvider".clone(), canonical.clone(), canonical)
 }
 
-priv fn sso_row_get(config: Config, provider_id: str) -> Option<std.json.Value> needs { sql.Db } {
+pub fn sso_row_get(config: Config, provider_id: str) -> Option<std.json.Value> needs { sql.Db } {
     let columns: str = sso_provider_columns(config.clone())
     let table: str = sso_provider_table(config.clone())
     let col: str = sso_provider_col(config.clone(), "providerId".clone())
@@ -653,7 +653,7 @@ priv fn sso_provider_delete_accounts(config: Config, provider_id: str) -> Result
     }
 }
 
-priv fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) -> Result<Option<std.json.Value>, AuthError> needs { sql.Db } {
+pub fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) -> Result<Option<std.json.Value>, AuthError> needs { sql.Db } {
     let columns: str = sso_provider_columns(config.clone())
     let table: str = sso_provider_table(config.clone())
     let id_col: str = sso_provider_col(config.clone(), "id".clone())
@@ -1030,10 +1030,22 @@ priv fn sso_sanitize_provider(
     let domain_verified: bool = sso_json_bool(row.clone(), "domainVerified".clone()) ?? false
     let has_saml: bool = match sso_json_field(row.clone(), "samlConfig".clone()) {
         .Some(.Str { value }) => !value.is_empty(),
+        .Some(v) if v is .Object { .. } => true,
         _ => false,
     };
     let provider_type: str = if has_saml { "saml".clone() } else { "oidc".clone() }
     let mut_oidc_json: str = "null".clone()
+    let mut_saml_json: str = "null".clone()
+    if has_saml {
+        match sso_json_field(row.clone(), "samlConfig".clone()) {
+            .Some(.Str { value }) => match sso_json_parse(value) {
+                .Some(parsed) if parsed is .Object { .. } => mut_saml_json = sso_saml_sanitize_config_json(parsed),
+                _ => mut_saml_json = "{}".clone(),
+            },
+            .Some(v) if v is .Object { .. } => mut_saml_json = sso_saml_sanitize_config_json(v),
+            _ => mut_saml_json = "{}".clone(),
+        }
+    }
     match sso_oidc_parse_row(row.clone()) {
         .Some(oidc) => {
             let client_id: str = sso_json_str(oidc.clone(), "clientId".clone()) ?? "".clone()
@@ -1088,6 +1100,9 @@ priv fn sso_sanitize_provider(
     if mut_oidc_json != "null" {
         mut_first = json_object_entry(mut out, mut_first, "oidcConfig".clone(), mut_oidc_json)
     }
+    if mut_saml_json != "null" {
+        mut_first = json_object_entry(mut out, mut_first, "samlConfig".clone(), mut_saml_json)
+    }
     mut_first = json_object_entry(mut out, mut_first, "spMetadataUrl".clone(), json_quote(sp_metadata_url))
     out.push("}")
     let _ = mut_first;
@@ -1116,6 +1131,14 @@ priv fn sso_register_response(row: std.json.Value, base_url: str, settings: SsoS
         .Some(oidc) => oidc.encode(),
         .None => "null".clone(),
     }
+    let saml_json: str = match sso_json_field(row.clone(), "samlConfig".clone()) {
+        .Some(.Str { value }) => match sso_json_parse(value) {
+            .Some(v) if v is .Object { .. } => v.encode(),
+            _ => "null".clone(),
+        },
+        .Some(v) if v is .Object { .. } => v.encode(),
+        _ => "null".clone(),
+    };
     let redirect_uri: str = match settings.redirect_uri.clone() {
         .Some(uri) => {
             let trimmed: str = uri.trim().clone()
@@ -1137,7 +1160,7 @@ priv fn sso_register_response(row: std.json.Value, base_url: str, settings: SsoS
     mut_first = json_object_entry(mut out, mut_first, "issuer".clone(), json_quote(issuer))
     mut_first = json_object_entry(mut out, mut_first, "domain".clone(), json_quote(domain))
     mut_first = json_object_entry(mut out, mut_first, "oidcConfig".clone(), oidc_json)
-    mut_first = json_object_entry(mut out, mut_first, "samlConfig".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "samlConfig".clone(), saml_json)
     mut_first = json_object_entry(mut out, mut_first, "organizationId".clone(), sso_json_opt_text(if org_id.is_empty() { Option.None } else { Option.Some(org_id) }))
     mut_first = json_object_entry(mut out, mut_first, "userId".clone(), json_quote(user_id))
     mut_first = json_object_entry(mut out, mut_first, "redirectURI".clone(), json_quote(redirect_uri))
@@ -1304,6 +1327,68 @@ priv fn sso_strip_oidc_secret(config_json: str) -> Option<str> {
     }
 }
 
+priv fn sso_strip_saml_metadata_private(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let out: str = "{"
+            let mut_first: bool = true
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key: str = keys[mut_i].clone()
+                if key != "privateKey" && key != "privateKeyPass"
+                    && key != "encPrivateKey" && key != "encPrivateKeyPass"
+                {
+                    mut_first = json_object_entry(mut out, mut_first, key, values[mut_i].clone().encode())
+                }
+                mut_i += 1u64
+            }
+            out.push("}")
+            let _ = mut_first;
+            out
+        },
+        _ => "null".clone(),
+    }
+}
+
+priv fn sso_strip_saml_private_keys(config_json: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = sso_json_parse(config_json.clone())
+    match parsed {
+        .Some(value) if value is .Object { .. } => {
+            let out: str = "{"
+            let mut_first: bool = true
+            match value {
+                .Object { keys, values } => {
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        let key: str = keys[i].clone()
+                        if key == "privateKey" {
+                            ()
+                        } else if key == "idpMetadata" || key == "spMetadata" {
+                            mut_first = json_object_entry(
+                                mut out,
+                                mut_first,
+                                key,
+                                sso_strip_saml_metadata_private(values[i].clone()),
+                            )
+                        } else {
+                            mut_first = json_object_entry(mut out, mut_first, key, values[i].clone().encode())
+                        }
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+            out.push("}")
+            let _ = mut_first;
+            match sso_json_parse(out) {
+                .Some(object_value) => Option.Some(sso_canonical_json(object_value)),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
 pub fn sso_provider_fingerprint(row: std.json.Value) -> str {
     let domain: str = sso_json_str(row.clone(), "domain".clone()) ?? "".clone()
     let issuer: str = sso_json_str(row.clone(), "issuer".clone()) ?? "".clone()
@@ -1323,12 +1408,10 @@ pub fn sso_provider_fingerprint(row: std.json.Value) -> str {
         .Some(text) => sso_strip_oidc_secret(text),
         .None => Option.None,
     };
-    let saml_clean: Option<str> = match sso_json_str(row.clone(), "samlConfig".clone()) {
-        .Some(text) => match sso_json_parse(text) {
-            .Some(value) if value is .Object { .. } => Option.Some(sso_canonical_json(value)),
-            _ => Option.None,
-        },
-        .None => Option.None,
+    let saml_clean: Option<str> = match sso_json_field(row.clone(), "samlConfig".clone()) {
+        .Some(.Str { value }) => sso_strip_saml_private_keys(value),
+        .Some(value) if value is .Object { .. } => sso_strip_saml_private_keys(value.encode()),
+        _ => Option.None,
     };
     let assembled: str = "{"
     let mut_first: bool = true
@@ -1377,7 +1460,7 @@ pub fn sso_provider_reference_json(row: std.json.Value) -> str {
     "{\"providerId\":${json_quote(provider_id)},\"source\":${source},\"authenticationConfigurationFingerprint\":${json_quote(fingerprint)}}".clone()
 }
 
-priv fn sso_parse_reference(value: std.json.Value) -> Option<std.json.Value> {
+pub fn sso_parse_reference(value: std.json.Value) -> Option<std.json.Value> {
     if !(value is .Object { .. }) {
         return Option.None
     }
@@ -2711,6 +2794,144 @@ priv fn sso_read_email_claim(claims: std.json.Value, key: str) -> Option<str> {
 // Provider handlers
 // ---------------------------------------------------------------------------
 
+priv fn sso_register_saml_provider(
+    call: Call,
+    ctx: SessionContext,
+    body: std.json.Value,
+    provider_id: str,
+    issuer: str,
+    domain: str,
+    org_id: Option<str>,
+    settings: SsoSettings,
+    stored_saml_config: str,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    VerificationHooks,
+    VerificationCleanup,
+} {
+    let token_prefix: str = if settings.domain_verification_token_prefix.is_empty() {
+        SSO_DEFAULT_TOKEN_PREFIX.clone()
+    } else {
+        settings.domain_verification_token_prefix.clone()
+    };
+    let identifier: str = "_${token_prefix}-${provider_id}".clone()
+    let mut_verification_token: Option<str> = Option.None
+    if settings.domain_verification_enabled {
+        let token_result: Result<str, AuthError> = oauth_random_string(24u64)
+        let token: str = match token_result {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+        mut_verification_token = Option.Some(token.clone())
+    }
+    let create_row: str = "{"
+    let mut_first2: bool = true
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "providerId".clone(), json_quote(provider_id.clone()))
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "issuer".clone(), json_quote(issuer.clone()))
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "domain".clone(), json_quote(domain.clone()))
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "oidcConfig".clone(), "null".clone())
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "samlConfig".clone(), json_quote(stored_saml_config.clone()))
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "organizationId".clone(), sso_json_opt_text(org_id.clone()))
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "userId".clone(), json_quote(ctx.user.id.clone()))
+    if settings.domain_verification_enabled {
+        mut_first2 = json_object_entry(mut create_row, mut_first2, "domainVerified".clone(), "false".clone())
+    }
+    create_row.push("}")
+    let _ = mut_first2;
+    let additional_result: Result<str, AuthError> = try {
+        Result.Ok(project_additional_input(
+            body.encode(),
+            "ssoProvider".clone(),
+            call.config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let additional_json: str = match additional_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let create_row_merged_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(create_row.clone(), additional_json.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let create_row_merged: str = match create_row_merged_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let tx_result: Result<std.json.Value, AuthError> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> std.json.Value {
+            provide { sql.InTx(tx.id()) } {
+                let provider_row: std.json.Value = sso_provider_insert(call.config.clone(), create_row_merged.clone())?;
+                if settings.domain_verification_enabled {
+                    let token: str = mut_verification_token.clone() ?? "".clone()
+                    let expires_at: str = oauthp_iso_from_ms(oauthp_now_ms() + 3600i64 * 24i64 * 7i64 * 1000i64)
+                    let saved: Option<Verification> = save_verification_with_config(
+                        call.config.clone(),
+                        Verification {
+                            id: "".clone(),
+                            identifier: identifier.clone(),
+                            value: token.clone(),
+                            expires_at: expires_at,
+                            created_at: "".clone(),
+                            updated_at: "".clone(),
+                        },
+                    )?
+                    if saved is Option.None {
+                        fail sso_err(500u16, "FAILED_TO_CREATE_VERIFICATION".clone(), "Failed to create verification".clone())
+                    }
+                }
+                provider_row
+            }
+        })?)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    let provider_row: std.json.Value = match tx_result {
+        .Ok(row) => row,
+        .Err(err) => return error_reply(err),
+    };
+    let response_extra_result: Result<str, AuthError> = try {
+        Result.Ok(project_canonical_additional_output(
+            provider_row.encode(),
+            "ssoProvider".clone(),
+            call.config.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let response_extra: str = match response_extra_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let response_base: str = sso_register_response(
+        provider_row,
+        auth_base_url(call.config.clone()),
+        settings,
+        mut_verification_token,
+    );
+    let response_merged_result: Result<str, AuthError> = try {
+        Result.Ok(merge_json_objects(response_base.clone(), response_extra.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let body_text: str = match response_merged_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    oauthp_json_reply(200u16, body_text)
+}
+
 pub fn sso_handle_register(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -2762,13 +2983,6 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
     }
     if provider_id.is_empty() {
         return sso_validation_error("[body.providerId] Invalid input: expected non-empty string".clone())
-    }
-    let has_saml: bool = match sso_json_field(body.clone(), "samlConfig".clone()) {
-        .Some(.Null) | .None => false,
-        .Some(_) => true,
-    };
-    if has_saml {
-        return sso_bad_request("SAML SSO configuration is not supported".clone())
     }
     let org_id: Option<str> = match sso_json_opt_str(body.clone(), "organizationId".clone()) {
         .Some(value) => value,
@@ -2839,8 +3053,40 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
         .None | .Some(.Null) => Option.None,
         .Some(value) => Option.Some(value),
     };
+    let saml_input: Option<std.json.Value> = match sso_json_field(body.clone(), "samlConfig".clone()) {
+        .None | .Some(.Null) => Option.None,
+        .Some(value) => Option.Some(value),
+    };
+    let mut_saml_config_text: Option<str> = Option.None
+    match saml_input.clone() {
+        .Some(saml_value) => {
+            let validated: Result<str, AuthError> = sso_saml_validate_config(
+                saml_value,
+                issuer.clone(),
+                settings.clone(),
+            );
+            match validated {
+                .Ok(stored) => mut_saml_config_text = Option.Some(stored),
+                .Err(err) => return error_reply(err),
+            }
+        },
+        .None => (),
+    }
     if oidc_input is Option.None {
-        return sso_bad_request("Invalid SSO provider configuration".clone())
+        match mut_saml_config_text.clone() {
+            .Some(stored) => return sso_register_saml_provider(
+                call.clone(),
+                ctx.clone(),
+                body.clone(),
+                provider_id.clone(),
+                issuer.clone(),
+                domain.clone(),
+                org_id.clone(),
+                settings.clone(),
+                stored,
+            ),
+            .None => return sso_bad_request("Invalid SSO provider configuration".clone()),
+        }
     }
     let oidc_input_value: std.json.Value = oidc_input.clone() ?? .Null
     let skip_discovery: bool = match sso_json_field(oidc_input_value.clone(), "skipDiscovery".clone()) {
@@ -2943,7 +3189,11 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
     mut_first2 = json_object_entry(mut create_row, mut_first2, "issuer".clone(), json_quote(issuer.clone()))
     mut_first2 = json_object_entry(mut create_row, mut_first2, "domain".clone(), json_quote(domain.clone()))
     mut_first2 = json_object_entry(mut create_row, mut_first2, "oidcConfig".clone(), json_quote(mut_final_config.encode()))
-    mut_first2 = json_object_entry(mut create_row, mut_first2, "samlConfig".clone(), "null".clone())
+    let saml_config_json: str = match mut_saml_config_text.clone() {
+        .Some(stored) => json_quote(stored),
+        .None => "null".clone(),
+    };
+    mut_first2 = json_object_entry(mut create_row, mut_first2, "samlConfig".clone(), saml_config_json)
     mut_first2 = json_object_entry(mut create_row, mut_first2, "organizationId".clone(), sso_json_opt_text(org_id.clone()))
     mut_first2 = json_object_entry(mut create_row, mut_first2, "userId".clone(), json_quote(ctx.user.id.clone()))
     if settings.domain_verification_enabled {
@@ -3152,12 +3402,15 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
             return sso_validation_error("[body.oidcConfig] Invalid input: expected object".clone())
         }
     }
-    let has_saml: bool = match sso_json_field(body.clone(), "samlConfig".clone()) {
-        .None | .Some(.Null) => false,
-        .Some(_) => true,
+    let saml_input: Option<std.json.Value> = match sso_json_field(body.clone(), "samlConfig".clone()) {
+        .None | .Some(.Null) => Option.None,
+        .Some(value) => Option.Some(value),
     };
-    if has_saml {
-        return sso_bad_request("Cannot update SAML config for a provider without SAML configured".clone())
+    if saml_input is Option.Some { .. } {
+        let saml_value: std.json.Value = saml_input.clone() ?? .Null
+        if !(saml_value is .Object { .. }) {
+            return sso_validation_error("[body.samlConfig] Invalid input: expected object".clone())
+        }
     }
     let body_text: str = body.encode()
     let additional_update_result: Result<str, AuthError> = try {
@@ -3173,7 +3426,9 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
         .Ok(value) => value,
         .Err(err) => return error_reply(err),
     };
-    if issuer_opt is Option.None && domain_opt is Option.None && oidc_input is Option.None && additional_update == "{}" {
+    if issuer_opt is Option.None && domain_opt is Option.None && oidc_input is Option.None
+        && saml_input is Option.None && additional_update == "{}"
+    {
         return sso_bad_request("No fields provided for update".clone())
     }
     let initial_provider: std.json.Value = match sso_check_provider_access(call.config.clone(), ctx.user.id.clone(), provider_id.clone()) {
@@ -3196,6 +3451,7 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
                 let existing_issuer: str = sso_json_str(provider.clone(), "issuer".clone()) ?? "".clone()
                 let existing_domain: str = sso_json_str(provider.clone(), "domain".clone()) ?? "".clone()
                 let existing_oidc: Option<std.json.Value> = sso_oidc_parse_row(provider.clone())
+                let existing_saml: Option<std.json.Value> = sso_saml_parse_row(provider.clone())
                 let mut_update: str = "{"
                 let mut_first: bool = true
                 let mut_identity_changed: bool = false
@@ -3267,6 +3523,38 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
                         }
                     }
                     mut_first = json_object_entry(mut mut_update, mut_first, "oidcConfig".clone(), json_quote(merged.encode()))
+                }
+                if saml_input is Option.Some { .. } {
+                    let current_saml: std.json.Value = match existing_saml.clone() {
+                        .Some(value) => value,
+                        .None => fail sso_err(400u16, "BAD_REQUEST".clone(), "Cannot update SAML config for a provider that doesn't have SAML configured".clone()),
+                    };
+                    let updates: std.json.Value = saml_input.clone() ?? .Null
+                    let target_issuer: str = match issuer_opt.clone() {
+                        .Some(value) => value,
+                        .None => match sso_json_str(current_saml.clone(), "issuer".clone()) {
+                            .Some(value) => if value.is_empty() { existing_issuer.clone() } else { value },
+                            .None => existing_issuer.clone(),
+                        },
+                    };
+                    let merged_result: Result<str, AuthError> = sso_saml_merge_update(
+                        current_saml.clone(),
+                        updates,
+                        target_issuer,
+                        call.config.sso.clone(),
+                    );
+                    let merged_text: str = match merged_result {
+                        .Ok(value) => value,
+                        .Err(err) => fail err,
+                    };
+                    let merged: std.json.Value = match social_parse_json(merged_text.clone()) {
+                        .Some(value) => value,
+                        .None => fail sso_err(400u16, "BAD_REQUEST".clone(), "Invalid SAML configuration".clone()),
+                    };
+                    if sso_saml_boundary_changed(current_saml, merged) {
+                        mut_identity_changed = true
+                    }
+                    mut_first = json_object_entry(mut mut_update, mut_first, "samlConfig".clone(), json_quote(merged_text))
                 }
                 mut_update.push("}")
                 let _ = mut_first;
@@ -3765,7 +4053,7 @@ pub fn sso_assign_organization_by_domain(
 // Sign-in and callback handlers
 // ---------------------------------------------------------------------------
 
-priv fn sso_provider_type(row: std.json.Value) -> str {
+pub fn sso_provider_type(row: std.json.Value) -> str {
     match sso_json_field(row.clone(), "samlConfig".clone()) {
         .Some(.Str { value }) => if value.is_empty() { "oidc".clone() } else { "saml".clone() },
         _ => "oidc".clone(),
@@ -3860,7 +4148,7 @@ priv fn sso_default_provider_by_domain(
     Option.None
 }
 
-priv fn sso_resolve_provider(
+pub fn sso_resolve_provider(
     config: Config,
     provider_id: str,
 ) -> Option<std.json.Value> needs { sql.Db } {
@@ -4079,7 +4367,10 @@ pub fn sso_handle_sign_in(call: Call) -> Reply needs {
             return credential_error(401u16, "UNAUTHORIZED".clone(), "Provider domain has not been verified".clone())
         }
     }
-    if sso_provider_type(provider.clone()) == "saml" || sso_oidc_parse_row(provider.clone()) is Option.None {
+    if sso_provider_type(provider.clone()) == "saml" {
+        return sso_saml_sign_in(call, provider, body)
+    }
+    if sso_oidc_parse_row(provider.clone()) is Option.None {
         return sso_bad_request("Invalid SSO provider".clone())
     }
     let oidc_stored: std.json.Value = match sso_oidc_parse_row(provider.clone()) {
@@ -4936,6 +5227,12 @@ pub fn sso_operation(op_id: str) -> bool {
         || op_id == "signInSSO"
         || op_id == "callbackSSO"
         || op_id == "callbackSSOShared"
+        || op_id == "spMetadata"
+        || op_id == "acsEndpoint"
+        || op_id == "acsEndpointPost"
+        || op_id == "sloEndpoint"
+        || op_id == "sloEndpointPost"
+        || op_id == "initiateSLO"
 }
 
 pub fn sso_handle_op(op_id: str, call: Call) -> Reply needs {
@@ -4973,6 +5270,14 @@ pub fn sso_handle_op(op_id: str, call: Call) -> Reply needs {
         sso_handle_callback(call)
     } else if op_id == "callbackSSOShared" {
         sso_handle_callback_shared(call)
+    } else if op_id == "spMetadata" {
+        sso_saml_handle_metadata(call)
+    } else if op_id == "acsEndpoint" || op_id == "acsEndpointPost" {
+        sso_saml_handle_acs(call)
+    } else if op_id == "sloEndpoint" || op_id == "sloEndpointPost" {
+        sso_saml_handle_slo(call)
+    } else if op_id == "initiateSLO" {
+        sso_saml_handle_initiate_slo(call)
     } else {
         Reply.empty(404u16)
     }
@@ -5037,6 +5342,30 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         ErrorSpec { code: "unable_to_update_account".clone(), status: 400u16, message: "Unable to update account".clone() },
         ErrorSpec { code: "account_not_linked".clone(), status: 400u16, message: "Account not linked".clone() },
         ErrorSpec { code: "signup_disabled".clone(), status: 400u16, message: "Sign up disabled".clone() },
+        ErrorSpec { code: "saml_error".clone(), status: 400u16, message: "Invalid SAML response".clone() },
+        ErrorSpec { code: "SAML_INVALID_ENCODING".clone(), status: 400u16, message: "Invalid base64-encoded SAML response".clone() },
+        ErrorSpec { code: "SAML_INVALID_XML".clone(), status: 400u16, message: "Failed to parse SAML response XML".clone() },
+        ErrorSpec { code: "SAML_NO_ASSERTION".clone(), status: 400u16, message: "SAML response contains no assertions".clone() },
+        ErrorSpec { code: "SAML_MULTIPLE_ASSERTIONS".clone(), status: 400u16, message: "SAML response contains multiple assertions".clone() },
+        ErrorSpec { code: "SAML_ASSERTION_SIGNATURE_REQUIRED".clone(), status: 400u16, message: "SAML assertion signature is required".clone() },
+        ErrorSpec { code: "SAML_ALGORITHM_NOT_ALLOWED".clone(), status: 400u16, message: "SAML algorithm not allowed".clone() },
+        ErrorSpec { code: "SAML_DEPRECATED_ALGORITHM".clone(), status: 400u16, message: "SAML deprecated algorithm".clone() },
+        ErrorSpec { code: "SAML_UNKNOWN_ALGORITHM".clone(), status: 400u16, message: "SAML unknown algorithm".clone() },
+        ErrorSpec { code: "SAML_INVALID_SP_METADATA".clone(), status: 400u16, message: "Invalid SAML service provider metadata".clone() },
+        ErrorSpec { code: "SAML_SP_METADATA_ASSERTION_SIGNATURE_MISMATCH".clone(), status: 400u16, message: "SAML service provider metadata must require signed assertions".clone() },
+        ErrorSpec { code: "CERT_SOURCE_MISSING".clone(), status: 400u16, message: "samlConfig requires either a signing certificate or idpMetadata.metadata".clone() },
+        ErrorSpec { code: "SAML_AUDIENCE_MISSING".clone(), status: 400u16, message: "SAML assertion is missing an AudienceRestriction".clone() },
+        ErrorSpec { code: "SAML_AUDIENCE_MISMATCH".clone(), status: 400u16, message: "SAML assertion audience does not match this Service Provider".clone() },
+        ErrorSpec { code: "SAML_BEARER_CONFIRMATION_MISSING".clone(), status: 400u16, message: "SAML assertion is missing bearer SubjectConfirmationData".clone() },
+        ErrorSpec { code: "SAML_RECIPIENT_MISSING".clone(), status: 400u16, message: "SAML bearer SubjectConfirmationData is missing a Recipient".clone() },
+        ErrorSpec { code: "SAML_RECIPIENT_MISMATCH".clone(), status: 400u16, message: "SAML bearer SubjectConfirmationData Recipient does not match this Service Provider".clone() },
+        ErrorSpec { code: "SAML_DESTINATION_MISMATCH".clone(), status: 400u16, message: "SAML response Destination does not match this Service Provider".clone() },
+        ErrorSpec { code: "SINGLE_LOGOUT_NOT_ENABLED".clone(), status: 400u16, message: "Single Logout is not enabled".clone() },
+        ErrorSpec { code: "INVALID_LOGOUT_RESPONSE".clone(), status: 400u16, message: "Invalid LogoutResponse".clone() },
+        ErrorSpec { code: "INVALID_LOGOUT_REQUEST".clone(), status: 400u16, message: "Invalid LogoutRequest".clone() },
+        ErrorSpec { code: "LOGOUT_FAILED_AT_IDP".clone(), status: 400u16, message: "Logout failed at IdP".clone() },
+        ErrorSpec { code: "IDP_SLO_NOT_SUPPORTED".clone(), status: 400u16, message: "IdP does not support Single Logout Service".clone() },
+        ErrorSpec { code: "SAML_PROVIDER_NOT_FOUND".clone(), status: 404u16, message: "SAML provider not found".clone() },
     ].to_vec()
     let ops: Vec<Operation> = Vec.new<Operation>()
     ops.push(Operation {
@@ -5141,6 +5470,66 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
         errors: errors.clone(),
         ..Operation.default("callbackSSOShared", .Get, "/sso/callback")
     })
+    ops.push(Operation {
+        id: "spMetadata".clone(),
+        method: .Get,
+        path: "/sso/saml2/sp/metadata".clone(),
+        policy: .Public,
+        input_type: "SsoSpMetadataQuery".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("spMetadata", .Get, "/sso/saml2/sp/metadata")
+    })
+    ops.push(Operation {
+        id: "acsEndpoint".clone(),
+        method: .Get,
+        path: "/sso/saml2/sp/acs/:providerId".clone(),
+        policy: .Public,
+        input_type: "SsoAcsQuery".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("acsEndpoint", .Get, "/sso/saml2/sp/acs/:providerId")
+    })
+    ops.push(Operation {
+        id: "acsEndpointPost".clone(),
+        method: .Post,
+        path: "/sso/saml2/sp/acs/:providerId".clone(),
+        policy: .Public,
+        input_type: "SsoAcsInput".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("acsEndpointPost", .Post, "/sso/saml2/sp/acs/:providerId")
+    })
+    ops.push(Operation {
+        id: "sloEndpoint".clone(),
+        method: .Get,
+        path: "/sso/saml2/sp/slo/:providerId".clone(),
+        policy: .Public,
+        input_type: "SsoSloInput".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("sloEndpoint", .Get, "/sso/saml2/sp/slo/:providerId")
+    })
+    ops.push(Operation {
+        id: "sloEndpointPost".clone(),
+        method: .Post,
+        path: "/sso/saml2/sp/slo/:providerId".clone(),
+        policy: .Public,
+        input_type: "SsoSloInput".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("sloEndpointPost", .Post, "/sso/saml2/sp/slo/:providerId")
+    })
+    ops.push(Operation {
+        id: "initiateSLO".clone(),
+        method: .Post,
+        path: "/sso/saml2/logout/:providerId".clone(),
+        policy: .Session,
+        input_type: "SsoInitiateSloInput".clone(),
+        output_type: "SsoEmptyOutput".clone(),
+        errors: errors.clone(),
+        ..Operation.default("initiateSLO", .Post, "/sso/saml2/logout/:providerId")
+    })
     let types: Vec<PublicType> = [
         PublicType {
             name: "SsoRegisterInput".clone(),
@@ -5149,6 +5538,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
                 PublicField { name: "issuer".clone(), type_name: "str".clone(), optional: false },
                 PublicField { name: "domain".clone(), type_name: "str".clone(), optional: false },
                 PublicField { name: "oidcConfig".clone(), type_name: "json".clone(), optional: true },
+                PublicField { name: "samlConfig".clone(), type_name: "json".clone(), optional: true },
                 PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
                 PublicField { name: "overrideUserInfo".clone(), type_name: "bool".clone(), optional: true },
             ],
@@ -5160,6 +5550,7 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
                 PublicField { name: "issuer".clone(), type_name: "str".clone(), optional: true },
                 PublicField { name: "domain".clone(), type_name: "str".clone(), optional: true },
                 PublicField { name: "oidcConfig".clone(), type_name: "json".clone(), optional: true },
+                PublicField { name: "samlConfig".clone(), type_name: "json".clone(), optional: true },
             ],
         },
         PublicType {
@@ -5225,6 +5616,41 @@ pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
             fields: [
                 PublicField { name: "url".clone(), type_name: "str".clone(), optional: false },
                 PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "SsoSpMetadataQuery".clone(),
+            fields: [
+                PublicField { name: "providerId".clone(), type_name: "str".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "SsoAcsQuery".clone(),
+            fields: [
+                PublicField { name: "RelayState".clone(), type_name: "str".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "SsoAcsInput".clone(),
+            fields: [
+                PublicField { name: "SAMLResponse".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "RelayState".clone(), type_name: "str".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "SsoSloInput".clone(),
+            fields: [
+                PublicField { name: "SAMLRequest".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "SAMLResponse".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "RelayState".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "SigAlg".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "Signature".clone(), type_name: "str".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "SsoInitiateSloInput".clone(),
+            fields: [
+                PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
             ],
         },
         PublicType {

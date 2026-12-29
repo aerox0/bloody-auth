@@ -1,0 +1,500 @@
+namespace bloody_auth
+
+// Pure Blood bounded raw DEFLATE (RFC 1951) decompressor and stored-block
+// compressor for SAML HTTP-Redirect binding. Rejects malformed codes,
+// excessive output and invalid back-references.
+
+pub const SAML_DEFLATE_MAX_OUTPUT: u64 = 4_194_304u64
+
+@derive(Eq)
+struct SamlDeflateReader {
+    pub data: Vec<u8>,
+    pub bitpos: u64,
+    pub out: Vec<u8>,
+    pub max_out: u64,
+}
+
+@derive(Eq)
+struct SamlDeflateHuff {
+    pub counts: [u16; 16],
+    pub symbols: Vec<u16>,
+    pub max_bits: u64,
+}
+
+priv fn saml_deflate_read_bits(
+    mut reader: SamlDeflateReader,
+    n: u64,
+) -> Option<u32> {
+    if n > 24u64 {
+        return Option.None
+    }
+    if reader.bitpos + n > reader.data.len() * 8u64 {
+        return Option.None
+    }
+    let mut_value: u32 = 0u32
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let bit_index: u64 = reader.bitpos + mut_i
+        let byte_index: u64 = bit_index / 8u64
+        let bit_in_byte: u64 = bit_index % 8u64
+        let bit: u32 = ((reader.data[byte_index] >> bit_in_byte.to_u8()) & 1u8).to_u32()
+        mut_value = mut_value | (bit << mut_i.to_u32())
+        mut_i += 1u64
+    }
+    reader.bitpos += n
+    Option.Some(mut_value)
+}
+
+priv fn saml_deflate_align_byte(mut reader: SamlDeflateReader) {
+    let rem: u64 = reader.bitpos % 8u64
+    if rem != 0u64 {
+        reader.bitpos += 8u64 - rem
+    }
+}
+
+priv fn saml_deflate_build_huff(lengths: Vec<u8>) -> Option<SamlDeflateHuff> {
+    let counts: [u16; 16] = [0u16; 16]
+    let mut_max: u64 = 0u64
+    for len in lengths.clone() {
+        if len > 15u8 {
+            return Option.None
+        }
+        counts[len.to_u64()] = counts[len.to_u64()] + 1u16
+        if len.to_u64() > mut_max {
+            mut_max = len.to_u64()
+        }
+    }
+    if counts[0u64].to_u64() == lengths.len() {
+        return Option.Some(SamlDeflateHuff {
+            counts: counts,
+            symbols: Vec.new<u16>(),
+            max_bits: 0u64,
+        })
+    }
+    let offs: [u16; 16] = [0u16; 16]
+    let mut_sum: u32 = 0u32
+    let mut_len: u64 = 1u64
+    while mut_len <= 15u64 {
+        offs[mut_len] = mut_sum.to_u16()
+        mut_sum += counts[mut_len].to_u32()
+        mut_len += 1u64
+    }
+    let symbols: Vec<u16> = Vec.with_capacity<u16>(lengths.len())
+    let mut_i: u64 = 0u64
+    while mut_i < lengths.len() {
+        symbols.push(0u16)
+        mut_i += 1u64
+    }
+    mut_i = 0u64
+    while mut_i < lengths.len() {
+        let len: u64 = lengths[mut_i].to_u64()
+        if len != 0u64 {
+            let at: u64 = offs[len].to_u64()
+            symbols[at] = mut_i.to_u16()
+            offs[len] = offs[len] + 1u16
+        }
+        mut_i += 1u64
+    }
+    Option.Some(SamlDeflateHuff {
+        counts: counts,
+        symbols: symbols,
+        max_bits: mut_max,
+    })
+}
+
+priv fn saml_deflate_decode_symbol(
+    mut reader: SamlDeflateReader,
+    huff: SamlDeflateHuff,
+) -> Option<u16> {
+    if huff.max_bits == 0u64 {
+        return Option.None
+    }
+    let mut_code: u32 = 0u32
+    let mut_first: u32 = 0u32
+    let mut_index: u32 = 0u32
+    let mut_len: u64 = 1u64
+    while mut_len <= huff.max_bits {
+        let bit: u32 = saml_deflate_read_bits(mut reader, 1u64)?
+        mut_code = mut_code | bit
+        let count: u32 = huff.counts[mut_len].to_u32()
+        if mut_code >= mut_first && mut_code - mut_first < count {
+            let sym_at: u64 = (mut_index + (mut_code - mut_first)).to_u64()
+            if sym_at >= huff.symbols.len() {
+                return Option.None
+            }
+            return Option.Some(huff.symbols[sym_at])
+        }
+        mut_index += count
+        mut_first = (mut_first + count) << 1u8
+        mut_code = mut_code << 1u8
+        mut_len += 1u64
+    }
+    Option.None
+}
+
+priv fn saml_deflate_fixed_tables() -> (SamlDeflateHuff, SamlDeflateHuff) {
+    let lit_lengths: Vec<u8> = Vec.with_capacity<u8>(288u64)
+    let mut_i: u64 = 0u64
+    while mut_i < 288u64 {
+        if mut_i <= 143u64 {
+            lit_lengths.push(8u8)
+        } else if mut_i <= 255u64 {
+            lit_lengths.push(9u8)
+        } else if mut_i <= 279u64 {
+            lit_lengths.push(7u8)
+        } else {
+            lit_lengths.push(8u8)
+        }
+        mut_i += 1u64
+    }
+    let dist_lengths: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    mut_i = 0u64
+    while mut_i < 32u64 {
+        dist_lengths.push(5u8)
+        mut_i += 1u64
+    }
+    let lit: SamlDeflateHuff = match saml_deflate_build_huff(lit_lengths) {
+        .Some(value) => value,
+        .None => SamlDeflateHuff { counts: [0u16; 16], symbols: Vec.new<u16>(), max_bits: 0u64 },
+    };
+    let dist: SamlDeflateHuff = match saml_deflate_build_huff(dist_lengths) {
+        .Some(value) => value,
+        .None => SamlDeflateHuff { counts: [0u16; 16], symbols: Vec.new<u16>(), max_bits: 0u64 },
+    };
+    (lit, dist)
+}
+
+priv fn saml_deflate_push_byte(mut reader: SamlDeflateReader, b: u8) -> bool {
+    if reader.out.len() >= reader.max_out {
+        return false
+    }
+    reader.out.push(b)
+    true
+}
+
+priv fn saml_deflate_decode_block(
+    mut reader: SamlDeflateReader,
+    lit: SamlDeflateHuff,
+    dist: SamlDeflateHuff,
+) -> Result<(), str> {
+    let len_bases: [u16; 29] = [
+        3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 15u16,
+        17u16, 19u16, 23u16, 27u16, 31u16, 35u16, 43u16, 51u16, 59u16, 67u16,
+        83u16, 99u16, 115u16, 131u16, 163u16, 195u16, 227u16, 258u16,
+    ]
+    let len_extra: [u8; 29] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8,
+        2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8,
+        0u8,
+    ]
+    let dist_bases: [u16; 30] = [
+        1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16, 17u16, 25u16, 33u16,
+        49u16, 65u16, 97u16, 129u16, 193u16, 257u16, 385u16, 513u16, 769u16,
+        1025u16, 1537u16, 2049u16, 3073u16, 4097u16, 6145u16, 8193u16,
+        12289u16, 16385u16, 24577u16,
+    ]
+    let dist_extra: [u8; 30] = [
+        0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8,
+        6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8,
+        12u8, 13u8, 13u8,
+    ]
+    loop {
+        let sym_opt: Option<u16> = saml_deflate_decode_symbol(mut reader, lit.clone())
+        let sym: u16 = match sym_opt {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE literal/length code is invalid".clone()),
+        };
+        if sym < 256u16 {
+            if !saml_deflate_push_byte(mut reader, sym.to_u8()) {
+                return Result.Err("DEFLATE output exceeds limit".clone())
+            }
+            continue
+        }
+        if sym == 256u16 {
+            return Result.Ok(())
+        }
+        if sym > 285u16 {
+            return Result.Err("DEFLATE length code is invalid".clone())
+        }
+        let len_index: u64 = (sym - 257u16).to_u64()
+        let extra_len: u64 = len_extra[len_index].to_u64()
+        let extra_val: u32 = match saml_deflate_read_bits(mut reader, extra_len) {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE length extra bits are truncated".clone()),
+        };
+        let copy_len: u64 = len_bases[len_index].to_u64() + extra_val.to_u64()
+        let dsym_opt: Option<u16> = saml_deflate_decode_symbol(mut reader, dist.clone())
+        let dsym: u16 = match dsym_opt {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE distance code is invalid".clone()),
+        };
+        if dsym > 29u16 {
+            return Result.Err("DEFLATE distance code is invalid".clone())
+        }
+        let dist_index: u64 = dsym.to_u64()
+        let extra_dist: u64 = dist_extra[dist_index].to_u64()
+        let extra_dist_val: u32 = match saml_deflate_read_bits(mut reader, extra_dist) {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE distance extra bits are truncated".clone()),
+        };
+        let distance: u64 = dist_bases[dist_index].to_u64() + extra_dist_val.to_u64()
+        if distance == 0u64 || distance > reader.out.len() {
+            return Result.Err("DEFLATE back-reference is out of range".clone())
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < copy_len {
+            let source_index: u64 = reader.out.len() - distance
+            let b: u8 = reader.out[source_index]
+            if !saml_deflate_push_byte(mut reader, b) {
+                return Result.Err("DEFLATE output exceeds limit".clone())
+            }
+            mut_i += 1u64
+        }
+    }
+}
+
+priv fn saml_deflate_dynamic_tables(
+    mut reader: SamlDeflateReader,
+) -> Result<(SamlDeflateHuff, SamlDeflateHuff), str> {
+    let hlit_bits: u32 = match saml_deflate_read_bits(mut reader, 5u64) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE dynamic header is truncated".clone()),
+    };
+    let hdist_bits: u32 = match saml_deflate_read_bits(mut reader, 5u64) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE dynamic header is truncated".clone()),
+    };
+    let hclen_bits: u32 = match saml_deflate_read_bits(mut reader, 4u64) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE dynamic header is truncated".clone()),
+    };
+    let hlit: u64 = hlit_bits.to_u64() + 257u64
+    let hdist: u64 = hdist_bits.to_u64() + 1u64
+    let hclen: u64 = hclen_bits.to_u64() + 4u64
+    if hlit > 286u64 || hdist > 32u64 || hclen > 19u64 {
+        return Result.Err("DEFLATE dynamic table sizes are invalid".clone())
+    }
+    let order: [u64; 19] = [
+        16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64, 11u64,
+        4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64,
+    ]
+    let code_lengths: Vec<u8> = Vec.with_capacity<u8>(19u64)
+    let mut_i: u64 = 0u64
+    while mut_i < 19u64 {
+        code_lengths.push(0u8)
+        mut_i += 1u64
+    }
+    mut_i = 0u64
+    while mut_i < hclen {
+        let bits: u32 = match saml_deflate_read_bits(mut reader, 3u64) {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE code-length table is truncated".clone()),
+        };
+        code_lengths[order[mut_i]] = bits.to_u8()
+        mut_i += 1u64
+    }
+    let code_huff: SamlDeflateHuff = match saml_deflate_build_huff(code_lengths) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE code-length table is invalid".clone()),
+    };
+    let total: u64 = hlit + hdist
+    let lengths: Vec<u8> = Vec.with_capacity<u8>(total)
+    while lengths.len() < total {
+        let sym_opt: Option<u16> = saml_deflate_decode_symbol(mut reader, code_huff.clone())
+        let sym: u16 = match sym_opt {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE code-length symbol is invalid".clone()),
+        };
+        if sym < 16u16 {
+            lengths.push(sym.to_u8())
+            continue
+        }
+        if sym == 16u16 {
+            if lengths.len() == 0u64 {
+                return Result.Err("DEFLATE repeat has no previous length".clone())
+            }
+            let repeat_bits: u32 = match saml_deflate_read_bits(mut reader, 2u64) {
+                .Some(value) => value,
+                .None => return Result.Err("DEFLATE repeat is truncated".clone()),
+            };
+            let repeat: u64 = repeat_bits.to_u64() + 3u64
+            let prev: u8 = lengths[lengths.len() - 1u64]
+            let mut_j: u64 = 0u64
+            while mut_j < repeat {
+                if lengths.len() >= total {
+                    return Result.Err("DEFLATE repeat overflows table".clone())
+                }
+                lengths.push(prev)
+                mut_j += 1u64
+            }
+            continue
+        }
+        if sym == 17u16 {
+            let repeat_bits: u32 = match saml_deflate_read_bits(mut reader, 3u64) {
+                .Some(value) => value,
+                .None => return Result.Err("DEFLATE zero repeat is truncated".clone()),
+            };
+            let repeat: u64 = repeat_bits.to_u64() + 3u64
+            let mut_j: u64 = 0u64
+            while mut_j < repeat {
+                if lengths.len() >= total {
+                    return Result.Err("DEFLATE zero repeat overflows table".clone())
+                }
+                lengths.push(0u8)
+                mut_j += 1u64
+            }
+            continue
+        }
+        if sym == 18u16 {
+            let repeat_bits: u32 = match saml_deflate_read_bits(mut reader, 7u64) {
+                .Some(value) => value,
+                .None => return Result.Err("DEFLATE long zero repeat is truncated".clone()),
+            };
+            let repeat: u64 = repeat_bits.to_u64() + 11u64
+            let mut_j: u64 = 0u64
+            while mut_j < repeat {
+                if lengths.len() >= total {
+                    return Result.Err("DEFLATE long zero repeat overflows table".clone())
+                }
+                lengths.push(0u8)
+                mut_j += 1u64
+            }
+            continue
+        }
+        return Result.Err("DEFLATE code-length symbol is invalid".clone())
+    }
+    let lit_lengths: Vec<u8> = Vec.with_capacity<u8>(hlit)
+    let mut_a: u64 = 0u64
+    while mut_a < hlit {
+        lit_lengths.push(lengths[mut_a])
+        mut_a += 1u64
+    }
+    let dist_lengths: Vec<u8> = Vec.with_capacity<u8>(hdist)
+    let mut_b: u64 = 0u64
+    while mut_b < hdist {
+        dist_lengths.push(lengths[hlit + mut_b])
+        mut_b += 1u64
+    }
+    let lit: SamlDeflateHuff = match saml_deflate_build_huff(lit_lengths) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE literal table is invalid".clone()),
+    };
+    let dist: SamlDeflateHuff = match saml_deflate_build_huff(dist_lengths) {
+        .Some(value) => value,
+        .None => return Result.Err("DEFLATE distance table is invalid".clone()),
+    };
+    Result.Ok((lit, dist))
+}
+
+pub fn saml_deflate_raw_decompress(
+    input: [u8],
+    max_out: u64,
+) -> Result<Vec<u8>, str> {
+    if input.len == 0u64 || input.len > 8_388_608u64 || max_out == 0u64 {
+        return Result.Err("DEFLATE input is invalid".clone())
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(input.len)
+    let mut_i: u64 = 0u64
+    while mut_i < input.len {
+        data.push(input[mut_i])
+        mut_i += 1u64
+    }
+    let mut_reader: SamlDeflateReader = SamlDeflateReader {
+        data: data,
+        bitpos: 0u64,
+        out: Vec.new<u8>(),
+        max_out: if max_out > SAML_DEFLATE_MAX_OUTPUT { SAML_DEFLATE_MAX_OUTPUT } else { max_out },
+    }
+    let mut_final: bool = false
+    while !mut_final {
+        let bfinal_bits: u32 = match saml_deflate_read_bits(mut mut_reader, 1u64) {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE block header is truncated".clone()),
+        };
+        let btype_bits: u32 = match saml_deflate_read_bits(mut mut_reader, 2u64) {
+            .Some(value) => value,
+            .None => return Result.Err("DEFLATE block header is truncated".clone()),
+        };
+        mut_final = bfinal_bits == 1u32
+        if btype_bits == 0u32 {
+            saml_deflate_align_byte(mut mut_reader)
+            let len_bits: u32 = match saml_deflate_read_bits(mut mut_reader, 16u64) {
+                .Some(value) => value,
+                .None => return Result.Err("DEFLATE stored block is truncated".clone()),
+            };
+            let nlen_bits: u32 = match saml_deflate_read_bits(mut mut_reader, 16u64) {
+                .Some(value) => value,
+                .None => return Result.Err("DEFLATE stored block is truncated".clone()),
+            };
+            if (len_bits ^ 0xffffu32) != nlen_bits {
+                return Result.Err("DEFLATE stored block length check failed".clone())
+            }
+            let copy_len: u64 = len_bits.to_u64()
+            if mut_reader.out.len() + copy_len > mut_reader.max_out {
+                return Result.Err("DEFLATE output exceeds limit".clone())
+            }
+            let byte_pos: u64 = mut_reader.bitpos / 8u64
+            if byte_pos + copy_len > mut_reader.data.len() {
+                return Result.Err("DEFLATE stored block is truncated".clone())
+            }
+            let mut_j: u64 = 0u64
+            while mut_j < copy_len {
+                mut_reader.out.push(mut_reader.data[byte_pos + mut_j])
+                mut_j += 1u64
+            }
+            mut_reader.bitpos += copy_len * 8u64
+        } else if btype_bits == 1u32 {
+            let tables: (SamlDeflateHuff, SamlDeflateHuff) = saml_deflate_fixed_tables()
+            match saml_deflate_decode_block(mut mut_reader, tables.0, tables.1) {
+                .Ok(_) => (),
+                .Err(message) => return Result.Err(message),
+            }
+        } else if btype_bits == 2u32 {
+            let tables_result: Result<(SamlDeflateHuff, SamlDeflateHuff), str> =
+                saml_deflate_dynamic_tables(mut mut_reader)
+            let tables: (SamlDeflateHuff, SamlDeflateHuff) = match tables_result {
+                .Ok(value) => value,
+                .Err(message) => return Result.Err(message),
+            };
+            match saml_deflate_decode_block(mut mut_reader, tables.0, tables.1) {
+                .Ok(_) => (),
+                .Err(message) => return Result.Err(message),
+            }
+        } else {
+            return Result.Err("DEFLATE block type is reserved".clone())
+        }
+    }
+    Result.Ok(mut_reader.out)
+}
+
+pub fn saml_deflate_raw_compress(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if input.len == 0u64 {
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0xffu8)
+        out.push(0xffu8)
+        return out
+    }
+    let mut_offset: u64 = 0u64
+    while mut_offset < input.len {
+        let remaining: u64 = input.len - mut_offset
+        let chunk: u64 = if remaining > 65535u64 { 65535u64 } else { remaining }
+        let is_final: bool = mut_offset + chunk >= input.len
+        out.push(if is_final { 0x01u8 } else { 0x00u8 })
+        let len16: u16 = chunk.to_u16()
+        let nlen16: u16 = len16 ^ 0xffffu16
+        out.push((len16 & 0xffu16).to_u8())
+        out.push(((len16 >> 8u8) & 0xffu16).to_u8())
+        out.push((nlen16 & 0xffu16).to_u8())
+        out.push(((nlen16 >> 8u8) & 0xffu16).to_u8())
+        let mut_i: u64 = 0u64
+        while mut_i < chunk {
+            out.push(input[mut_offset + mut_i])
+            mut_i += 1u64
+        }
+        mut_offset += chunk
+    }
+    out
+}

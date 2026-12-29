@@ -602,6 +602,27 @@ export type ProfileSsoConfig = {
   };
   redirectURI?: string;
   dnsResolver?: string;
+  saml?: {
+    enableSingleLogout?: boolean;
+    allowIdpInitiated?: boolean;
+    enableInResponseToValidation?: boolean;
+    requestTTL?: number;
+    logoutRequestTTL?: number;
+    clockSkew?: number;
+    requireTimestamps?: boolean;
+    maxResponseSize?: number;
+    maxMetadataSize?: number;
+    wantLogoutRequestSigned?: boolean;
+    wantLogoutResponseSigned?: boolean;
+    idpInitiatedCallbackUrl?: string;
+    algorithms?: {
+      onDeprecated?: "reject" | "warn" | "allow";
+      allowedSignatureAlgorithms?: string[];
+      allowedDigestAlgorithms?: string[];
+      allowedKeyEncryptionAlgorithms?: string[];
+      allowedDataEncryptionAlgorithms?: string[];
+    };
+  };
   defaultSSO?: Array<{
     domain: string;
     providerId: string;
@@ -5028,6 +5049,7 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       "organizationProvisioning",
       "redirectURI",
       "dnsResolver",
+      "saml",
       "defaultSSO",
       "schema",
     ]),
@@ -5143,6 +5165,148 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
       }
       config[key] = value[key];
     }
+  }
+  if (value.saml !== undefined) {
+    if (!isPlainRecord(value.saml)) {
+      throw new TypeError("sso.saml must be a plain object");
+    }
+    rejectCallbackValue(value.saml, "sso.saml");
+    assertKnownKeys(
+      value.saml,
+      new Set([
+        "enableSingleLogout",
+        "allowIdpInitiated",
+        "enableInResponseToValidation",
+        "requestTTL",
+        "logoutRequestTTL",
+        "clockSkew",
+        "requireTimestamps",
+        "maxResponseSize",
+        "maxMetadataSize",
+        "wantLogoutRequestSigned",
+        "wantLogoutResponseSigned",
+        "idpInitiatedCallbackUrl",
+        "algorithms",
+      ]),
+      "sso.saml",
+    );
+    const saml: NonNullable<ProfileSsoConfig["saml"]> = {};
+    for (const key of [
+      "enableSingleLogout",
+      "allowIdpInitiated",
+      "enableInResponseToValidation",
+      "requireTimestamps",
+      "wantLogoutRequestSigned",
+      "wantLogoutResponseSigned",
+    ] as const) {
+      if (value.saml[key] !== undefined) {
+        if (typeof value.saml[key] !== "boolean") {
+          throw new TypeError(`sso.saml.${key} must be a boolean`);
+        }
+        saml[key] = value.saml[key];
+      }
+    }
+    for (const [key, max] of [
+      ["requestTTL", 86_400_000],
+      ["logoutRequestTTL", 86_400_000],
+      ["clockSkew", 3_600_000],
+      ["maxResponseSize", 16_777_216],
+      ["maxMetadataSize", 16_777_216],
+    ] as const) {
+      if (value.saml[key] !== undefined) {
+        saml[key] = apiKeyInteger(value.saml[key], `sso.saml.${key}`, 0, max);
+      }
+    }
+    if (value.saml.idpInitiatedCallbackUrl !== undefined) {
+      const url = value.saml.idpInitiatedCallbackUrl;
+      if (
+        typeof url !== "string" ||
+        url.length === 0 ||
+        url.length > 2048 ||
+        hasControlCharacter(url) ||
+        url.includes("#")
+      ) {
+        throw new TypeError(
+          "sso.saml.idpInitiatedCallbackUrl must be an absolute URL or root-relative path",
+        );
+      }
+      if (url.startsWith("/")) {
+        if (url.startsWith("//")) {
+          throw new TypeError(
+            "sso.saml.idpInitiatedCallbackUrl must be an absolute URL or root-relative path",
+          );
+        }
+      } else {
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            throw new Error("scheme");
+          }
+        } catch {
+          throw new TypeError(
+            "sso.saml.idpInitiatedCallbackUrl must be an absolute URL or root-relative path",
+          );
+        }
+      }
+      saml.idpInitiatedCallbackUrl = url;
+    }
+    if (value.saml.algorithms !== undefined) {
+      if (!isPlainRecord(value.saml.algorithms)) {
+        throw new TypeError("sso.saml.algorithms must be a plain object");
+      }
+      rejectCallbackValue(value.saml.algorithms, "sso.saml.algorithms");
+      assertKnownKeys(
+        value.saml.algorithms,
+        new Set([
+          "onDeprecated",
+          "allowedSignatureAlgorithms",
+          "allowedDigestAlgorithms",
+          "allowedKeyEncryptionAlgorithms",
+          "allowedDataEncryptionAlgorithms",
+        ]),
+        "sso.saml.algorithms",
+      );
+      const algorithms: NonNullable<
+        NonNullable<ProfileSsoConfig["saml"]>["algorithms"]
+      > = {};
+      if (value.saml.algorithms.onDeprecated !== undefined) {
+        const mode = value.saml.algorithms.onDeprecated;
+        if (mode !== "reject" && mode !== "warn" && mode !== "allow") {
+          throw new TypeError(
+            "sso.saml.algorithms.onDeprecated must be reject, warn or allow",
+          );
+        }
+        algorithms.onDeprecated = mode;
+      }
+      for (const key of [
+        "allowedSignatureAlgorithms",
+        "allowedDigestAlgorithms",
+        "allowedKeyEncryptionAlgorithms",
+        "allowedDataEncryptionAlgorithms",
+      ] as const) {
+        const list = value.saml.algorithms[key];
+        if (list !== undefined) {
+          if (
+            !Array.isArray(list) ||
+            list.length > 64 ||
+            list.some(
+              (entry) =>
+                typeof entry !== "string" ||
+                entry.length === 0 ||
+                entry.length > 256 ||
+                hasControlCharacter(entry),
+            )
+          ) {
+            throw new TypeError(
+              `sso.saml.algorithms.${key} must be an array of bounded strings`,
+            );
+          }
+          algorithms[key] = [...list];
+        }
+      }
+      saml.algorithms = algorithms;
+    }
+    config.saml = saml;
   }
   if (value.defaultSSO !== undefined) {
     if (!Array.isArray(value.defaultSSO)) {
@@ -11239,6 +11403,12 @@ export function withOrigin(profile: Profile, origin: string): Profile {
     const sso = { ...profile.sso };
     if (sso.redirectURI !== undefined) sso.redirectURI = resolve(sso.redirectURI);
     if (sso.dnsResolver !== undefined) sso.dnsResolver = resolve(sso.dnsResolver);
+    if (sso.saml?.idpInitiatedCallbackUrl !== undefined) {
+      sso.saml = {
+        ...sso.saml,
+        idpInitiatedCallbackUrl: resolve(sso.saml.idpInitiatedCallbackUrl),
+      };
+    }
     if (sso.defaultSSO !== undefined) {
       sso.defaultSSO = sso.defaultSSO.map((entry) => ({
         ...entry,
