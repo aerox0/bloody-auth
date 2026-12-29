@@ -31,10 +31,44 @@ pub service CacheSigner {
     fn cimd_cache_get(key: str) -> Option<str>;
     /// Store or replace a process-local CIMD cache entry.
     fn cimd_cache_set(key: str, value: str) -> ();
+    /// Store or replace a CIMD cache entry, LRU-evicting the oldest entry in
+    /// the same key category when the category exceeds `max_entries`.
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> ();
     /// Remove a process-local CIMD cache entry.
     fn cimd_cache_delete(key: str) -> ();
     /// Clear all process-local CIMD cache entries.
     fn cimd_cache_clear() -> ();
+}
+
+priv fn cache_cimd_key_category(key: str) -> str {
+    if key.starts_with("cimd:entry:".clone()) {
+        return "entry".clone()
+    }
+    if key.starts_with("cimd:fail:".clone()) {
+        return "fail".clone()
+    }
+    if key.starts_with("cimd:terminal:".clone()) {
+        return "terminal".clone()
+    }
+    if key.starts_with("cimd:state:".clone()) {
+        return "state".clone()
+    }
+    if key.starts_with("cimd:shared:".clone()) {
+        return "shared".clone()
+    }
+    if key.starts_with("cimd:inflight:".clone()) {
+        return "inflight".clone()
+    }
+    if key.starts_with("cimd:active:".clone()) {
+        return "active".clone()
+    }
+    if key.starts_with("cimd:global:".clone()) {
+        return "global".clone()
+    }
+    if key.starts_with("cimd:origin:".clone()) {
+        return "origin".clone()
+    }
+    "other".clone()
 }
 
 /// Default JWT cookie-cache signer matching upstream `signSecretJWT` /
@@ -79,10 +113,22 @@ pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
             cimd_cache,
             |mut xs: Vec<(str, str)>| -> Option<str> {
                 let found: Option<str> = Option.None
+                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+                let mut_matched: Option<(str, str)> = Option.None
                 for pair in xs.clone() {
                     if pair.0 == key {
                         found = Option.Some(pair.1.clone())
+                        mut_matched = Option.Some(pair.clone())
+                    } else {
+                        kept.push(pair.clone())
                     }
+                }
+                match mut_matched {
+                    .Some(pair) => {
+                        kept.push(pair)
+                        xs = kept
+                    },
+                    .None => (),
                 }
                 found
             },
@@ -93,18 +139,53 @@ pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
         std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
             cimd_cache,
             |mut xs: Vec<(str, str)>| -> () {
-                let mut_replaced: bool = false
-                let i: u64 = 0u64
-                while i < xs.len() {
-                    if xs[i].0 == key {
-                        xs[i] = (key.clone(), value.clone())
-                        mut_replaced = true
-                        break
+                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+                for pair in xs.clone() {
+                    if pair.0 != key {
+                        kept.push(pair.clone())
                     }
-                    i += 1u64
                 }
-                if !mut_replaced {
-                    xs.push((key.clone(), value.clone()))
+                kept.push((key.clone(), value.clone()))
+                xs = kept
+            },
+        )
+    }
+
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
+        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
+            cimd_cache,
+            |mut xs: Vec<(str, str)>| -> () {
+                let category: str = cache_cimd_key_category(key.clone())
+                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+                for pair in xs.clone() {
+                    if pair.0 != key {
+                        kept.push(pair.clone())
+                    }
+                }
+                kept.push((key.clone(), value.clone()))
+                let limit: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
+                let count: u64 = 0u64
+                for pair in kept.clone() {
+                    if cache_cimd_key_category(pair.0.clone()) == category {
+                        count += 1u64
+                    }
+                }
+                if count > limit {
+                    let drop_count: u64 = count - limit
+                    let dropped: u64 = 0u64
+                    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+                    for pair in kept.clone() {
+                        if dropped < drop_count
+                            && cache_cimd_key_category(pair.0.clone()) == category
+                        {
+                            dropped += 1u64
+                        } else {
+                            out.push(pair.clone())
+                        }
+                    }
+                    xs = out
+                } else {
+                    xs = kept
                 }
             },
         )

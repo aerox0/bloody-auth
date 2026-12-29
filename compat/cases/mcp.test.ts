@@ -7,7 +7,7 @@ import { expect, it, afterAll } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startCimdPeer } from "../harness/cimd-peer.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
-import { parseMcpConfig, parseCimdConfig } from "../harness/profile.js";
+import { parseMcpConfig, parseCimdConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
 import {
   mcpProfile,
@@ -19,6 +19,13 @@ import {
   mcpSerialProfile,
   mcpConfiguredProfile,
   mcpMinIntervalProfile,
+  mcpReuseProfile,
+  mcpCacheSmallProfile,
+  mcpRateOriginProfile,
+  mcpRateGlobalProfile,
+  mcpConcurrencyProfile,
+  mcpPairwiseProfile,
+  mcpMinIntervalShortProfile,
   MCP_TRUST_ROOTS_ENV,
 } from "../profiles/mcp.js";
 
@@ -181,6 +188,32 @@ async function exchangeToken(
     },
     body: params.toString(),
   });
+}
+
+async function requestAuthorize(
+  side: Side,
+  cookie: string,
+  fields: Record<string, string>,
+  resources: string[] = [],
+): Promise<Response> {
+  const query = new URLSearchParams({
+    response_type: "code",
+    scope: "openid mcp:read",
+    state: `state-${randomBytes(4).toString("hex")}`,
+    code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    code_challenge_method: "S256",
+    ...fields,
+  });
+  for (const resource of resources) query.append("resource", resource);
+  return await side.request(`/oauth2/authorize?${query}`, {
+    method: "GET",
+    credentials: "omit",
+    headers: { cookie, accept: "application/json" },
+  });
+}
+
+function httpDate(epochMs: number): string {
+  return new Date(epochMs).toUTCString();
 }
 
 function cimdDocument(clientId: string, redirectUri: string, overrides: Record<string, unknown> = {}) {
@@ -369,6 +402,16 @@ scenario("mcp", async (s) => {
   });
   expect(wrongMethod.status).toBe(405);
   expect(wrongMethod.headers.get("allow")).toBe("GET, HEAD");
+  const trailingRoot = await s.a.request("~/.well-known/oauth-protected-resource/", {
+    method: "GET",
+    credentials: "omit",
+  });
+  expect(trailingRoot.status).toBe(404);
+  const trailingAlias = await s.b.request("~/.well-known/oauth-protected-resource/mcp/", {
+    method: "GET",
+    credentials: "omit",
+  });
+  expect(trailingAlias.status).toBe(404);
 
   // Mismatched document client_id is rejected.
   const mismatchId = cimdPeer.documentUrl("/mismatch.json");
@@ -430,49 +473,195 @@ scenario("mcp", async (s) => {
   expect(redirectResponse.status).toBe(400);
   expect(await redirectResponse.clone().text()).toContain("HTTP 302");
 
-  // Race a conflicting source against metadata refresh: persisted source stays.
+  // Race a conflicting source update against an in-flight metadata refresh:
+  // the conflicting registration owns the row and the refresh must not overwrite it.
+  const raceClientId = cimdPeer.documentUrl("/race-client.json");
+  cimdPeer.setDocument("/race-client.json", {
+    json: cimdDocument(raceClientId, redirectUri, { client_name: "Race Initial Client" }),
+    headers: { "cache-control": "no-store" },
+  });
+  const raceInitial = await requestAuthorize(s.a, user.cookie, {
+    client_id: raceClientId,
+    redirect_uri: redirectUri,
+    state: "race-initial",
+  });
+  expect([200, 302], await raceInitial.clone().text()).toContain(raceInitial.status);
+  cimdPeer.setDocument("/race-client.json", {
+    json: cimdDocument(raceClientId, redirectUri, { client_name: "Race Refreshed Client" }),
+    delayMs: 400,
+  });
+  cimdPeer.clearRequests();
+  const racePromise = requestAuthorize(s.a, user.cookie, {
+    client_id: raceClientId,
+    redirect_uri: redirectUri,
+    state: "race-refresh",
+  });
+  const raceFetchDeadline = Date.now() + 5000;
+  while (
+    Date.now() < raceFetchDeadline &&
+    !cimdPeer.requests.some((request) => request.path === "/race-client.json")
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(
+    cimdPeer.requests.some((request) => request.path === "/race-client.json"),
+  ).toBe(true);
+  await s.db.query(
+    'UPDATE "oauthClient" SET "clientDiscoveryId" = $1, "name" = $2, "updatedAt" = now() WHERE "clientId" = $3',
+    ["other-source", "Conflicting Managed Client", raceClientId],
+  );
   const beforeRows = await s.db.query(
-    'SELECT "clientDiscoveryId" FROM "oauthClient" WHERE "clientId" = $1',
-    [clientId],
+    'SELECT "clientDiscoveryId", "name" FROM "oauthClient" WHERE "clientId" = $1',
+    [raceClientId],
   );
   expect(beforeRows.rows).toHaveLength(1);
   const before = beforeRows.rows[0]!.clientDiscoveryId;
-  expect(before).toBe("cimd");
-  cimdPeer.setDocument("/client.json", {
-    json: cimdDocument(clientId, redirectUri, { client_name: "Refreshed MCP Client" }),
-    delayMs: 250,
-  });
-  const refreshPromise = s.a.request(
-    `/oauth2/authorize?${new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      scope: "openid mcp:read",
-      state: "refresh-race",
-      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-      code_challenge_method: "S256",
-    })}`,
-    { method: "GET", credentials: "omit", headers: { cookie: user.cookie, accept: "application/json" } },
-  );
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  await s.db.query(
-    'INSERT INTO "oauthClient" ("id", "clientId", "clientDiscoveryId", "disabled", "redirectUris", "grantTypes", "createdAt", "updatedAt") VALUES ($1, $2, $3, false, $4, $5, now(), now()) ON CONFLICT ("clientId") DO NOTHING',
-    [
-      `conflict-${randomBytes(8).toString("hex")}`,
-      clientId,
-      "other-source",
-      JSON.stringify([redirectUri]),
-      JSON.stringify(["authorization_code"]),
-    ],
-  );
-  await refreshPromise;
+  const beforeName = beforeRows.rows[0]!.name;
+  expect(before).toBe("other-source");
+  expect(beforeName).toBe("Conflicting Managed Client");
+  const raceResponse = await racePromise;
+  const raceText = await raceResponse.clone().text();
+  expect(raceResponse.status, raceText).toBeGreaterThanOrEqual(400);
   const afterRows = await s.db.query(
     'SELECT "clientDiscoveryId", "name" FROM "oauthClient" WHERE "clientId" = $1',
-    [clientId],
+    [raceClientId],
   );
   const after = afterRows.rows[0]!.clientDiscoveryId;
   expect(after).toEqual(before);
-  expect(afterRows.rows[0]!.name).toBe("Refreshed MCP Client");
+  expect(afterRows.rows[0]!.name).toBe(beforeName);
+
+  // Managed HTTPS clients are never taken over or fetched by CIMD discovery.
+  const managedClientId = cimdPeer.documentUrl("/managed-https.json");
+  cimdPeer.setDocument("/managed-https.json", {
+    json: cimdDocument(managedClientId, redirectUri, { client_name: "Should Not Be Fetched" }),
+  });
+  await s.db.query(
+    'INSERT INTO "oauthClient" ("id", "clientId", "clientDiscoveryId", "name", "disabled", "redirectUris", "grantTypes", "responseTypes", "tokenEndpointAuthMethod", "scopes", "createdAt", "updatedAt") SELECT $1, $2, $3, $4, false, "redirectUris", "grantTypes", "responseTypes", "tokenEndpointAuthMethod", "scopes", now(), now() FROM "oauthClient" WHERE "clientId" = $5',
+    [
+      `managed-${randomBytes(8).toString("hex")}`,
+      managedClientId,
+      "managed",
+      "Managed HTTPS Client",
+      clientId,
+    ],
+  );
+  cimdPeer.clearRequests();
+  const managedResponse = await requestAuthorize(s.a, user.cookie, {
+    client_id: managedClientId,
+    redirect_uri: redirectUri,
+    state: "managed-https",
+  });
+  expect([200, 302], await managedResponse.clone().text()).toContain(managedResponse.status);
+  expect(
+    cimdPeer.requests.filter((request) => request.path === "/managed-https.json").length,
+  ).toBe(0);
+  const managedRows = await s.db.query(
+    'SELECT "clientDiscoveryId", "name" FROM "oauthClient" WHERE "clientId" = $1',
+    [managedClientId],
+  );
+  expect(managedRows.rows[0]).toMatchObject({
+    clientDiscoveryId: "managed",
+    name: "Managed HTTPS Client",
+  });
+
+  // Terminal document rejection blocks stale-if-error until a fetch succeeds.
+  const terminalClientId = cimdPeer.documentUrl("/terminal-client.json");
+  cimdPeer.setDocument("/terminal-client.json", {
+    json: cimdDocument(terminalClientId, redirectUri, { client_name: "Terminal Client" }),
+  });
+  const terminalInitial = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalClientId,
+    redirect_uri: redirectUri,
+    state: "terminal-initial",
+  });
+  expect([200, 302], await terminalInitial.clone().text()).toContain(terminalInitial.status);
+  cimdPeer.setDocument("/terminal-client.json", { status: 404, json: { error: "gone" } });
+  const terminal404 = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalClientId,
+    redirect_uri: redirectUri,
+    state: "terminal-404",
+  });
+  const terminal404Text = await terminal404.clone().text();
+  expect(terminal404.status, terminal404Text).toBe(400);
+  expect(terminal404Text).toContain("HTTP 404");
+  cimdPeer.setDocument("/terminal-client.json", { status: 503, json: { error: "unavailable" } });
+  const terminal503 = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalClientId,
+    redirect_uri: redirectUri,
+    state: "terminal-503",
+  });
+  const terminal503Text = await terminal503.clone().text();
+  expect(terminal503.status, terminal503Text).toBe(400);
+  expect(terminal503Text).toContain("HTTP 503");
+  cimdPeer.setDocument("/terminal-client.json", {
+    json: cimdDocument(terminalClientId, redirectUri, { client_name: "Terminal Restored" }),
+  });
+  const terminalRestored = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalClientId,
+    redirect_uri: redirectUri,
+    state: "terminal-restored",
+  });
+  expect([200, 302], await terminalRestored.clone().text()).toContain(terminalRestored.status);
+  cimdPeer.setDocument("/terminal-client.json", { status: 503, json: { error: "unavailable" } });
+  const terminalStale = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalClientId,
+    redirect_uri: redirectUri,
+    state: "terminal-stale",
+  });
+  expect([200, 302], await terminalStale.clone().text()).toContain(terminalStale.status);
+
+  // Validation rejection is also terminal for stale-if-error until success.
+  const terminalInvalidId = cimdPeer.documentUrl("/terminal-invalid-client.json");
+  cimdPeer.setDocument("/terminal-invalid-client.json", {
+    json: cimdDocument(terminalInvalidId, redirectUri, { client_name: "Terminal Invalid Client" }),
+  });
+  const terminalInvalidInitial = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalInvalidId,
+    redirect_uri: redirectUri,
+    state: "terminal-invalid-initial",
+  });
+  expect([200, 302], await terminalInvalidInitial.clone().text()).toContain(
+    terminalInvalidInitial.status,
+  );
+  cimdPeer.setDocument("/terminal-invalid-client.json", {
+    json: cimdDocument("https://other.example.test/client.json", redirectUri),
+  });
+  const terminalInvalid = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalInvalidId,
+    redirect_uri: redirectUri,
+    state: "terminal-invalid",
+  });
+  const terminalInvalidText = await terminalInvalid.clone().text();
+  expect(terminalInvalid.status, terminalInvalidText).toBe(400);
+  expect(terminalInvalidText).toContain("does not match");
+  cimdPeer.setDocument("/terminal-invalid-client.json", { status: 503, json: { error: "unavailable" } });
+  const terminalInvalidThen503 = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalInvalidId,
+    redirect_uri: redirectUri,
+    state: "terminal-invalid-503",
+  });
+  const terminalInvalidThen503Text = await terminalInvalidThen503.clone().text();
+  expect(terminalInvalidThen503.status, terminalInvalidThen503Text).toBe(400);
+  expect(terminalInvalidThen503Text).toContain("HTTP 503");
+  cimdPeer.setDocument("/terminal-invalid-client.json", {
+    json: cimdDocument(terminalInvalidId, redirectUri, { client_name: "Terminal Restored Again" }),
+  });
+  const terminalRestoredAgain = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalInvalidId,
+    redirect_uri: redirectUri,
+    state: "terminal-restored-again",
+  });
+  expect([200, 302], await terminalRestoredAgain.clone().text()).toContain(terminalRestoredAgain.status);
+  cimdPeer.setDocument("/terminal-invalid-client.json", { status: 503, json: { error: "unavailable" } });
+  const terminalStaleAgain = await requestAuthorize(s.a, user.cookie, {
+    client_id: terminalInvalidId,
+    redirect_uri: redirectUri,
+    state: "terminal-stale-again",
+  });
+  expect([200, 302], await terminalStaleAgain.clone().text()).toContain(terminalStaleAgain.status);
+  cimdPeer.setDocument("/terminal-invalid-client.json", {
+    json: cimdDocument(terminalInvalidId, redirectUri, { client_name: "Terminal Restored Again" }),
+  });
 
   // Document validation: forbidden fields, symmetric auth, private URIs and MCP profile requirements.
   const invalidDocs: Array<{ path: string; overrides: Record<string, unknown>; expected: string }> = [
@@ -622,6 +811,58 @@ scenario("mcp", async (s) => {
     json: cimdDocument(clientId, redirectUri, { client_name: "Refreshed MCP Client" }),
   });
 
+  // Pinned MCP default refreshTokenReuseInterval is 30 seconds.
+  const reuseVerifier = randomBytes(32).toString("base64url");
+  const reuseAuth = await authorizeCode(s, {
+    side: s.a,
+    consentSide: s.b,
+    clientId,
+    redirectUri,
+    cookie: user.cookie,
+    verifier: reuseVerifier,
+    scope: "openid offline_access mcp:read",
+    state: "mcp-reuse-default",
+    resources: [resource],
+  });
+  const reuseExchange = await exchangeToken(
+    s.a,
+    {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      code: reuseAuth.code,
+      redirect_uri: redirectUri,
+      code_verifier: reuseVerifier,
+    },
+    [resource],
+  );
+  expect(reuseExchange.status, await reuseExchange.clone().text()).toBe(200);
+  const reuseInitial = (await reuseExchange.json()) as { refresh_token: string };
+  const reuseForm = {
+    grant_type: "refresh_token",
+    client_id: clientId,
+    refresh_token: reuseInitial.refresh_token,
+    scope: "openid offline_access mcp:read",
+  };
+  const firstRefresh = await exchangeToken(s.a, reuseForm, [resource]);
+  expect(firstRefresh.status, await firstRefresh.clone().text()).toBe(200);
+  const firstRefreshTokens = (await firstRefresh.json()) as {
+    access_token: string;
+    refresh_token: string;
+    id_token?: string;
+  };
+  const ttlRows = await s.db.query(
+    'SELECT EXTRACT(EPOCH FROM ("rotationReplayExpiresAt"::timestamptz - "rotatedAt"::timestamptz)) AS ttl FROM "oauthRefreshToken" WHERE "clientId" = $1 AND "rotatedAt" IS NOT NULL ORDER BY "rotatedAt" DESC LIMIT 1',
+    [clientId],
+  );
+  const reuseTtl = Number(ttlRows.rows[0]!.ttl);
+  expect(reuseTtl).toBeGreaterThanOrEqual(29);
+  expect(reuseTtl).toBeLessThanOrEqual(31);
+  const replayRefresh = await exchangeToken(s.b, reuseForm, [resource]);
+  expect(replayRefresh.status, await replayRefresh.clone().text()).toBe(200);
+  const replayedTokens = (await replayRefresh.json()) as typeof firstRefreshTokens;
+  expect(replayedTokens.access_token).toBe(firstRefreshTokens.access_token);
+  expect(replayedTokens.refresh_token).toBe(firstRefreshTokens.refresh_token);
+
   // Direct probes and typed façades (private stdin only), plus registry metadata.
   const directEnvelope = async (side: Side, operation: string, body: object) => {
     return (await side.direct(operation, body)) as {
@@ -651,6 +892,11 @@ scenario("mcp", async (s) => {
     expect(invalidDoc.message).toContain("does not match");
   }
   for (const prefix of ["cimd.direct.", "cimd.facade."]) {
+    const unauthenticated = await directEnvelope(s.a, `${prefix}resolveClient`, {
+      client_id: clientId,
+    });
+    expect(unauthenticated.ok).toBe(false);
+    expect(unauthenticated.status).toBe(401);
     const resolved = await directEnvelope(s.a, `${prefix}resolveClient`, {
       client_id: clientId,
       cookie: user.cookie,
@@ -700,14 +946,54 @@ scenario("mcp", async (s) => {
   if (bloodSide !== null) {
     const summary = (await bloodSide.direct("registry.inventory", {})) as {
       features: string[];
-      operations: Array<{ id: string; visibility?: string }>;
+      operations: Array<{
+        id: string;
+        method?: string;
+        path?: string;
+        visibility?: string;
+        policy?: string;
+        errors?: string[];
+        input_type?: string;
+        output_type?: string;
+      }>;
     };
     expect(summary.features).toContain("mcp");
     expect(summary.features).toContain("cimd");
     const mcpOp = summary.operations.find((op) => op.id === "mcpRequest");
-    expect(mcpOp).toBeDefined();
-    expect(summary.operations.some((op) => op.id === "cimdResolveClient")).toBe(true);
-    expect(summary.operations.some((op) => op.id === "cimdValidateMetadata")).toBe(true);
+    expect(mcpOp).toMatchObject({
+      id: "mcpRequest",
+      method: "POST",
+      path: "/mcp",
+      visibility: "private",
+      policy: "trusted",
+      input_type: "MCPRequestInput",
+      output_type: "MCPResponseOutput",
+    });
+    expect(mcpOp?.errors).toEqual(
+      expect.arrayContaining(["UNAUTHORIZED", "invalid_token", "insufficient_scope"]),
+    );
+    const resolveOp = summary.operations.find((op) => op.id === "cimdResolveClient");
+    expect(resolveOp).toMatchObject({
+      id: "cimdResolveClient",
+      method: "POST",
+      path: "/cimd/resolve-client",
+      visibility: "private",
+      policy: "trusted",
+      input_type: "CimdResolveInput",
+      output_type: "CimdResolveOutput",
+      errors: [],
+    });
+    const validateOp = summary.operations.find((op) => op.id === "cimdValidateMetadata");
+    expect(validateOp).toMatchObject({
+      id: "cimdValidateMetadata",
+      method: "POST",
+      path: "/cimd/validate-metadata",
+      visibility: "private",
+      policy: "trusted",
+      input_type: "CimdValidateInput",
+      output_type: "CimdValidateOutput",
+      errors: [],
+    });
   }
 
 });
@@ -749,6 +1035,197 @@ it(
       expect(
         cimdPeer.requests.filter((request) => request.path === "/cache-client.json").length,
       ).toBe(0);
+
+      const cacheDoc = (path: string, overrides: Record<string, unknown> = {}) => {
+        const id = cimdPeer.documentUrl(path);
+        return { id, doc: cimdDocument(id, redirectUri, overrides) };
+      };
+      const requestCache = (side: Side, id: string, state: string) =>
+        requestAuthorize(side, user.cookie, {
+          client_id: id,
+          redirect_uri: redirectUri,
+          state,
+        });
+      const countRequests = (path: string) =>
+        cimdPeer.requests.filter((request) => request.path === path).length;
+
+      // Cache-Control max-age keeps a fresh document without a peer fetch.
+      const maxAge = cacheDoc("/cache-max-age.json");
+      cimdPeer.setDocument("/cache-max-age.json", {
+        json: maxAge.doc,
+        headers: { "cache-control": "max-age=60" },
+      });
+      cimdPeer.clearRequests();
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, maxAge.id, "max-age-1")).status,
+      );
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, maxAge.id, "max-age-2")).status,
+      );
+      expect(countRequests("/cache-max-age.json")).toBe(1);
+
+      // no-store, private and Vary: * documents are not cached.
+      for (const [path, headers] of [
+        ["/cache-no-store.json", { "cache-control": "no-store" }],
+        ["/cache-vary-star.json", { "cache-control": "max-age=60", vary: "*" }],
+      ] as const) {
+        const entry = cacheDoc(path);
+        cimdPeer.setDocument(path, { json: entry.doc, headers });
+        cimdPeer.clearRequests();
+        expect([200, 302]).toContain(
+          (await requestCache(s.a, entry.id, "uncached-1")).status,
+        );
+        expect([200, 302]).toContain(
+          (await requestCache(s.a, entry.id, "uncached-2")).status,
+        );
+        expect(countRequests(path), path).toBe(2);
+      }
+
+      // ETag revalidation sends If-None-Match and reuses the cached metadata on 304.
+      const etagEntry = cacheDoc("/cache-etag.json");
+      cimdPeer.setDocument("/cache-etag.json", {
+        json: etagEntry.doc,
+        etag: '"v1"',
+        headers: { "cache-control": "max-age=0" },
+      });
+      cimdPeer.clearRequests();
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, etagEntry.id, "etag-1")).status,
+      );
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, etagEntry.id, "etag-2")).status,
+      );
+      expect(countRequests("/cache-etag.json")).toBe(2);
+      const etagRequests = cimdPeer.requests.filter(
+        (request) => request.path === "/cache-etag.json",
+      );
+      expect(etagRequests[1]!.headers["if-none-match"]).toBe('"v1"');
+
+      // Expires freshness is honored; Age reduces the remaining freshness.
+      const expiresEntry = cacheDoc("/cache-expires.json");
+      const expiresNow = Date.now();
+      cimdPeer.setDocument("/cache-expires.json", {
+        json: expiresEntry.doc,
+        headers: {
+          date: httpDate(expiresNow),
+          expires: httpDate(expiresNow + 60_000),
+        },
+      });
+      cimdPeer.clearRequests();
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, expiresEntry.id, "expires-1")).status,
+      );
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, expiresEntry.id, "expires-2")).status,
+      );
+      expect(countRequests("/cache-expires.json")).toBe(1);
+      const agedEntry = cacheDoc("/cache-aged.json");
+      cimdPeer.setDocument("/cache-aged.json", {
+        json: agedEntry.doc,
+        headers: { "cache-control": "max-age=60", age: "120" },
+      });
+      cimdPeer.clearRequests();
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, agedEntry.id, "aged-1")).status,
+      );
+      expect([200, 302]).toContain(
+        (await requestCache(s.a, agedEntry.id, "aged-2")).status,
+      );
+      expect(countRequests("/cache-aged.json")).toBe(2);
+
+      // 5KB body, content-type and timeout bounds reject before registration.
+      const largeEntry = cacheDoc("/cache-too-large.json");
+      cimdPeer.setDocument("/cache-too-large.json", {
+        json: { ...largeEntry.doc, padding: "x".repeat(6000) },
+      });
+      const largeResponse = await requestCache(s.a, largeEntry.id, "too-large");
+      const largeText = await largeResponse.clone().text();
+      expect(largeResponse.status, largeText).toBe(400);
+      expect(largeText).toContain("5KB");
+      for (const contentType of ["application/jsonp", "application/json-extra", "application/x+jsonfoo"]) {
+        const entry = cacheDoc("/cache-content-type.json");
+        cimdPeer.setDocument("/cache-content-type.json", {
+          json: entry.doc,
+          contentType,
+        });
+        const response = await requestCache(s.a, entry.id, "content-type");
+        const text = await response.clone().text();
+        expect(response.status, `${contentType}: ${text}`).toBe(400);
+        expect(text).toContain("must be JSON");
+      }
+      const structuredJson = cacheDoc("/cache-structured-json.json");
+      cimdPeer.setDocument("/cache-structured-json.json", {
+        json: structuredJson.doc,
+        contentType: "application/problem+json; charset=utf-8",
+      });
+      const structuredResponse = await requestCache(s.a, structuredJson.id, "structured-json");
+      expect([200, 302], await structuredResponse.clone().text()).toContain(structuredResponse.status);
+      const slowEntry = cacheDoc("/cache-slow.json");
+      cimdPeer.setDocument("/cache-slow.json", {
+        json: slowEntry.doc,
+        delayMs: 5200,
+      });
+      const slowResponse = await requestCache(s.a, slowEntry.id, "slow");
+      const slowText = await slowResponse.clone().text();
+      expect(slowResponse.status, slowText).toBe(400);
+      expect(slowText).toContain("timed out after 5000ms");
+
+      // Dot segments in the raw client_id URL are rejected before fetching.
+      const dotSegmentId = `https://${cimdPeer.hostname}:${cimdPeer.port}/%2e%2e/dot.json`;
+      const dotResponse = await requestCache(s.a, dotSegmentId, "dot-segment");
+      const dotText = await dotResponse.clone().text();
+      expect(dotResponse.status, dotText).toBe(400);
+      expect(dotText).toContain("dot segments");
+
+      // Registration rejects jwks + jwks_uri together.
+      const bothKeys = cacheDoc("/cache-both-keys.json", {
+        token_endpoint_auth_method: "private_key_jwt",
+        jwks: { keys: [{ kty: "RSA", n: "public-modulus", e: "AQAB" }] },
+        jwks_uri: `https://${cimdPeer.hostname}:${cimdPeer.port}/jwks.json`,
+      });
+      cimdPeer.setDocument("/cache-both-keys.json", { json: bothKeys.doc });
+      const bothKeysResponse = await requestCache(s.a, bothKeys.id, "both-keys");
+      const bothKeysText = await bothKeysResponse.clone().text();
+      expect(bothKeysResponse.status, bothKeysText).toBe(400);
+      expect(bothKeysText).toContain("jwks and jwks_uri are mutually exclusive");
+
+      // Direct validation aligns reserved schemes and stripped output shape.
+      const directCall = async (side: Side, body: object) =>
+        (await side.direct("cimd.direct.validateMetadata", body)) as {
+          ok?: boolean;
+          status?: number;
+          value?: Record<string, unknown>;
+          message?: string;
+        };
+      const reservedSchemeId = `https://${cimdPeer.hostname}:${cimdPeer.port}/reserved-scheme.json`;
+      const reservedScheme = await directCall(s.a, {
+        client_id: reservedSchemeId,
+        document: {
+          client_id: reservedSchemeId,
+          client_name: "Reserved Scheme",
+          redirect_uris: ["ftp://client.example.test/callback"],
+          token_endpoint_auth_method: "none",
+        },
+      });
+      expect(reservedScheme.ok).toBe(false);
+      expect(reservedScheme.status).toBe(400);
+      expect(reservedScheme.message).toContain("redirect_uris");
+      const strippedId = `https://${cimdPeer.hostname}:${cimdPeer.port}/stripped.json`;
+      const stripped = await directCall(s.a, {
+        client_id: strippedId,
+        document: {
+          client_id: strippedId,
+          client_name: "Stripped Output",
+          redirect_uris: [redirectUri],
+          x_extension: "unknown-extension-value",
+        },
+      });
+      expect(stripped.ok, JSON.stringify(stripped)).toBe(true);
+      expect(stripped.value?.token_endpoint_auth_method).toBe("none");
+      expect(stripped.value?.client_id).toBe(strippedId);
+      expect("x_extension" in (stripped.value ?? {})).toBe(false);
+      expect("application_type" in (stripped.value ?? {})).toBe(false);
+      expect("post_logout_redirect_uris" in (stripped.value ?? {})).toBe(false);
     });
 
     await runPair(mcpAllowedOriginsProfile, async (s) => {
@@ -1022,7 +1499,15 @@ ${result.stderr ?? ""}`,
           .split("\n")
           .map((line) => (line.startsWith(prefix) ? replacement : line))
           .join("\n");
-      const mcpToml = renderBloodHostConfig(mcpProfile);
+      const insertBefore = (toml: string, prefix: string, line: string) =>
+        toml
+          .split("\n")
+          .map((existing) =>
+            existing.startsWith(prefix) ? `${line}\n${existing}` : existing,
+          )
+          .join("\n");
+      const validProfile = withOrigin(mcpProfile, s.profile.origin);
+      const mcpToml = renderBloodHostConfig(validProfile);
       const marker = "mcp-redaction-marker-0123456789";
       const invalidConfigs: Array<{ label: string; toml: string }> = [
         {
@@ -1032,6 +1517,14 @@ ${result.stderr ?? ""}`,
         {
           label: "mcp invalid resource scheme",
           toml: replaceLine(mcpToml, "resource = ", 'resource = "http://api.example.test/mcp"'),
+        },
+        {
+          label: "mcp over-broad loopback resource",
+          toml: replaceLine(
+            mcpToml,
+            "resource = ",
+            'resource = "http://127.invalid.example.com/mcp"',
+          ),
         },
         {
           label: "mcp query resource",
@@ -1055,15 +1548,15 @@ ${result.stderr ?? ""}`,
         },
         {
           label: "cimd cross origin without origins",
-          toml: replaceLine(mcpToml, "allow_cross_origin_jwks = ", "allow_cross_origin_jwks = true"),
+          toml: insertBefore(mcpToml, "metadata_profile = ", "allow_cross_origin_jwks = true"),
         },
         {
           label: "cimd client store disabled",
-          toml: replaceLine(mcpToml, "client_store_enabled = ", "client_store_enabled = false"),
+          toml: insertBefore(mcpToml, "metadata_profile = ", "client_store_enabled = false"),
         },
         {
           label: "cimd unknown key",
-          toml: mcpToml.replace("enabled = true\nresource = ", `unknown_cimd_option = "${marker}"\nenabled = true\nresource = `),
+          toml: insertBefore(mcpToml, "metadata_profile = ", `unknown_cimd_option = "${marker}"`),
         },
       ];
       for (const entry of invalidConfigs) {
@@ -1072,8 +1565,346 @@ ${result.stderr ?? ""}`,
         expect(result.output).not.toContain(mcpProfile.keys.secret);
         expect(result.output).not.toContain(marker);
       }
-      const validToml = renderBloodHostConfig(mcpProfile);
-      expect(validToml).not.toContain(marker);
+      const validToml = mcpToml;
+      expect(validToml).toContain("[auth.mcp]");
+      expect(validToml).toContain("[auth.cimd]");
+      expect(validToml).toContain('path = "/mcp"');
+      const validResult = await runCheck(validToml, mcpProfile.keys.secret);
+      expect(validResult.status, validResult.output).toBe(0);
+      expect(validResult.output).not.toContain(mcpProfile.keys.secret);
+      expect(validResult.output).not.toContain(marker);
+    });
+  },
+);
+
+it(
+  "mcp refresh reuse override and pairwise registration checks",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(mcpReuseProfile, async (s) => {
+      const origin = s.profile.origin;
+      const resource = `${origin}/mcp`;
+      const redirectUri = "https://client.example.test/callback";
+      const clientId = cimdPeer.documentUrl("/reuse-override.json");
+      cimdPeer.setDocument("/reuse-override.json", {
+        json: cimdDocument(clientId, redirectUri, { client_name: "Reuse Override Client" }),
+      });
+      const user = await signUp(s.a, origin, "reuse-override");
+      const verifier = randomBytes(32).toString("base64url");
+      const auth = await authorizeCode(s, {
+        side: s.a,
+        consentSide: s.b,
+        clientId,
+        redirectUri,
+        cookie: user.cookie,
+        verifier,
+        scope: "openid offline_access mcp:read",
+        state: "reuse-override",
+        resources: [resource],
+      });
+      const exchange = await exchangeToken(
+        s.a,
+        {
+          grant_type: "authorization_code",
+          client_id: clientId,
+          code: auth.code,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        },
+        [resource],
+      );
+      expect(exchange.status, await exchange.clone().text()).toBe(200);
+      const initial = (await exchange.json()) as { refresh_token: string };
+      const refreshForm = {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: initial.refresh_token,
+        scope: "openid offline_access mcp:read",
+      };
+      const first = await exchangeToken(s.a, refreshForm, [resource]);
+      expect(first.status, await first.clone().text()).toBe(200);
+      const firstTokens = (await first.json()) as {
+        access_token: string;
+        refresh_token: string;
+      };
+      const ttlRows = await s.db.query(
+        'SELECT EXTRACT(EPOCH FROM ("rotationReplayExpiresAt"::timestamptz - "rotatedAt"::timestamptz)) AS ttl FROM "oauthRefreshToken" WHERE "clientId" = $1 AND "rotatedAt" IS NOT NULL ORDER BY "rotatedAt" DESC LIMIT 1',
+        [clientId],
+      );
+      const ttl = Number(ttlRows.rows[0]!.ttl);
+      expect(ttl).toBeGreaterThanOrEqual(4.5);
+      expect(ttl).toBeLessThanOrEqual(5.5);
+      const replay = await exchangeToken(s.b, refreshForm, [resource]);
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      const replayed = (await replay.json()) as typeof firstTokens;
+      expect(replayed.access_token).toBe(firstTokens.access_token);
+      expect(replayed.refresh_token).toBe(firstTokens.refresh_token);
+    });
+
+    await runPair(mcpPairwiseProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const clientId = cimdPeer.documentUrl("/pairwise.json");
+      const user = await signUp(s.b, origin, "pairwise");
+      cimdPeer.setDocument("/pairwise.json", {
+        json: cimdDocument(clientId, redirectUri, {
+          subject_type: "pairwise",
+          redirect_uris: ["app://rp.example.test/callback"],
+        }),
+      });
+      const customHost = await requestAuthorize(s.a, user.cookie, {
+        client_id: clientId,
+        redirect_uri: "app://rp.example.test/callback",
+        state: "pairwise-custom-host",
+      });
+      const customHostText = await customHost.clone().text();
+      expect(customHost.status, customHostText).toBe(400);
+      expect(customHostText).toContain(
+        "pairwise clients cannot use custom-scheme redirect URIs that include a host",
+      );
+      cimdPeer.setDocument("/pairwise.json", {
+        json: cimdDocument(clientId, redirectUri, {
+          subject_type: "pairwise",
+          redirect_uris: [
+            "https://a.example.test/callback",
+            "https://b.example.test/callback",
+          ],
+        }),
+      });
+      const multiHost = await requestAuthorize(s.b, user.cookie, {
+        client_id: clientId,
+        redirect_uri: "https://a.example.test/callback",
+        state: "pairwise-multi-host",
+      });
+      const multiHostText = await multiHost.clone().text();
+      expect(multiHost.status, multiHostText).toBe(400);
+      expect(multiHostText).toContain(
+        "different hosts require a sector_identifier_uri",
+      );
+      cimdPeer.setDocument("/pairwise.json", {
+        json: cimdDocument(clientId, redirectUri, {
+          subject_type: "pairwise",
+        }),
+      });
+      const valid = await requestAuthorize(s.a, user.cookie, {
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        state: "pairwise-valid",
+      });
+      expect([200, 302], await valid.clone().text()).toContain(valid.status);
+      const rows = await s.db.query(
+        'SELECT "subjectType", "clientDiscoveryId" FROM "oauthClient" WHERE "clientId" = $1',
+        [clientId],
+      );
+      expect(rows.rows[0]).toMatchObject({
+        subjectType: "pairwise",
+        clientDiscoveryId: "cimd",
+      });
+    });
+  },
+);
+
+it(
+  "mcp LRU cache bounds fetch rate limits and concurrency limits",
+  { timeout: 900_000 },
+  async () => {
+    await runPair(mcpCacheSmallProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const user = await signUp(s.a, origin, "lru");
+      const ids = ["a", "b", "c"].map((name) => {
+        const id = cimdPeer.documentUrl(`/lru-${name}.json`);
+        cimdPeer.setDocument(`/lru-${name}.json`, {
+          json: cimdDocument(id, redirectUri, { client_name: `LRU ${name.toUpperCase()}` }),
+        });
+        return { name, id, path: `/lru-${name}.json` };
+      });
+      const [a, b, c] = ids as [
+        (typeof ids)[number],
+        (typeof ids)[number],
+        (typeof ids)[number],
+      ];
+      const authorize = (entry: (typeof ids)[number], state: string) =>
+        requestAuthorize(s.a, user.cookie, {
+          client_id: entry.id,
+          redirect_uri: redirectUri,
+          state,
+        });
+      const count = (path: string) =>
+        cimdPeer.requests.filter((request) => request.path === path).length;
+      cimdPeer.clearRequests();
+      for (const [entry, state] of [
+        [a, "lru-a-1"],
+        [b, "lru-b-1"],
+        [a, "lru-a-2"],
+        [c, "lru-c-1"],
+        [a, "lru-a-3"],
+        [b, "lru-b-2"],
+      ] as const) {
+        const response = await authorize(entry, state);
+        expect([200, 302], `${state}: ${await response.clone().text()}`).toContain(
+          response.status,
+        );
+      }
+      expect(count(a.path), "a requests").toBe(1);
+      expect(count(b.path), "b requests").toBe(2);
+      expect(count(c.path), "c requests").toBe(1);
+    });
+
+    await runPair(mcpRateOriginProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const user = await signUp(s.a, origin, "rate-origin");
+      const firstId = cimdPeer.documentUrl("/rate-origin-a.json");
+      const secondId = cimdPeer.documentUrl("/rate-origin-b.json");
+      cimdPeer.setDocument("/rate-origin-a.json", {
+        json: cimdDocument(firstId, redirectUri),
+      });
+      cimdPeer.setDocument("/rate-origin-b.json", {
+        json: cimdDocument(secondId, redirectUri),
+      });
+      const first = await requestAuthorize(s.a, user.cookie, {
+        client_id: firstId,
+        redirect_uri: redirectUri,
+        state: "rate-origin-1",
+      });
+      expect([200, 302], await first.clone().text()).toContain(first.status);
+      const second = await requestAuthorize(s.a, user.cookie, {
+        client_id: secondId,
+        redirect_uri: redirectUri,
+        state: "rate-origin-2",
+      });
+      const secondText = await second.clone().text();
+      expect(second.status, secondText).toBe(429);
+      expect(secondText).toContain("rate limit exceeded for client origin");
+    });
+
+    await runPair(mcpRateGlobalProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const user = await signUp(s.a, origin, "rate-global");
+      const firstId = cimdPeer.documentUrl("/rate-global-a.json");
+      const secondId = cimdPeer.documentUrl("/rate-global-b.json");
+      cimdPeer.setDocument("/rate-global-a.json", {
+        json: cimdDocument(firstId, redirectUri),
+      });
+      cimdPeer.setDocument("/rate-global-b.json", {
+        json: cimdDocument(secondId, redirectUri),
+      });
+      const first = await requestAuthorize(s.a, user.cookie, {
+        client_id: firstId,
+        redirect_uri: redirectUri,
+        state: "rate-global-1",
+      });
+      expect([200, 302], await first.clone().text()).toContain(first.status);
+      const second = await requestAuthorize(s.a, user.cookie, {
+        client_id: secondId,
+        redirect_uri: redirectUri,
+        state: "rate-global-2",
+      });
+      const secondText = await second.clone().text();
+      expect(second.status, secondText).toBe(429);
+      expect(secondText).toContain("global metadata fetch rate limit exceeded");
+    });
+
+    await runPair(mcpConcurrencyProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const user = await signUp(s.a, origin, "concurrency");
+      const firstId = cimdPeer.documentUrl("/concurrency-a.json");
+      const secondId = cimdPeer.documentUrl("/concurrency-b.json");
+      const thirdId = cimdPeer.documentUrl("/concurrency-c.json");
+      for (const [path, id] of [
+        ["/concurrency-a.json", firstId],
+        ["/concurrency-b.json", secondId],
+        ["/concurrency-c.json", thirdId],
+      ] as const) {
+        cimdPeer.setDocument(path, {
+          json: cimdDocument(id, redirectUri),
+          delayMs: 600,
+        });
+      }
+      const target =
+        s.pairing.a === "upstream"
+          ? s.a
+          : s.pairing.b === "upstream"
+            ? s.b
+            : s.a;
+      const firstPromise = requestAuthorize(target, user.cookie, {
+        client_id: firstId,
+        redirect_uri: redirectUri,
+        state: "concurrency-1",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const secondPromise = requestAuthorize(target, user.cookie, {
+        client_id: secondId,
+        redirect_uri: redirectUri,
+        state: "concurrency-2",
+      });
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+      const statuses = [first.status, second.status];
+      const pureBlood = s.pairing.a === "blood" && s.pairing.b === "blood";
+      if (pureBlood) {
+        // The Blood host handles blocking HTTP requests sequentially; the
+        // active-fetch concurrency bounds are exercised by Blood unit tests.
+        expect(
+          statuses.filter((status) => status === 200 || status === 302),
+        ).toHaveLength(2);
+      } else {
+        expect(statuses.filter((status) => status === 429)).toHaveLength(1);
+        expect(
+          statuses.filter((status) => status === 200 || status === 302),
+        ).toHaveLength(1);
+        const limited = first.status === 429 ? first : second;
+        expect(await limited.clone().text()).toContain("concurrency limit exceeded");
+      }
+      const third = await requestAuthorize(target, user.cookie, {
+        client_id: thirdId,
+        redirect_uri: redirectUri,
+        state: "concurrency-3",
+      });
+      expect([200, 302], await third.clone().text()).toContain(third.status);
+    });
+
+    await runPair(mcpMinIntervalShortProfile, async (s) => {
+      const origin = s.profile.origin;
+      const redirectUri = "https://client.example.test/callback";
+      const user = await signUp(s.a, origin, "pacing-reset");
+      const clientId = cimdPeer.documentUrl("/pacing-reset.json");
+      cimdPeer.setDocument("/pacing-reset.json", {
+        status: 500,
+        json: { error: "unavailable" },
+      });
+      const authorize = (state: string) =>
+        requestAuthorize(s.a, user.cookie, {
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          state,
+        });
+      const firstFailure = await authorize("pacing-fail-1");
+      expect(firstFailure.status, await firstFailure.clone().text()).toBe(400);
+      const paced = await authorize("pacing-fail-2");
+      const pacedText = await paced.clone().text();
+      expect(paced.status, pacedText).toBe(429);
+      expect(pacedText).toContain("minimum interval");
+      await new Promise((resolve) => setTimeout(resolve, 1150));
+      cimdPeer.setDocument("/pacing-reset.json", {
+        json: cimdDocument(clientId, redirectUri, { client_name: "Pacing Reset Client" }),
+      });
+      const success = await authorize("pacing-success");
+      expect([200, 302], await success.clone().text()).toContain(success.status);
+      cimdPeer.setDocument("/pacing-reset.json", {
+        status: 500,
+        json: { error: "unavailable" },
+      });
+      const afterSuccessFailure = await authorize("pacing-after-success");
+      const afterSuccessFailureText = await afterSuccessFailure.clone().text();
+      expect(afterSuccessFailure.status, afterSuccessFailureText).toBe(400);
+      expect(afterSuccessFailureText).not.toContain("minimum interval");
+      const afterSuccessPaced = await authorize("pacing-after-success-2");
+      const afterSuccessPacedText = await afterSuccessPaced.clone().text();
+      expect(afterSuccessPaced.status, afterSuccessPacedText).toBe(429);
+      expect(afterSuccessPacedText).toContain("minimum interval");
     });
   },
 );

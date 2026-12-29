@@ -761,10 +761,21 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.mcpCimd).toMatch(/mapped\/UUID\/serial\/configured|schema CLI/i);
     expect(matrix.claimBoundary.mcpCimd).toMatch(/disabled sibling/i);
     expect(matrix.claimBoundary.mcpCimd).toMatch(/typed.*fa[çc]ades|typed facades/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/terminal-failure|terminal failure/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/LRU|maxCacheEntries/i);
+    expect(matrix.claimBoundary.mcpCimd).toMatch(/refreshTokenReuseInterval|refresh reuse/i);
     expect(matrix.claimBoundary.mcpCimd).toMatch(/uncovered|withheld/i);
     expect(matrix.claimBoundary.mcpCimd).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.mcpCimd).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.mcpCimd).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.disclosedGaps).not.toMatch(/CIMD remains uncovered\/not claimed/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/MCP\/CIMD disclosures/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/synchronous\/blocking/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/process-local/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/IMF-fixdate/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/allow_private_ips/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/direct\/facade|direct and facade/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/MCP\/CIMD/i);
     const mcpCimdRows = matrix.rows.filter((row) => row.feature === "mcp" || row.feature === "cimd");
     expect(mcpCimdRows.length).toBeGreaterThanOrEqual(14);
     for (const row of mcpCimdRows) {

@@ -12,6 +12,7 @@ pub const CIMD_MAX_RESPONSE_BYTES: u64 = 5_120u64
 pub const CIMD_STALE_CLIENT_REFETCH_MS: i64 = 60_000i64
 pub const CIMD_STALE_CLIENT_REFUSAL_WINDOW_MS: i64 = 300_000i64
 pub const CIMD_JOINED_FETCH_WAIT_MS: u64 = 10_000u64
+pub const CIMD_ACTIVE_FETCH_LEASE_MS: i64 = 10_000i64
 
 @derive(sql.Row)
 priv struct CimdLockRow {
@@ -49,20 +50,49 @@ priv fn cimd_contains_ignore_case(haystack: str, needle: str) -> bool {
     false
 }
 
+priv fn cimd_dot_token_end(lower: str, pos: u64) -> Option<u64> {
+    if pos < lower.len() && lower.byte(pos) == 46u8 {
+        return Option.Some(pos + 1u64)
+    }
+    if pos + 3u64 <= lower.len() && lower[pos..pos + 3u64].clone() == "%2e".clone() {
+        return Option.Some(pos + 3u64)
+    }
+    Option.None
+}
+
+priv fn cimd_has_dot_segment(url: str) -> bool {
+    let lower: str = credential_ascii_lower(url.clone())
+    let i: u64 = 0u64
+    while i < lower.len() {
+        if lower.byte(i) == 47u8 {
+            match cimd_dot_token_end(lower.clone(), i + 1u64) {
+                .Some(after_first) => {
+                    let after = after_first
+                    match cimd_dot_token_end(lower.clone(), after_first) {
+                        .Some(after_second) => after = after_second,
+                        .None => (),
+                    }
+                    if after >= lower.len() {
+                        return true
+                    }
+                    let b: u8 = lower.byte(after)
+                    if b == 47u8 || b == 35u8 || b == 63u8 {
+                        return true
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn cimd_validate_client_id_url(url: str) -> Option<str> {
     if url.is_empty() || url.len() > 8192u64 {
         return Option.Some("client_id is not a valid URL".clone())
     }
-    if url.contains("/./".clone())
-        || url.contains("/../".clone())
-        || url.ends_with("/.".clone())
-        || url.ends_with("/..".clone())
-        || cimd_contains_ignore_case(url.clone(), "/%2e/".clone())
-        || cimd_contains_ignore_case(url.clone(), "/%2e%2e/".clone())
-        || cimd_contains_ignore_case(url.clone(), "/.%2e/".clone())
-        || cimd_contains_ignore_case(url.clone(), "/%2e./".clone())
-        || cimd_contains_ignore_case(url.clone(), "/%2e".clone())
-    {
+    if cimd_has_dot_segment(url.clone()) {
         return Option.Some("client_id URL MUST NOT contain dot segments".clone())
     }
     if url.contains("#".clone()) {
@@ -122,6 +152,104 @@ pub fn cimd_validate_client_jwks_value(jwks: std.json.Value) -> bool {
     }
 }
 
+priv fn cimd_reserved_redirect_scheme(scheme: str) -> bool {
+    for reserved in [
+        "http".clone(),
+        "https".clone(),
+        "ws".clone(),
+        "wss".clone(),
+        "file".clone(),
+        "ftp".clone(),
+        "mailto".clone(),
+        "javascript".clone(),
+        "data".clone(),
+        "vbscript".clone(),
+        "blob".clone(),
+        "about".clone(),
+        "view-source".clone(),
+    ] {
+        if scheme == reserved {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cimd_is_reverse_domain_private_use(uri: str) -> bool {
+    let parts: OAuthUrlParts = match oauthp_url_parse(uri.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if parts.scheme == "http"
+        || parts.scheme == "https"
+        || cimd_reserved_redirect_scheme(parts.scheme.clone())
+    {
+        return false
+    }
+    if !parts.host.is_empty() || !parts.hostname.is_empty() {
+        return false
+    }
+    if parts.scheme.len + 1u64 >= parts.href.len {
+        return false
+    }
+    let scheme_part: str = parts.href[parts.scheme.len + 1u64..parts.href.len].clone()
+    if !scheme_part.starts_with("/".clone()) || scheme_part.starts_with("//".clone()) {
+        return false
+    }
+    let labels: Vec<str> = parts.scheme.split(".")
+    if labels.len() < 2u64 {
+        return false
+    }
+    for label in labels {
+        if label.is_empty() {
+            return false
+        }
+        let first: u8 = label.byte(0u64)
+        let last: u8 = label.byte(label.len - 1u64)
+        if !((first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8)) {
+            return false
+        }
+        if !((last >= 97u8 && last <= 122u8)
+            || (last >= 65u8 && last <= 90u8)
+            || (last >= 48u8 && last <= 57u8))
+        {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < label.len {
+            let b: u8 = label.byte(i)
+            let allowed: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 45u8
+            if !allowed {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn cimd_is_host_bearing_private_use(uri: str) -> bool {
+    let parts: OAuthUrlParts = match oauthp_url_parse(uri.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if cimd_reserved_redirect_scheme(parts.scheme.clone()) {
+        return false
+    }
+    if parts.host.is_empty() {
+        return false
+    }
+    parts.path.starts_with("/".clone())
+}
+
+priv fn cimd_is_native_private_use(uri: str) -> bool {
+    cimd_is_reverse_domain_private_use(uri.clone())
+        || cimd_is_host_bearing_private_use(uri)
+}
+
 priv fn cimd_is_redirect_uri_absolute(uri: str) -> bool {
     let parts: OAuthUrlParts = match oauthp_url_parse(uri.clone()) {
         .Some(value) => value,
@@ -130,56 +258,11 @@ priv fn cimd_is_redirect_uri_absolute(uri: str) -> bool {
     if parts.scheme == "http" || parts.scheme == "https" {
         return true
     }
-    if parts.scheme == "javascript"
-        || parts.scheme == "data"
-        || parts.scheme == "vbscript"
-        || parts.scheme == "file"
-        || parts.scheme.is_empty()
-    {
-        return false
-    }
-    if !parts.host.is_empty() || parts.path.len() > 1u64 {
-        return true
-    }
-    false
+    cimd_is_native_private_use(uri)
 }
 
 priv fn cimd_is_private_use_uri(uri: str) -> bool {
-    let parts: OAuthUrlParts = match oauthp_url_parse(uri.clone()) {
-        .Some(value) => value,
-        .None => return false,
-    };
-    if parts.scheme == "http" || parts.scheme == "https" {
-        return false
-    }
-    if parts.scheme == "javascript"
-        || parts.scheme == "data"
-        || parts.scheme == "vbscript"
-        || parts.scheme == "file"
-        || parts.scheme.is_empty()
-    {
-        return false
-    }
-    !parts.host.is_empty() || parts.path.len() > 1u64
-}
-
-priv fn cimd_is_reverse_domain_private_use(uri: str) -> bool {
-    let parts: OAuthUrlParts = match oauthp_url_parse(uri.clone()) {
-        .Some(value) => value,
-        .None => return false,
-    };
-    if parts.scheme == "http" || parts.scheme == "https" || !parts.host.is_empty() {
-        return false
-    }
-    if parts.scheme == "javascript"
-        || parts.scheme == "data"
-        || parts.scheme == "vbscript"
-        || parts.scheme == "file"
-        || parts.scheme.is_empty()
-    {
-        return false
-    }
-    true
+    cimd_is_native_private_use(uri)
 }
 
 priv fn cimd_is_loopback_hostname(hostname: str) -> bool {
@@ -668,82 +751,85 @@ pub fn cimd_validate_metadata_document(
             }
         }
     }
-    // Unknown extension members are preserved in the opaque metadata envelope.
-    let metadata_raw: str = "{".clone()
-    let first: bool = true
-    let raw_keys: Vec<str> = match raw.clone() {
-        .Object { keys, .. } => {
-            let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
-            let ki: u64 = 0u64
-            while ki < keys.len() {
-                out_keys.push(keys[ki].clone())
-                ki += 1u64
-            }
-            out_keys
-        },
-        _ => Vec.new<str>(),
-    };
-    let raw_values: Vec<std.json.Value> = match raw.clone() {
-        .Object { values, .. } => {
-            let out_values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(values.len())
-            let vi: u64 = 0u64
-            while vi < values.len() {
-                out_values.push(values[vi].clone())
-                vi += 1u64
-            }
-            out_values
-        },
-        _ => Vec.new<std.json.Value>(),
-    };
-    let i: u64 = 0u64
-    while i < raw_keys.len() && i < raw_values.len() {
-        let key: str = raw_keys[i].clone()
-        if !oauthp_client_metadata_reserved(key.clone()) && !cimd_forbidden_field(key.clone()) {
-            first = json_object_entry(mut metadata_raw, first, key, raw_values[i].clone().encode())
-        }
-        i += 1u64
-    }
-    metadata_raw.push("}")
-    let _ = first
     let out: str = "{".clone()
     let out_first: bool = true
     out_first = json_object_entry(mut out, out_first, "client_id".clone(), json_quote(client_id.clone()))
     out_first = json_object_entry(mut out, out_first, "token_endpoint_auth_method".clone(), json_quote(token_method.clone()))
-    out_first = json_object_entry(mut out, out_first, "redirect_uris".clone(), oauthp_encode_string_array(redirect_uris.clone()))
-    out_first = json_object_entry(mut out, out_first, "grant_types".clone(), match grant_types.clone() {
-        .Some(list) => oauthp_encode_string_array(list),
-        .None => "null".clone(),
-    })
-    out_first = json_object_entry(mut out, out_first, "response_types".clone(), match response_types.clone() {
-        .Some(list) => oauthp_encode_string_array(list),
-        .None => "null".clone(),
-    })
-    out_first = json_object_entry(mut out, out_first, "application_type".clone(), oauthp_json_opt_str(application_type.clone()))
-    out_first = json_object_entry(mut out, out_first, "subject_type".clone(), oauthp_json_opt_str(subject_type.clone()))
-    out_first = json_object_entry(mut out, out_first, "client_name".clone(), oauthp_json_opt_str(client_name.clone()))
-    out_first = json_object_entry(mut out, out_first, "client_uri".clone(), oauthp_json_opt_str(client_uri.clone()))
-    out_first = json_object_entry(mut out, out_first, "logo_uri".clone(), oauthp_json_opt_str(logo_uri.clone()))
-    out_first = json_object_entry(mut out, out_first, "tos_uri".clone(), oauthp_json_opt_str(tos_uri.clone()))
-    out_first = json_object_entry(mut out, out_first, "policy_uri".clone(), oauthp_json_opt_str(policy_uri.clone()))
-    out_first = json_object_entry(mut out, out_first, "software_id".clone(), oauthp_json_opt_str(software_id.clone()))
-    out_first = json_object_entry(mut out, out_first, "software_version".clone(), oauthp_json_opt_str(software_version.clone()))
-    out_first = json_object_entry(mut out, out_first, "software_statement".clone(), oauthp_json_opt_str(software_statement.clone()))
-    out_first = json_object_entry(mut out, out_first, "contacts".clone(), match contacts.clone() {
-        .Some(list) => oauthp_encode_string_array(list),
-        .None => "null".clone(),
-    })
-    out_first = json_object_entry(mut out, out_first, "post_logout_redirect_uris".clone(), match post_logout.clone() {
-        .Some(list) => oauthp_encode_string_array(list),
-        .None => "null".clone(),
-    })
-    out_first = json_object_entry(mut out, out_first, "jwks".clone(), match jwks_json.clone() {
-        .Some(value) => value,
-        .None => "null".clone(),
-    })
-    out_first = json_object_entry(mut out, out_first, "jwks_uri".clone(), oauthp_json_opt_str(jwks_uri_opt.clone()))
-    out_first = json_object_entry(mut out, out_first, "dpop_bound_access_tokens".clone(), oauthp_json_opt_bool(dpop_bound))
-    out_first = json_object_entry(mut out, out_first, "scope".clone(), oauthp_json_opt_str(scope.clone()))
-    out_first = json_object_entry(mut out, out_first, "metadata".clone(), if metadata_raw == "{}".clone() { "null".clone() } else { metadata_raw.clone() })
+    if has_redirect_uris {
+        out_first = json_object_entry(mut out, out_first, "redirect_uris".clone(), oauthp_encode_string_array(redirect_uris.clone()))
+    }
+    match grant_types.clone() {
+        .Some(list) => out_first = json_object_entry(mut out, out_first, "grant_types".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match response_types.clone() {
+        .Some(list) => out_first = json_object_entry(mut out, out_first, "response_types".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match application_type.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "application_type".clone(), json_quote(value)),
+        .None => (),
+    }
+    match subject_type.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "subject_type".clone(), json_quote(value)),
+        .None => (),
+    }
+    match client_name.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "client_name".clone(), json_quote(value)),
+        .None => (),
+    }
+    match client_uri.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "client_uri".clone(), json_quote(value)),
+        .None => (),
+    }
+    match logo_uri.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "logo_uri".clone(), json_quote(value)),
+        .None => (),
+    }
+    match tos_uri.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "tos_uri".clone(), json_quote(value)),
+        .None => (),
+    }
+    match policy_uri.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "policy_uri".clone(), json_quote(value)),
+        .None => (),
+    }
+    match software_id.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "software_id".clone(), json_quote(value)),
+        .None => (),
+    }
+    match software_version.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "software_version".clone(), json_quote(value)),
+        .None => (),
+    }
+    match software_statement.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "software_statement".clone(), json_quote(value)),
+        .None => (),
+    }
+    match contacts.clone() {
+        .Some(list) => out_first = json_object_entry(mut out, out_first, "contacts".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match post_logout.clone() {
+        .Some(list) => out_first = json_object_entry(mut out, out_first, "post_logout_redirect_uris".clone(), oauthp_encode_string_array(list)),
+        .None => (),
+    }
+    match jwks_json.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "jwks".clone(), value),
+        .None => (),
+    }
+    match jwks_uri_opt.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "jwks_uri".clone(), json_quote(value)),
+        .None => (),
+    }
+    match dpop_bound {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "dpop_bound_access_tokens".clone(), if value { "true".clone() } else { "false".clone() }),
+        .None => (),
+    }
+    match scope.clone() {
+        .Some(value) => out_first = json_object_entry(mut out, out_first, "scope".clone(), json_quote(value)),
+        .None => (),
+    }
     out.push("}")
     let _ = out_first
     Result.Ok(out)
@@ -836,6 +922,114 @@ priv fn cimd_inflight_key(client_id: str) -> str {
     "cimd:inflight:${client_id}".clone()
 }
 
+priv fn cimd_terminal_key(client_id: str) -> str {
+    "cimd:terminal:${client_id}".clone()
+}
+
+priv fn cimd_active_key() -> str {
+    "cimd:active:registry".clone()
+}
+
+priv fn cimd_cache_put(config: Config, key: str, value: str) -> () needs { CacheSigner } {
+    CacheSigner.cimd_cache_set_bounded(key, value, config.cimd.max_cache_entries)
+}
+
+priv struct CimdActiveEntry {
+    pub client_id: str,
+    pub origin: str,
+    pub started_at_ms: i64,
+}
+
+priv fn cimd_active_entries(config: Config, now_ms: i64) -> Vec<CimdActiveEntry> needs { CacheSigner } {
+    let out: Vec<CimdActiveEntry> = Vec.new<CimdActiveEntry>()
+    match CacheSigner.cimd_cache_get(cimd_active_key()) {
+        .Some(text) => match oauthp_json_parse(text) {
+            .Some(.List { items }) => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let item: std.json.Value = items[i].clone()
+                    let cid: str = oauthp_json_str(item.clone(), "clientId".clone()) ?? "".clone()
+                    let origin: str = oauthp_json_str(item.clone(), "origin".clone()) ?? "".clone()
+                    let started: i64 = oauthp_json_i64(item.clone(), "startedAtMs".clone()) ?? 0i64
+                    if !cid.is_empty() && started > 0i64 && now_ms - started < CIMD_ACTIVE_FETCH_LEASE_MS {
+                        out.push(CimdActiveEntry {
+                            client_id: cid,
+                            origin: origin,
+                            started_at_ms: started,
+                        })
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn cimd_active_write(config: Config, entries: Vec<CimdActiveEntry>) -> () needs { CacheSigner } {
+    if entries.len() == 0u64 {
+        CacheSigner.cimd_cache_delete(cimd_active_key())
+        return
+    }
+    let out: str = "[".clone()
+    let first: bool = true
+    for entry in entries {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"clientId\":${json_quote(entry.client_id.clone())},\"origin\":${json_quote(entry.origin.clone())},\"startedAtMs\":${std.text.show(entry.started_at_ms)}}".clone())
+    }
+    out.push("]")
+    cimd_cache_put(config, cimd_active_key(), out)
+}
+
+priv fn cimd_active_acquire(
+    config: Config,
+    client_id: str,
+    origin: str,
+    now_ms: i64,
+) -> Option<str> needs { CacheSigner } {
+    let entries: Vec<CimdActiveEntry> = Vec.new<CimdActiveEntry>()
+    for entry in cimd_active_entries(config.clone(), now_ms) {
+        if entry.client_id != client_id {
+            entries.push(entry.clone())
+        }
+    }
+    if entries.len() >= config.cimd.maximum_concurrent_fetches {
+        return Option.Some("global metadata fetch concurrency limit exceeded".clone())
+    }
+    let origin_count: u64 = 0u64
+    for entry in entries.clone() {
+        if entry.origin == origin {
+            origin_count += 1u64
+        }
+    }
+    if origin_count >= config.cimd.maximum_concurrent_fetches_per_origin {
+        return Option.Some("metadata fetch concurrency limit exceeded for client origin".clone())
+    }
+    entries.push(CimdActiveEntry {
+        client_id: client_id.clone(),
+        origin: origin.clone(),
+        started_at_ms: now_ms,
+    })
+    cimd_active_write(config, entries)
+    Option.None
+}
+
+priv fn cimd_active_release(config: Config, client_id: str) -> () needs { CacheSigner, std.sys.Clock } {
+    let now_ms: i64 = oauthp_now_ms()
+    let kept: Vec<CimdActiveEntry> = Vec.new<CimdActiveEntry>()
+    for entry in cimd_active_entries(config.clone(), now_ms) {
+        if entry.client_id != client_id {
+            kept.push(entry.clone())
+        }
+    }
+    cimd_active_write(config, kept)
+}
+
 priv fn cimd_parse_headers_cache_control(
     cache_control: Option<str>,
 ) -> (Vec<(str, str)>, bool, bool) {
@@ -907,9 +1101,108 @@ priv fn cimd_parse_http_date_ms(text: str) -> Option<i64> {
         _ => Option.None,
     };
     match parsed {
-        .Some(ts) => Option.Some(ts.ns / 1_000_000i64),
-        .None => Option.None,
+        .Some(ts) => return Option.Some(ts.ns / 1_000_000i64),
+        .None => (),
     }
+    let tokens: Vec<str> = Vec.new<str>()
+    for part in text.trim().clone().split(" ") {
+        if !part.is_empty() {
+            tokens.push(part.clone())
+        }
+    }
+    if tokens.len() != 6u64 || tokens[5u64] != "GMT".clone() {
+        return Option.None
+    }
+    let day_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(tokens[1u64].clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let year_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(tokens[3u64].clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let day: u64 = match day_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let year: u64 = match year_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let month: u64 = match credential_ascii_lower(tokens[2u64].clone()) {
+        "jan" => 1u64,
+        "feb" => 2u64,
+        "mar" => 3u64,
+        "apr" => 4u64,
+        "may" => 5u64,
+        "jun" => 6u64,
+        "jul" => 7u64,
+        "aug" => 8u64,
+        "sep" => 9u64,
+        "oct" => 10u64,
+        "nov" => 11u64,
+        "dec" => 12u64,
+        _ => return Option.None,
+    };
+    let time_parts: Vec<str> = tokens[4u64].clone().split(":")
+    if time_parts.len() != 3u64 {
+        return Option.None
+    }
+    let hh_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(time_parts[0u64].clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let mm_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(time_parts[1u64].clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let ss_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(time_parts[2u64].clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let hh: u64 = match hh_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let mm: u64 = match mm_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let ss: u64 = match ss_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if year < 1970u64 || year > 9999u64 || hh > 23u64 || mm > 59u64 || ss > 60u64 {
+        return Option.None
+    }
+    let month_value: std.time.Month = match std.time.Month.check(month.to_u8()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let day_value: std.time.Day = match std.time.Day.check(day.to_u8()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let date_opt: Option<std.time.Date> = try {
+        Option.Some(std.time.date(year.to_i32(), month_value, day_value)?)
+    } catch {
+        _ => Option.None,
+    };
+    let date: std.time.Date = match date_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let days: i64 = std.time.days_from_civil(date)
+    let seconds: i64 = days * 86_400i64
+        + hh.to_i64() * 3_600i64
+        + mm.to_i64() * 60i64
+        + ss.to_i64()
+    Option.Some(seconds * 1000i64)
 }
 
 priv fn cimd_compute_expires_at(
@@ -1056,6 +1349,48 @@ priv fn cimd_is_capacity_error(err: AuthError) -> bool {
     err.code == "temporarily_unavailable".clone() && err.message == "metadata DNS lookup capacity exceeded".clone()
 }
 
+priv fn cimd_is_json_content_type(value: str) -> bool {
+    let trimmed: str = value.trim().clone()
+    let end: u64 = trimmed.len
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        if trimmed.byte(i) == 59u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let media: str = credential_ascii_lower(trimmed[0u64..end].trim().clone())
+    if !media.starts_with("application/".clone()) {
+        return false
+    }
+    let rest: str = media["application/".len..media.len].clone()
+    if rest == "json".clone() {
+        return true
+    }
+    if rest.ends_with("+json".clone()) {
+        let subtype: str = rest[0u64..rest.len - 5u64].clone()
+        if subtype.is_empty() {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < subtype.len {
+            let b: u8 = subtype.byte(j)
+            let allowed: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 95u8
+                || b == 45u8
+                || b == 46u8
+            if !allowed {
+                return false
+            }
+            j += 1u64
+        }
+        return true
+    }
+    false
+}
+
 pub fn cimd_fetch_document(
     config: Config,
     client_id_url: str,
@@ -1189,9 +1524,7 @@ pub fn cimd_fetch_document(
         return Result.Err(cimd_invalid_client(description))
     }
     let content_type: str = cimd_header_opt(response.clone(), "content-type".clone()) ?? "".clone()
-    let media: str = credential_ascii_lower(content_type.clone())
-    let is_json: bool = media.starts_with("application/json".clone())
-        || (media.starts_with("application/".clone()) && media.contains("+json".clone()))
+    let is_json: bool = cimd_is_json_content_type(content_type.clone())
     if !is_json {
         let shown: str = if content_type.is_empty() { "(none)".clone() } else { content_type.clone() }
         return Result.Err(cimd_invalid_client(
@@ -1417,7 +1750,7 @@ priv fn cimd_check_metadata_against_config(
         }
     }
     let subject_type: Option<str> = cimd_metadata_str(meta.clone(), "subject_type".clone())
-    match subject_type {
+    match subject_type.clone() {
         .Some(kind) => {
             if kind == "pairwise" && settings.pairwise_secret.clone() is Option.None {
                 return Result.Err(oauthp_provider_error(
@@ -1425,6 +1758,45 @@ priv fn cimd_check_metadata_against_config(
                     "invalid_client_metadata".clone(),
                     "pairwise subject_type requires server pairwiseSecret configuration".clone(),
                 ))
+            }
+            if kind == "pairwise" {
+                let custom_scheme_with_host: bool = false
+                for uri in redirect_uris.clone() {
+                    match oauthp_url_parse(uri) {
+                        .Some(parts) => if parts.scheme != "http"
+                            && parts.scheme != "https"
+                            && !parts.host.is_empty()
+                        {
+                            custom_scheme_with_host = true
+                        },
+                        .None => (),
+                    }
+                }
+                if custom_scheme_with_host {
+                    return Result.Err(oauthp_provider_error(
+                        400u16,
+                        "invalid_client_metadata".clone(),
+                        "pairwise clients cannot use custom-scheme redirect URIs that include a host".clone(),
+                    ))
+                }
+                if redirect_uris.len() > 1u64 {
+                    let hosts: Vec<str> = Vec.new<str>()
+                    for uri in redirect_uris.clone() {
+                        match oauthp_url_parse(uri) {
+                            .Some(parts) => if !hosts.contains(parts.host.clone()) {
+                                hosts.push(parts.host.clone())
+                            },
+                            .None => (),
+                        }
+                    }
+                    if hosts.len() > 1u64 {
+                        return Result.Err(oauthp_provider_error(
+                            400u16,
+                            "invalid_client_metadata".clone(),
+                            "pairwise clients with redirect_uris on different hosts require a sector_identifier_uri, which is not yet supported. All redirect_uris must share the same host.".clone(),
+                        ))
+                    }
+                }
             }
         },
         .None => (),
@@ -1445,7 +1817,15 @@ priv fn cimd_check_metadata_against_config(
         },
         .None => (),
     }
+    let jwks_value: Option<str> = cimd_metadata_jwks_text(meta.clone())
     let jwks_uri: Option<str> = cimd_metadata_str(meta.clone(), "jwks_uri".clone())
+    if jwks_value.clone() is Option.Some { .. } && jwks_uri.clone() is Option.Some { .. } {
+        return Result.Err(oauthp_provider_error(
+            400u16,
+            "invalid_client_metadata".clone(),
+            "jwks and jwks_uri are mutually exclusive".clone(),
+        ))
+    }
     match jwks_uri {
         .Some(uri_text) => {
             let parts: OAuthUrlParts = match oauthp_url_parse(uri_text.clone()) {
@@ -2030,6 +2410,47 @@ pub fn cimd_resolve_client(
     }
 }
 
+priv fn cimd_record_state_failure(
+    config: Config,
+    client_id: str,
+) -> () needs { CacheSigner, std.sys.Clock } {
+    let now_ms: i64 = oauthp_now_ms()
+    let state_json: str = "{\"lastFailedAtMs\":${std.text.show(now_ms)}}".clone()
+    cimd_cache_put(config, cimd_state_key(client_id), state_json)
+}
+
+priv fn cimd_record_terminal_failure(
+    config: Config,
+    client_id: str,
+    message: str,
+) -> () needs { CacheSigner, std.sys.Clock } {
+    let now_ms: i64 = oauthp_now_ms()
+    let terminal_json: str = "{\"kind\":\"terminal\",\"failedAtMs\":${std.text.show(now_ms)},\"reason\":${json_quote(message)}}".clone()
+    cimd_cache_put(config.clone(), cimd_terminal_key(client_id.clone()), terminal_json)
+    CacheSigner.cimd_cache_delete(cimd_fail_key(client_id.clone()))
+    cimd_record_state_failure(config, client_id)
+}
+
+priv fn cimd_maybe_serve_stale_on_refusal(
+    config: Config,
+    existing: Option<OAuthClientRow>,
+    prior_transient_reason: Option<str>,
+    prior_transient_at: i64,
+    now_ms: i64,
+) -> Option<OAuthClientRow> needs { CacheSigner } {
+    match prior_transient_reason {
+        .Some(_) => {
+            if prior_transient_at > 0i64
+                && now_ms - prior_transient_at <= CIMD_STALE_CLIENT_REFUSAL_WINDOW_MS
+            {
+                return cimd_stored_within_stale_bound(config, existing, now_ms)
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
 priv fn cimd_resolve_client_unlocked(
     config: Config,
     client_id: str,
@@ -2072,7 +2493,11 @@ priv fn cimd_resolve_client_unlocked(
                         );
                         return match persisted {
                             .Ok(row) => {
-                                CacheSigner.cimd_cache_set(cimd_cache_key(client_id.clone()), cimd_mark_entry_saved(client_id.clone(), entry_text.clone()))
+                                cimd_cache_put(
+                                    config.clone(),
+                                    cimd_cache_key(client_id.clone()),
+                                    cimd_mark_entry_saved(client_id.clone(), entry_text.clone()),
+                                )
                                 Result.Ok(Option.Some(row))
                             },
                             .Err(err) => {
@@ -2095,10 +2520,12 @@ priv fn cimd_resolve_client_unlocked(
             .Some(fail) => {
                 let kind: str = cimd_metadata_str(fail.clone(), "kind".clone()) ?? "".clone()
                 let failed_at: i64 = cimd_entry_i64(fail.clone(), "failedAtMs".clone())
-                if kind == "transient" && now_ms - failed_at < CIMD_STALE_CLIENT_REFETCH_MS {
+                if kind == "transient" {
                     prior_transient_at = failed_at
                     prior_transient_reason = cimd_metadata_str(fail.clone(), "reason".clone())
-                    if existing.clone() is Option.Some { .. } {
+                    if now_ms - failed_at < CIMD_STALE_CLIENT_REFETCH_MS
+                        && existing.clone() is Option.Some { .. }
+                    {
                         match cimd_stored_within_stale_bound(config.clone(), existing.clone(), now_ms) {
                             .Some(stored) => return Result.Ok(Option.Some(stored)),
                             .None => (),
@@ -2181,14 +2608,15 @@ priv fn cimd_resolve_client_unlocked(
                     let refusal: AuthError = cimd_temporarily_unavailable(
                         "metadata document fetch is within the per-client minimum interval".clone(),
                     )
-                    if prior_transient_reason.clone() is Option.Some { .. } && existing.clone() is Option.Some { .. } {
-                        let recent: bool = prior_transient_at > 0i64 && fetch_start_ms - prior_transient_at <= CIMD_STALE_CLIENT_REFUSAL_WINDOW_MS
-                        if recent {
-                            match cimd_stored_within_stale_bound(config.clone(), existing.clone(), fetch_start_ms) {
-                                .Some(stored) => return Result.Ok(Option.Some(stored)),
-                                .None => (),
-                            }
-                        }
+                    match cimd_maybe_serve_stale_on_refusal(
+                        config.clone(),
+                        existing.clone(),
+                        prior_transient_reason.clone(),
+                        prior_transient_at,
+                        fetch_start_ms,
+                    ) {
+                        .Some(stored) => return Result.Ok(Option.Some(stored)),
+                        .None => (),
                     }
                     return Result.Err(refusal)
                 }
@@ -2247,17 +2675,61 @@ priv fn cimd_resolve_client_unlocked(
         .None => (),
     }
     if global_starts.len() >= settings.maximum_fetches_per_minute {
-        return Result.Err(cimd_temporarily_unavailable("global metadata fetch rate limit exceeded".clone()))
+        let refusal: AuthError = cimd_temporarily_unavailable("global metadata fetch rate limit exceeded".clone())
+        match cimd_maybe_serve_stale_on_refusal(
+            config.clone(),
+            existing.clone(),
+            prior_transient_reason.clone(),
+            prior_transient_at,
+            fetch_start_ms,
+        ) {
+            .Some(stored) => return Result.Ok(Option.Some(stored)),
+            .None => (),
+        }
+        return Result.Err(refusal)
     }
     if origin_starts.len() >= settings.maximum_fetches_per_origin_per_minute {
-        return Result.Err(cimd_temporarily_unavailable("metadata fetch rate limit exceeded for client origin".clone()))
+        let refusal: AuthError = cimd_temporarily_unavailable("metadata fetch rate limit exceeded for client origin".clone())
+        match cimd_maybe_serve_stale_on_refusal(
+            config.clone(),
+            existing.clone(),
+            prior_transient_reason.clone(),
+            prior_transient_at,
+            fetch_start_ms,
+        ) {
+            .Some(stored) => return Result.Ok(Option.Some(stored)),
+            .None => (),
+        }
+        return Result.Err(refusal)
+    }
+    match cimd_active_acquire(
+        config.clone(),
+        client_id.clone(),
+        origin.clone(),
+        fetch_start_ms,
+    ) {
+        .Some(message) => {
+            let refusal: AuthError = cimd_temporarily_unavailable(message)
+            match cimd_maybe_serve_stale_on_refusal(
+                config.clone(),
+                existing.clone(),
+                prior_transient_reason.clone(),
+                prior_transient_at,
+                fetch_start_ms,
+            ) {
+                .Some(stored) => return Result.Ok(Option.Some(stored)),
+                .None => (),
+            }
+            return Result.Err(refusal)
+        },
+        .None => (),
     }
     // Mark in-flight.
     let marker_json: str = "{\"startedAtMs\":${std.text.show(fetch_start_ms)}}".clone()
-    CacheSigner.cimd_cache_set(cimd_inflight_key(client_id.clone()), marker_json)
+    cimd_cache_put(config.clone(), cimd_inflight_key(client_id.clone()), marker_json)
     global_starts.push(fetch_start_ms)
     origin_starts.push(fetch_start_ms)
-    CacheSigner.cimd_cache_set(global_key.clone(), {
+    cimd_cache_put(config.clone(), global_key.clone(), {
         let arr: str = "[".clone()
         let first: bool = true
         for value in global_starts.clone() {
@@ -2270,7 +2742,7 @@ priv fn cimd_resolve_client_unlocked(
         arr.push("]")
         arr
     })
-    CacheSigner.cimd_cache_set(origin_key.clone(), {
+    cimd_cache_put(config.clone(), origin_key.clone(), {
         let arr: str = "[".clone()
         let first: bool = true
         for value in origin_starts.clone() {
@@ -2312,14 +2784,13 @@ priv fn cimd_resolve_client_unlocked(
             let status: u16 = if transient { 400u16 } else { err.status }
             let code: str = if transient { "invalid_client".clone() } else { err.code.clone() }
             let shared_fail: str = "{\"completedAtMs\":${std.text.show(oauthp_now_ms())},\"ok\":false,\"status\":${std.text.show(status)},\"code\":${json_quote(code.clone())},\"message\":${json_quote(message.clone())}}".clone()
-            CacheSigner.cimd_cache_set(cimd_shared_key(client_id.clone()), shared_fail)
+            cimd_cache_put(config.clone(), cimd_shared_key(client_id.clone()), shared_fail)
             CacheSigner.cimd_cache_delete(cimd_inflight_key(client_id.clone()))
+            cimd_active_release(config.clone(), client_id.clone())
             if transient {
                 let fail_json: str = "{\"kind\":\"transient\",\"failedAtMs\":${std.text.show(oauthp_now_ms())},\"reason\":${json_quote(message.clone())}}".clone()
-                CacheSigner.cimd_cache_set(cimd_fail_key(client_id.clone()), fail_json)
-                // record failed fetch pacing
-                let state_json: str = "{\"lastFailedAtMs\":${std.text.show(oauthp_now_ms())}}".clone()
-                CacheSigner.cimd_cache_set(cimd_state_key(client_id.clone()), state_json)
+                cimd_cache_put(config.clone(), cimd_fail_key(client_id.clone()), fail_json)
+                cimd_record_state_failure(config.clone(), client_id.clone())
                 if existing.clone() is Option.Some { .. } {
                     match cimd_stored_within_stale_bound(config.clone(), existing.clone(), oauthp_now_ms()) {
                         .Some(stored) => return Result.Ok(Option.Some(stored)),
@@ -2327,8 +2798,7 @@ priv fn cimd_resolve_client_unlocked(
                     }
                 }
             } else {
-                let fail_json: str = "{\"kind\":\"terminal\",\"failedAtMs\":${std.text.show(oauthp_now_ms())},\"reason\":${json_quote(message.clone())}}".clone()
-                CacheSigner.cimd_cache_set(cimd_fail_key(client_id.clone()), fail_json)
+                cimd_record_terminal_failure(config.clone(), client_id.clone(), message.clone())
             }
             let out_err: AuthError = if transient {
                 cimd_invalid_client(message)
@@ -2355,14 +2825,24 @@ priv fn cimd_resolve_client_unlocked(
     let etag: Option<str> = cimd_metadata_str(fetched_value.clone(), "etag".clone())
     let last_modified: Option<str> = cimd_metadata_str(fetched_value.clone(), "lastModified".clone())
     if fetch_status == "not-modified".clone() {
+        let missing_304: bool = false
         match cached_entry_json.clone() {
             .Some(entry_text) => match oauthp_json_parse(entry_text.clone()) {
                 .Some(entry) => {
                     metadata_json = cimd_entry_str(entry.clone(), "metadata".clone()) ?? "".clone()
                 },
-                .None => return Result.Err(cimd_invalid_client("Metadata document returned 304 without a validated cached document".clone())),
+                .None => missing_304 = true,
             },
-            .None => return Result.Err(cimd_invalid_client("Metadata document returned 304 without a validated cached document".clone())),
+            .None => missing_304 = true,
+        }
+        if missing_304 {
+            let err: AuthError = cimd_invalid_client("Metadata document returned 304 without a validated cached document".clone())
+            let shared_fail: str = "{\"completedAtMs\":${std.text.show(oauthp_now_ms())},\"ok\":false,\"status\":400,\"code\":\"invalid_client\",\"message\":\"Metadata document returned 304 without a validated cached document\"}".clone()
+            cimd_cache_put(config.clone(), cimd_shared_key(client_id.clone()), shared_fail)
+            CacheSigner.cimd_cache_delete(cimd_inflight_key(client_id.clone()))
+            cimd_active_release(config.clone(), client_id.clone())
+            cimd_record_terminal_failure(config.clone(), client_id.clone(), err.message.clone())
+            return Result.Err(err)
         }
         let merged: (Option<str>, Option<str>, Option<str>, Option<str>, Option<str>, Option<str>, Option<str>) =
             cimd_merge_cache_headers(cached_entry_json.clone(), fetched_json.clone())
@@ -2401,7 +2881,7 @@ priv fn cimd_resolve_client_unlocked(
         oauthp_now_ms(),
     );
     if cacheable {
-        CacheSigner.cimd_cache_set(cimd_cache_key(client_id.clone()), entry_text.clone())
+        cimd_cache_put(config.clone(), cimd_cache_key(client_id.clone()), entry_text.clone())
     } else {
         CacheSigner.cimd_cache_delete(cimd_cache_key(client_id.clone()))
     }
@@ -2418,18 +2898,30 @@ priv fn cimd_resolve_client_unlocked(
                 CacheSigner.cimd_cache_delete(cimd_cache_key(client_id.clone()))
             }
             let shared_fail: str = "{\"completedAtMs\":${std.text.show(oauthp_now_ms())},\"ok\":false,\"status\":${std.text.show(err.status)},\"code\":${json_quote(err.code.clone())},\"message\":${json_quote(err.message.clone())}}".clone()
-            CacheSigner.cimd_cache_set(cimd_shared_key(client_id.clone()), shared_fail)
+            cimd_cache_put(config.clone(), cimd_shared_key(client_id.clone()), shared_fail)
             CacheSigner.cimd_cache_delete(cimd_inflight_key(client_id.clone()))
+            cimd_active_release(config.clone(), client_id.clone())
+            cimd_record_state_failure(config.clone(), client_id.clone())
+            if err.status == 400u16 {
+                cimd_record_terminal_failure(config.clone(), client_id.clone(), err.message.clone())
+            }
             return Result.Err(err)
         },
     };
     if cacheable {
-        CacheSigner.cimd_cache_set(cimd_cache_key(client_id.clone()), cimd_mark_entry_saved(client_id.clone(), entry_text.clone()))
+        cimd_cache_put(
+            config.clone(),
+            cimd_cache_key(client_id.clone()),
+            cimd_mark_entry_saved(client_id.clone(), entry_text.clone()),
+        )
     }
     CacheSigner.cimd_cache_delete(cimd_fail_key(client_id.clone()))
+    CacheSigner.cimd_cache_delete(cimd_terminal_key(client_id.clone()))
+    CacheSigner.cimd_cache_delete(cimd_state_key(client_id.clone()))
     let shared_ok: str = "{\"completedAtMs\":${std.text.show(oauthp_now_ms())},\"ok\":true,\"metadata\":${json_quote(metadata_json.clone())}}".clone()
-    CacheSigner.cimd_cache_set(cimd_shared_key(client_id.clone()), shared_ok)
+    cimd_cache_put(config.clone(), cimd_shared_key(client_id.clone()), shared_ok)
     CacheSigner.cimd_cache_delete(cimd_inflight_key(client_id.clone()))
+    cimd_active_release(config.clone(), client_id.clone())
     Result.Ok(Option.Some(row))
 }
 
@@ -2437,7 +2929,7 @@ priv fn cimd_stored_within_stale_bound(
     config: Config,
     existing: Option<OAuthClientRow>,
     now_ms: i64,
-) -> Option<OAuthClientRow> {
+) -> Option<OAuthClientRow> needs { CacheSigner } {
     let stale_seconds: Option<u64> = config.cimd.metadata_stale_if_error_seconds
     let bound_ms: i64 = match stale_seconds {
         .Some(value) => value.to_i64() * 1000i64,
@@ -2445,6 +2937,9 @@ priv fn cimd_stored_within_stale_bound(
     }
     match existing.clone() {
         .Some(row) => {
+            if CacheSigner.cimd_cache_get(cimd_terminal_key(row.client_id.clone())) is Option.Some { .. } {
+                return Option.None
+            }
             let updated_at: str = match row.updated_at.clone() {
                 .Some(value) => value,
                 .None => return Option.None,

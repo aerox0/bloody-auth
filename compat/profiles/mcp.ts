@@ -328,4 +328,100 @@ export const mcpMinIntervalProfile: Profile = mcpProfileFor({
   },
 });
 
+export const mcpReuseProfile: Profile = mcpProfileFor({
+  id: "mcp-reuse",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: { ...defaultMcp, refreshTokenReuseInterval: 5 },
+  cimd: defaultCimd,
+});
+
+export const mcpCacheSmallProfile: Profile = mcpProfileFor({
+  id: "mcp-cache-small",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: {
+    ...defaultCimd,
+    metadataRevalidationInterval: 3600,
+    maxCacheEntries: 2,
+    metadataFetchPolicy: { minimumFetchInterval: 0 },
+  },
+});
+
+export const mcpRateOriginProfile: Profile = mcpProfileFor({
+  id: "mcp-rate-origin",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: {
+    ...defaultCimd,
+    metadataFetchPolicy: {
+      minimumFetchInterval: 0,
+      maximumFetchesPerMinute: 10,
+      maximumFetchesPerOriginPerMinute: 1,
+    },
+  },
+});
+
+export const mcpRateGlobalProfile: Profile = mcpProfileFor({
+  id: "mcp-rate-global",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: {
+    ...defaultCimd,
+    metadataFetchPolicy: {
+      minimumFetchInterval: 0,
+      maximumFetchesPerMinute: 1,
+      maximumFetchesPerOriginPerMinute: 10,
+    },
+  },
+});
+
+export const mcpConcurrencyProfile: Profile = mcpProfileFor({
+  id: "mcp-concurrency",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: {
+    ...defaultCimd,
+    metadataFetchPolicy: {
+      minimumFetchInterval: 0,
+      maximumConcurrentFetches: 1,
+      maximumConcurrentFetchesPerOrigin: 1,
+    },
+  },
+});
+
+export const mcpPairwiseProfile: Profile = mcpProfileFor({
+  id: "mcp-pairwise",
+  oauthProvider: defaultOAuthProvider({
+    pairwiseSecret: "synthetic-mcp-pairwise-secret-0123456789",
+  }),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: defaultCimd,
+});
+
+export const mcpMinIntervalShortProfile: Profile = mcpProfileFor({
+  id: "mcp-min-interval-short",
+  oauthProvider: defaultOAuthProvider(),
+  jwt: defaultJwt,
+  oauth: defaultOAuth,
+  mcp: defaultMcp,
+  cimd: {
+    metadataProfile: "mcp-2026-07-28",
+    metadataRevalidationInterval: 0,
+    metadataFetchPolicy: { minimumFetchInterval: 1 },
+    originBoundFields: ["post_logout_redirect_uris"],
+  },
+});
+
 export default mcpProfile;
