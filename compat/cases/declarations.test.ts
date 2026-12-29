@@ -125,7 +125,7 @@ function declarationConfigToml(): string {
     'name = "billingSecret"',
     'type = "string"',
     "required = false",
-    "input = true",
+    "input = false",
     "returned = false",
     "",
     "[[auth.models]]",
@@ -271,7 +271,7 @@ const baseOptions = {
       billingSecret: {
         type: "string" as const,
         required: false as const,
-        input: true as const,
+        input: false as const,
         returned: false as const,
       },
     },
@@ -503,12 +503,18 @@ describe("public Better Auth client declarations", () => {
       expect(emitted).not.toContain("memberCount");
       expect(emitted).not.toContain("membershipKey");
 
-      // Server-only / hidden endpoints and disabled plugins must not appear
+      // Server-only / hidden endpoints, phantom core plugins, and disabled plugins must not appear
+      expect(emitted).not.toContain('"email_links"');
+      expect(emitted).not.toContain("isAnonymous");
       expect(emitted).not.toContain('"/set-password"');
       expect(emitted).not.toMatch(/\bsetPassword\b/);
       expect(emitted).not.toContain("addMember");
       expect(emitted).not.toContain("two-factor");
       expect(emitted).not.toContain("passkey");
+
+      // List endpoints emit array shapes and plugin sign-in emits AuthUser
+      expect(emitted).toContain("{ members: AuthMember[]; total: number }");
+      expect(emitted).toMatch(/signInUsername:.*user: AuthUser/);
 
       // Secrets, DB URLs, origins, and env var names must never leak
       expect(emitted).not.toContain(SYNTHETIC_SECRET);

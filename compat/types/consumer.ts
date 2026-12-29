@@ -29,7 +29,24 @@ session.session.sessionSecret;
 
 const teamLabel: string = session.teamLabel;
 // @ts-expect-error private derived field must not exist on custom session
-session.hiddenSecret;
+session.leakedBillingSecret;
+
+// signUp.email input inference (public input field accepted, private non-input rejected)
+type SignUpEmailInput = Parameters<typeof sessionClient.signUp.email>[0];
+const validSignUpInput: SignUpEmailInput = {
+  email: "consumer@example.test",
+  name: "Consumer",
+  password: "synthetic-password-1234",
+  teamCode: "alpha",
+};
+const invalidSignUpInput: SignUpEmailInput = {
+  email: "consumer@example.test",
+  name: "Consumer",
+  password: "synthetic-password-1234",
+  teamCode: "alpha",
+  // @ts-expect-error private non-input storage field must not be accepted on signUp.email
+  billingSecret: "secret",
+};
 
 // 2. Organization extended fields (organization, member, team) + roles
 const orgClient = createAuthClient({
@@ -86,6 +103,8 @@ const serverTeamLabel: string = serverSession.teamLabel;
 serverSession.user.billingSecret;
 // @ts-expect-error private session field omitted from $Infer.Session
 serverSession.session.sessionSecret;
+// @ts-expect-error private derived field must not exist on $Infer.Session
+serverSession.leakedBillingSecret;
 
 const serverOrg: typeof auth.$Infer.Organization =
   {} as typeof auth.$Infer.Organization;
@@ -133,6 +152,51 @@ type BaseErrorCode =
   (typeof auth.$ERROR_CODES)["INVALID_EMAIL_OR_PASSWORD"]["code"];
 const baseErrorCode: BaseErrorCode = "INVALID_EMAIL_OR_PASSWORD";
 
+// signIn.username returns AuthUser (with public additionalFields, without disabled plugin fields)
+// and organization.listMembers returns { members: Member[]; total: number }
+async function verifyClientEndpointCalls() {
+  const signInRes = await pluginClient.signIn.username({
+    username: "alice",
+    password: "synthetic-password-1234",
+  });
+  if (signInRes.data) {
+    const signInUsernameTeamCode: string = signInRes.data.user.teamCode;
+    // @ts-expect-error private user field omitted from signIn.username user
+    void signInRes.data.user.billingSecret;
+    // @ts-expect-error disabled anonymous plugin field must not appear on signIn.username user
+    void signInRes.data.user.isAnonymous;
+    void signInUsernameTeamCode;
+  }
+
+  const membersRes = await pluginClient.organization.listMembers();
+  if (membersRes.data) {
+    const firstMember = membersRes.data.members[0];
+    const listedMemberSeat: string | null | undefined = firstMember?.seatLabel;
+    const listedMembersTotal: number = membersRes.data.total;
+    void listedMemberSeat;
+    void listedMembersTotal;
+  }
+}
+
+// organizationRole additionalFields input inference on organization.createRole
+type CreateRoleInput = Parameters<typeof pluginClient.organization.createRole>[0];
+const validCreateRoleInput: CreateRoleInput = {
+  role: "auditor",
+  permission: { organization: ["update"] },
+  additionalFields: {
+    roleTag: "finance",
+  },
+};
+const invalidCreateRoleInput: CreateRoleInput = {
+  role: "auditor",
+  permission: { organization: ["update"] },
+  additionalFields: {
+    roleTag: "finance",
+    // @ts-expect-error private non-input organizationRole field must not be accepted
+    roleAuditSecret: "hidden",
+  },
+};
+
 // @ts-expect-error server-only core setPassword endpoint must not be exposed to client
 pluginClient.setPassword;
 // @ts-expect-error server-only organization addMember endpoint must not be exposed to client
@@ -153,7 +217,9 @@ export {
   createOrgFn,
   createRoleFn,
   createTeamFn,
+  invalidCreateRoleInput,
   invalidRole,
+  invalidSignUpInput,
   orgErrorCode,
   region,
   serverCostCenter,
@@ -165,6 +231,9 @@ export {
   signInUsernameFn,
   teamLabel,
   usernameAvailableFn,
+  validCreateRoleInput,
   validCustomRole,
   validOwnerRole,
+  validSignUpInput,
+  verifyClientEndpointCalls,
 };

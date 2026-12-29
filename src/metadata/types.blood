@@ -344,6 +344,8 @@ pub fn build_declaration_metadata(config: Config) -> DeclarationMetadata {
         organization_roles: org_roles,
         organization_statements: org_statements,
         custom_session_enabled: custom_session_enabled,
+        custom_session_mutate_list_device_sessions: custom_session_enabled
+            && config.custom_session.mutate_list_device_sessions,
         custom_session_include_user: config.custom_session.include_user,
         custom_session_include_session: config.custom_session.include_session,
         custom_session_fields: custom_session_fields,
@@ -504,6 +506,7 @@ priv fn ts_is_core_feature(name: str) -> bool {
         || name == "session"
         || name == "signout"
         || name == "email"
+        || name == "email_links"
         || name == "credentials"
         || name == "recovery"
         || name == "user_lifecycle"
@@ -694,8 +697,10 @@ priv fn ts_emit_model_output_fields(
     for f in fields {
         let key: str = ts_prop_key(f.name.clone())
         let vtype: str = ts_value_type(f.field_type)
-        if f.required || f.has_default {
+        if f.required {
             out.push("${indent}${key}: ${vtype};\n")
+        } else if f.has_default {
+            out.push("${indent}${key}: ${vtype} | null | undefined;\n")
         } else {
             out.push("${indent}${key}?: ${vtype} | null | undefined;\n")
         }
@@ -740,11 +745,30 @@ priv fn ts_type_expr_depth(
     if type_name == "number[]" {
         return "number[]".clone()
     }
-    if type_name == "SignUpUser" || type_name == "UserJson" {
+    if type_name == "SignUpUser"
+        || type_name == "UserJson"
+        || type_name == "UsernameUser"
+        || type_name == "AnonymousUser"
+        || type_name == "EmailOtpUser"
+        || type_name == "PhoneUser"
+        || type_name == "TwoFactorUser"
+        || type_name == "AdminUser"
+    {
         return "AuthUser".clone()
     }
-    if type_name == "SessionJson" {
+    if type_name == "SessionJson" || type_name == "AdminSession" {
         return "AuthSession".clone()
+    }
+    if type_name == "MultiSessionSessionOutput" {
+        return "{ session: AuthSession; user: AuthUser }".clone()
+    }
+    if type_name == "MultiSessionDeviceSession" {
+        if meta.custom_session_enabled
+            && meta.custom_session_mutate_list_device_sessions
+        {
+            return "AuthCustomSession".clone()
+        }
+        return "{ session: AuthSession; user: AuthUser }".clone()
     }
     if meta.organization_enabled {
         if type_name == "Organization" {
@@ -818,12 +842,19 @@ priv fn ts_output_type_for_op(registry: Registry, op: Operation) -> str {
     if op.path == "/list-sessions" {
         return "AuthSession[]".clone()
     }
+    if op.path == "/api-key/list" {
+        let record_ts: str = ts_type_expr_depth(registry, "ApiKeyRecord".clone(), 1u64)
+        return "{ apiKeys: (${record_ts})[]; total: number; limit?: number | undefined; offset?: number | undefined }"
+    }
     if meta.organization_enabled {
         if op.path == "/organization/get-full-organization" {
             return "AuthActiveOrganization | null".clone()
         }
         if op.path == "/organization/list" {
             return "AuthOrganization[]".clone()
+        }
+        if op.path == "/organization/list-members" {
+            return "{ members: AuthMember[]; total: number }".clone()
         }
         if op.path == "/organization/list-invitations"
             || op.path == "/organization/list-user-invitations"
@@ -874,6 +905,43 @@ priv fn ts_input_context_for_op(registry: Registry, op: Operation) -> str {
         }
         seen.push(field.name.clone())
         let fkey: str = ts_prop_key(field.name.clone())
+        if meta.organization_enabled
+            && op.input_type == "OrganizationCreateRoleInput"
+            && field.name == "additionalFields"
+        {
+            let role_fields: Vec<PublicModelField> =
+                ts_public_fields_for_model(meta.clone(), "organizationRole".clone())
+            let role_entries: Vec<str> = Vec.new<str>()
+            for rf in role_fields {
+                if !rf.input {
+                    continue
+                }
+                let rkey: str = ts_prop_key(rf.name.clone())
+                let rtype: str = ts_value_type(rf.field_type)
+                if rf.required && !rf.has_default {
+                    role_entries.push("${rkey}: ${rtype}")
+                } else {
+                    role_entries.push("${rkey}?: ${rtype} | undefined")
+                }
+            }
+            if role_entries.len() == 0u64 {
+                entries.push("${fkey}?: Record<string, never> | undefined")
+            } else {
+                let role_obj: str = "{ "
+                let mut_ri: u64 = 0u64
+                while mut_ri < role_entries.len() {
+                    if mut_ri > 0u64 {
+                        role_obj.push("; ")
+                    }
+                    role_obj.push(role_entries[mut_ri].clone())
+                    mut_ri += 1u64
+                }
+                role_obj.push(" }")
+                mut_any_required = true
+                entries.push("${fkey}: ${role_obj}")
+            }
+            continue
+        }
         let ftype: str = if meta.organization_enabled
             && field.name == "role"
             && (op.input_type == "OrganizationInviteInput"
@@ -1100,7 +1168,7 @@ priv fn ts_unique_endpoint_key(base: str, mut used: Vec<str>) -> str {
         used.push(base.clone())
         return base.clone()
     }
-    let mut_idx: u64 = 2u64
+    let mut_idx: u64 = 3u64
     let mut_candidate: str = "${base}2"
     while used.contains(mut_candidate.clone()) {
         let next: str = "${base}"
