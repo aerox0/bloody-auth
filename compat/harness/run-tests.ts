@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => forwardSignal("SIGTERM"));
 
   try {
-    const bunArgs = ["--smol", "test"];
+    const bunArgs = ["--smol", "test", "--no-orphans"];
     if (!hasFlag(userArgs, "--timeout")) {
       bunArgs.push("--timeout=120000");
     }

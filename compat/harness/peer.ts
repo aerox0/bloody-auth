@@ -3686,7 +3686,12 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
     const oauthProvider = reference.oauthProvider
       ? { schema: reference.oauthProvider.schema }
       : undefined;
-    const sso = reference.sso ? { schema: reference.sso.schema } : undefined;
+    const sso = reference.sso
+      ? {
+          schema: reference.sso.schema,
+          domainVerification: reference.sso.domainVerification?.enabled === true,
+        }
+      : undefined;
     const scim = reference.scim
       ? {
           schema: reference.scim.schema,
@@ -4337,7 +4342,7 @@ function serializedWorkerEnv(
 }
 
 function referenceEnvKey(env: NodeJS.ProcessEnv): string {
-  return `${env.NODE_ENV ?? ""}\u0000${env.NODE_EXTRA_CA_CERTS ?? ""}`;
+  return `${env.NODE_ENV ?? ""}\u0000${env.NODE_EXTRA_CA_CERTS ?? ""}\u0000${env.BLOOD_TEST_DNS_RESOLVER ?? ""}`;
 }
 
 type ReferenceWorkerHandle = {
@@ -4392,10 +4397,19 @@ function spawnReferenceWorker(
   workerEnv: NodeJS.ProcessEnv,
 ): ReferenceWorkerHandle {
   const isBun = typeof process.versions.bun === "string";
-  const workerArgs = isBun
-    ? ["--smol", fileURLToPath(import.meta.url), "--reference-worker"]
-    : [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"];
-  const child = spawn(process.execPath, workerArgs, {
+  // Bun 1.3.x's node:dns/promises resolveTxt splits multi-chunk RFC 1035 TXT
+  // records into separate arrays, breaking Better Auth's domain verification.
+  // Use Node only for reference workers configured with the local DNS fixture.
+  const needsNodeDnsTxt =
+    isBun &&
+    typeof workerEnv.BLOOD_TEST_DNS_RESOLVER === "string" &&
+    workerEnv.BLOOD_TEST_DNS_RESOLVER.length > 0;
+  const workerExec = needsNodeDnsTxt ? "node" : process.execPath;
+  const workerArgs =
+    isBun && !needsNodeDnsTxt
+      ? ["--smol", fileURLToPath(import.meta.url), "--reference-worker"]
+      : [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"];
+  const child = spawn(workerExec, workerArgs, {
     cwd: COMPAT_ROOT,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: workerEnv,
@@ -4802,7 +4816,12 @@ export async function startReference(
   const redact = (text: string): string => redactSecrets(text, secrets);
   const handle = acquireReferenceWorker(envKey, workerEnv);
   handle.redact = redact;
-  handle.poolable = !referenceUsesProcessMemoryRateLimit(config);
+  const usesStatefulPopupWarning =
+    config.oauthPopup !== undefined &&
+    config.oauthPopup.enabled !== false &&
+    config.bearer === undefined;
+  handle.poolable =
+    !referenceUsesProcessMemoryRateLimit(config) && !usesStatefulPopupWarning;
 
   let peerRef: Peer | null = null;
   let closePromise: Promise<void> | null = null;

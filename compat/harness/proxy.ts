@@ -166,12 +166,70 @@ class OriginCookieJar {
   }
 }
 
+function sendLoopbackWithHttp(
+  fetchUrl: string,
+  method: string,
+  headers: Headers,
+  body: string | Uint8Array,
+): Promise<Response> {
+  return new Promise((resolveResponse, rejectResponse) => {
+    const parsed = new URL(fetchUrl);
+    const rawHeaders: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      rawHeaders[key] = value;
+    });
+    const payload =
+      typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body);
+    rawHeaders["content-length"] = String(payload.byteLength);
+    const req = httpRequest(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        method,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers: rawHeaders,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const responseHeaders = new Headers();
+          for (let index = 0; index < res.rawHeaders.length; index += 2) {
+            const name = res.rawHeaders[index];
+            const value = res.rawHeaders[index + 1];
+            if (name !== undefined && value !== undefined) {
+              responseHeaders.append(name, value);
+            }
+          }
+          const status = res.statusCode ?? 502;
+          const bodyBytes =
+            status === 204 || status === 304 || method === "HEAD"
+              ? null
+              : Buffer.concat(chunks);
+          resolveResponse(
+            new Response(bodyBytes, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on("error", rejectResponse);
+      },
+    );
+    req.on("error", rejectResponse);
+    req.end(payload);
+  });
+}
+
 function createSideClient(
   proxyOrigin: string,
   basePath: string,
   id: SideId,
   jar: OriginCookieJar,
 ): SideClient {
+  const isBun = typeof process.versions.bun === "string";
   const send = async (path: string, init: RequestInit = {}): Promise<Response> => {
     const target = resolveTargetUrl(proxyOrigin, basePath, path);
     const separator = target.search ? "&" : "?";
@@ -182,12 +240,30 @@ function createSideClient(
       const cookie = jar.getCookieHeader(target);
       if (cookie) headers.set("cookie", cookie);
     }
-    const response = await fetch(fetchUrl, {
-      ...init,
-      method: init.method ?? "GET",
-      headers,
-      redirect: "manual",
-    });
+    if (isBun && !headers.has("sec-fetch-mode")) {
+      headers.set("sec-fetch-mode", "cors");
+    }
+    if (
+      isBun &&
+      typeof init.body === "string" &&
+      !headers.has("content-type")
+    ) {
+      headers.set("content-type", "text/plain;charset=UTF-8");
+    }
+    const method = (init.method ?? "GET").toUpperCase();
+    const response =
+      isBun &&
+      (method === "OPTIONS" || method === "GET" || method === "HEAD") &&
+      init.body !== undefined &&
+      init.body !== null &&
+      (typeof init.body === "string" || init.body instanceof Uint8Array)
+        ? await sendLoopbackWithHttp(fetchUrl, method, headers, init.body)
+        : await fetch(fetchUrl, {
+            ...init,
+            method,
+            headers,
+            redirect: "manual",
+          });
     if (useJar) {
       jar.store(target, response.headers.getSetCookie());
     }
@@ -380,7 +456,9 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
   let proxyHost = originUrl.host;
 
   const requests: ProxyRequest[] = [];
-  const agent = new Agent({ keepAlive: true });
+  const agent = new Agent({
+    keepAlive: typeof process.versions.bun !== "string",
+  });
   let browserSide: SideId = "a";
 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -423,46 +501,84 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       forwardedHeaders.push("Host", proxyHost);
     }
 
-    let upstreamRequest: ClientRequest;
-    try {
-      upstreamRequest = httpRequest({
-        protocol: "http:",
-        hostname: upstream.hostname,
-        port: Number(upstream.port),
-        method: request.method ?? "GET",
-        path: upstreamPath,
-        headers: forwardedHeaders,
-        agent,
+    const forwardToUpstream = (
+      headersToSend: string[],
+      bufferedBody?: Buffer,
+    ): void => {
+      let upstreamRequest: ClientRequest;
+      try {
+        upstreamRequest = httpRequest({
+          protocol: "http:",
+          hostname: upstream.hostname,
+          port: Number(upstream.port),
+          method: request.method ?? "GET",
+          path: upstreamPath,
+          headers: headersToSend,
+          agent,
+        });
+      } catch {
+        writeError(response, 502, "Bad Gateway");
+        return;
+      }
+
+      upstreamRequest.on("response", (upstreamResponse) => {
+        const responseHeaders = filterHeaders(upstreamResponse.rawHeaders);
+        response.writeHead(
+          upstreamResponse.statusCode ?? 502,
+          upstreamResponse.statusMessage,
+          responseHeaders,
+        );
+        upstreamResponse.pipe(response);
+        upstreamResponse.on("error", () => {
+          if (!response.writableEnded) response.destroy();
+        });
       });
-    } catch {
-      writeError(response, 502, "Bad Gateway");
+      upstreamRequest.on("error", () => {
+        if (!response.headersSent) {
+          writeError(response, 502, "Bad Gateway");
+        } else if (!response.writableEnded) {
+          response.destroy();
+        }
+      });
+      request.on("error", () => upstreamRequest.destroy());
+      response.on("close", () => {
+        if (!response.writableEnded) upstreamRequest.destroy();
+      });
+      if (bufferedBody !== undefined) {
+        upstreamRequest.end(bufferedBody);
+      } else {
+        request.pipe(upstreamRequest);
+      }
+    };
+
+    if (
+      typeof process.versions.bun === "string" &&
+      (request.method ?? "GET").toUpperCase() === "OPTIONS"
+    ) {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const sanitized: string[] = [];
+        for (let index = 0; index < forwardedHeaders.length; index += 2) {
+          const name = forwardedHeaders[index];
+          const value = forwardedHeaders[index + 1];
+          if (name === undefined || value === undefined) continue;
+          if (name.toLowerCase() === "content-length") continue;
+          sanitized.push(name, value);
+        }
+        if (body.byteLength > 0) {
+          sanitized.push("Content-Length", String(body.byteLength));
+        }
+        forwardToUpstream(sanitized, body);
+      });
+      request.on("error", () => {
+        if (!response.headersSent) writeError(response, 400, "Bad Request");
+      });
       return;
     }
 
-    upstreamRequest.on("response", (upstreamResponse) => {
-      const responseHeaders = filterHeaders(upstreamResponse.rawHeaders);
-      response.writeHead(
-        upstreamResponse.statusCode ?? 502,
-        upstreamResponse.statusMessage,
-        responseHeaders,
-      );
-      upstreamResponse.pipe(response);
-      upstreamResponse.on("error", () => {
-        if (!response.writableEnded) response.destroy();
-      });
-    });
-    upstreamRequest.on("error", () => {
-      if (!response.headersSent) {
-        writeError(response, 502, "Bad Gateway");
-      } else if (!response.writableEnded) {
-        response.destroy();
-      }
-    });
-    request.on("error", () => upstreamRequest.destroy());
-    response.on("close", () => {
-      if (!response.writableEnded) upstreamRequest.destroy();
-    });
-    request.pipe(upstreamRequest);
+    forwardToUpstream(forwardedHeaders);
   });
 
   try {

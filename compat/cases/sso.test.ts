@@ -86,6 +86,12 @@ afterAll(async () => {
   await dnsPeer.close();
   await idpPeer.close();
   await genericPeer.close();
+  delete process.env[SSO_DNS_ENV];
+  delete process.env[SSO_IDP_ORIGIN_ENV];
+  delete process.env[SSO_TRUST_ROOTS_ENV];
+  delete process.env[SSO_SOCIAL_ENV.authorizeUrl];
+  delete process.env[SSO_SOCIAL_ENV.tokenUrl];
+  delete process.env[SSO_SOCIAL_ENV.userInfoUrl];
 });
 
 function uniqueEmail(label: string): string {
