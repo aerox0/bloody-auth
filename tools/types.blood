@@ -1,0 +1,134 @@
+namespace bloody_auth_types
+
+// Standalone declaration generator CLI: `types <config.toml> <output.d.ts>`.
+// Loads and validates the shared settings parser without binding listeners or
+// connecting to PostgreSQL, then writes strict type-only `.d.ts` declarations
+// atomically to `<output.d.ts>`. Errors never include secrets or database URLs.
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "bloody_auth_types: usage: types <config.toml> <output.d.ts>",
+    )
+    1u8
+}
+
+priv fn print_host_error(err: bloody_auth_settings.HostError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_types: ${err.code}: ${err.message}")
+}
+
+priv fn print_auth_error(err: bloody_auth.AuthError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_types: ${err.code}: ${err.message}")
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let mut_last_slash: Option<u64> = Option.None
+    let mut_i: u64 = 0u64
+    while mut_i < path.len {
+        if path.byte(mut_i) == 47u8 {
+            mut_last_slash = Option.Some(mut_i)
+        }
+        mut_i += 1u64
+    }
+    match mut_last_slash {
+        .Some(idx) => if idx == 0u64 {
+            Option.Some("/".clone())
+        } else {
+            Option.Some(path[0u64..idx].clone())
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn write_declarations_atomic(
+    output_path: str,
+    content: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match parent_dir(output_path.clone()) {
+        .Some(dir) => {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                _ => return Result.Err("failed to create output directory".clone()),
+            }
+        },
+        .None => (),
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed("types".clone())
+    let tmp_path: str = "${output_path}.tmp-"
+    std.text.push_i64(mut tmp_path, pid.to_i64())
+    tmp_path.push("-")
+    std.text.push_u64(mut tmp_path, seq)
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(tmp_path.clone(), bytes)?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+            return Result.Err("failed to write temporary declaration file".clone())
+        },
+    }
+    try {
+        std.sys.Fs.rename(tmp_path.clone(), output_path)?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            return Result.Err("failed to finalize declaration file".clone())
+        },
+    }
+    Result.Ok(())
+}
+
+priv fn run_generate(
+    config_path: str,
+    output_path: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if config_path.is_empty() || output_path.is_empty() {
+        return usage()
+    }
+    let settings: bloody_auth_settings.Settings = try {
+        bloody_auth_settings.load_settings(config_path)?
+    } catch {
+        err => {
+            print_host_error(err)
+            return 1u8
+        },
+    }
+    let auth: bloody_auth.Auth = try {
+        bloody_auth.configure(settings.config.clone())?
+    } catch {
+        err => {
+            print_auth_error(err)
+            return 1u8
+        },
+    }
+    let dts: str = bloody_auth.declarations(auth.registry)
+    match write_declarations_atomic(output_path, dts) {
+        .Ok(()) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("bloody_auth_types: write_failed: ${message}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let command: Option<str> = std.sys.Env.arg(0u64)
+        let config_path: Option<str> = std.sys.Env.arg(1u64)
+        let output_path: Option<str> = std.sys.Env.arg(2u64)
+        let extra: Option<str> = std.sys.Env.arg(3u64)
+        match command {
+            .Some(name) => {
+                if name != "types" {
+                    usage()
+                } else {
+                    match (config_path, output_path, extra) {
+                        (.Some(cfg), .Some(out), .None) => run_generate(cfg, out),
+                        _ => usage(),
+                    }
+                }
+            },
+            .None => usage(),
+        }
+    }
+}

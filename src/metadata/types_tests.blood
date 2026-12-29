@@ -1,0 +1,278 @@
+namespace bloody_auth
+
+priv fn decl_test_base_config() -> Config {
+    let secret: str = "synthetic-decl-unit-secret-0123456789abcdef"
+    Config {
+        origin: "https://auth.unit-decl.invalid".clone(),
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn decl_test_add_field(
+    name: str,
+    field_type: FieldType,
+    required: bool,
+    input: bool,
+    returned: bool,
+) -> AdditionalField {
+    AdditionalField {
+        name: name.clone(),
+        column: name.clone(),
+        field_type: field_type,
+        required: required,
+        has_default: false,
+        default_json: "".clone(),
+        input: input,
+        returned: returned,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+test "declarations_omit_all_private_fields_and_secrets" {
+    let base: Config = decl_test_base_config()
+    let models: Vec<ModelConfig> = default_model_configs()
+    let mut_updated: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    for m in models {
+        if m.model == "user" {
+            mut_updated.push(ModelConfig {
+                additional_fields: [
+                    decl_test_add_field("teamCode".clone(), .String, true, true, true),
+                    decl_test_add_field("billingSecret".clone(), .String, false, true, false),
+                ],
+                ..m.clone()
+            })
+        } else if m.model == "session" {
+            mut_updated.push(ModelConfig {
+                additional_fields: [
+                    decl_test_add_field("tenantRegion".clone(), .String, true, true, true),
+                    decl_test_add_field("sessionSecret".clone(), .String, false, false, false),
+                ],
+                ..m.clone()
+            })
+        } else {
+            mut_updated.push(m.clone())
+        }
+    }
+    mut_updated.push(ModelConfig {
+        model: "organization".clone(),
+        table: "organization".clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: [
+            decl_test_add_field("orgCode".clone(), .String, true, true, true),
+            decl_test_add_field("orgPrivateKey".clone(), .String, false, false, false),
+        ],
+    })
+    mut_updated.push(ModelConfig {
+        model: "member".clone(),
+        table: "member".clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: [
+            decl_test_add_field("seatLabel".clone(), .String, false, true, true),
+            decl_test_add_field("memberInternalNote".clone(), .String, false, false, false),
+        ],
+    })
+    mut_updated.push(ModelConfig {
+        model: "team".clone(),
+        table: "team".clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: [
+            decl_test_add_field("costCenter".clone(), .String, false, true, true),
+            decl_test_add_field("teamSecretNote".clone(), .String, false, false, false),
+        ],
+    })
+    mut_updated.push(ModelConfig {
+        model: "invitation".clone(),
+        table: "invitation".clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: [
+            decl_test_add_field("inviteTag".clone(), .String, false, true, true),
+            decl_test_add_field("inviteAuditSecret".clone(), .String, false, false, false),
+        ],
+    })
+
+    let org_settings: OrganizationSettings = OrganizationSettings {
+        enabled: true,
+        teams_enabled: true,
+        dynamic_access_control_enabled: true,
+        statements: access_default_statements(),
+        roles: [
+            AccessRoleDefinition {
+                name: "owner".clone(),
+                statements: [AccessStatement {
+                    resource: "organization".clone(),
+                    actions: ["update".clone(), "delete".clone()],
+                }],
+            },
+            AccessRoleDefinition {
+                name: "billingAdmin".clone(),
+                statements: [AccessStatement {
+                    resource: "organization".clone(),
+                    actions: ["update".clone()],
+                }],
+            },
+        ],
+        ..OrganizationSettings.default()
+    }
+    let username_settings: UsernameSettings = UsernameSettings {
+        enabled: true,
+        ..UsernameSettings.default()
+    }
+    let final_models: Vec<ModelConfig> = apply_username_model_entries(
+        username_settings.clone(),
+        apply_organization_model_entries(mut_updated, org_settings.clone()),
+    )
+
+    let cfg: Config = Config {
+        models: final_models,
+        features: Features {
+            organization: true,
+            username: true,
+            custom_session: true,
+            additional_fields: true,
+            two_factor: false,
+            api_key: false,
+            ..base.features
+        },
+        organization: org_settings,
+        username: username_settings,
+        custom_session: CustomSessionSettings {
+            enabled: true,
+            include_user: true,
+            include_session: true,
+            fields: [
+                CustomSessionFieldSpec {
+                    name: "teamLabel".clone(),
+                    source: "user.teamCode".clone(),
+                },
+                CustomSessionFieldSpec {
+                    name: "leakedSecret".clone(),
+                    source: "user.billingSecret".clone(),
+                },
+            ],
+            ..CustomSessionSettings.default()
+        },
+        ..base
+    }
+    let auth: Auth = configure(cfg)?
+    let dts: str = declarations(auth.registry.clone())
+    let dts2: str = declarations(auth.registry)
+    assert dts == dts2
+
+    // Public fields present
+    assert dts.contains("teamCode")
+    assert dts.contains("tenantRegion")
+    assert dts.contains("orgCode")
+    assert dts.contains("seatLabel")
+    assert dts.contains("costCenter")
+    assert dts.contains("inviteTag")
+    assert dts.contains("teamLabel")
+    assert dts.contains("\"billingAdmin\"")
+    assert dts.contains("/sign-in/username")
+    assert dts.contains("/organization/create-team")
+    assert dts.contains("/organization/create-role")
+
+    // Private/hidden fields strictly omitted (including custom-session pointing at hidden field!)
+    assert !dts.contains("billingSecret")
+    assert !dts.contains("sessionSecret")
+    assert !dts.contains("orgPrivateKey")
+    assert !dts.contains("memberInternalNote")
+    assert !dts.contains("teamSecretNote")
+    assert !dts.contains("inviteAuditSecret")
+    assert !dts.contains("leakedSecret")
+    assert !dts.contains("memberCount")
+    assert !dts.contains("membershipKey")
+
+    // Server-only routes and disabled plugins strictly omitted
+    assert !dts.contains("\"/set-password\"")
+    assert !dts.contains("  setPassword:")
+    assert !dts.contains("addMember")
+    assert !dts.contains("two-factor")
+    assert !dts.contains("api-key")
+
+    // Secrets and origin URLs strictly omitted
+    assert !dts.contains("synthetic-decl-unit-secret")
+    assert !dts.contains("auth.unit-decl.invalid")
+}
+
+test "declarations_include_custom_public_actions_and_omit_private_ones" {
+    let cfg: Config = decl_test_base_config()
+    let auth: Auth = configure(cfg)?
+    let custom: Feature = Feature {
+        name: "app_actions".clone(),
+        public_types: [
+            PublicType {
+                name: "PingInput".clone(),
+                fields: [PublicField {
+                    name: "topic".clone(),
+                    type_name: "str".clone(),
+                    optional: false,
+                }],
+            },
+            PublicType {
+                name: "PingOutput".clone(),
+                fields: [PublicField {
+                    name: "pong".clone(),
+                    type_name: "bool".clone(),
+                    optional: false,
+                }],
+            },
+        ],
+        operations: [
+            Operation {
+                id: "appPing".clone(),
+                method: .Post,
+                path: "/app/ping".clone(),
+                visibility: .Public,
+                policy: .Stored,
+                input_type: "PingInput".clone(),
+                output_type: "PingOutput".clone(),
+                handler: .Custom,
+                ..Operation.default("appPing", .Post, "/app/ping")
+            },
+            Operation {
+                id: "appSecretInternal".clone(),
+                method: .Post,
+                path: "/app/internal".clone(),
+                visibility: .Private,
+                policy: .Trusted,
+                input_type: "PingInput".clone(),
+                output_type: "PingOutput".clone(),
+                handler: .Custom,
+                ..Operation.default("appSecretInternal", .Post, "/app/internal")
+            },
+        ],
+        ..Feature.new("app_actions")
+    }
+    register(mut auth.registry, move custom)?
+    let dts: str = declarations(auth.registry)
+    assert dts.contains("\"app_actions\"")
+    assert dts.contains("appPing:")
+    assert dts.contains("\"/app/ping\"")
+    assert !dts.contains("appSecretInternal")
+    assert !dts.contains("/app/internal")
+}
+
+test "declarations_escape_identifiers_and_string_literals_safely" {
+    let escaped: str = ts_string("a\"b\\c\nd\re\tf".clone())
+    assert escaped == "\"a\\\"b\\\\c\\nd\\re\\tf\""
+
+    // Control char + U+2028 line separator escaping
+    let ls_bytes: Vec<u8> = [0xe2u8, 0x80u8, 0xa8u8]
+    let ls_str: str = std.bytes.to_str(ls_bytes.view_of()) ?? ""
+    assert ts_string(ls_str) == "\"\\u2028\""
+
+    // Injection attempt in property key must be quoted and escaped
+    let key_inj: str = ts_prop_key("x\"; console.log(1); //".clone())
+    assert key_inj == "\"x\\\"; console.log(1); //\""
+    assert ts_prop_key("__proto__".clone()) == "\"__proto__\""
+    assert ts_prop_key("teamCode".clone()) == "teamCode"
+    assert ts_prop_key("custom-role".clone()) == "\"custom-role\""
+}

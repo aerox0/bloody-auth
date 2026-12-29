@@ -23,7 +23,8 @@ const STALE_LOCK_MS = 600_000;
 export type ProbeName = "transport" | "formats" | "schema";
 export type BloodHostName = "bloody-auth" | "probe";
 export type SchemaToolName = "schema-tool";
-type BuildTargetName = ProbeName | BloodHostName | SchemaToolName;
+export type TypesToolName = "types-tool";
+type BuildTargetName = ProbeName | BloodHostName | SchemaToolName | TypesToolName;
 
 type ProbeDefinition = {
   entry: string;
@@ -49,6 +50,13 @@ const SCHEMA_TOOLS: Record<SchemaToolName, ProbeDefinition> = {
   "schema-tool": {
     entry: "bloody_auth_schema.main",
     output: ".blood/schema",
+  },
+};
+
+const TYPES_TOOLS: Record<TypesToolName, ProbeDefinition> = {
+  "types-tool": {
+    entry: "bloody_auth_types.main",
+    output: ".blood/types",
   },
 };
 
@@ -96,8 +104,17 @@ function isSchemaToolName(value: string): value is SchemaToolName {
   return value === "schema-tool";
 }
 
+function isTypesToolName(value: string): value is TypesToolName {
+  return value === "types-tool";
+}
+
 function isBuildTargetName(value: string): value is BuildTargetName {
-  return isProbeName(value) || isBloodHostName(value) || isSchemaToolName(value);
+  return (
+    isProbeName(value) ||
+    isBloodHostName(value) ||
+    isSchemaToolName(value) ||
+    isTypesToolName(value)
+  );
 }
 
 async function collectSourceFiles(root: string, path: string): Promise<string[]> {
@@ -441,6 +458,12 @@ export async function ensureSchemaTool(
     SCHEMA_TOOLS["schema-tool"],
     options,
   );
+}
+
+export async function ensureTypesTool(
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  return await ensureTarget("types-tool", TYPES_TOOLS["types-tool"], options);
 }
 
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {
