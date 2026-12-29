@@ -237,6 +237,20 @@ priv fn helpers_domain_from_origin(origin: str) -> str {
     } else if mut_rest.starts_with("http://") {
         mut_rest = mut_rest[7u64..mut_rest.len].clone()
     }
+    if mut_rest.starts_with("[") {
+        let mut_i: u64 = 1u64
+        while mut_i < mut_rest.len {
+            if mut_rest.byte(mut_i) == 93u8 {
+                let ipv6_host: str = mut_rest[0u64..mut_i + 1u64].clone()
+                if ipv6_host.len > 2u64 {
+                    return ipv6_host
+                }
+                return "localhost".clone()
+            }
+            mut_i += 1u64
+        }
+        return "localhost".clone()
+    }
     let mut_end: u64 = mut_rest.len
     let mut_i: u64 = 0u64
     while mut_i < mut_rest.len {
@@ -369,20 +383,12 @@ pub fn fixture_login_detail(
     }
     let call: bloody_auth.Call = helpers_trusted_call(config.clone())
     let mut_session: bloody_auth.Session =
-        bloody_auth.issue_session(user.id.clone(), call)?
-    match session_extra_json {
-        .Some(patch_json) => {
-            match bloody_auth.update_session_by_token_with_config(
-                config.clone(),
-                mut_session.token.clone(),
-                patch_json,
-            )? {
-                .Some(updated) => mut_session = updated,
-                .None => (),
-            }
-        },
-        .None => (),
-    }
+        bloody_auth.issue_session_with_fields(
+            user.id.clone(),
+            call,
+            true,
+            session_extra_json,
+        )?
     let wire_name: str = "${config.cookies.secure_prefix}${config.cookies.name}"
     let signed_value: str =
         bloody_auth.sign_cookie(mut_session.token.clone(), config.cookies.secret.clone())
@@ -546,7 +552,18 @@ priv fn helpers_session_json(
     mut_out
 }
 
-priv fn helpers_user_json(user: bloody_auth.User) -> str {
+priv fn helpers_user_json(
+    config: bloody_auth.Config,
+    user: bloody_auth.User,
+) -> str needs { sql.Db } {
+    let projected: str = try {
+        bloody_auth.public_user_json_text(config.clone(), user.clone())?
+    } catch {
+        _ => "".clone(),
+    }
+    if !projected.is_empty() {
+        return projected
+    }
     let mut_out: str = "{"
     let mut_first: bool = true
     mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "id".clone(), bloody_auth.json_quote(user.id))
@@ -582,8 +599,8 @@ priv fn helpers_login_envelope(
             value: h.value.clone(),
         })
     }
-    let session_json: str = helpers_session_json(config, detail.session)
-    let user_json: str = helpers_user_json(detail.user)
+    let session_json: str = helpers_session_json(config.clone(), detail.session)
+    let user_json: str = helpers_user_json(config, detail.user)
     let mut_out: str = "{"
     let mut_first: bool = true
     mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "token".clone(), bloody_auth.json_quote(detail.token))
@@ -772,7 +789,7 @@ pub fn test_utils_probe_execute(
             .Ok(u) => u,
             .Err(err) => return Result.Err(helpers_auth_error(err)),
         }
-        return helpers_parse_json_value(helpers_user_json(saved))
+        return helpers_parse_json_value(helpers_user_json(config, saved))
     }
 
     if operation == "testUtils.deleteUser" {
@@ -858,6 +875,33 @@ pub fn test_utils_probe_execute(
         let org_id: str = match inserted {
             .Ok(id) => id,
             .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let projected_org: Option<str> = try {
+            let id_bind: sql.Val = bloody_auth.bind_field_text(
+                config.clone(),
+                "organization".clone(),
+                "id".clone(),
+                org_id.clone(),
+            )?
+            match bloody_auth.org_fetch_row_json(
+                config.clone(),
+                "organization".clone(),
+                "id".clone(),
+                id_bind,
+            )? {
+                .Some(row_json) => bloody_auth.org_output_json(
+                    config.clone(),
+                    "organization".clone(),
+                    row_json,
+                ),
+                .None => Option.None,
+            }
+        } catch {
+            _ => Option.None,
+        }
+        match projected_org {
+            .Some(json_text) => return helpers_parse_json_value(json_text),
+            .None => (),
         }
         let fetched: Result<Option<bloody_auth.OrganizationRow>, bloody_auth.AuthError> = try {
             Result.Ok(bloody_auth.org_find_organization_by_id(config, org_id.clone())?)
@@ -993,7 +1037,124 @@ pub fn test_utils_probe_execute(
         return helpers_parse_json_value(mut_out)
     }
 
-    if operation == "testUtils.fixture_login" || operation == "testUtils.login" {
+    if operation == "testUtils.fixture_login" {
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let session_extra: Option<str> = match identity_field_value(input.clone(), "session") {
+            .Some(v) => helpers_filter_additional_session_json(v),
+            .None => Option.None,
+        }
+        let domain_override: Option<str> = identity_optional_str(input.clone(), "domain")?
+        if session_extra is Option.None && domain_override is Option.None {
+            let headers_res: Result<Vec<bloody_auth.Header>, bloody_auth.AuthError> = try {
+                Result.Ok(fixture_login(config.clone(), user_id.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let headers: Vec<bloody_auth.Header> = match headers_res {
+                .Ok(list) => list,
+                .Err(err) => return Result.Err(helpers_auth_error(err)),
+            }
+            let mut_cookie_header: str = "".clone()
+            let mut_set_cookies: Vec<str> = Vec.new<str>()
+            for h in headers.clone() {
+                if h.name == "Cookie" {
+                    mut_cookie_header = h.value.clone()
+                } else if h.name == "Set-Cookie" {
+                    mut_set_cookies.push(h.value.clone())
+                }
+            }
+            let wire_name: str = "${config.cookies.secure_prefix}${config.cookies.name}"
+            let raw_cookie: str = match bloody_auth.cookie_value(mut_cookie_header.clone(), wire_name.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err(helpers_error("fixture_login missing session cookie")),
+            }
+            let token: str = match bloody_auth.read_signed(raw_cookie.clone(), config.cookies.secret.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err(helpers_error("fixture_login invalid signed cookie")),
+            }
+            let session_res: Result<Option<bloody_auth.Session>, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.find_session_by_token_with_config(config.clone(), token.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let session: bloody_auth.Session = match session_res {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => return Result.Err(helpers_error("fixture_login session lookup missing")),
+                .Err(err) => return Result.Err(helpers_auth_error(err)),
+            }
+            let user_res: Result<Option<bloody_auth.User>, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.find_user_by_id_with_config(config.clone(), user_id.clone())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let user: bloody_auth.User = match user_res {
+                .Ok(.Some(u)) => u,
+                .Ok(.None) => return Result.Err(helpers_error("fixture_login user lookup missing")),
+                .Err(err) => return Result.Err(helpers_auth_error(err)),
+            }
+            let domain: str = match config.cookies.session_attributes.domain.clone() {
+                .Some(d) => d,
+                .None => helpers_domain_from_origin(config.origin.clone()),
+            }
+            let path: str = match config.cookies.session_attributes.path.clone() {
+                .Some(p) => p,
+                .None => "/".clone(),
+            }
+            let now_secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+            let expires: Option<i64> = match config.cookies.session_attributes.max_age {
+                .Some(age) => Option.Some(now_secs + age.to_i64()),
+                .None => Option.None,
+            }
+            let mut_cookies: Vec<TestCookieView> = Vec.new<TestCookieView>()
+            mut_cookies.push(TestCookieView {
+                name: wire_name,
+                value: raw_cookie,
+                domain: domain,
+                path: path,
+                httpOnly: config.cookies.session_attributes.http_only,
+                secure: config.cookies.session_attributes.secure,
+                sameSite: helpers_samesite_label(config.cookies.session_attributes.same_site),
+                expires: expires,
+            })
+            let detail: FixtureLoginDetail = FixtureLoginDetail {
+                session: session,
+                user: user,
+                token: token,
+                cookie_header: mut_cookie_header,
+                set_cookie_headers: mut_set_cookies,
+                cookies: mut_cookies,
+            }
+            return helpers_login_envelope(config, detail, headers)
+        }
+        let detail_res: Result<FixtureLoginDetail, bloody_auth.AuthError> = try {
+            Result.Ok(fixture_login_detail(
+                config.clone(),
+                user_id,
+                session_extra,
+                domain_override,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let detail: FixtureLoginDetail = match detail_res {
+            .Ok(d) => d,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let mut_headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+        mut_headers.push(bloody_auth.Header {
+            name: "Cookie".clone(),
+            value: detail.cookie_header.clone(),
+        })
+        for sc in detail.set_cookie_headers.clone() {
+            mut_headers.push(bloody_auth.Header {
+                name: "Set-Cookie".clone(),
+                value: sc.clone(),
+            })
+        }
+        return helpers_login_envelope(config, detail, mut_headers)
+    }
+
+    if operation == "testUtils.login" {
         let user_id: str = identity_required_str(input.clone(), "userId")?
         let session_extra: Option<str> = match identity_field_value(input.clone(), "session") {
             .Some(v) => helpers_filter_additional_session_json(v),
@@ -1122,4 +1283,11 @@ test "otp_sink_strips_known_prefixes_and_retry_suffix" {
         assert OtpSinkFixture.get("alice@example.test".clone()) == Option.None
         assert OtpSinkFixture.list().len() == 0u64
     }
+}
+
+test "helpers_domain_from_origin_handles_ipv4_hostname_and_bracketed_ipv6" {
+    assert helpers_domain_from_origin("http://127.0.0.1:4317".clone()) == "127.0.0.1"
+    assert helpers_domain_from_origin("https://auth.example.test/api".clone()) == "auth.example.test"
+    assert helpers_domain_from_origin("http://[::1]:4317/api".clone()) == "[::1]"
+    assert helpers_domain_from_origin("https://[2001:db8::1]".clone()) == "[2001:db8::1]"
 }

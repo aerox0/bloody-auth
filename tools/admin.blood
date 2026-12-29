@@ -264,7 +264,7 @@ priv fn validate_admin_role(
             admin_roles.push(trimmed)
         }
     }
-    if admin_roles.len() == 0u64 {
+    if admin_roles.len() == 0u64 && !config.admin.admin_roles_explicit {
         admin_roles.push("admin".clone())
     }
     let parts: Vec<str> = raw_role.split(",")
@@ -407,10 +407,22 @@ priv fn parse_admin_create_input(
     })
 }
 
+priv fn wipe_bytes(mut buf: std.bytes.Bytes) {
+    let mut_i: u64 = 0u64
+    let len: u64 = buf.len()
+    while mut_i < len {
+        buf.set(mut_i, 0u8)
+        mut_i += 1u64
+    }
+    buf.clear()
+}
+
 priv fn read_private_stdin() -> Result<str, AdminCliError> needs { std.sys.Stdio } {
-    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
     loop {
         let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        defer wipe_bytes(mut chunk)
         let n: u64 = try {
             std.sys.Stdio.read_in(mut chunk)?
         } catch {
@@ -422,7 +434,12 @@ priv fn read_private_stdin() -> Result<str, AdminCliError> needs { std.sys.Stdio
         if raw.len() + chunk.len() > MAX_STDIN_BYTES {
             return Result.Err(cli_error("invalid_input", "stdin payload exceeds size limit"))
         }
-        raw.push_bytes(chunk.view_of())
+        let view: [u8] = chunk.view_of()
+        let mut_i: u64 = 0u64
+        while mut_i < view.len {
+            raw.push(view[mut_i])
+            mut_i += 1u64
+        }
     }
     let text: str = try {
         std.bytes.to_str(raw.view_of())?
@@ -677,8 +694,27 @@ test "admin_cli_parses_valid_and_rejects_denied_roles" {
         .Ok(_) => assert false,
     }
     let extra_field: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
-        cfg,
+        cfg.clone(),
         "{\"email\":\"a@example.test\",\"password\":\"StrongPass123!\",\"name\":\"Ops\",\"extra\":1}".clone(),
     )
     assert extra_field.is_err()
+
+    let empty_roles_cfg: bloody_auth.Config = bloody_auth.Config {
+        admin: bloody_auth.AdminSettings {
+            enabled: true,
+            admin_roles: Vec.new<str>(),
+            admin_roles_explicit: true,
+            ..bloody_auth.AdminSettings.default()
+        },
+        ..cfg
+    }
+    let denied_explicit_empty: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        empty_roles_cfg,
+        "{\"email\":\"a@example.test\",\"password\":\"StrongPass123!\",\"name\":\"Ops\",\"role\":\"admin\"}".clone(),
+    )
+    assert denied_explicit_empty.is_err()
+    match denied_explicit_empty {
+        .Err(err) => assert err.code == "denied_role",
+        .Ok(_) => assert false,
+    }
 }

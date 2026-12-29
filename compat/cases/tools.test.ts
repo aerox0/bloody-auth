@@ -20,7 +20,6 @@ import {
   type DeliverySink,
 } from "../harness/delivery-sink.js";
 import { runPair, scenario } from "../harness/pair.js";
-import { migrateReference } from "../harness/peer.js";
 import {
   ensureAdminTool,
   ensureBloodHosts,
@@ -31,6 +30,7 @@ import {
   toolsMappedProfile,
   toolsNoOrgProfile,
   toolsProfile,
+  toolsRequiredSessionProfile,
   toolsSerialProfile,
   toolsUuidProfile,
 } from "../profiles/tools.js";
@@ -931,6 +931,32 @@ describe("operational admin CLI and test-only fixture helpers", () => {
               expect(parsed.role).toBe("superadmin");
             },
           );
+
+          // Explicit empty admin_roles = [] denies role "admin" with denied_role
+          await withTempConfig(
+            adminConfigToml({ adminRoles: [] }),
+            async (emptyRolesConfigPath) => {
+              const deniedEmpty = runAdminCli(
+                adminBin,
+                ["create-admin", emptyRolesConfigPath],
+                {
+                  env,
+                  stdin: `${JSON.stringify({
+                    email: `empty-roles-${randomBytes(4).toString("hex")}@example.test`,
+                    password,
+                    name: "Denied Empty Roles",
+                    role: "admin",
+                  })}\n`,
+                },
+              );
+              expect(deniedEmpty.status).not.toBe(0);
+              expect(deniedEmpty.stdout).toBe("");
+              expect(deniedEmpty.stderr).toContain("denied_role");
+              expect(deniedEmpty.stderr).not.toContain(password);
+              expect(deniedEmpty.stderr).not.toContain(secret);
+              expect(deniedEmpty.stderr).not.toContain(databaseUrl);
+            },
+          );
         });
       },
     );
@@ -1205,7 +1231,27 @@ describe("operational admin CLI and test-only fixture helpers", () => {
         })) as { otp: string | null };
         expect(liveOtp.otp).toMatch(/^\d{6}$/);
 
-        // Redeem captured OTP on s.b!
+        // listOTPs includes hook-captured OTPs and manual captureOTP overwrites earlier hook-captured OTP
+        const liveListed = (await s.a.direct("testUtils.listOTPs", {})) as {
+          otps: Array<{ identifier: string; otp: string }>;
+        };
+        expect(
+          liveListed.otps.some(
+            (entry) =>
+              entry.identifier === savedUser.email && entry.otp === liveOtp.otp,
+          ),
+        ).toBe(true);
+
+        await s.a.direct("testUtils.captureOTP", {
+          identifier: savedUser.email,
+          otp: "999888",
+        });
+        const overwrittenOtp = (await s.a.direct("testUtils.getOTP", {
+          identifier: savedUser.email,
+        })) as { otp: string | null };
+        expect(overwrittenOtp.otp).toBe("999888");
+
+        // Redeem original hook-captured OTP on s.b!
         const redeemRes = await s.b.post("/sign-in/email-otp", {
           email: savedUser.email,
           otp: liveOtp.otp,
@@ -1313,8 +1359,137 @@ describe("operational admin CLI and test-only fixture helpers", () => {
         }
       },
     );
+
+    it(
+      "persists required session additional fields atomically, ignores standard overrides, and projects additional user/org fields",
+      { timeout: 180_000 },
+      async () => {
+        await runPair(toolsRequiredSessionProfile, async (s) => {
+          const email = `req-session-${randomBytes(5).toString("hex")}@example.test`;
+          const draftUser = (await s.a.direct("testUtils.createUser", {
+            email,
+            name: "Required Field User",
+            tier: "enterprise",
+          })) as Record<string, unknown>;
+          const savedUser = (await s.a.direct("testUtils.saveUser", {
+            user: draftUser,
+          })) as { id: string; tier?: string };
+          expect(savedUser.tier).toBe("enterprise");
+
+          const draftOrg = (await s.a.direct("testUtils.createOrganization", {
+            name: "Additional Org",
+            orgCode: "ORG-77",
+          })) as Record<string, unknown>;
+          const savedOrg = (await s.a.direct("testUtils.saveOrganization", {
+            organization: draftOrg,
+          })) as { id: string; orgCode?: string };
+          expect(savedOrg.orgCode).toBe("ORG-77");
+
+          // Omitting required NOT NULL session additional field must fail cleanly
+          // and leave zero orphaned session rows in PostgreSQL.
+          await expect(
+            s.a.direct("testUtils.login", { userId: savedUser.id }),
+          ).rejects.toThrow();
+          const orphaned = await s.db.query<{ count: string }>(
+            'SELECT count(*)::text AS count FROM "public"."session" WHERE "userId" = $1',
+            [savedUser.id],
+          );
+          expect(Number(orphaned.rows[0]?.count)).toBe(0);
+
+          // Atomically persist required input:false field, override default to "",
+          // and ignore supplied standard session fields.
+          const loginRes = (await s.a.direct("testUtils.login", {
+            userId: savedUser.id,
+            session: {
+              fixtureToken: "atomic-token-login",
+              fixtureRegion: "",
+              id: "supplied-id-ignored",
+              userId: "other-user-ignored",
+              token: "supplied-token-ignored",
+              expiresAt: "1970-01-01T00:00:00.000Z",
+            },
+          })) as {
+            token: string;
+            cookieHeader: string;
+            user: { id: string; tier?: string };
+            session: {
+              id: string;
+              userId: string;
+              token: string;
+              fixtureToken?: string;
+              fixtureRegion?: string;
+            };
+          };
+          expect(loginRes.user.tier).toBe("enterprise");
+          expect(loginRes.session.id).not.toBe("supplied-id-ignored");
+          expect(loginRes.session.userId).toBe(savedUser.id);
+          expect(loginRes.token).not.toBe("supplied-token-ignored");
+          expect(loginRes.session.fixtureToken).toBe("atomic-token-login");
+          expect(loginRes.session.fixtureRegion).toBe("");
+
+          const verified = await s.b.request("/get-session", {
+            method: "GET",
+            headers: { cookie: loginRes.cookieHeader },
+          });
+          expect(verified.status).toBe(200);
+          const verifiedJson = (await verified.json()) as {
+            user: { id: string; tier?: string };
+            session: { fixtureToken?: string; fixtureRegion?: string };
+          };
+          expect(verifiedJson.user.id).toBe(savedUser.id);
+          expect(verifiedJson.user.tier).toBe("enterprise");
+          expect(verifiedJson.session.fixtureToken).toBe("atomic-token-login");
+          expect(verifiedJson.session.fixtureRegion).toBe("");
+
+          // Also verify getAuthHeaders and getCookies persist required session fields atomically
+          const headersRes = (await s.a.direct("testUtils.getAuthHeaders", {
+            userId: savedUser.id,
+            session: {
+              fixtureToken: "atomic-token-headers",
+              fixtureRegion: "ap-south",
+            },
+          })) as { cookie: string };
+          const headersVerify = await s.b.request("/get-session", {
+            method: "GET",
+            headers: { cookie: headersRes.cookie },
+          });
+          expect(headersVerify.status).toBe(200);
+          const headersVerifyJson = (await headersVerify.json()) as {
+            session: { fixtureToken?: string; fixtureRegion?: string };
+          };
+          expect(headersVerifyJson.session.fixtureToken).toBe(
+            "atomic-token-headers",
+          );
+          expect(headersVerifyJson.session.fixtureRegion).toBe("ap-south");
+
+          const cookiesRes = (await s.a.direct("testUtils.getCookies", {
+            userId: savedUser.id,
+            session: {
+              fixtureToken: "atomic-token-cookies",
+            },
+          })) as Array<{ name: string; value: string }>;
+          const cookieWire = cookiesRes
+            .map((c) => `${c.name}=${c.value}`)
+            .join("; ");
+          const cookiesVerify = await s.b.request("/get-session", {
+            method: "GET",
+            headers: { cookie: cookieWire },
+          });
+          expect(cookiesVerify.status).toBe(200);
+          const cookiesVerifyJson = (await cookiesVerify.json()) as {
+            session: { fixtureToken?: string; fixtureRegion?: string };
+          };
+          expect(cookiesVerifyJson.session.fixtureToken).toBe(
+            "atomic-token-cookies",
+          );
+          expect(cookiesVerifyJson.session.fixtureRegion).toBe("us-east");
+
+          await s.a.direct("testUtils.deleteOrganization", {
+            organizationId: savedOrg.id,
+          });
+          await s.a.direct("testUtils.deleteUser", { userId: savedUser.id });
+        });
+      },
+    );
   });
 });
-
-// Keep migrateReference imported cleanly if needed for future DB checks
-void migrateReference;

@@ -55,7 +55,7 @@ function makeToolsProfile(input: {
   emailOtp?: boolean;
   openApi?: boolean;
   additionalSessionField?: boolean;
-  idGeneration?: "uuid" | "serial";
+  requiredSessionField?: boolean;
 }): Profile {
   const base = input.base ?? defaultProfile;
   const baseRecord = base.options as Record<string, unknown>;
@@ -69,32 +69,52 @@ function makeToolsProfile(input: {
       ? (baseRecord.session as Record<string, unknown>)
       : {};
   const defaultSession = defaults.session as Record<string, unknown>;
-  const sessionOptions: Record<string, unknown> = {
-    ...baseSession,
-    ...defaultSession,
+  const sessionAdditionalFields: Record<string, unknown> = {
     ...(input.additionalSessionField
       ? {
-          additionalFields: {
-            fixtureRegion: {
-              type: "string",
-              required: false,
-              defaultValue: "us-east",
-              input: true,
-              returned: true,
-            },
+          fixtureRegion: {
+            type: "string",
+            required: false,
+            defaultValue: "us-east",
+            input: true,
+            returned: true,
+          },
+        }
+      : {}),
+    ...(input.requiredSessionField
+      ? {
+          fixtureToken: {
+            type: "string",
+            required: true,
+            input: false,
+            returned: true,
           },
         }
       : {}),
   };
-  const databaseAdvanced =
-    input.idGeneration === "uuid"
-      ? { database: { generateId: "uuid" } }
-      : input.idGeneration === "serial"
-        ? { database: { generateId: "serial" } }
-        : {};
+  const sessionOptions: Record<string, unknown> = {
+    ...baseSession,
+    ...defaultSession,
+    ...(Object.keys(sessionAdditionalFields).length > 0
+      ? { additionalFields: sessionAdditionalFields }
+      : {}),
+  };
+  const userOptions: Record<string, unknown> | undefined = input.requiredSessionField
+    ? {
+        additionalFields: {
+          tier: {
+            type: "string",
+            required: false,
+            input: true,
+            returned: true,
+          },
+        },
+      }
+    : undefined;
   const options = {
     ...defaults,
     ...baseRecord,
+    ...(userOptions ? { user: userOptions } : {}),
     emailAndPassword: defaults.emailAndPassword,
     session: sessionOptions,
     rateLimit: defaults.rateLimit,
@@ -103,7 +123,6 @@ function makeToolsProfile(input: {
     telemetry: baseRecord.telemetry ?? defaults.telemetry,
     advanced: {
       ...baseAdvanced,
-      ...databaseAdvanced,
       ...(defaults.advanced as Record<string, unknown>),
     },
   };
@@ -115,7 +134,26 @@ function makeToolsProfile(input: {
     admin: {
       defaultRole: "user",
     },
-    ...(input.organization !== false ? { organization: {} } : {}),
+    ...(input.organization !== false
+      ? {
+          organization: input.requiredSessionField
+            ? {
+                schema: {
+                  organization: {
+                    additionalFields: {
+                      orgCode: {
+                        type: "string",
+                        required: false,
+                        input: true,
+                        returned: true,
+                      },
+                    },
+                  },
+                },
+              }
+            : {},
+        }
+      : {}),
     ...(input.openApi !== false ? { openApi: {} } : {}),
     ...(input.emailOtp !== false
       ? {
@@ -179,4 +217,13 @@ export const toolsSerialProfile: Profile = makeToolsProfile({
   organization: true,
   emailOtp: false,
   openApi: false,
+});
+
+export const toolsRequiredSessionProfile: Profile = makeToolsProfile({
+  id: "tools-required-session",
+  organization: true,
+  emailOtp: false,
+  openApi: false,
+  additionalSessionField: true,
+  requiredSessionField: true,
 });

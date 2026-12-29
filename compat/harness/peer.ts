@@ -485,7 +485,79 @@ async function loadReferenceTestUtilsFactory(): Promise<ReferenceTestUtilsFactor
   return factory;
 }
 
-const referenceManualOtpStore = new Map<string, string>();
+const referenceOtpStore = new Map<string, string>();
+
+const REFERENCE_OTP_PREFIXES = [
+  "email-verification-otp-",
+  "sign-in-otp-",
+  "forget-password-otp-",
+  "phone-verification-otp-",
+] as const;
+
+function recordReferenceHookOtp(verification: unknown): void {
+  if (!isRecord(verification)) return;
+  const rawIdentifier = verification.identifier;
+  const rawValue = verification.value;
+  if (typeof rawIdentifier !== "string" || typeof rawValue !== "string") return;
+  const otpPart = rawValue.split(":")[0];
+  if (!otpPart) return;
+  let identifier = rawIdentifier;
+  for (const prefix of REFERENCE_OTP_PREFIXES) {
+    if (identifier.startsWith(prefix)) {
+      identifier = identifier.slice(prefix.length);
+      break;
+    }
+  }
+  referenceOtpStore.set(identifier, otpPart);
+}
+
+function wrapReferenceTestUtilsPlugin(
+  plugin: unknown,
+  captureOTP: boolean,
+): unknown {
+  if (!captureOTP || !isRecord(plugin) || typeof plugin.init !== "function") {
+    return plugin;
+  }
+  const origInit = plugin.init as (ctx: unknown) => unknown;
+  return {
+    ...plugin,
+    init(ctx: unknown) {
+      const initialized = origInit(ctx);
+      if (!isRecord(initialized)) return initialized;
+      const options = isRecord(initialized.options) ? initialized.options : null;
+      const dbHooks =
+        options && isRecord(options.databaseHooks) ? options.databaseHooks : null;
+      const verHooks =
+        dbHooks && isRecord(dbHooks.verification) ? dbHooks.verification : null;
+      const createHooks =
+        verHooks && isRecord(verHooks.create) ? verHooks.create : null;
+      const origAfter =
+        createHooks && typeof createHooks.after === "function"
+          ? (createHooks.after as (row: unknown) => Promise<void> | void)
+          : null;
+      if (!origAfter) return initialized;
+      return {
+        ...initialized,
+        options: {
+          ...options,
+          databaseHooks: {
+            ...dbHooks,
+            verification: {
+              ...verHooks,
+              create: {
+                ...createHooks,
+                async after(row: unknown) {
+                  await origAfter(row);
+                  recordReferenceHookOtp(row);
+                },
+              },
+            },
+          },
+        },
+      };
+    },
+  };
+}
 
 async function runReferenceTestUtilsDirect(
   ctx: Record<string, unknown>,
@@ -595,7 +667,7 @@ async function runReferenceTestUtilsDirect(
       typeof input.identifier === "string" ? input.identifier : "";
     const otp = typeof input.otp === "string" ? input.otp : "";
     if (identifier.length > 0 && otp.length > 0) {
-      referenceManualOtpStore.set(identifier, otp);
+      referenceOtpStore.set(identifier, otp);
     }
     return { ok: true };
   }
@@ -603,16 +675,16 @@ async function runReferenceTestUtilsDirect(
     const identifier =
       typeof input.identifier === "string" ? input.identifier : "";
     const captured =
-      helpers.getOTP?.(identifier) ?? referenceManualOtpStore.get(identifier) ?? null;
+      referenceOtpStore.get(identifier) ?? helpers.getOTP?.(identifier) ?? null;
     return { otp: captured };
   }
   if (operation === "testUtils.clearOTPs") {
     helpers.clearOTPs?.();
-    referenceManualOtpStore.clear();
+    referenceOtpStore.clear();
     return { ok: true };
   }
   if (operation === "testUtils.listOTPs") {
-    const otps = Array.from(referenceManualOtpStore.entries()).map(
+    const otps = Array.from(referenceOtpStore.entries()).map(
       ([identifier, otp]) => ({ identifier, otp }),
     );
     return { otps };
@@ -12270,11 +12342,13 @@ async function runReferenceWorker(): Promise<void> {
             const existingPlugins = Array.isArray(options.plugins)
               ? [...options.plugins]
               : [];
+            const captureOTP = testUtilsConfig.captureOTP ?? false;
             options.plugins = [
               ...existingPlugins,
-              testUtilsFactory({
-                captureOTP: testUtilsConfig.captureOTP ?? false,
-              }),
+              wrapReferenceTestUtilsPlugin(
+                testUtilsFactory({ captureOTP }),
+                captureOTP,
+              ),
             ];
           }
           const apiKeyConfig = workerConfig.profile.apiKey;
