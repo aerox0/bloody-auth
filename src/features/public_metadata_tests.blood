@@ -123,7 +123,33 @@ test "i18n_accept_language_weights_ties_base_fallback_and_case_insensitivity" {
         .None,
         "".clone(),
     )
-    assert i18n_detect_locale_static(settings, call_unknown, .None) == "en"
+    assert i18n_detect_locale_static(settings.clone(), call_unknown, .None) == "en"
+
+    // RFC 9110 §12.4.2: q=0 / q=0.0 / malformed q=abc are excluded; OWS around `=` is parsed.
+    let parsed_q0: Vec<str> = i18n_parse_accept_language("fr;q=0, de;q=0.0, es;q=abc, en; q = 0.2".clone())
+    assert parsed_q0.len() == 1u64
+    assert parsed_q0[0u64] == "en"
+
+    let call_q0: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr;q=0, de; q = 0.4, en; q = 0.2".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_q0, .None) == "de"
+
+    let call_all_q0: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr;q=0.0, de;q=abc".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_all_q0, .None) == "en"
+
+    let call_ows: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr; q = 0.2, de; q = 0.8".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings, call_ows, .None) == "de"
 }
 
 test "i18n_detection_precedence_cookie_session_and_callbacks" {
@@ -296,19 +322,25 @@ test "open_api_public_schema_excludes_server_only_and_renders_safe_html" {
     assert reg_doc.contains("\"/sign-in/email\"".clone())
     assert !reg_doc.contains("\"/set-password\"".clone())
 
-    // Defense-in-depth HTML escaping of nonce and </script> inside JSON
+    // Defense-in-depth UTF-8-safe HTML escaping of nonce and </script> inside JSON
+    let utf8_escaped: str = open_api_html_escape("Refusé — café 日本語 <script>&\"'".clone())
+    assert utf8_escaped == "Refusé — café 日本語 &lt;script&gt;&amp;&quot;&#39;"
+    let utf8_json_safe: str = open_api_script_safe_json("{\"msg\":\"Refusé — café 日本語 </script>\"}".clone())
+    assert utf8_json_safe == "{\"msg\":\"Refusé — café 日本語 \\u003c/script>\"}"
+
     let xss_html: str = open_api_render_reference_html(
-        "{\"x\":\"</script><script>alert(1)</script>\"}".clone(),
+        "{\"x\":\"Refusé — café 日本語 </script><script>alert(1)</script>\"}".clone(),
         "moon".clone(),
         .Some("abc\" onclick=\"alert(1)<x>".clone()),
     )
     assert xss_html.contains("theme: \"moon\"".clone())
     assert xss_html.contains("nonce=\"abc&quot; onclick=&quot;alert(1)&lt;x&gt;\"".clone())
+    assert xss_html.contains("Refusé — café 日本語 ".clone())
     assert !xss_html.contains("onclick=\"alert(1)\"".clone())
     assert !xss_html.contains("</script><script>alert(1)".clone())
     assert xss_html.contains("\\u003c/script>".clone())
 
-    // disable_default_reference returns 404 on /reference while keeping schema 200
+    // disable_default_reference fails with 404 NOT_FOUND on /reference while keeping schema 200
     let disabled_ref_cfg: Config = Config {
         open_api: OpenApiSettings {
             enabled: true,
@@ -328,8 +360,12 @@ test "open_api_public_schema_excludes_server_only_and_renders_safe_html" {
         op_id: "openAPIReference".clone(),
         ..test_i18n_call(Vec.new<Header>(), .None, "".clone())
     }
-    let ref_reply: Reply = open_api_handle_with_registry(disabled_auth.registry.clone(), ref_call)?
-    assert ref_reply.status == 404u16
+    let ref_err: Result<Reply, AuthError> = try {
+        Result.Ok(open_api_handle_with_registry(disabled_auth.registry.clone(), ref_call)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert ref_err is .Err(e) && e.status == 404u16 && e.code == "NOT_FOUND"
 
     let schema_call: Call = Call {
         method: .Get,

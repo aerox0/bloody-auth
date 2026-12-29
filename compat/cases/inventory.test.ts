@@ -1175,8 +1175,16 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(292);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 292);
+    expect(matrix.summary.coveredRows).toBe(294);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 294);
+    const actualCoveredRows = matrix.rows.filter(
+      (row) => row.status === "covered",
+    );
+    const actualUncoveredRows = matrix.rows.filter(
+      (row) => row.status === "uncovered",
+    );
+    expect(matrix.summary.coveredRows).toBe(actualCoveredRows.length);
+    expect(matrix.summary.uncoveredRows).toBe(actualUncoveredRows.length);
     const mobileRows = matrix.rows.filter(
       (row) => row.feature === "expo" || row.feature === "electron",
     );

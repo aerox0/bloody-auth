@@ -76,6 +76,7 @@ const BASE_TRANSLATIONS = {
     UNAUTHORIZED: "Unauthorized",
     INVALID_PASSWORD: "Invalid password",
     INVALID_ORIGIN: "Invalid origin",
+    ACCOUNT_NOT_FOUND: "Account not found",
   },
   fr: {
     INVALID_EMAIL_OR_PASSWORD: "Refusé",
@@ -83,10 +84,12 @@ const BASE_TRANSLATIONS = {
     UNAUTHORIZED: "Non autorisé",
     INVALID_PASSWORD: "Mot de passe invalide",
     INVALID_ORIGIN: "Origine invalide",
+    ACCOUNT_NOT_FOUND: "Compte introuvable",
   },
   de: {
     INVALID_EMAIL_OR_PASSWORD: "Ungültige Anmeldedaten",
     UNAUTHORIZED: "Nicht autorisiert",
+    ACCOUNT_NOT_FOUND: "Konto nicht gefunden",
   },
 };
 
@@ -161,6 +164,18 @@ export const publicMetadataCallbackFixedProfile: Profile = makeProfile(
       defaultLocale: "en",
       detection: ["callback"],
       callback: { kind: "fixed", locale: "fr" },
+    },
+  },
+);
+
+export const publicMetadataCallbackQueryProfile: Profile = makeProfile(
+  "public-metadata-callback-query",
+  {
+    i18n: {
+      translations: BASE_TRANSLATIONS,
+      defaultLocale: "en",
+      detection: ["callback", "header"],
+      callback: { kind: "query", name: "lang" },
     },
   },
 );

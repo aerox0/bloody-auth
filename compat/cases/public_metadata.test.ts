@@ -12,6 +12,7 @@ import {
 import {
   publicMetadataCallbackFixedProfile,
   publicMetadataCallbackHeaderProfile,
+  publicMetadataCallbackQueryProfile,
   publicMetadataCookieFirstProfile,
   publicMetadataDisabledProfile,
   publicMetadataPluginsSchemaProfile,
@@ -354,9 +355,37 @@ it(
       "Mot de passe invalide",
     ]);
 
-    // disableDefaultReference: true -> /reference returns 404, /open-api/generate-schema stays 200
+    // Session locale detection also works on Policy.Public routes that load
+    // session context internally (e.g. GET /account-info?accountId=missing).
+    const accountInfo = await getWithHeaders(
+      s.b,
+      "/account-info?accountId=nonexistent-account-id",
+      { Cookie: cookie, "Accept-Language": "de" },
+    );
+    const accountInfoBody = (await accountInfo.json()) as ErrorResponse;
+    expect([
+      accountInfo.status,
+      accountInfoBody.code,
+      accountInfoBody.message,
+    ]).toEqual([400, "ACCOUNT_NOT_FOUND", "Compte introuvable"]);
+
+    // disableDefaultReference: true -> /reference returns 404 (HTTP + facade/direct), /open-api/generate-schema stays 200
     const refRes = await s.b.get("/reference");
     expect(refRes.status).toBe(404);
+
+    const facadeDisabledRef = (await s.b.direct(
+      "openApi.facade.openAPIReference",
+      {},
+    )) as { ok: boolean; status: number };
+    expect(facadeDisabledRef.ok).toBe(false);
+    expect(facadeDisabledRef.status).toBe(404);
+
+    const directDisabledRef = (await s.b.direct(
+      "openApi.direct.openAPIReference",
+      {},
+    )) as { ok: boolean; status: number };
+    expect(directDisabledRef.ok).toBe(false);
+    expect(directDisabledRef.status).toBe(404);
 
     const schemaRes = await s.b.get("/open-api/generate-schema");
     expect(schemaRes.status).toBe(200);
@@ -436,6 +465,41 @@ it(
       "INVALID_EMAIL_OR_PASSWORD",
       "Refusé",
     ]);
+    });
+  },
+);
+
+it(
+  "i18n declarative query callback detection",
+  { timeout: 480_000 },
+  async () => {
+    await runPair(publicMetadataCallbackQueryProfile, async (s) => {
+      const res = await postJson(
+        s,
+        s.b,
+        "/sign-in/email?lang=fr",
+        { email: "nobody@example.test", password: "wrong-password-123" },
+        { "Accept-Language": "de" },
+      );
+      const body = (await res.json()) as ErrorResponse;
+      expect([res.status, body.code, body.message]).toEqual([
+        401,
+        "INVALID_EMAIL_OR_PASSWORD",
+        "Refusé",
+      ]);
+
+      // Missing query param falls back to Accept-Language ("de")
+      const fallback = await postJson(
+        s,
+        s.b,
+        "/sign-in/email",
+        { email: "nobody@example.test", password: "wrong-password-123" },
+        { "Accept-Language": "de" },
+      );
+      const fallbackBody = (await fallback.json()) as ErrorResponse;
+      expect([fallback.status, fallbackBody.code, fallbackBody.message]).toEqual(
+        [401, "INVALID_EMAIL_OR_PASSWORD", "Ungültige Anmeldedaten"],
+      );
     });
   },
 );
