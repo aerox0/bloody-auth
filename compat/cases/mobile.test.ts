@@ -27,14 +27,17 @@ import {
   MOBILE_TRUST_ROOTS_ENV,
   mobileAdminProfile,
   mobileCookieStateProfile,
+  mobileDisableOriginCheckProfile,
   mobileDisableOriginOverrideProfile,
   mobileDisabledProfile,
   mobileMappedSchemaProfile,
   mobileOptionsProfile,
   mobileOverrideOriginProfile,
   mobileProfile,
+  mobileSecureCookiesProfile,
   mobileSerialSchemaProfile,
   mobileTwoFactorProfile,
+  mobileVerifyEmailProfile,
 } from "../profiles/mobile.js";
 
 const CLIENT_ID = "synthetic-mobile-github-client-id";
@@ -540,6 +543,150 @@ it("expo deep-link cookie injection handles magic-link, wildcards, HTTP skips, a
       expect(badRes.headers.get("location")).toBeNull();
       expect(badRes.headers.getSetCookie()).toHaveLength(0);
     }
+
+    // 6. CRLF / control-character injection in authorizationURL MUST NEVER inject headers or redirect.
+    const crlfUrl = `${peer.authorizeUrl}?state=crlf-test\r\nSet-Cookie:injected=1`;
+    const crlfRes = await s.b.get(
+      `/expo-authorization-proxy?authorizationURL=${encodeURIComponent(crlfUrl)}`,
+    );
+    expect(crlfRes.status).toBeGreaterThanOrEqual(400);
+    expect(crlfRes.headers.get("location")).toBeNull();
+    expect(crlfRes.headers.getSetCookie()).toHaveLength(0);
+    if (s.pairing.b === "blood") {
+      expect(crlfRes.status).toBe(400);
+    }
+  });
+
+  // 7. Defense-in-depth: under disableOriginCheck=true, an untrusted custom-scheme redirect
+  // reaches expo_after_deep_link_redirect and returns 302 with NO cookie query parameter.
+  await runPair(mobileDisableOriginCheckProfile, async (s) => {
+    await clearTables(s);
+    const peer = requireGithubPeer();
+    const sink = requireDeliverySink();
+    peer.reset();
+    sink.clearReceipts();
+
+    // OAuth callback with untrusted custom scheme -> 302 Location: evilapp:///steal WITHOUT cookie!
+    const untrustedBegin = await postJson(
+      s.a,
+      s.profile.origin,
+      "/sign-in/social",
+      {
+        provider: "github",
+        callbackURL: "evilapp:///steal",
+        disableRedirect: true,
+      },
+    );
+    expect(untrustedBegin.status).toBe(200);
+    const untrustedAuth = peer.authorizeFromUrl(
+      ((await untrustedBegin.json()) as { url: string }).url,
+    );
+    const untrustedCb = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(untrustedAuth.code)}&state=${encodeURIComponent(untrustedAuth.state)}`,
+      {
+        method: "GET",
+        headers: { cookie: cookieHeaderFromResponse(untrustedBegin) },
+      },
+    );
+    expect(untrustedCb.status).toBe(302);
+    const untrustedLoc = new URL(untrustedCb.headers.get("location")!);
+    expect(untrustedLoc.protocol).toBe("evilapp:");
+    expect(untrustedLoc.searchParams.has("cookie")).toBe(false);
+
+    // Magic-link verify with untrusted custom scheme -> 302 WITHOUT cookie!
+    const magicEmail = `magic-untrusted-${randomBytes(4).toString("hex")}@example.test`;
+    const sendUntrustedMagic = await postJson(
+      s.a,
+      s.profile.origin,
+      "/sign-in/magic-link",
+      {
+        email: magicEmail,
+        callbackURL: "evilapp:///steal-magic",
+      },
+    );
+    expect(sendUntrustedMagic.status).toBe(200);
+    const receipt = sink.receipts.find((r) => r.recipient === magicEmail);
+    expect(receipt).toBeDefined();
+    const rawLink =
+      receipt!.link.startsWith("http://") || receipt!.link.startsWith("https://")
+        ? receipt!.link
+        : decodeURIComponent(receipt!.link);
+    const token = new URL(rawLink).searchParams.get("token")!;
+    const untrustedMagicCb = await s.b.get(
+      `/magic-link/verify?token=${encodeURIComponent(token)}&callbackURL=${encodeURIComponent("evilapp:///steal-magic")}`,
+    );
+    expect(untrustedMagicCb.status).toBe(302);
+    const untrustedMagicLoc = new URL(untrustedMagicCb.headers.get("location")!);
+    expect(untrustedMagicLoc.protocol).toBe("evilapp:");
+    expect(untrustedMagicLoc.searchParams.has("cookie")).toBe(false);
+
+    // Control on same profile: trusted custom scheme STILL gets cookie!
+    const trustedBegin = await postJson(
+      s.a,
+      s.profile.origin,
+      "/sign-in/social",
+      {
+        provider: "github",
+        callbackURL: "myapp:///trusted-ok",
+        disableRedirect: true,
+      },
+    );
+    expect(trustedBegin.status).toBe(200);
+    const trustedAuth = peer.authorizeFromUrl(
+      ((await trustedBegin.json()) as { url: string }).url,
+    );
+    const trustedCb = await s.b.request(
+      `/callback/github?code=${encodeURIComponent(trustedAuth.code)}&state=${encodeURIComponent(trustedAuth.state)}`,
+      {
+        method: "GET",
+        headers: { cookie: cookieHeaderFromResponse(trustedBegin) },
+      },
+    );
+    expect(trustedCb.status).toBe(302);
+    const trustedLoc = new URL(trustedCb.headers.get("location")!);
+    expect(trustedLoc.protocol).toBe("myapp:");
+    expect(trustedLoc.searchParams.has("cookie")).toBe(true);
+  });
+
+  // 8. /verify-email trusted vs untrusted custom-scheme redirect.
+  await runPair(mobileVerifyEmailProfile, async (s) => {
+    await clearTables(s);
+    const sink = requireDeliverySink();
+    sink.clearReceipts();
+
+    const email = `verify-mobile-${randomBytes(4).toString("hex")}@example.test`;
+    const signUp = await postJson(s.a, s.profile.origin, "/sign-up/email", {
+      email,
+      password: "Password123!",
+      name: "Verify Mobile",
+    });
+    expect(signUp.status).toBe(200);
+    const receipt = sink.receipts.find((r) => r.recipient === email);
+    expect(receipt).toBeDefined();
+    const rawLink =
+      receipt!.link.startsWith("http://") || receipt!.link.startsWith("https://")
+        ? receipt!.link
+        : decodeURIComponent(receipt!.link);
+    const token = new URL(rawLink).searchParams.get("token");
+    expect(token).toBeTruthy();
+
+    // Untrusted custom scheme on /verify-email is rejected and NEVER receives cookie.
+    const untrustedVerify = await s.b.get(
+      `/verify-email?token=${encodeURIComponent(token!)}&callbackURL=${encodeURIComponent("evilapp:///steal")}`,
+    );
+    expect(untrustedVerify.status).toBe(403);
+    expect(untrustedVerify.headers.get("location")).toBeNull();
+
+    // Trusted custom scheme on /verify-email receives cookie query param.
+    const trustedVerify = await s.b.get(
+      `/verify-email?token=${encodeURIComponent(token!)}&callbackURL=${encodeURIComponent("myapp:///verified")}`,
+    );
+    expect(trustedVerify.status).toBe(302);
+    const verifyLoc = new URL(trustedVerify.headers.get("location")!);
+    expect(verifyLoc.protocol).toBe("myapp:");
+    expect(verifyLoc.searchParams.get("cookie")).toContain(
+      "better-auth.session_token=",
+    );
   });
 
   // Cookie state strategy: /expo-authorization-proxy?oauthState=... sets unsigned oauth_state cookie.
@@ -886,6 +1033,46 @@ it("electron init-oauth-proxy, transfer-user, token exchange, race, PKCE, expiry
     expect(((await expired.json()) as { code: string }).code).toBe(
       "INVALID_TOKEN",
     );
+  });
+
+  // useSecureCookies=true: session cookie uses __Secure- prefix, while Electron redirect cookie
+  // MUST keep raw <cookiePrefix>.<clientID> name without __Secure- (matching pinned upstream).
+  await runPair(mobileSecureCookiesProfile, async (s) => {
+    await clearTables(s);
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = s256Challenge(verifier);
+    const su = await signUpUser(
+      s.a,
+      s.profile.origin,
+      "electron-secure",
+      `?client_id=electron&state=st-sec-su&code_challenge=${encodeURIComponent(challenge)}`,
+    );
+    expect(
+      findSetCookie(su.response, "__Secure-better-auth.session_token"),
+    ).toBeTruthy();
+    const suRedirect = findSetCookie(su.response, "better-auth.electron");
+    expect(suRedirect).toBeTruthy();
+    expect(
+      findSetCookie(su.response, "__Secure-better-auth.electron"),
+    ).toBeNull();
+    expect(suRedirect).toContain("; Secure");
+    expect(suRedirect!.toLowerCase()).not.toContain("httponly");
+
+    const transfer = await postJson(
+      s.b,
+      s.profile.origin,
+      `/electron/transfer-user?client_id=electron&state=st-sec-tx&code_challenge=${encodeURIComponent(challenge)}`,
+      {},
+      { cookie: su.cookie },
+    );
+    expect(transfer.status).toBe(200);
+    const txRedirect = findSetCookie(transfer, "better-auth.electron");
+    expect(txRedirect).toBeTruthy();
+    expect(
+      findSetCookie(transfer, "__Secure-better-auth.electron"),
+    ).toBeNull();
+    expect(txRedirect).toContain("; Secure");
+    expect(txRedirect!.toLowerCase()).not.toContain("httponly");
   });
 });
 

@@ -131,6 +131,8 @@ function mobileTwoFactor(): ProfileTwoFactorConfig {
 function baseMobileOptions(overrides?: {
   storeStateStrategy?: "database" | "cookie";
   disableCache?: boolean;
+  disableOriginCheck?: boolean;
+  useSecureCookies?: boolean;
   trustedOrigins?: string[];
   requireEmailVerification?: boolean;
   databaseIdGeneration?: "uuid" | "serial" | false;
@@ -200,8 +202,11 @@ function baseMobileOptions(overrides?: {
       ? { verification: overrides.verificationModel }
       : {}),
     advanced: {
-      disableOriginCheck: false,
+      disableOriginCheck: overrides?.disableOriginCheck ?? false,
       disableCSRFCheck: false,
+      ...(overrides?.useSecureCookies !== undefined
+        ? { useSecureCookies: overrides.useSecureCookies }
+        : {}),
       ...(overrides?.databaseIdGeneration !== undefined
         ? { database: { generateId: overrides.databaseIdGeneration } }
         : {}),
@@ -328,6 +333,50 @@ export const mobileSerialSchemaProfile: Profile = makeProfile(
   },
   {
     databaseIdGeneration: "serial",
+  },
+);
+
+export const mobileSecureCookiesProfile: Profile = makeProfile(
+  "mobile-secure-cookies",
+  {
+    expo: { disableOriginOverride: false },
+    electron: {},
+  },
+  {
+    useSecureCookies: true,
+  },
+);
+
+export const mobileDisableOriginCheckProfile: Profile = makeProfile(
+  "mobile-disable-origin-check",
+  {
+    expo: { disableOriginOverride: false },
+    electron: {},
+  },
+  {
+    disableOriginCheck: true,
+    trustedOrigins: ["myapp://"],
+  },
+);
+
+export const mobileVerifyEmailProfile: Profile = makeProfile(
+  "mobile-verify-email",
+  {
+    expo: { disableOriginOverride: false },
+    electron: {},
+    effects: {
+      deliveries: [
+        {
+          delivery: "emailVerification",
+          name: "mobile.email_verification",
+          channel: "email",
+          template: MOBILE_VERIFY_EMAIL_TEMPLATE,
+        },
+      ],
+    },
+  },
+  {
+    requireEmailVerification: true,
   },
 );
 
