@@ -96,7 +96,7 @@ Package-level capability scopes:
 ### 3.5 Secret Handling, Redaction & Memory Wiping
 
 - Secrets (`BETTER_AUTH_SECRET`, `BETTER_AUTH_SECRETS`, `DATABASE_URL`, OAuth client secrets, webhook secrets, CAPTCHA secrets) are referenced via environment variables in TOML configuration and never serialized into error messages, readiness responses, `CheckSummary`, generated `.d.ts` files, or `PublicReport` artifacts.
-- `bloody_auth_admin secret` generates 32 CSPRNG bytes via `std.sys.Random`, emits base64url once on stdout, and wipes intermediate key buffers; `create-admin` wipes stdin password buffers after hashing.
+- `bloody_auth_admin secret` generates 32 CSPRNG bytes via `std.sys.Random`, emits base64url once on stdout, and wipes intermediate key buffers; `create-admin` wipes its raw stdin byte buffers (`raw: Vec<u8>` and `chunk: std.bytes.Bytes`) on return from `read_private_stdin()`.
 - Compatibility reports (`compat/harness/report.ts`), coverage summaries (`compat/harness/coverage.ts`), and release qualification reports (`compat/harness/qualify.ts`) enforce strict field allowlisting and regex sanitization so raw tokens, cookies, passwords, and DB URLs cannot leak into CI artifacts.
 
 ### 3.6 Denial-of-Service & Rate Limits

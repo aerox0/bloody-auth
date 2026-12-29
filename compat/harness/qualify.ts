@@ -42,8 +42,8 @@ export type ReviewScope = {
   betterAuthCommit: string;
   repositoryCommit: string;
   bloodVersion: string;
-  suiteVersion?: string;
-  postgresVersion?: string;
+  suiteVersion: string;
+  postgresVersion: string;
 };
 
 export type ReviewEvidence = {
@@ -132,8 +132,8 @@ const SAFE_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const SAFE_POSTGRES_VERSION =
   /^\d+(?:\.\d+)*(?:\s+\([A-Za-z0-9._+-]+(?:\s+[A-Za-z0-9._~+-]+)*\))?$/;
 const SAFE_FINDING_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SAFE_DATE = /^\d{4}-\d{2}-\d{2}$/;
-const SAFE_REVIEWER = /^[A-Za-z0-9][A-Za-z0-9 .,_()/-]{0,127}$/;
+const SAFE_PROFILE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_REVIEWER = /^[A-Za-z0-9][A-Za-z0-9 .,_()-]{0,127}$/;
 
 const VALID_SEVERITIES = new Set<FindingSeverity>([
   "critical",
@@ -150,6 +150,18 @@ const VALID_DISPOSITIONS = new Set<FindingDisposition>([
   "resolved",
 ]);
 
+const VALID_RELEASE_HOSTS = new Set<HostMode>(["embedded", "standalone"]);
+
+const VALID_PAIRINGS = new Set<PairingLabel>([
+  "upstream/upstream",
+  "blood/blood:embedded",
+  "blood/blood:standalone",
+  "upstream/blood:embedded",
+  "upstream/blood:standalone",
+  "blood/upstream:embedded",
+  "blood/upstream:standalone",
+]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -160,6 +172,15 @@ function sanitizeValue(
   placeholder: string,
 ): string | null {
   if (typeof value !== "string" || value.length === 0) return null;
+  return pattern.test(value) ? value : placeholder;
+}
+
+function sanitizeBaselineValue(
+  value: unknown,
+  pattern: RegExp,
+  placeholder: string,
+): string {
+  if (typeof value !== "string" || value.length === 0) return placeholder;
   return pattern.test(value) ? value : placeholder;
 }
 
@@ -174,6 +195,41 @@ function singleOrNull(
   return sanitizeValue(first, pattern, "<redacted>");
 }
 
+function sanitizeProfiles(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry === "string" && SAFE_PROFILE_ID.test(entry)) {
+      unique.add(entry);
+    } else {
+      unique.add("<redacted-profile>");
+    }
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function sanitizeHosts(raw: unknown): HostMode[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<HostMode>();
+  for (const entry of raw) {
+    if (typeof entry === "string" && VALID_RELEASE_HOSTS.has(entry as HostMode)) {
+      unique.add(entry as HostMode);
+    }
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function sanitizePairings(raw: unknown): PairingLabel[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<PairingLabel>();
+  for (const entry of raw) {
+    if (typeof entry === "string" && VALID_PAIRINGS.has(entry as PairingLabel)) {
+      unique.add(entry as PairingLabel);
+    }
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 export function defaultPendingEvidence(): ReviewEvidence {
   return {
     specialistReview: "pending",
@@ -186,81 +242,259 @@ export function defaultPendingEvidence(): ReviewEvidence {
   };
 }
 
-function normalizeReviewer(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
+function parseReviewer(raw: unknown): {
+  display: string | null;
+  valid: boolean;
+} {
+  if (typeof raw !== "string") {
+    return { display: null, valid: false };
+  }
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  return SAFE_REVIEWER.test(trimmed) ? trimmed : "<redacted-reviewer>";
+  if (trimmed.length === 0) {
+    return { display: null, valid: false };
+  }
+  if (SAFE_REVIEWER.test(trimmed)) {
+    return { display: trimmed, valid: true };
+  }
+  return { display: "<redacted-reviewer>", valid: false };
 }
 
 function normalizeReviewDate(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  return SAFE_DATE.test(trimmed) ? trimmed : null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utc.getUTCFullYear() !== year ||
+    utc.getUTCMonth() + 1 !== month ||
+    utc.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function matchesSingleValidated(
+  values: readonly string[],
+  expected: unknown,
+  pattern: RegExp,
+): boolean {
+  if (values.length !== 1) return false;
+  const actual = values[0];
+  if (
+    typeof actual !== "string" ||
+    actual.length === 0 ||
+    !pattern.test(actual)
+  ) {
+    return false;
+  }
+  if (
+    typeof expected !== "string" ||
+    expected.length === 0 ||
+    !pattern.test(expected)
+  ) {
+    return false;
+  }
+  return actual === expected;
 }
 
 function evaluateScopeMatch(
   verdict: Verdict,
-  scope: ReviewScope | null | undefined,
+  scope: unknown,
 ): { matched: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (!isRecord(scope)) {
     return { matched: false, reasons: ["missing_review_version_scope"] };
   }
 
-  const baCommits = verdict.provenance.betterAuthCommits;
   if (
-    baCommits.length !== 1 ||
-    typeof scope.betterAuthCommit !== "string" ||
-    baCommits[0] !== scope.betterAuthCommit
+    !matchesSingleValidated(
+      verdict.provenance.betterAuthCommits,
+      scope.betterAuthCommit,
+      SAFE_COMMIT,
+    )
   ) {
     reasons.push("better_auth_commit_scope_mismatch");
   }
 
-  const repoCommits = verdict.provenance.repositoryCommits;
   if (
-    repoCommits.length !== 1 ||
-    typeof scope.repositoryCommit !== "string" ||
-    repoCommits[0] !== scope.repositoryCommit
+    !matchesSingleValidated(
+      verdict.provenance.repositoryCommits,
+      scope.repositoryCommit,
+      SAFE_COMMIT,
+    )
   ) {
     reasons.push("repository_commit_scope_mismatch");
   }
 
-  const bloodVersions = verdict.provenance.bloodVersions;
   if (
-    bloodVersions.length !== 1 ||
-    typeof scope.bloodVersion !== "string" ||
-    bloodVersions[0] !== scope.bloodVersion
+    !matchesSingleValidated(
+      verdict.provenance.bloodVersions,
+      scope.bloodVersion,
+      SAFE_VERSION,
+    )
   ) {
     reasons.push("blood_version_scope_mismatch");
   }
 
-  if (scope.suiteVersion !== undefined) {
-    const suiteVersions = verdict.provenance.suiteVersions;
-    if (
-      suiteVersions.length !== 1 ||
-      typeof scope.suiteVersion !== "string" ||
-      suiteVersions[0] !== scope.suiteVersion
-    ) {
-      reasons.push("suite_version_scope_mismatch");
-    }
+  if (
+    !matchesSingleValidated(
+      verdict.provenance.suiteVersions,
+      scope.suiteVersion,
+      SAFE_VERSION,
+    )
+  ) {
+    reasons.push("suite_version_scope_mismatch");
   }
 
-  if (scope.postgresVersion !== undefined) {
-    const pgVersions = verdict.provenance.postgresVersions;
-    if (
-      pgVersions.length !== 1 ||
-      typeof scope.postgresVersion !== "string" ||
-      pgVersions[0] !== scope.postgresVersion
-    ) {
-      reasons.push("postgres_version_scope_mismatch");
-    }
+  if (
+    !matchesSingleValidated(
+      verdict.provenance.postgresVersions,
+      scope.postgresVersion,
+      SAFE_POSTGRES_VERSION,
+    )
+  ) {
+    reasons.push("postgres_version_scope_mismatch");
   }
 
   return { matched: reasons.length === 0, reasons };
 }
 
+function isVerdictShapeValid(candidate: unknown): candidate is Verdict {
+  if (!isRecord(candidate)) return false;
+  if (!isRecord(candidate.testedScope) || !isRecord(candidate.provenance)) {
+    return false;
+  }
+  return (
+    typeof candidate.complete === "boolean" &&
+    Array.isArray(candidate.gaps) &&
+    Array.isArray(candidate.skipped) &&
+    Array.isArray(candidate.failed) &&
+    Array.isArray(candidate.conflicts) &&
+    Array.isArray(candidate.stale) &&
+    typeof candidate.testedScope.required === "number" &&
+    typeof candidate.testedScope.matched === "number" &&
+    Array.isArray(candidate.provenance.betterAuthCommits) &&
+    Array.isArray(candidate.provenance.betterAuthVersions) &&
+    Array.isArray(candidate.provenance.repositoryCommits) &&
+    Array.isArray(candidate.provenance.bloodVersions) &&
+    Array.isArray(candidate.provenance.bloodCommits) &&
+    Array.isArray(candidate.provenance.suiteVersions) &&
+    Array.isArray(candidate.provenance.postgresVersions)
+  );
+}
+
+function buildDecisionProvenance(verdict: Verdict): DecisionProvenance {
+  const published = publishUncovered(verdict);
+  return {
+    betterAuthCommit: singleOrNull(
+      published.provenance.betterAuthCommits,
+      SAFE_COMMIT,
+    ),
+    betterAuthVersion: singleOrNull(
+      published.provenance.betterAuthVersions,
+      SAFE_VERSION,
+    ),
+    repositoryCommit: singleOrNull(
+      published.provenance.repositoryCommits,
+      SAFE_COMMIT,
+    ),
+    bloodVersion: singleOrNull(
+      published.provenance.bloodVersions,
+      SAFE_VERSION,
+    ),
+    bloodCommit: singleOrNull(
+      published.provenance.bloodCommits,
+      SAFE_COMMIT,
+      true,
+    ),
+    postgresVersion: singleOrNull(
+      published.provenance.postgresVersions,
+      SAFE_POSTGRES_VERSION,
+    ),
+    suiteVersion: singleOrNull(
+      published.provenance.suiteVersions,
+      SAFE_VERSION,
+    ),
+  };
+}
+
+function buildReleaseScope(
+  verdict: Verdict,
+  kind: ReleaseScopeKind,
+): ReleaseScope {
+  return {
+    kind,
+    coveredRows: verdict.testedScope.matched,
+    totalRows: verdict.testedScope.required,
+    gapsCount: verdict.gaps.length,
+    skippedCount: verdict.skipped.length,
+    failedCount: verdict.failed.length,
+    conflictsCount: verdict.conflicts.length,
+    staleCount: verdict.stale.length,
+    hosts: sanitizeHosts(verdict.testedScope.hosts),
+    pairings: sanitizePairings(verdict.testedScope.pairings),
+    profiles: sanitizeProfiles(verdict.testedScope.profiles),
+  };
+}
+
 export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
+  if (!isVerdictShapeValid(verdict)) {
+    return {
+      schemaVersion: 1,
+      compatibilityComplete: false,
+      securityParity: false,
+      productionReady: false,
+      releaseScope: {
+        kind: "blocked",
+        coveredRows: 0,
+        totalRows: 0,
+        gapsCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        conflictsCount: 0,
+        staleCount: 0,
+        hosts: [],
+        pairings: [],
+        profiles: [],
+      },
+      reviewStatus: {
+        specialistReview: "pending",
+        cryptoTlsReview: "unaudited_pre_alpha",
+        dependencyAudit: "pending",
+        reviewer: null,
+        reviewDate: null,
+        openFindings: 0,
+        dispositions: {
+          open: 0,
+          mitigated: 0,
+          accepted: 0,
+          resolved: 0,
+        },
+        scopeMatched: false,
+        scopeMismatchReasons: ["malformed_verdict"],
+      },
+      residualRisks: [
+        "Compatibility verdict is malformed; compatibility and security parity cannot be evaluated.",
+      ],
+      provenance: {
+        betterAuthCommit: null,
+        betterAuthVersion: null,
+        repositoryCommit: null,
+        bloodVersion: null,
+        bloodCommit: null,
+        postgresVersion: null,
+        suiteVersion: null,
+      },
+      blockingReasons: ["malformed_verdict"],
+    };
+  }
+
   const compatibilityComplete =
     verdict.complete === true &&
     verdict.testedScope.required > 0 &&
@@ -270,68 +504,6 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     verdict.failed.length === 0 &&
     verdict.conflicts.length === 0 &&
     verdict.stale.length === 0;
-
-  const specialistReview: SpecialistReviewStatus =
-    evidence.specialistReview === "completed" ? "completed" : "pending";
-  const cryptoTlsReview: CryptoTlsReviewStatus =
-    evidence.cryptoTlsReview === "completed"
-      ? "completed"
-      : evidence.cryptoTlsReview === "pending"
-        ? "pending"
-        : "unaudited_pre_alpha";
-  const dependencyAudit: DependencyAuditStatus =
-    evidence.dependencyAudit === "completed" ? "completed" : "pending";
-
-  const reviewer = normalizeReviewer(evidence.reviewer);
-  const reviewDate = normalizeReviewDate(evidence.reviewDate);
-
-  const dispositions: Record<FindingDisposition, number> = {
-    open: 0,
-    mitigated: 0,
-    accepted: 0,
-    resolved: 0,
-  };
-  const openFindingRefs: string[] = [];
-  const acceptedFindingRefs: string[] = [];
-
-  const rawFindings = Array.isArray(evidence.findings) ? evidence.findings : [];
-  rawFindings.forEach((finding, index) => {
-    if (!isRecord(finding)) {
-      dispositions.open += 1;
-      openFindingRefs.push(`malformed-${String(index)}(unknown)`);
-      return;
-    }
-    const safeId =
-      sanitizeValue(
-        typeof finding.id === "string" ? finding.id : undefined,
-        SAFE_FINDING_ID,
-        `finding-${String(index)}`,
-      ) ?? `finding-${String(index)}`;
-    const safeSeverity =
-      typeof finding.severity === "string" &&
-      VALID_SEVERITIES.has(finding.severity as FindingSeverity)
-        ? (finding.severity as FindingSeverity)
-        : "high";
-    const disposition: FindingDisposition =
-      typeof finding.disposition === "string" &&
-      VALID_DISPOSITIONS.has(finding.disposition as FindingDisposition)
-        ? (finding.disposition as FindingDisposition)
-        : "open";
-
-    dispositions[disposition] += 1;
-    if (disposition === "open") {
-      openFindingRefs.push(`${safeId}(${safeSeverity})`);
-    } else if (disposition === "accepted") {
-      acceptedFindingRefs.push(`${safeId}(${safeSeverity})`);
-    }
-  });
-
-  const openFindings = dispositions.open;
-  const scopeCheck = evaluateScopeMatch(verdict, evidence.versionScope);
-  const hasValidReviewerAttestation =
-    specialistReview === "completed" &&
-    reviewer !== null &&
-    reviewDate !== null;
 
   const blockingReasons: string[] = [];
   const residualRisks: string[] = [];
@@ -365,6 +537,117 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     );
   }
 
+  if (!isRecord(evidence)) {
+    blockingReasons.push("malformed_review_evidence");
+    residualRisks.push(
+      "Security review evidence is malformed or missing; security parity and production readiness cannot be claimed.",
+    );
+    return {
+      schemaVersion: 1,
+      compatibilityComplete,
+      securityParity: false,
+      productionReady: false,
+      releaseScope: buildReleaseScope(verdict, "blocked"),
+      reviewStatus: {
+        specialistReview: "pending",
+        cryptoTlsReview: "unaudited_pre_alpha",
+        dependencyAudit: "pending",
+        reviewer: null,
+        reviewDate: null,
+        openFindings: 0,
+        dispositions: {
+          open: 0,
+          mitigated: 0,
+          accepted: 0,
+          resolved: 0,
+        },
+        scopeMatched: false,
+        scopeMismatchReasons: ["malformed_review_evidence"],
+      },
+      residualRisks,
+      provenance: buildDecisionProvenance(verdict),
+      blockingReasons,
+    };
+  }
+
+  const specialistReview: SpecialistReviewStatus =
+    evidence.specialistReview === "completed" ? "completed" : "pending";
+  const cryptoTlsReview: CryptoTlsReviewStatus =
+    evidence.cryptoTlsReview === "completed"
+      ? "completed"
+      : evidence.cryptoTlsReview === "pending"
+        ? "pending"
+        : "unaudited_pre_alpha";
+  const dependencyAudit: DependencyAuditStatus =
+    evidence.dependencyAudit === "completed" ? "completed" : "pending";
+
+  const reviewerInfo = parseReviewer(evidence.reviewer);
+  const reviewDate = normalizeReviewDate(evidence.reviewDate);
+
+  const dispositions: Record<FindingDisposition, number> = {
+    open: 0,
+    mitigated: 0,
+    accepted: 0,
+    resolved: 0,
+  };
+  const openFindingRefs: string[] = [];
+  const acceptedFindingRefs: string[] = [];
+  let malformedFindings = 0;
+
+  const findingsArrayValid = Array.isArray(evidence.findings);
+  if (!findingsArrayValid) {
+    blockingReasons.push("invalid_findings_list");
+    residualRisks.push(
+      "Security review evidence is missing a valid findings array; failing closed.",
+    );
+  } else {
+    evidence.findings.forEach((finding: unknown, index: number) => {
+      if (!isRecord(finding)) {
+        malformedFindings += 1;
+        dispositions.open += 1;
+        openFindingRefs.push(`malformed-${String(index)}(invalid)`);
+        return;
+      }
+
+      const idValid =
+        typeof finding.id === "string" && SAFE_FINDING_ID.test(finding.id);
+      const severityValid =
+        typeof finding.severity === "string" &&
+        VALID_SEVERITIES.has(finding.severity as FindingSeverity);
+      const summaryValid =
+        typeof finding.summary === "string" &&
+        finding.summary.trim().length > 0;
+      const dispositionValid =
+        typeof finding.disposition === "string" &&
+        VALID_DISPOSITIONS.has(finding.disposition as FindingDisposition);
+
+      if (!idValid || !severityValid || !summaryValid || !dispositionValid) {
+        malformedFindings += 1;
+        dispositions.open += 1;
+        openFindingRefs.push(`malformed-${String(index)}(invalid)`);
+        return;
+      }
+
+      const safeId = finding.id as string;
+      const safeSeverity = finding.severity as FindingSeverity;
+      const disposition = finding.disposition as FindingDisposition;
+
+      dispositions[disposition] += 1;
+      if (disposition === "open") {
+        openFindingRefs.push(`${safeId}(${safeSeverity})`);
+      } else if (disposition === "accepted") {
+        acceptedFindingRefs.push(`${safeId}(${safeSeverity})`);
+      }
+    });
+  }
+
+  const openFindings = dispositions.open;
+  const scopeCheck = evaluateScopeMatch(verdict, evidence.versionScope);
+  const hasValidReviewerAttestation =
+    specialistReview === "completed" &&
+    reviewerInfo.valid &&
+    reviewDate !== null;
+
   if (cryptoTlsReview !== "completed") {
     blockingReasons.push(`crypto_tls_review_${cryptoTlsReview}`);
     residualRisks.push(
@@ -380,7 +663,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
   } else if (!hasValidReviewerAttestation) {
     blockingReasons.push("incomplete_specialist_review_attestation");
     residualRisks.push(
-      "Specialist security review record is missing a valid reviewer identifier or ISO-8601 review date.",
+      "Specialist security review record is missing a valid reviewer identifier or valid ISO-8601 calendar review date.",
     );
   }
 
@@ -395,6 +678,13 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     blockingReasons.push(...scopeCheck.reasons);
     residualRisks.push(
       `Security review version scope does not match evaluated compatibility provenance (${scopeCheck.reasons.join(", ")}).`,
+    );
+  }
+
+  if (malformedFindings > 0) {
+    blockingReasons.push("malformed_security_finding");
+    residualRisks.push(
+      `${String(malformedFindings)} malformed security finding entry(ies) failed schema validation and are treated as unresolved open findings.`,
     );
   }
 
@@ -417,6 +707,8 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     hasValidReviewerAttestation &&
     cryptoTlsReview === "completed" &&
     dependencyAudit === "completed" &&
+    findingsArrayValid &&
+    malformedFindings === 0 &&
     openFindings === 0 &&
     scopeCheck.matched;
 
@@ -431,6 +723,8 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     verdict.failed.length > 0 ||
     verdict.conflicts.length > 0 ||
     verdict.stale.length > 0 ||
+    !findingsArrayValid ||
+    malformedFindings > 0 ||
     openFindings > 0
   ) {
     kind = "blocked";
@@ -438,31 +732,17 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     kind = "partial";
   }
 
-  const published = publishUncovered(verdict);
-
   return {
     schemaVersion: 1,
     compatibilityComplete,
     securityParity,
     productionReady,
-    releaseScope: {
-      kind,
-      coveredRows: verdict.testedScope.matched,
-      totalRows: verdict.testedScope.required,
-      gapsCount: verdict.gaps.length,
-      skippedCount: verdict.skipped.length,
-      failedCount: verdict.failed.length,
-      conflictsCount: verdict.conflicts.length,
-      staleCount: verdict.stale.length,
-      hosts: [...verdict.testedScope.hosts],
-      pairings: [...verdict.testedScope.pairings],
-      profiles: [...verdict.testedScope.profiles],
-    },
+    releaseScope: buildReleaseScope(verdict, kind),
     reviewStatus: {
       specialistReview,
       cryptoTlsReview,
       dependencyAudit,
-      reviewer,
+      reviewer: reviewerInfo.display,
       reviewDate,
       openFindings,
       dispositions,
@@ -470,37 +750,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
       scopeMismatchReasons: scopeCheck.reasons,
     },
     residualRisks,
-    provenance: {
-      betterAuthCommit: singleOrNull(
-        published.provenance.betterAuthCommits,
-        SAFE_COMMIT,
-      ),
-      betterAuthVersion: singleOrNull(
-        published.provenance.betterAuthVersions,
-        SAFE_VERSION,
-      ),
-      repositoryCommit: singleOrNull(
-        published.provenance.repositoryCommits,
-        SAFE_COMMIT,
-      ),
-      bloodVersion: singleOrNull(
-        published.provenance.bloodVersions,
-        SAFE_VERSION,
-      ),
-      bloodCommit: singleOrNull(
-        published.provenance.bloodCommits,
-        SAFE_COMMIT,
-        true,
-      ),
-      postgresVersion: singleOrNull(
-        published.provenance.postgresVersions,
-        SAFE_POSTGRES_VERSION,
-      ),
-      suiteVersion: singleOrNull(
-        published.provenance.suiteVersions,
-        SAFE_VERSION,
-      ),
-    },
+    provenance: buildDecisionProvenance(verdict),
     blockingReasons,
   };
 }
@@ -525,6 +775,18 @@ function parseRequireHostsArg(raw: string): ("embedded" | "standalone")[] {
   return hosts;
 }
 
+function requireArgValue(
+  argv: readonly string[],
+  index: number,
+  flag: string,
+): string {
+  const value = argv[index + 1];
+  if (value === undefined || value.length === 0) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return value;
+}
+
 function readLocalRepoCommit(): string | null {
   const res = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], {
     encoding: "utf8",
@@ -543,6 +805,25 @@ type MatrixFile = {
   rows?: Array<{ status?: string }>;
 };
 
+async function loadEvidenceFile(path: string): Promise<ReviewEvidence> {
+  let rawText: string;
+  try {
+    rawText = await readFile(path, "utf8");
+  } catch {
+    throw new Error("failed to read review evidence file");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("invalid JSON in review evidence file");
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("review evidence file must contain a JSON object");
+  }
+  return parsed as unknown as ReviewEvidence;
+}
+
 async function runCli(argv: readonly string[]): Promise<void> {
   let inventoryPath = resolve(COMPAT_ROOT, "contracts/1.7.31.json");
   let interactionsPath = resolve(COMPAT_ROOT, "contracts/interactions.json");
@@ -556,39 +837,50 @@ async function runCli(argv: readonly string[]): Promise<void> {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === "--inventory" && i + 1 < argv.length) {
-      inventoryPath = resolve(argv[++i]!);
-    } else if (arg === "--interactions" && i + 1 < argv.length) {
-      interactionsPath = resolve(argv[++i]!);
-    } else if (arg === "--matrix" && i + 1 < argv.length) {
-      matrixPath = resolve(argv[++i]!);
-    } else if (
-      (arg === "--reports" || arg === "--reports-dir") &&
-      i + 1 < argv.length
-    ) {
-      reportsDir = resolve(argv[++i]!);
-    } else if (arg === "--evidence" && i + 1 < argv.length) {
-      evidencePath = resolve(argv[++i]!);
-    } else if (arg === "--out" && i + 1 < argv.length) {
-      outPath = resolve(argv[++i]!);
-    } else if (arg === "--repository-commit" && i + 1 < argv.length) {
-      expected.repositoryCommit = argv[++i]!;
+    if (arg === "--inventory") {
+      inventoryPath = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--interactions") {
+      interactionsPath = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--matrix") {
+      matrixPath = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--reports" || arg === "--reports-dir") {
+      reportsDir = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--evidence") {
+      evidencePath = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--out") {
+      outPath = resolve(requireArgValue(argv, i, arg));
+      i += 1;
+    } else if (arg === "--repository-commit") {
+      expected.repositoryCommit = requireArgValue(argv, i, arg);
       hasExpected = true;
-    } else if (arg === "--blood-version" && i + 1 < argv.length) {
-      expected.bloodVersion = argv[++i]!;
+      i += 1;
+    } else if (arg === "--blood-version") {
+      expected.bloodVersion = requireArgValue(argv, i, arg);
       hasExpected = true;
-    } else if (arg === "--blood-commit" && i + 1 < argv.length) {
-      expected.bloodCommit = argv[++i]!;
+      i += 1;
+    } else if (arg === "--blood-commit") {
+      expected.bloodCommit = requireArgValue(argv, i, arg);
       hasExpected = true;
-    } else if (arg === "--postgres-version" && i + 1 < argv.length) {
-      expected.postgresVersion = argv[++i]!;
+      i += 1;
+    } else if (arg === "--postgres-version") {
+      expected.postgresVersion = requireArgValue(argv, i, arg);
       hasExpected = true;
-    } else if (arg === "--suite-version" && i + 1 < argv.length) {
-      expected.suiteVersion = argv[++i]!;
+      i += 1;
+    } else if (arg === "--suite-version") {
+      expected.suiteVersion = requireArgValue(argv, i, arg);
       hasExpected = true;
-    } else if (arg === "--require-hosts" && i + 1 < argv.length) {
-      expected.requireHosts = parseRequireHostsArg(argv[++i]!);
+      i += 1;
+    } else if (arg === "--require-hosts") {
+      expected.requireHosts = parseRequireHostsArg(
+        requireArgValue(argv, i, arg),
+      );
       hasExpected = true;
+      i += 1;
     } else if (arg === "--allow-partial") {
       allowPartial = true;
     } else {
@@ -634,7 +926,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
 
   const evidence: ReviewEvidence =
     evidencePath !== undefined
-      ? (JSON.parse(await readFile(evidencePath, "utf8")) as ReviewEvidence)
+      ? await loadEvidenceFile(evidencePath)
       : defaultPendingEvidence();
 
   const verdict = qualify(
@@ -654,10 +946,26 @@ async function runCli(argv: readonly string[]): Promise<void> {
     schemaVersion: 1,
     decision,
     baseline: {
-      betterAuthVersion: interactions.betterAuth.version,
-      betterAuthCommit: interactions.betterAuth.commit,
-      suiteVersion: interactions.suiteVersion,
-      bloodToolchain: "0.0.25",
+      betterAuthVersion: sanitizeBaselineValue(
+        interactions.betterAuth.version,
+        SAFE_VERSION,
+        "<redacted>",
+      ),
+      betterAuthCommit: sanitizeBaselineValue(
+        interactions.betterAuth.commit,
+        SAFE_COMMIT,
+        "<redacted>",
+      ),
+      suiteVersion: sanitizeBaselineValue(
+        interactions.suiteVersion,
+        SAFE_VERSION,
+        "<redacted>",
+      ),
+      bloodToolchain: sanitizeBaselineValue(
+        "0.0.25",
+        SAFE_VERSION,
+        "<redacted>",
+      ),
       repositoryCommit: readLocalRepoCommit(),
     },
     claimBoundary: {
@@ -704,5 +1012,12 @@ function isMainModule(): boolean {
 }
 
 if (isMainModule()) {
-  await runCli(process.argv.slice(2));
+  try {
+    await runCli(process.argv.slice(2));
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "release qualification failed";
+    process.stderr.write(`qualify: ${message}\n`);
+    process.exitCode = 1;
+  }
 }

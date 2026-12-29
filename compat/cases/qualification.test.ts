@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
@@ -335,6 +336,8 @@ describe("release qualification assessment", () => {
           betterAuthCommit: "0".repeat(40),
           repositoryCommit: SYNTHETIC_REPO_COMMIT,
           bloodVersion: SYNTHETIC_BLOOD_VERSION,
+          suiteVersion: loadInteractions().suiteVersion,
+          postgresVersion: SYNTHETIC_POSTGRES_VERSION,
         },
       }),
       makeCompletedEvidence({
@@ -342,6 +345,8 @@ describe("release qualification assessment", () => {
           betterAuthCommit: PINNED_BETTER_AUTH_COMMIT,
           repositoryCommit: "9".repeat(40),
           bloodVersion: SYNTHETIC_BLOOD_VERSION,
+          suiteVersion: loadInteractions().suiteVersion,
+          postgresVersion: SYNTHETIC_POSTGRES_VERSION,
         },
       }),
       makeCompletedEvidence({
@@ -349,6 +354,8 @@ describe("release qualification assessment", () => {
           betterAuthCommit: PINNED_BETTER_AUTH_COMMIT,
           repositoryCommit: SYNTHETIC_REPO_COMMIT,
           bloodVersion: "0.0.24",
+          suiteVersion: loadInteractions().suiteVersion,
+          postgresVersion: SYNTHETIC_POSTGRES_VERSION,
         },
       }),
       makeCompletedEvidence({
@@ -357,6 +364,7 @@ describe("release qualification assessment", () => {
           repositoryCommit: SYNTHETIC_REPO_COMMIT,
           bloodVersion: SYNTHETIC_BLOOD_VERSION,
           suiteVersion: "1.7.31-compat.0",
+          postgresVersion: SYNTHETIC_POSTGRES_VERSION,
         },
       }),
       makeCompletedEvidence({
@@ -364,8 +372,25 @@ describe("release qualification assessment", () => {
           betterAuthCommit: PINNED_BETTER_AUTH_COMMIT,
           repositoryCommit: SYNTHETIC_REPO_COMMIT,
           bloodVersion: SYNTHETIC_BLOOD_VERSION,
+          suiteVersion: loadInteractions().suiteVersion,
           postgresVersion: "15.8 (Debian 15.8-1.pgdg120+1)",
         },
+      }),
+      makeCompletedEvidence({
+        versionScope: {
+          betterAuthCommit: PINNED_BETTER_AUTH_COMMIT,
+          repositoryCommit: SYNTHETIC_REPO_COMMIT,
+          bloodVersion: SYNTHETIC_BLOOD_VERSION,
+          postgresVersion: SYNTHETIC_POSTGRES_VERSION,
+        } as unknown as ReviewEvidence["versionScope"],
+      }),
+      makeCompletedEvidence({
+        versionScope: {
+          betterAuthCommit: PINNED_BETTER_AUTH_COMMIT,
+          repositoryCommit: SYNTHETIC_REPO_COMMIT,
+          bloodVersion: SYNTHETIC_BLOOD_VERSION,
+          suiteVersion: loadInteractions().suiteVersion,
+        } as unknown as ReviewEvidence["versionScope"],
       }),
     ];
 
@@ -378,6 +403,257 @@ describe("release qualification assessment", () => {
       expect(decision.reviewStatus.scopeMismatchReasons.length).toBeGreaterThan(
         0,
       );
+    }
+
+    // Empty-string provenance + empty-string scope must NEVER match.
+    const emptyProvenanceVerdict = {
+      ...complete,
+      provenance: {
+        betterAuthCommits: [""],
+        betterAuthVersions: [""],
+        repositoryCommits: [""],
+        bloodVersions: [""],
+        bloodCommits: [""],
+        suiteVersions: [""],
+        postgresVersions: [""],
+      },
+    };
+    const emptyScopeEvidence = makeCompletedEvidence({
+      versionScope: {
+        betterAuthCommit: "",
+        repositoryCommit: "",
+        bloodVersion: "",
+        suiteVersion: "",
+        postgresVersion: "",
+      },
+    });
+    const emptyScopeDecision = assess(
+      emptyProvenanceVerdict,
+      emptyScopeEvidence,
+    );
+    expect(emptyScopeDecision.securityParity).toBe(false);
+    expect(emptyScopeDecision.productionReady).toBe(false);
+    expect(emptyScopeDecision.reviewStatus.scopeMatched).toBe(false);
+    expect(emptyScopeDecision.reviewStatus.scopeMismatchReasons).toHaveLength(
+      5,
+    );
+  });
+
+  it("fails closed on non-array findings, malformed finding objects, invalid reviewers, and impossible dates", async () => {
+    const inventory = await loadSavedInventory();
+    const required = requiredCases(inventory);
+    const complete = qualify(
+      required,
+      makeCompleteReports(required),
+      expectedProvenance(),
+    );
+
+    // Non-array / missing findings must fail closed (never default to clean []).
+    const nonArrayVariants: unknown[] = [undefined, null, "none", {}];
+    for (const badFindings of nonArrayVariants) {
+      const decision = assess(complete, {
+        ...makeCompletedEvidence(),
+        findings: badFindings as ReviewEvidence["findings"],
+      });
+      expect(decision.securityParity).toBe(false);
+      expect(decision.productionReady).toBe(false);
+      expect(decision.releaseScope.kind).toBe("blocked");
+      expect(decision.blockingReasons).toContain("invalid_findings_list");
+    }
+
+    // Malformed finding entries with resolved/mitigated/accepted dispositions must fail closed.
+    const secretInFinding = "postgresql://leak:pw@db.internal/auth";
+    const malformedFindings: unknown[] = [
+      {
+        id: "",
+        severity: "low",
+        summary: "Missing id",
+        disposition: "resolved",
+      },
+      {
+        id: "SEC-BAD-SEV",
+        severity: "urgent",
+        summary: "Invalid severity",
+        disposition: "mitigated",
+      },
+      {
+        id: "SEC-EMPTY-SUMMARY",
+        severity: "low",
+        summary: "   ",
+        disposition: "accepted",
+      },
+      {
+        id: `SEC/${secretInFinding}`,
+        severity: "high",
+        summary: secretInFinding,
+        disposition: "resolved",
+      },
+      null,
+    ];
+    for (const entry of malformedFindings) {
+      const decision = assess(complete, {
+        ...makeCompletedEvidence(),
+        findings: [entry] as ReviewEvidence["findings"],
+      });
+      expect(decision.securityParity).toBe(false);
+      expect(decision.productionReady).toBe(false);
+      expect(decision.releaseScope.kind).toBe("blocked");
+      expect(decision.reviewStatus.openFindings).toBe(1);
+      expect(decision.blockingReasons).toContain("malformed_security_finding");
+      expect(JSON.stringify(decision)).not.toContain(secretInFinding);
+    }
+
+    // Invalid/URL reviewer string must be BOTH redacted AND rejected for attestation.
+    const secretReviewer = "https://token:super_secret_pw@audit.internal/run";
+    const badReviewerDecision = assess(
+      complete,
+      makeCompletedEvidence({ reviewer: secretReviewer }),
+    );
+    expect(badReviewerDecision.securityParity).toBe(false);
+    expect(badReviewerDecision.productionReady).toBe(false);
+    expect(badReviewerDecision.reviewStatus.reviewer).toBe(
+      "<redacted-reviewer>",
+    );
+    expect(badReviewerDecision.blockingReasons).toContain(
+      "incomplete_specialist_review_attestation",
+    );
+    expect(JSON.stringify(badReviewerDecision)).not.toContain(secretReviewer);
+
+    // Impossible calendar dates must fail attestation.
+    for (const badDate of ["2026-99-99", "2026-02-30", "2026-02-29"]) {
+      const decision = assess(
+        complete,
+        makeCompletedEvidence({ reviewDate: badDate }),
+      );
+      expect(decision.securityParity).toBe(false);
+      expect(decision.productionReady).toBe(false);
+      expect(decision.reviewStatus.reviewDate).toBeNull();
+      expect(decision.blockingReasons).toContain(
+        "incomplete_specialist_review_attestation",
+      );
+    }
+  });
+
+  it("fails closed on null/primitive evidence and sanitizes profileIds, hosts, and pairings in Decision and CLI output", async () => {
+    const inventory = await loadSavedInventory();
+    const required = requiredCases(inventory);
+    const complete = qualify(
+      required,
+      makeCompleteReports(required),
+      expectedProvenance(),
+    );
+
+    // null / primitive evidence passed to assess() must fail closed without throwing.
+    for (const malformed of [null, undefined, "pending", 42, []]) {
+      const decision = assess(
+        complete,
+        malformed as unknown as ReviewEvidence,
+      );
+      expect(decision.compatibilityComplete).toBe(true);
+      expect(decision.securityParity).toBe(false);
+      expect(decision.productionReady).toBe(false);
+      expect(decision.releaseScope.kind).toBe("blocked");
+      expect(decision.reviewStatus.specialistReview).toBe("pending");
+      expect(decision.blockingReasons).toContain("malformed_review_evidence");
+    }
+
+    // Secret / DB-URL profileId, rogue host, and rogue pairing must never leak.
+    const secretDbUrl = "postgresql://admin:leak_secret_pw@db.internal:5432/ba";
+    const craftedVerdict = {
+      ...complete,
+      testedScope: {
+        ...complete.testedScope,
+        profiles: ["safe-profile", secretDbUrl],
+        hosts: [
+          "embedded" as HostMode,
+          secretDbUrl as unknown as HostMode,
+          "upstream" as HostMode,
+        ],
+        pairings: [
+          "upstream/blood:embedded" as PairingLabel,
+          secretDbUrl as unknown as PairingLabel,
+        ],
+      },
+    };
+    const sanitizedDecision = assess(craftedVerdict, makeCompletedEvidence());
+    const serializedDecision = JSON.stringify(sanitizedDecision);
+    expect(serializedDecision).not.toContain(secretDbUrl);
+    expect(serializedDecision).not.toContain("leak_secret_pw");
+    expect(sanitizedDecision.releaseScope.profiles).toEqual([
+      "<redacted-profile>",
+      "safe-profile",
+    ]);
+    expect(sanitizedDecision.releaseScope.hosts).toEqual(["embedded"]);
+    expect(sanitizedDecision.releaseScope.pairings).toEqual([
+      "upstream/blood:embedded",
+    ]);
+
+    // CLI handles invalid JSON / null --evidence, valueless flags, and secret profileIds cleanly.
+    const scratch = await mkdtemp(join(tmpdir(), "bloody-qualify-test-"));
+    try {
+      const badJsonPath = join(scratch, "bad.json");
+      const nullJsonPath = join(scratch, "null.json");
+      const reportsDir = join(scratch, "reports");
+      const secretReportPath = join(reportsDir, "report.json");
+      const secretInEvidence = "postgresql://secret:do_not_print@bad.local/db";
+
+      await writeFile(badJsonPath, `{ invalid ${secretInEvidence}`, "utf8");
+      await writeFile(nullJsonPath, "null\n", "utf8");
+      await mkdir(reportsDir, { recursive: true });
+      const reports = makeCompleteReports(required);
+      const reportWithSecretProfile: PublicReport = {
+        ...reports[0]!,
+        profileId: secretDbUrl,
+      };
+      await writeFile(
+        secretReportPath,
+        JSON.stringify(reportWithSecretProfile),
+        "utf8",
+      );
+
+      const badJsonRun = spawnSync(
+        "bun",
+        ["harness/qualify.ts", "--evidence", badJsonPath],
+        { cwd: compatRoot, encoding: "utf8" },
+      );
+      expect(badJsonRun.status).toBe(1);
+      expect(badJsonRun.stdout).toBe("");
+      expect(badJsonRun.stderr).toContain("invalid JSON");
+      expect(badJsonRun.stderr).not.toContain(secretInEvidence);
+
+      const nullJsonRun = spawnSync(
+        "bun",
+        ["harness/qualify.ts", "--evidence", nullJsonPath],
+        { cwd: compatRoot, encoding: "utf8" },
+      );
+      expect(nullJsonRun.status).toBe(1);
+      expect(nullJsonRun.stdout).toBe("");
+      expect(nullJsonRun.stderr).toContain("JSON object");
+
+      const valuelessFlagRun = spawnSync(
+        "bun",
+        ["harness/qualify.ts", "--evidence"],
+        { cwd: compatRoot, encoding: "utf8" },
+      );
+      expect(valuelessFlagRun.status).toBe(1);
+      expect(valuelessFlagRun.stderr).toContain("Missing value for --evidence");
+
+      const secretProfileRun = spawnSync(
+        "bun",
+        ["harness/qualify.ts", "--reports-dir", reportsDir],
+        { cwd: compatRoot, encoding: "utf8" },
+      );
+      expect(secretProfileRun.status).toBe(1);
+      expect(secretProfileRun.stdout).not.toContain(secretDbUrl);
+      expect(secretProfileRun.stdout).not.toContain("leak_secret_pw");
+      const parsedSecretRun = JSON.parse(secretProfileRun.stdout) as {
+        decision: Decision;
+      };
+      expect(parsedSecretRun.decision.releaseScope.profiles).toEqual([
+        "<redacted-profile>",
+      ]);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
     }
   });
 

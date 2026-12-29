@@ -126,4 +126,4 @@ The following JavaScript/TypeScript packages are used **strictly** inside the of
 - **Direct test dependencies (`compat/package.json`):** `better-auth@1.7.31` (MIT), `pg@8.22.0` (MIT), `tough-cookie@6.0.1` (BSD-3-Clause).
 - **Development/fixture dependencies (`compat/package.json`):** `@lynx-js/react@0.121.2` (Apache-2.0), `@types/node@26.6.12` (MIT), `@types/pg@8.23.1` (MIT), `esbuild@0.27.7` (MIT), `playwright@1.64.1` (Apache-2.0), `react@19.3.1` / `react-dom@19.3.1` (MIT), `solid-js@1.9.17` (MIT), `svelte@5.57.2` (MIT), `tsx@4.21.0` (MIT), `typescript@6.0.3` (Apache-2.0), `vitest@5.1.0` (MIT), `vue@3.5.44` (MIT).
 
-Refer to each package's `LICENSE` file in `compat/node_modules/` for full verbatim license texts when distributing or archiving the test environment.
+Refer to each package's `LICENSE` file in `compat/node_modules/` for full verbatim license texts when distributing or archiving the test environment. Note that `@lynx-js/react@0.121.2` declares Apache-2.0 in its upstream README/repository (`lynx-family/lynx-stack`) rather than shipping a packaged `LICENSE` file in `compat/node_modules/`.
