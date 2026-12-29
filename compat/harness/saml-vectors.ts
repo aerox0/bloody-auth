@@ -1,4 +1,4 @@
-import { createDecipheriv, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
+import { createDecipheriv, createPrivateKey, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
 import { createRequire as createModuleRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,7 +66,92 @@ const DATA = {
   "encryptedKeyAlgorithm": "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
   "dataAlgorithm": "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
   "certFingerprint": "45:76:3C:B7:43:A6:69:7A:BD:02:C2:C5:D1:42:BD:7E:5A:4D:2A:DD:82:1F:6F:61:D3:2A:7B:26:F0:8E:CE:5C",
-  "certPublicKeyAlgorithm": "RSA"
+  "certPublicKeyAlgorithm": "RSA",
+  "normalizationInput": "﻿<a:root xmlns:a=\"urn:a\" x=\"1\t2\" y=\"3&#x9;4\" z=\"line1\r\nline2\">hi\r\nthere\rand&#xD;end</a:root>",
+  "normalizationCanonicalXml": "<a:root xmlns:a=\"urn:a\" x=\"1 2\" y=\"3&#x9;4\" z=\"line1 line2\">hi\nthere\nand&#xD;end</a:root>",
+  "normalizedSignedXml": "﻿<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_norm\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\" Note=\"a b\">\n  <saml:Issuer>https://idp.example.test/metadata</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_resp_norm\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>CTSKsFjIzx4D0EgFjzBAMxgmnchhhEUDxIBLPe7P9WE=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>m3wlgXu0OVbHbR9w+ecahuMWO1+hnFwwRxKbGSWy8OUVDIE4hNuk73ZotHNfd/SkUZP2EU3hhYiZG5k3jibp5Ihie9GdEjaLsE9vdJEGaALYkgTWylGl35ZE2UI65rYLn7Wz6K/4ayfUYUaCfbfsimSGv2wMWt2XAcS9T6+otKoMEq322tBglebfv9X03mtyMEcWyKNLF86wAsj04rgd2ELXZPsLhdTiKRJlEXge2j0/vykxTsZCF+K7FHxGkx9QyGRTGSWy7l+8C44RvEUs5y+1T5jpN+2QDl1aR+ytubojS+r8nuhlJ7RJgVbrago+xgCC0i2iOhidJCRnVrnbQg==</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIIDPDCCAiSgAwIBAgIUG+ZJ92gK7BfvX52PRufyswdc+YgwDQYJKoZIhvcNAQELBQAwJjEkMCIGA1UEAwwbQmxvb2R5IEF1dGggU0FNTCBWZWN0b3IgSWRQMCAXDTI2MTIyOTA0MDAxOFoYDzIxMjYxMjA1MDQwMDE4WjAmMSQwIgYDVQQDDBtCbG9vZHkgQXV0aCBTQU1MIFZlY3RvciBJZFAwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDpIRJwLhTHOzA5NVUW1OTs2V+2JmDQEAkD92fAZPqULLmf2DlMoCpAl1wcaNCPVXbGbiKFMpOPEJ1LHEwyxdMCuvO5em158JUhrK8dvSrwoKt7Yu2lAJqJjQr9d2KkdrD4cvDrp+e0yI1yd5rZEsVDIjb+q2kbRvQ+dTOBeme3Z6B8tQhhiNGxirTaR+Bvw5jM/qz9ighBGnKZO7eTCTGXup8LLLlf0RX73mvsQaJQn18If4q3H5fckGPrAXTgUuKRMyUFwsMUnr92KoTMS7Xcg4EMJ8SiB8O4zApsGqf8F5J9/20naTERB0gjytU7BBYMSUWBhhRSXGCpezCk4T4FAgMBAAGjYDBeMB0GA1UdDgQWBBQ3DKDVgcBiofLpAW3JO/O139/64DAfBgNVHSMEGDAWgBQ3DKDVgcBiofLpAW3JO/O139/64DAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDANBgkqhkiG9w0BAQsFAAOCAQEA0rhbnR4QIKsfjOiqpSyh34tWKO774NKe9rzccUtLZw4XhBIGGJtqQwtpcwDW9C6+DhV5O6g3UPVMKT8H5JyyoUrtqKAz8T6cHfkBSyNgo8xE7LJ2qYBybzCwYxj0PsiCLF2KUzVqg2ZbowEXAheMbxrbKoSFn4BueZwB3iDKBwzzL7YJf26lA2YCK0H3sh+1rDLWHGfvjd8UZJkWTb02CcgTuTfIuayxFxve6gPoGZYy0N64lUT+yLo3rVtaSbgAoTpo/PevlR3ZEr39Sy7WHKcKAHQPpLL+mQBIaag47I6CscgNsxhYqski3UTudF1OaOxULQgttwMGLNqDCi/k8Q==</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>\n  <samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>\n  <saml:Assertion ID=\"_assert_norm\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\">\n    <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>\n    <saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject>\n  </saml:Assertion>\n</samlp:Response>",
+  "normalizedSignatureValue": "m3wlgXu0OVbHbR9w+ecahuMWO1+hnFwwRxKbGSWy8OUVDIE4hNuk73ZotHNfd/SkUZP2EU3hhYiZG5k3jibp5Ihie9GdEjaLsE9vdJEGaALYkgTWylGl35ZE2UI65rYLn7Wz6K/4ayfUYUaCfbfsimSGv2wMWt2XAcS9T6+otKoMEq322tBglebfv9X03mtyMEcWyKNLF86wAsj04rgd2ELXZPsLhdTiKRJlEXge2j0/vykxTsZCF+K7FHxGkx9QyGRTGSWy7l+8C44RvEUs5y+1T5jpN+2QDl1aR+ytubojS+r8nuhlJ7RJgVbrago+xgCC0i2iOhidJCRnVrnbQg==",
+  "normalizedDigestValue": "CTSKsFjIzx4D0EgFjzBAMxgmnchhhEUDxIBLPe7P9WE=",
+  "encryptionVectors": [
+    {
+      "name": "rsa15-aes128cbc",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_rsa15-aes128cbc\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-1_5\"></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>g0TmlVB77L4vcUareTDi43JWHTC1jIsIKuHswJeWAC+MtfWppCFW0iyp8AMR14Q/+6ZVYZLW0S2MdPaQomaSjMCH+egmRdYzuDaQVVdt1eXLrts4VHAS8XzXQqzMUfkA4bDXt4VDfHMVy72Gjt+WRC9LLzzjyYGxO9KbABsWFJWs/S36ZBfY7UPRDBGMFEoaXMI06T1Df0e7TybGmDdDBZHGE4Zt1feenhlyLAQ7ZdBKBTbXVeH+2y0Sa7y44qwR/t2K+p5sMVs4jWHBAVV2kQ3rfoQrDl+3FVAp5+WfDumovHoJrJge5m/6Efwpb+uxsJhTAVWEyBUCyj2Yztg1/A==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>Aw4ZJC86RVBbZnF8h5KdqAf94LoVzVqdKAB8Ej3YCPYRwvnKU3FBGqXXA4IGh9fG3qE1CD8+wdXv+siRy3cSlZcfQ4pvrFhKVq25RJdrS0mFd6pRNgkYGKGXWmJf1FenI4Qr6KZ/9IVYwVVPsoC6SzSqGiU+ZctJpxFw0IBNTGwtI7L7/9l8vq8n21WKNeMRn/iXZaEQG0yhRdmNNE22jqUfgiuuaYrHS04h0C3Vw8OcNN+mhPGiT+KnEYtd/vYejawXjgWW634lZWs03mLU6vuNuRgrYr/ndNgHgSTrIKf7IDmHVxGJPtwfavDSAPwii3giQjY+eQYWCKWcFoEDS9f64X/Lb4SPLejdOCzelPTFStsGQrXZVPFTge7WBA0T8zVhEA/0A5jGaazZl993Bs/+F3HdEE9vRl9H6ayl2q6h1EEk2/Ta7rJxRKvW6MCS+6k4gBK+tRxjVPN70VZIiJh5s9rXXqkJW2oXO3BDGlM=</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2001/04/xmlenc#rsa-1_5",
+      "dataAlg": "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+      "digestUri": "",
+      "mgfUri": "",
+      "digestHash": "sha1",
+      "mgfHash": "sha1"
+    },
+    {
+      "name": "oaep-default-aes192cbc",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep-default-aes192cbc\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes192-cbc\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>0b5ziCaCXldO6frb0OfLVi1xG8NOLL7l/yNN9MTNzx2udGy6bUiW4i9NuPAmU0VFDXPOD4C4eMdmyr13V8DuepClkWz+11KYDfSinZ7fQbOPNUBSVIzH21OcwhvQ4M9Hh0yhKZzIj32g9uhGNkqahRiOWm38eDuai3cSfVIxWszKLEUWubMbYGQ4PRKi1frjAzMduLmnBbzxsQ/Ou72XdvGbT5vECaolzwZQquwZ8wv5MZqPrZAH4zNSRshjjzVX742Dd/r4gbNXBQR/u/fKtfxOe7DtE4KmsszpJ3kkW22krkZNelOEiV7LNGGcDVcavqw/OBurjKN3WOKgRDmrjA==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>Aw4ZJC86RVBbZnF8h5KdqCUk4Kwn+RPwRA7xxbCGFdCrLrrg7NpmwU/sufV4+Gjppouzv+t/GvRZK2YKmkhqvEgr0Y+z6vw8Da7PhcVGSgII3W1T8AGm9pQBOcJEv8sHyAyK30iru1pJ9HUG3y+eNLl0ltriOP7dU9hhAXVx7o0Eq7PiteojZa3ZFHdpZP04c2F011NcvkFLtuxJVCz0cJ3fIYDa587TFltvJBaYAOsnuE0W2HPHF8BVqTWvB2uLGJLr5WWhsvmc8IPF1LZdwxWG/fM64T5eY+Lu002K0QLyLtTGXxnvdbD6o3o47e7Zac8i/6VQXnyCczMPQjSaS+HW0gCa4yf0Wod6CP7aR1Lh1uvXY7XARoh1QuL8JjBPd5lqsRJBnRe5TIvt7lP6nhL/VMHj7hkPY46CvPdp5XTJW1BwkqNzzC+V3ZB/BRLPIr4WQVMIwerLnpp4Ja84OjI8W8UDA3W5bcnFsWydD8Y=</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
+      "dataAlg": "http://www.w3.org/2001/04/xmlenc#aes192-cbc",
+      "digestUri": "",
+      "mgfUri": "",
+      "digestHash": "sha1",
+      "mgfHash": "sha1"
+    },
+    {
+      "name": "oaep-sha256digest-aes256cbc",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep-sha256digest-aes256cbc\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"><ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>RinsTgsQfn6+ADJRNZB/Ba3kn+ZsyABGCmNKXs0NYOb/6+WgLckbJqA36GF0tUsmlRriXNa6pBu5dFtgriouTAMP02FXqo0BGARKc38U5aDQrmgnOw6XQ9VfB4sv6ioCiUh193PtZ/7LA1Epm9oVrl4m7D3qUQiZKCbpVZTpP8P8pFAx25eSc/HsIUxDpV5TmdKWO6fCucWcMLVswcgSSKOIj7OSGeQPCjgHD9L9irMDwlGNyjYU5pmxRXQChO0kqlhBSXUXPpyiAmA/8PqM17w6x2qcqMQ9h9ij9sk8ITCR9NGGbg+6x+iBjYbbkPnf8xI6bVL6s+5C5mzHPKlSgQ==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>Aw4ZJC86RVBbZnF8h5KdqHSqWnjSsjMq4BJtCUW/4oCi3eNZhxRpMyuRWwU3hXJyU6d3lgm52iN3HWNdmRgoTDFUdgDf1+OmFn7T1ZKpMFDh/RTSNZYFkAAydCKL5ROE6JBRhBYQRW13vKmcEx5Tc1SAgh2ODKrtNCF6rIrcjWpnXJJU0OUdni3qkSSc3HNng0UP1rsOHiOB8Bqyf6z5PPFs+id0aFjxrDeUE460lVVbUcKg6wKlB+dwW88Kgq9ax3ZNeCom/AhHsxg2aIaOGEofQJKZU0ydM/sv91Y6g+EwuWGrPEMCG/X1grW88O8Bp4xNr0Q2lNbgmHuxZ2hJFeraN8IAhIsbxNyp7K9zk0l1jjOLLdEx4wyMrHEFpNquGloGtjkl35g31AvzBpG3MTj6Ym+UnWQzH4zjaib/+0NDcHR+5ZadhVDePSuqDOCli++wp0XGQr0YbdENnzeA9qEVlGw1sGIJl7sCPL4UR2I=</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
+      "dataAlg": "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+      "digestUri": "http://www.w3.org/2001/04/xmlenc#sha256",
+      "mgfUri": "",
+      "digestHash": "sha256",
+      "mgfHash": "sha1"
+    },
+    {
+      "name": "oaep11-sha256digest-mgfdefault-aes256cbc",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep11-sha256digest-mgfdefault-aes256cbc\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\"><ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>v/K1G2TtnemW8yRg2X4MitlELcOkzo1i7AzLgCOz0Sz5Pk9XSqfES40uh2tUI/NDTNvmYMjhil7DYLbwcOqh1IIoR9ebCa+ThPOPZ33jO5/5E+yEo1fG/7zXCemJcwuVHM+9mWXuIQpIxzX2gn5FagOB8dMKBvEa0mRW+6TZt9P0FgNk1CVmH5648PB9zq0qCLHrA+3XYRxBq8LYgNtk/A9AWUalE+lxjjQFJOWZxr9pPLCPr6ZG51JpB2BxCp+qTbk+P9uGSLCN/9WXFxSJCoV4ynOS/ByJDpk4/dCsTEPBAe6RoMxU42/IHlSri4fLWYUQ24vbXXOUgXL52CDumg==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>Aw4ZJC86RVBbZnF8h5KdqLrwamXLNA6L7V8D1j0p6YYZaoPj5X5HlwBNu0zU1O0Ghflw6inzstVVJDheyAT87yKzUACMu6DsV+HnzmVGN+HhNf4jmy1I6bzkLYs54BmDNKldOJUfWxHEZKgEcbs4u4NoZht7jR+01cV8R5kH1TFimdADiAuB2Vy3zBgEwqBhdlAeD787cxvmTl/ltxcjJ+HsgnHfogqdpGFoYI77aOw1wnUTPRkoKUMvBfuIdFVuR51FQL+cpZq3gTwJMBFVPfjpP8NMl8LJiEK4vMSGDOC3iZ0AtX/kbCAzG4oObuAN9ADWVhUNT3bMzmn3rHnjvnj4FsQ9lWX6iAhMmQeXop9G3Y8D5UKSfV9/pDNTY0+THpX6hhBGbFyV4pLKL3pzYwNzVwR2+uIlA0lcVP7nvVUhotkyH4FOfzj9aqOp8KK1ec+nJx85KUQEDgXup8L7pZOWr6liNF0wB6CwJJbSkSU=</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2009/xmlenc11#rsa-oaep",
+      "dataAlg": "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+      "digestUri": "http://www.w3.org/2001/04/xmlenc#sha256",
+      "mgfUri": "",
+      "digestHash": "sha256",
+      "mgfHash": "sha1"
+    },
+    {
+      "name": "oaep11-sha256digest-mgfsha256-aes256cbc",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep11-sha256digest-mgfsha256-aes256cbc\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\"><ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><xenc11:MGF xmlns:xenc11=\"http://www.w3.org/2009/xmlenc11#\" Algorithm=\"http://www.w3.org/2009/xmlenc11#mgf1sha256\"/></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>DcMvm0HHAHDiFZZz2st+kDyiIJSxqB59O/NNA1bbxz5WGx+7yAZ8Ox76mEh7ucLOWqbxtn0XKD4hpYVMZvWkmx9Xeg22qGh6/3fx5SH0H4NR1m7y8GY7mdC0UOSE0iJlDUcfR7FhYvzOKzPsLqUWuu+68d7nPKGEspDO0mhsfiKVbAD9eUyY2Oc431LK+ohHkHRvZxduv2jM7l+DDdqXw/f8U7b9sowINgn23qaRdJvTP4HM33kKGndkMZDnF5vtJstIZykGHus7SbUnU0BnS/NAWJbnmTJYB15gSb2qYXYo6onroQL2ssTgz6PwQ6jUaFZ31p2aES877KQOpi4lJQ==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>Aw4ZJC86RVBbZnF8h5KdqHilY/9IYIIdsl40d19nvAuXgtvw3qJxeg6GzW2I1OPhaIwYFaTBDQbigI+7P9jpzDg/HTlfXKvCRFvGLh4P7CS8R6RS58mHsxQPqVDsqOexX+o/RpU/G2myLfJU44sV+TK6rsoV6L3vCX37c8cLWWQC0u1z1L8nbUFAc1fBQbGNaRaKmRFL5hf02W8J6alxoEmUuVZIqy6XJmMAwnBFCdZatsHhZaYizT6Ro1tq1VC/wp33KL4v5JqMUcS1df6CYPHt/6E+3UeYBbFeQZKgSzCIEOT2rkP8Ualr7eZeKXWkHlIpwbw3sRpLjoEI85V1MXqx5EeeGOhNA3KExLlqgOaDeNltVnTHOyTbWk3csU8XVyZ2h3DCK0lbe/vc/rhLX1XMntKXuakvDDQFHPFT11Kj5V7uWOEDw1mh9ahLsYDJ1VTeRJ2AxkbVNecVgVGQ4/EdDy6M78cHHo6FVXrDF5c=</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2009/xmlenc11#rsa-oaep",
+      "dataAlg": "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+      "digestUri": "http://www.w3.org/2001/04/xmlenc#sha256",
+      "mgfUri": "http://www.w3.org/2009/xmlenc11#mgf1sha256",
+      "digestHash": "sha256",
+      "mgfHash": "sha256"
+    },
+    {
+      "name": "oaep-aes128gcm",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep-aes128gcm\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>KF/+3YVkhzh3MUZcWQZ2KokMcn++HcccXCXChfNdYAzt/2Ixo/U6GoSMy1ylJWNgckmelTPbjCWOuM1E4QPUJu0/fkGOdGfAB8PLX/mPt60hTFD7u8veDho7AOSpQ5Vnwd2VOrmQRI8G3I6GJA7/8CKdcVJNMUzV3Wey43CiEIyeUok9csPmHGqNsF8tO8BxaugL7+DK0GytfGntflCRrZFtf2kO9QeAsi78lAgk07uuei9PR1m0eqxuXqpcABFDSS4sjY0rMpat/m/pVTp077RvlnyZvQFWloNUXYFi8vJ0i+1LJJQJx+9s51Pvcz0q+43DVbxG7qut1Y8LR12Saw==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>BxQhLjtIVWJvfImWWVJER/rPFRo24/oAMBrDLCXar6aD/OM5q0BKlG/OOR8yQamHhxyFsCRXCF0LpbA3uHTImhA1iUGj9NqfFIxF8+xnZ36BrEZAzzFKIurcaEzrABuI22107MCgOj0fH9ov/hxS5S6vE2FRRbpMBTKYSg4N0Ce0dhEjjsC33Dpvu0FU/k8V9jMRMTHOhNbyIk6VP+QCxcbx1yH04Do11OY6rsC9Vx5uZq1ubZL3Hj8mgKxGbHJhoGOZ+d8yd5IreAhjDRu6ZypiFMuF0vaQ8H0wkDA9iZxmyzFLOW3XKWnQIOvbs5A3rcaXeHxOS9/Jm6dTbTB9wQfivYu6vcNiE34Xlob7Mq0Q0WFRsjgtpC+fLr0qW+DADpnsICSJ99qVXWzRI7BzMYBlS1Polf+6uzmyJTfADyQ85hwPvgLi5dpqXRFqeM+hweufL0FWSEa/eDHJKxFg3pl0pJKWQOf1FptNRsqt2DwZm6ut20oRNkBzsw==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
+      "dataAlg": "http://www.w3.org/2009/xmlenc11#aes128-gcm",
+      "digestUri": "",
+      "mgfUri": "",
+      "digestHash": "sha1",
+      "mgfHash": "sha1"
+    },
+
+    {
+      "name": "oaep11-aes256gcm",
+      "xml": "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_oaep11-aes256gcm\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" Destination=\"https://sp.example.test/acs\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:EncryptedAssertion><xenc:EncryptedData Type=\"http://www.w3.org/2001/04/xmlenc#Element\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\"><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\"><ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/></xenc:EncryptionMethod><xenc:CipherData><xenc:CipherValue>LlnuUnw+3hoohqBiNyAEIah/ET+45kDSqOKTf9iCbT5QIi0AwDUXUMMXolg050enQp6qf58YEYw1UiFuw5H5DXVbNyTdPL1/mW3FMHqwtgV4SCCuTSPYIqwxA7ye2nSPea+gxBcw9WzViqjJMQA6r0Q4Vxkv4M5m4Gl4sHmLnrtW8LDiIojnU2OJ+5hZW0uLwypBsEm39dqpsCvokLuc8hZOvjJCLDlFH9JY3FsdhbeN4l1LH0ByHpv+lLhvsT3PwRIC4HjNw//QTUHyNaaFOqcEaCmo9tV5g/+6IqVAMIL3YK1831fxUcCgFpZwA/W9OC/e8SOmy/BRQlHtcJr6mQ==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>BxQhLjtIVWJvfImW2BoJ//x64m5WjWfzXoesXaLQMsa8TdKdIAri3LOnpYHphz/PRCQMswl9kbshxGZiT/JkisuPUaQGoTcPHCFRsV7+edsZokhkgShGZGBlxk5Rngs0TvBvzR9ZHV3Npo/KJW2g3fvWsobEriN9PelDUu+r9Hdact23qfhL2JoWQMBB20nS1pw0WnE+fhJV3GiS2vcgAuZJxju+UUJw9PlEGxtENtPrRrymlg+6lS60Ly5QIxkD0sCLGOPltWhu3DALwHqbs6G1Bq6CVD5rKiAIeHPWsgCZKvAvS7WadPD4CV9YMibNb3ngtlKhIweB65j9fpKK6pnciiavqZEB5PAE44o79bCicJuMN22CzQcq1UEJWp6+B60OKemxjZ/QyDirOPNF30FBjtefBR1qr75dlD8HO/87d0BEqEfhaK2l+uiISJIJ/YB1/Jwro3o2PNoZvlTKcRKdIKMSq0zMNl0HCAIICLvK8J9Kgd0Hie0LOw==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>",
+      "assertionXml": "<saml:Assertion ID=\"_assert_enc_vec\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><saml:Issuer>https://idp.example.test/metadata</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">ada@example.test</saml:NameID></saml:Subject></saml:Assertion>",
+      "keyAlg": "http://www.w3.org/2009/xmlenc11#rsa-oaep",
+      "dataAlg": "http://www.w3.org/2009/xmlenc11#aes256-gcm",
+      "digestUri": "http://www.w3.org/2001/04/xmlenc#sha256",
+      "mgfUri": "",
+      "digestHash": "sha256",
+      "mgfHash": "sha1"
+    }
+  ]
 } as const;
 
 export function samlVectors(): Vector[] {
@@ -141,6 +226,47 @@ export function samlVectors(): Vector[] {
         valid: true,
       },
     },
+    {
+      name: "saml.xml-normalization",
+      family: "saml",
+      bytes: DATA.normalizationInput,
+      parameters: { operation: "xml_c14n" },
+      source,
+      expected: { canonicalXml: DATA.normalizationCanonicalXml },
+    },
+    {
+      name: "saml.xml-signature-normalized",
+      family: "saml",
+      bytes: DATA.normalizedSignedXml,
+      parameters: {
+        operation: "xml_signature",
+        certPem: DATA.certPem,
+        nowSeconds: DATA.nowSeconds,
+      },
+      source,
+      expected: {
+        verified: true,
+        signatureValue: DATA.normalizedSignatureValue,
+        digestValue: DATA.normalizedDigestValue,
+      },
+    },
+    ...DATA.encryptionVectors.map((entry) => ({
+      name: `saml.xml-encryption.${entry.name}`,
+      family: "saml" as const,
+      bytes: entry.xml,
+      parameters: {
+        operation: "xml_encryption",
+        privateKeyPem: DATA.privateKeyPem,
+        encryptedKeyAlgorithm: entry.keyAlg,
+        dataAlgorithm: entry.dataAlg,
+      },
+      source,
+      expected: {
+        assertionXml: entry.assertionXml,
+        encryptedKeyAlgorithm: entry.keyAlg,
+        dataAlgorithm: entry.dataAlg,
+      },
+    })),
   ];
 }
 
@@ -181,7 +307,8 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
   const expected = vector.expected;
   const { xmlcrypto, xmldom } = loadXmlReference();
   if (operation === "xml_c14n") {
-    const doc = new xmldom.DOMParser().parseFromString(vector.bytes, "text/xml");
+    const input = vector.bytes.replace(/^\uFEFF/, "");
+    const doc = new xmldom.DOMParser().parseFromString(input, "text/xml");
     const canonical = new xmlcrypto.ExclusiveCanonicalization().process(
       doc.documentElement,
       { defaultNamespace: "" },
@@ -193,7 +320,8 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
   }
   if (operation === "xml_signature") {
     const cert = String(vector.parameters.certPem ?? "");
-    const doc = new xmldom.DOMParser().parseFromString(vector.bytes, "text/xml");
+    const xml = vector.bytes.replace(/^\uFEFF/, "");
+    const doc = new xmldom.DOMParser().parseFromString(xml, "text/xml");
     const signature = doc.getElementsByTagName("ds:Signature")[0];
     if (!signature) throw new Error(`saml signature missing for ${vector.name}`);
     const verifier = new xmlcrypto.SignedXml({
@@ -202,14 +330,14 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
       canonicalizationAlgorithm: "http://www.w3.org/2001/10/xml-exc-c14n#",
     });
     verifier.loadSignature(signature);
-    if (!verifier.checkSignature(vector.bytes)) {
+    if (!verifier.checkSignature(xml)) {
       throw new Error(`saml signature verification failed for ${vector.name}`);
     }
     const signatureValue = /<ds:SignatureValue>([^<]+)<\/ds:SignatureValue>/.exec(
-      vector.bytes,
+      xml,
     )?.[1];
     const digestValue = /<ds:DigestValue>([^<]+)<\/ds:DigestValue>/.exec(
-      vector.bytes,
+      xml,
     )?.[1];
     if (
       signatureValue !== expected.signatureValue ||
@@ -241,16 +369,39 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
     return "Node zlib + RSA-SHA256 redirect signature matched";
   }
   if (operation === "xml_encryption") {
-    const root = parseXml(vector.bytes);
+    const root = parseXml(vector.bytes.replace(/^\uFEFF/, ""));
     const encryptedKey = descendants(root, "EncryptedKey")[0];
     const encryptedData = descendants(root, "EncryptedData")[0];
     if (!encryptedKey || !encryptedData) {
       throw new Error(`saml encrypted assertion missing for ${vector.name}`);
     }
-    const encKeyMethod = directChildren(encryptedKey, "EncryptionMethod")[0];
+    const keyMethod = directChildren(encryptedKey, "EncryptionMethod")[0];
     const dataMethod = directChildren(encryptedData, "EncryptionMethod")[0];
-    const encKeyAlg = encKeyMethod?.getAttribute?.("Algorithm") ?? "";
+    const encKeyAlg = keyMethod?.getAttribute?.("Algorithm") ?? "";
     const dataAlg = dataMethod?.getAttribute?.("Algorithm") ?? "";
+    const digestMethod = directChildren(keyMethod, "DigestMethod")[0];
+    const mgfMethod = directChildren(keyMethod, "MGF")[0];
+    const digestUri = digestMethod?.getAttribute?.("Algorithm") ?? "";
+    const mgfUri = mgfMethod?.getAttribute?.("Algorithm") ?? "";
+    const digestMap: Record<string, string> = {
+      "http://www.w3.org/2000/09/xmldsig#sha1": "sha1",
+      "http://www.w3.org/2001/04/xmlenc#sha256": "sha256",
+      "http://www.w3.org/2001/04/xmldsig-more#sha384": "sha384",
+      "http://www.w3.org/2001/04/xmlenc#sha512": "sha512",
+      "": "sha1",
+    };
+    const mgfMap: Record<string, string> = {
+      "http://www.w3.org/2009/xmlenc11#mgf1sha1": "sha1",
+      "http://www.w3.org/2009/xmlenc11#mgf1sha256": "sha256",
+      "http://www.w3.org/2009/xmlenc11#mgf1sha384": "sha384",
+      "http://www.w3.org/2009/xmlenc11#mgf1sha512": "sha512",
+      "": "sha1",
+    };
+    const digestHash = digestMap[digestUri];
+    const mgfHash = mgfMap[mgfUri];
+    if (!digestHash || !mgfHash) {
+      throw new Error(`saml unsupported digest/mgf for ${vector.name}`);
+    }
     const encKeyCipher = descendants(encryptedKey, "CipherValue")[0]?.textContent?.trim() ?? "";
     const cipherData = directChildren(encryptedData, "CipherData")[0];
     const dataCipher = directChildren(cipherData, "CipherValue")[0]?.textContent?.trim() ?? "";
@@ -262,24 +413,55 @@ export async function verifySamlReference(vector: Vector): Promise<string> {
     ) {
       throw new Error(`saml encryption algorithms/cipher mismatch for ${vector.name}`);
     }
-    const cek = privateDecrypt(
-      {
-        key: String(vector.parameters.privateKeyPem ?? ""),
-        padding: constants.RSA_PKCS1_OAEP_PADDING,
-        oaepHash: "sha1",
-      },
-      Buffer.from(encKeyCipher, "base64"),
-    );
+    const keyPem = String(vector.parameters.privateKeyPem ?? "");
+    let cek: Buffer;
+    if (encKeyAlg === "http://www.w3.org/2001/04/xmlenc#rsa-1_5") {
+      cek = privateDecrypt(
+        { key: createPrivateKey(keyPem), padding: constants.RSA_PKCS1_PADDING },
+        Buffer.from(encKeyCipher, "base64"),
+      );
+    } else {
+      if (encKeyAlg === "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p" && mgfHash !== "sha1") {
+        throw new Error(`saml rsa-oaep-mgf1p MGF mismatch for ${vector.name}`);
+      }
+      cek = privateDecrypt(
+        {
+          key: createPrivateKey(keyPem),
+          padding: constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: digestHash,
+          mgf1Hash: mgfHash,
+        } as unknown as Parameters<typeof privateDecrypt>[0],
+        Buffer.from(encKeyCipher, "base64"),
+      );
+    }
     const cipherBytes = Buffer.from(dataCipher, "base64");
-    const decipher = createDecipheriv("aes-256-cbc", cek, cipherBytes.subarray(0, 16));
-    const plaintext = Buffer.concat([
-      decipher.update(cipherBytes.subarray(16)),
-      decipher.final(),
-    ]).toString("utf8");
+    let plaintext: string;
+    if (dataAlg.endsWith("-cbc")) {
+      const keyLen = dataAlg.includes("aes128") ? 16 : dataAlg.includes("aes192") ? 24 : 32;
+      if (cek.length !== keyLen) throw new Error(`saml AES key length mismatch for ${vector.name}`);
+      const decipher = createDecipheriv(`aes-${keyLen * 8}-cbc`, cek, cipherBytes.subarray(0, 16));
+      plaintext = Buffer.concat([
+        decipher.update(cipherBytes.subarray(16)),
+        decipher.final(),
+      ]).toString("utf8");
+    } else if (dataAlg.endsWith("-gcm")) {
+      const keyLen = dataAlg.includes("aes128") ? 16 : dataAlg.includes("aes192") ? 24 : 32;
+      if (cek.length !== keyLen) throw new Error(`saml AES key length mismatch for ${vector.name}`);
+      const nonce = cipherBytes.subarray(0, 12);
+      const tag = cipherBytes.subarray(cipherBytes.length - 16);
+      const decipher = createDecipheriv(`aes-${keyLen * 8}-gcm`, cek, nonce);
+      (decipher as unknown as { setAuthTag(value: Buffer): void }).setAuthTag(tag);
+      plaintext = Buffer.concat([
+        decipher.update(cipherBytes.subarray(12, cipherBytes.length - 16)),
+        decipher.final(),
+      ]).toString("utf8");
+    } else {
+      throw new Error(`saml unsupported data algorithm for ${vector.name}`);
+    }
     if (plaintext !== expected.assertionXml) {
       throw new Error(`saml encrypted assertion plaintext mismatch for ${vector.name}`);
     }
-    return "Node RSA-OAEP + AES-256-CBC decrypted assertion matched";
+    return "Node RSA-PKCS1/OAEP + AES-CBC/GCM decrypted assertion matched";
   }
   if (operation === "certificate") {
     const cert = new X509Certificate(vector.bytes);

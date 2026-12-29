@@ -563,6 +563,15 @@ it("runs the native probe and records every missing capability", async () => {
     "saml.redirect-binding",
     "saml.xml-encryption",
     "saml.certificate",
+    "saml.xml-normalization",
+    "saml.xml-signature-normalized",
+    "saml.xml-encryption.rsa15-aes128cbc",
+    "saml.xml-encryption.oaep-default-aes192cbc",
+    "saml.xml-encryption.oaep-sha256digest-aes256cbc",
+    "saml.xml-encryption.oaep11-sha256digest-mgfdefault-aes256cbc",
+    "saml.xml-encryption.oaep11-sha256digest-mgfsha256-aes256cbc",
+    "saml.xml-encryption.oaep-aes128gcm",
+    "saml.xml-encryption.oaep11-aes256gcm",
   ]) {
     const vector = byName(all, name);
     const result = runProbe(probePath, mutateExpected(vector));

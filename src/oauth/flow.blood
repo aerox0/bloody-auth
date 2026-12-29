@@ -4704,6 +4704,94 @@ pub fn oauth_sso_parse_state(
     }
 }
 
+/// Non-consuming RelayState inspection used only to resolve per-request
+/// error redirect targets/headers before the ACS flow consumes the state.
+pub fn oauth_sso_peek_state(
+    call: Call,
+    config: Config,
+    state: str,
+) -> Result<OAuthSsoState, OAuthSsoStateFailure> needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+} {
+    if config.store_state_strategy is StoreStateStrategy.Cookie {
+        return Result.Err(OAuthSsoStateFailure {
+            code: "state_invalid".clone(),
+            error_url: Option.None,
+            headers: Vec.new<Header>(),
+        })
+    }
+    let identifier: str = "auth-state:${state}".clone()
+    let found_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(find_verification_with_config(config.clone(), identifier.clone())?)
+    } catch {
+        _ => Result.Err(AuthError.new(.InvalidInput, 400u16, "state_invalid".clone(), "state invalid".clone())),
+    };
+    let found: Option<Verification> = match found_result {
+        .Ok(value) => value,
+        .Err(_) => return Result.Err(OAuthSsoStateFailure {
+            code: "internal_server_error".clone(),
+            error_url: Option.None,
+            headers: Vec.new<Header>(),
+        }),
+    };
+    let row: Verification = match found {
+        .Some(value) => value,
+        .None => return Result.Err(OAuthSsoStateFailure {
+            code: "state_mismatch".clone(),
+            error_url: Option.None,
+            headers: Vec.new<Header>(),
+        }),
+    };
+    let parsed: ParsedState = match oauth_parse_state_json(row.value.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(OAuthSsoStateFailure {
+            code: "internal_server_error".clone(),
+            error_url: Option.None,
+            headers: Vec.new<Header>(),
+        }),
+    };
+    match parsed.oauth_state.clone() {
+        .Some(value) => if value != state {
+            return Result.Err(OAuthSsoStateFailure {
+                code: "state_security_mismatch".clone(),
+                error_url: parsed.error_url.clone(),
+                headers: Vec.new<Header>(),
+            })
+        },
+        .None => (),
+    }
+    let now_ms: i64 = oauth_now_ms()
+    if parsed.expires_at < now_ms {
+        return Result.Err(OAuthSsoStateFailure {
+            code: "state_mismatch".clone(),
+            error_url: parsed.error_url.clone(),
+            headers: Vec.new<Header>(),
+        })
+    }
+    let headers: Vec<Header> = oauth_expire_cookie_headers(
+        config.clone(),
+        config.cookies.state_name.clone(),
+        config.cookies.state_attributes.clone(),
+    );
+    let normalized_error_url: Option<str> = match parsed.error_url.clone() {
+        .Some(value) => Option.Some(value),
+        .None => Option.Some(oauth_default_error_url(config.clone())),
+    };
+    Result.Ok(OAuthSsoState {
+        callback_url: parsed.callback_url.clone(),
+        error_url: normalized_error_url,
+        new_user_url: parsed.new_user_url.clone(),
+        request_sign_up: parsed.request_sign_up.clone(),
+        code_verifier: parsed.code_verifier.clone(),
+        id_token_nonce: parsed.id_token_nonce.clone(),
+        server_context_json: parsed.server_context.clone(),
+        headers: headers,
+    })
+}
+
 /// Complete an SSO OIDC sign-in through the shared OAuth account linking and
 /// session issuance path with SSO trust/selection semantics.
 pub fn oauth_sso_complete_authentication(

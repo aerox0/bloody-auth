@@ -5,6 +5,7 @@ import type {
   ProfileSsoConfig,
 } from "../harness/profile.js";
 import { defaultProfile } from "./default.js";
+import { OAUTH_TOKEN_TRUST_ROOTS_ENV } from "./oauth_token.js";
 
 export const SAML_TRUST_ROOTS_ENV = "BLOOD_TEST_SAML_CA_FILE";
 export const SAML_DNS_ENV = "BLOOD_TEST_DNS_RESOLVER";
@@ -247,4 +248,50 @@ export const samlConfiguredProfile: Profile = samlProfileFor({
       },
     },
   },
+});
+
+export const samlBackchannelProfile: Profile = {
+  ...samlProfile,
+  id: "saml-backchannel",
+  keys: { secret: randomBytes(32).toString("base64url") },
+  options: {
+    ...(samlProfile.options as Record<string, unknown>),
+    advanced: {
+      ...((samlProfile.options as Record<string, unknown>).advanced as Record<
+        string,
+        unknown
+      >),
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
+    },
+  } as ProfileOptions,
+  oauthProvider: {
+    loginPage: "/login",
+    consentPage: "/consent",
+    scopes: ["openid", "profile", "email", "offline_access"],
+    allowDynamicClientRegistration: true,
+    allowUnauthenticatedClientRegistration: true,
+    allowPublicClientPrelogin: true,
+    clientPrivileges: { enabled: true },
+  },
+  jwt: { jwks: {}, jwt: {} },
+  oauth: {
+    allowPrivateIps: true,
+    trustRootsEnv: OAUTH_TOKEN_TRUST_ROOTS_ENV,
+  },
+  admin: { defaultRole: "user" },
+  anonymous: {},
+};
+
+export const samlTrustEmailProfile: Profile = samlProfileFor({
+  id: "saml-trust-email",
+  sso: defaultSaml({ trustEmailVerified: true }),
+});
+
+export const samlSignedSloProfile: Profile = samlProfileFor({
+  id: "saml-signed-slo",
+  sso: defaultSaml(
+    {},
+    { wantLogoutRequestSigned: true, wantLogoutResponseSigned: true },
+  ),
 });

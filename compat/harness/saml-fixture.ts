@@ -360,12 +360,12 @@ export async function createSamlFixture(): Promise<SamlFixture> {
   ) => {
     const parsed = new URL(url);
     const params = new URLSearchParams();
-    for (const name of ["SAMLRequest", "RelayState"]) {
+    for (const name of ["SAMLRequest", "SAMLResponse", "RelayState"]) {
       const value = parsed.searchParams.get(name);
       if (value !== null) params.set(name, value);
     }
     params.set("SigAlg", algorithm);
-    const signed = `${parsed.origin}${parsed.pathname}?${params.toString()}`;
+    const signed = params.toString();
     const signer = createSign("RSA-SHA256");
     signer.update(signed);
     const signature = signer.sign(key, "base64");

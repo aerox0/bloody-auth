@@ -227,13 +227,24 @@ priv fn saml_parse_certs(pems: Vec<str>) -> Vec<SamlX509Cert> {
 
 pub fn sso_saml_sp_entity_id(config: std.json.Value) -> str {
     match saml_json_object(config.clone(), "spMetadata".clone()) {
-        .Some(sp) => match saml_json_str(sp, "entityID".clone()) {
-            .Some(value) => if value.is_empty() {
-                saml_json_str(config, "issuer".clone()) ?? "".clone()
-            } else {
-                value
-            },
-            .None => saml_json_str(config, "issuer".clone()) ?? "".clone(),
+        .Some(sp) => {
+            match saml_json_str(sp.clone(), "metadata".clone()) {
+                .Some(metadata) => if !metadata.is_empty() {
+                    match saml_parse_sp_metadata(metadata, SAML_DEFAULT_MAX_METADATA_SIZE) {
+                        .Ok(info) => return info.entity_id,
+                        .Err(_) => (),
+                    }
+                },
+                .None => (),
+            }
+            match saml_json_str(sp, "entityID".clone()) {
+                .Some(value) => if value.is_empty() {
+                    saml_json_str(config, "issuer".clone()) ?? "".clone()
+                } else {
+                    value
+                },
+                .None => saml_json_str(config, "issuer".clone()) ?? "".clone(),
+            }
         },
         .None => saml_json_str(config, "issuer".clone()) ?? "".clone(),
     }
@@ -496,7 +507,7 @@ priv fn saml_validate_config_algorithms(
             } else if normalized == "http://www.w3.org/2000/09/xmldsig#rsa-sha1".clone() {
                 if on_deprecated == "reject".clone() {
                     return Result.Err(saml_bad_request(
-                        "SAML_DEPRECATED_ALGORITHM".clone(),
+                        "SAML_DEPRECATED_CONFIG_ALGORITHM".clone(),
                         "SAML config uses deprecated signature algorithm: ${raw}. Consider using SHA-256 or stronger.".clone(),
                     ))
                 }
@@ -533,7 +544,7 @@ priv fn saml_validate_config_algorithms(
             } else if normalized == "http://www.w3.org/2000/09/xmldsig#sha1".clone() {
                 if on_deprecated == "reject".clone() {
                     return Result.Err(saml_bad_request(
-                        "SAML_DEPRECATED_ALGORITHM".clone(),
+                        "SAML_DEPRECATED_CONFIG_ALGORITHM".clone(),
                         "SAML config uses deprecated digest algorithm: ${raw}. Consider using SHA-256 or stronger.".clone(),
                     ))
                 }
@@ -999,24 +1010,121 @@ priv fn merge_saml_config_value(
     saml_json_parse(out) ?? .Null
 }
 
-pub fn sso_saml_boundary_changed(current: std.json.Value, updated: std.json.Value) -> bool {
-    // Compare identity/trust boundary fields (audience, issuer, IdP entity/SSO,
-    // SP entity/nameID/ACS/wantAssertionsSigned, trust anchors).
-    let fields: Vec<str> = [
-        "issuer".clone(), "audience".clone(), "identifierFormat".clone(),
-        "wantAssertionsSigned".clone(), "idpMetadata".clone(), "spMetadata".clone(),
-        "cert".clone(),
-    ].to_vec()
-    for field in fields {
-        let a: Option<std.json.Value> = saml_json_field(current.clone(), field.clone())
-        let b: Option<std.json.Value> = saml_json_field(updated.clone(), field.clone())
-        let a_text: str = match a { .Some(v) => v.encode(), .None => "null".clone() }
-        let b_text: str = match b { .Some(v) => v.encode(), .None => "null".clone() }
-        if a_text != b_text {
-            return true
-        }
+priv fn saml_boundary_snapshot(config: std.json.Value) -> Option<str> {
+    let idp: SamlIdpRuntime = match saml_idp_runtime(config.clone(), SAML_DEFAULT_MAX_METADATA_SIZE) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let sp_entity_id: str = sso_saml_sp_entity_id(config.clone())
+    let sp_name_id_format: str = saml_json_str(config.clone(), "identifierFormat".clone()) ?? "".clone()
+    let sp_post_services: str = "".clone()
+    let want_signed: bool = saml_json_bool(config.clone(), "wantAssertionsSigned".clone()) ?? false
+    match saml_json_object(config.clone(), "spMetadata".clone()) {
+        .Some(sp) => match saml_json_str(sp.clone(), "metadata".clone()) {
+            .Some(metadata) => if !metadata.is_empty() {
+                let parsed: Result<SamlSpMetadataInfo, str> = saml_parse_sp_metadata(metadata, SAML_DEFAULT_MAX_METADATA_SIZE)
+                let info: SamlSpMetadataInfo = match parsed {
+                    .Ok(value) => value,
+                    .Err(_) => return Option.None,
+                };
+                sp_entity_id = info.entity_id
+                if info.name_id_formats.len() > 0u64 {
+                    sp_name_id_format = info.name_id_formats[0u64].clone()
+                }
+                let mut_services: str = "".clone()
+                for service in info.post_acs_urls.clone() {
+                    if !mut_services.is_empty() {
+                        mut_services.push(",")
+                    }
+                    mut_services.push(service.clone())
+                }
+                sp_post_services = mut_services
+                want_signed = info.want_assertions_signed
+            },
+            .None => (),
+        },
+        .None => (),
     }
-    false
+    let out: str = "{}".clone()
+    let out: str = saml_json_set(out, "issuer".clone(), json_quote(saml_json_str(config.clone(), "issuer".clone()) ?? "".clone()))
+    let out: str = saml_json_set(out, "audience".clone(), json_quote(saml_json_str(config.clone(), "audience".clone()) ?? "".clone()))
+    let out: str = saml_json_set(out, "idpEntityId".clone(), json_quote(idp.entity_id.clone()))
+    let out: str = saml_json_set(out, "idpRedirectService".clone(), json_quote(idp.sso_redirect.clone() ?? "".clone()))
+    let out: str = saml_json_set(out, "idpPostService".clone(), json_quote(idp.sso_post.clone() ?? "".clone()))
+    let out: str = saml_json_set(out, "spEntityId".clone(), json_quote(sp_entity_id.clone()))
+    let out: str = saml_json_set(out, "spNameIDFormat".clone(), json_quote(sp_name_id_format.clone()))
+    let out: str = saml_json_set(out, "spPostServices".clone(), json_quote(sp_post_services.clone()))
+    let out: str = saml_json_set(out, "wantAssertionsSigned".clone(), if want_signed { "true".clone() } else { "false".clone() })
+    Option.Some(out)
+}
+
+pub fn sso_saml_boundary_changed(current: std.json.Value, updated: std.json.Value) -> bool {
+    // Compare effective identity-boundary fields only, matching upstream
+    // samlBoundaryChanges: certificate/key rotation and non-identity SP/IdP
+    // metadata updates are trust-anchor changes, not linked-account identity
+    // changes.
+    let left: Option<str> = saml_boundary_snapshot(current)
+    let right: Option<str> = saml_boundary_snapshot(updated)
+    match (left, right) {
+        (.Some(a), .Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+priv fn saml_redact_object_keys(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key: str = keys[mut_i].clone()
+                let item: std.json.Value = values[mut_i].clone()
+                mut_i += 1u64
+                if key == "privateKey".clone()
+                    || key == "privateKeyPass".clone()
+                    || key == "encPrivateKey".clone()
+                    || key == "encPrivateKeyPass".clone()
+                {
+                    continue
+                }
+                out_keys.push(key)
+                out_values.push(item)
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => .Null,
+    }
+}
+
+pub fn sso_saml_redact_private_keys(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key: str = keys[mut_i].clone()
+                let item: std.json.Value = values[mut_i].clone()
+                mut_i += 1u64
+                if key == "privateKey".clone()
+                    || key == "privateKeyPass".clone()
+                    || key == "encPrivateKey".clone()
+                    || key == "encPrivateKeyPass".clone()
+                {
+                    continue
+                }
+                out_keys.push(key.clone())
+                if key == "idpMetadata".clone() || key == "spMetadata".clone() {
+                    out_values.push(saml_redact_object_keys(item))
+                } else {
+                    out_values.push(item)
+                }
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => value,
+    }
 }
 
 pub fn sso_saml_sanitize_config_json(config: std.json.Value) -> str {
@@ -1129,6 +1237,9 @@ priv fn saml_parse_idp_metadata(xml: str, max_bytes: u64) -> Result<SamlIdpMetad
             if location.is_empty() {
                 continue
             }
+            if !saml_is_absolute_http_url(location.clone()) {
+                return Result.Err("Invalid SAML metadata endpoint URL".clone())
+            }
             if binding == SAML_BINDING_HTTP_REDIRECT.clone() && mut_sso_redirect is Option.None {
                 mut_sso_redirect = Option.Some(location)
             } else if binding == SAML_BINDING_HTTP_POST.clone() && mut_sso_post is Option.None {
@@ -1147,6 +1258,9 @@ priv fn saml_parse_idp_metadata(xml: str, max_bytes: u64) -> Result<SamlIdpMetad
             let location: str = saml_xml_attr(node, "Location".clone()) ?? "".clone()
             if location.is_empty() {
                 continue
+            }
+            if !saml_is_absolute_http_url(location.clone()) {
+                return Result.Err("Invalid SAML metadata endpoint URL".clone())
             }
             if binding == SAML_BINDING_HTTP_REDIRECT.clone() && mut_slo_redirect is Option.None {
                 mut_slo_redirect = Option.Some(location)
@@ -1220,6 +1334,28 @@ priv fn saml_idp_runtime(config: std.json.Value, max_metadata_size: u64) -> Resu
         }
     }
     if mut_sso_redirect is Option.None && mut_sso_post is Option.None {
+        match saml_json_field(idp.clone(), "singleSignOnService".clone()) {
+            .Some(.List { items }) => {
+                let mut_i: u64 = 0u64
+                while mut_i < items.len() {
+                    let item: std.json.Value = items[mut_i].clone()
+                    mut_i += 1u64
+                    let binding: str = saml_json_str(item.clone(), "Binding".clone()) ?? "".clone()
+                    let location: str = saml_json_str(item, "Location".clone()) ?? "".clone()
+                    if location.is_empty() {
+                        continue
+                    }
+                    if binding == SAML_BINDING_HTTP_REDIRECT.clone() && mut_sso_redirect is Option.None {
+                        mut_sso_redirect = Option.Some(location)
+                    } else if binding == SAML_BINDING_HTTP_POST.clone() && mut_sso_post is Option.None {
+                        mut_sso_post = Option.Some(location)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if mut_sso_redirect is Option.None && mut_sso_post is Option.None {
         match saml_json_str(config.clone(), "entryPoint".clone()) {
             .Some(entry) => if !entry.is_empty() {
                 mut_sso_redirect = Option.Some(entry)
@@ -1285,18 +1421,21 @@ pub fn sso_saml_sp_metadata_xml(
     let slo_url: str = "${base_url}/sso/saml2/sp/slo/${provider_id}".clone()
     let authn_signed: bool = saml_json_bool(config.clone(), "authnRequestsSigned".clone()) ?? false
     let identifier: Option<str> = saml_json_str(config.clone(), "identifierFormat".clone())
-    let out: str = "<EntityDescriptor entityID=\"${entity_id}\" xmlns=\"${SAML_NS_METADATA}\" xmlns:assertion=\"${SAML_NS_ASSERTION}\" xmlns:ds=\"${SAML_DSIG_NS}\"><SPSSODescriptor AuthnRequestsSigned=\"${if authn_signed { "true" } else { "false" }}\" WantAssertionsSigned=\"${if want_signed { "true" } else { "false" }}\" protocolSupportEnumeration=\"${SAML_NS_PROTOCOL}\">".clone()
+    let safe_entity_id: str = saml_escape_html(entity_id.clone())
+    let safe_slo_url: str = saml_escape_html(slo_url.clone())
+    let safe_acs_url: str = saml_escape_html(acs_url.clone())
+    let out: str = "<EntityDescriptor entityID=\"${safe_entity_id}\" xmlns=\"${SAML_NS_METADATA}\" xmlns:assertion=\"${SAML_NS_ASSERTION}\" xmlns:ds=\"${SAML_DSIG_NS}\"><SPSSODescriptor AuthnRequestsSigned=\"${if authn_signed { "true" } else { "false" }}\" WantAssertionsSigned=\"${if want_signed { "true" } else { "false" }}\" protocolSupportEnumeration=\"${SAML_NS_PROTOCOL}\">".clone()
     match identifier {
         .Some(format) => if !format.is_empty() {
-            out.push("<NameIDFormat>${format}</NameIDFormat>")
+            out.push("<NameIDFormat>${saml_escape_html(format)}</NameIDFormat>")
         },
         .None => (),
     }
     if settings.saml_enable_single_logout {
-        out.push("<SingleLogoutService Binding=\"${SAML_BINDING_HTTP_POST}\" Location=\"${slo_url}\"></SingleLogoutService>")
-        out.push("<SingleLogoutService Binding=\"${SAML_BINDING_HTTP_REDIRECT}\" Location=\"${slo_url}\"></SingleLogoutService>")
+        out.push("<SingleLogoutService Binding=\"${SAML_BINDING_HTTP_POST}\" Location=\"${safe_slo_url}\"></SingleLogoutService>")
+        out.push("<SingleLogoutService Binding=\"${SAML_BINDING_HTTP_REDIRECT}\" Location=\"${safe_slo_url}\"></SingleLogoutService>")
     }
-    out.push("<AssertionConsumerService index=\"0\" Binding=\"${SAML_BINDING_HTTP_POST}\" Location=\"${acs_url}\"></AssertionConsumerService></SPSSODescriptor></EntityDescriptor>")
+    out.push("<AssertionConsumerService index=\"0\" Binding=\"${SAML_BINDING_HTTP_POST}\" Location=\"${safe_acs_url}\"></AssertionConsumerService></SPSSODescriptor></EntityDescriptor>")
     Result.Ok(out)
 }
 
@@ -1425,18 +1564,57 @@ priv fn saml_append_query_params(base: str, params: Vec<KeyValue>) -> str {
         },
         .None => (),
     }
-    let sep: str = if mut_base.contains("?".clone()) { "&".clone() } else { "?".clone() }
-    let out: str = mut_base
-    out.push(sep)
-    let mut_first: bool = true
-    for param in params {
-        if !mut_first {
-            out.push("&")
+    let mut_query: str = "".clone()
+    let mut_has_query: bool = false
+    match find_char_index(mut_base.clone(), 63u8) {
+        .Some(qidx) => {
+            mut_has_query = true
+            mut_query = mut_base[qidx + 1u64..mut_base.len].clone()
+            mut_base = mut_base[0u64..qidx].clone()
+        },
+        .None => (),
+    }
+    let kept: Vec<str> = Vec.new<str>()
+    if !mut_query.is_empty() {
+        for pair in mut_query.split("&") {
+            if pair.is_empty() {
+                continue
+            }
+            let parts: Vec<str> = pair.splitn("=", 2u64)
+            let key: str = url_decode_component_simple(parts[0u64].clone())
+            let mut_replace: bool = false
+            for param in params.clone() {
+                if param.key == key {
+                    mut_replace = true
+                }
+            }
+            if !mut_replace {
+                kept.push(pair.clone())
+            }
         }
-        mut_first = false
-        out.push(url_search_params_encode(param.key.clone()))
-        out.push("=")
-        out.push(url_search_params_encode(param.value.clone()))
+    }
+    let out: str = mut_base
+    if kept.len() > 0u64 || params.len() > 0u64 {
+        out.push("?")
+        let mut_first: bool = true
+        for pair in kept {
+            if !mut_first {
+                out.push("&")
+            }
+            mut_first = false
+            out.push(pair)
+        }
+        for param in params {
+            if !mut_first {
+                out.push("&")
+            }
+            mut_first = false
+            out.push(url_search_params_encode(param.key.clone()))
+            out.push("=")
+            out.push(url_search_params_encode(param.value.clone()))
+        }
+    } else if mut_has_query {
+        out.push("?")
     }
     out.push(mut_fragment)
     out
@@ -1732,10 +1910,10 @@ pub fn sso_saml_sign_in(
     };
     let now_ms: i64 = oauthp_now_ms()
     let issue_instant: str = oauthp_iso_from_ms(now_ms)
-    let mut_xml: str = "<samlp:AuthnRequest xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${request_id}\" Version=\"2.0\" IssueInstant=\"${issue_instant}\" Destination=\"${entry_point}\" AssertionConsumerServiceURL=\"${acs_url}\" ProtocolBinding=\"${SAML_BINDING_HTTP_POST}\"><saml:Issuer>${sp_entity_id}</saml:Issuer>".clone()
+    let mut_xml: str = "<samlp:AuthnRequest xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${saml_escape_html(request_id.clone())}\" Version=\"2.0\" IssueInstant=\"${saml_escape_html(issue_instant.clone())}\" Destination=\"${saml_escape_html(entry_point.clone())}\" AssertionConsumerServiceURL=\"${saml_escape_html(acs_url.clone())}\" ProtocolBinding=\"${SAML_BINDING_HTTP_POST}\"><saml:Issuer>${saml_escape_html(sp_entity_id.clone())}</saml:Issuer>".clone()
     match saml_json_str(config.clone(), "identifierFormat".clone()) {
         .Some(format) => if !format.is_empty() {
-            mut_xml.push("<samlp:NameIDPolicy Format=\"${format}\" AllowCreate=\"true\"></samlp:NameIDPolicy>")
+            mut_xml.push("<samlp:NameIDPolicy Format=\"${saml_escape_html(format)}\" AllowCreate=\"true\"></samlp:NameIDPolicy>")
         },
         .None => (),
     }
@@ -3543,6 +3721,34 @@ pub fn sso_saml_handle_acs(call: Call) -> Reply needs {
         .None => return credential_error(400u16, "BAD_REQUEST".clone(), "SAMLResponse is required for POST requests".clone()),
     };
     let relay_state: Option<str> = saml_param_opt(params, "RelayState".clone())
+    let mut_relay_peek: Option<OAuthSsoState> = Option.None
+    let mut_state_headers: Vec<Header> = Vec.new<Header>()
+    match relay_state.clone() {
+        .Some(value) => {
+            let relay_config: Config = Config {
+                cookies: CookieSettings {
+                    state_name: "relay_state".clone(),
+                    ..call.config.cookies.clone()
+                },
+                skip_state_cookie_check: true,
+                ..call.config.clone()
+            };
+            match oauth_sso_peek_state(call.clone(), relay_config, value) {
+                .Ok(state) => {
+                    for header in state.headers.clone() {
+                        mut_state_headers.push(header.clone())
+                    }
+                    mut_relay_peek = Option.Some(state)
+                },
+                .Err(failure) => {
+                    for header in failure.headers {
+                        mut_state_headers.push(header.clone())
+                    }
+                },
+            }
+        },
+        .None => (),
+    }
     let outcome: Result<Reply, AuthError> = try {
         Result.Ok(sso_saml_process_acs_post(
             call.clone(),
@@ -3559,10 +3765,14 @@ pub fn sso_saml_handle_acs(call: Call) -> Reply needs {
             if err.status == 400u16 {
                 let config: Config = call.config.clone()
                 let mut_redirect: str = app_origin.clone()
+                let mut_candidates: Vec<Option<str>> = Vec.new<Option<str>>()
+                match mut_relay_peek.clone() {
+                    .Some(state) => mut_candidates.push(Option.Some(state.callback_url.clone())),
+                    .None => (),
+                }
                 match sso_resolve_provider(config.clone(), provider_id.clone()) {
                     .Some(provider) => match saml_config_from_row(provider) {
                         .Some(parsed_saml) => {
-                            let mut_candidates: Vec<Option<str>> = Vec.new<Option<str>>()
                             match saml_json_str(parsed_saml.clone(), "idpInitiatedCallbackUrl".clone()) {
                                 .Some(value) => if !value.is_empty() { mut_candidates.push(Option.Some(value)) },
                                 .None => (),
@@ -3575,17 +3785,32 @@ pub fn sso_saml_handle_acs(call: Call) -> Reply needs {
                                 .Some(value) => if !value.is_empty() { mut_candidates.push(Option.Some(value)) },
                                 .None => (),
                             }
-                            mut_redirect = saml_safe_redirect_url(
-                                call.clone(),
-                                mut_candidates,
-                                current_callback_path.clone(),
-                                app_origin.clone(),
-                            )
                         },
                         .None => (),
                     },
                     .None => (),
                 }
+                let saml_redirect_url: str = saml_safe_redirect_url(
+                    call.clone(),
+                    mut_candidates,
+                    current_callback_path.clone(),
+                    app_origin.clone(),
+                );
+                let mut_error_candidates: Vec<Option<str>> = Vec.new<Option<str>>()
+                match mut_relay_peek.clone() {
+                    .Some(state) => match state.error_url.clone() {
+                        .Some(value) => mut_error_candidates.push(Option.Some(value)),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                mut_error_candidates.push(Option.Some(saml_redirect_url.clone()))
+                mut_redirect = saml_safe_redirect_url(
+                    call.clone(),
+                    mut_error_candidates,
+                    current_callback_path.clone(),
+                    app_origin.clone(),
+                )
                 let raw_code: str = err.code.clone()
                 let code: str = if raw_code.is_empty()
                     || raw_code == "BAD_REQUEST".clone()
@@ -3600,7 +3825,7 @@ pub fn sso_saml_handle_acs(call: Call) -> Reply needs {
                     mut_redirect,
                     code,
                     Option.Some(err.message.clone()),
-                    Vec.new<Header>(),
+                    mut_state_headers,
                 )
             }
             return error_reply(err)
@@ -3820,6 +4045,54 @@ priv fn saml_signature_algorithm_uri(parsed_saml: std.json.Value) -> str {
     }
 }
 
+priv fn saml_provider_id_from_call(call: Call) -> str {
+    let mut_provider_id: str = "".clone()
+    for param in call.route_params.clone() {
+        if param.name == "providerId" {
+            mut_provider_id = param.value.clone()
+        }
+    }
+    if mut_provider_id.is_empty() && call.context.trusted && !call.input.trim().is_empty() {
+        match saml_json_parse(call.input.clone()) {
+            .Some(value) => {
+                match saml_json_str(value.clone(), "providerId".clone()) {
+                    .Some(found) => mut_provider_id = found,
+                    .None => match saml_json_field(value, "params".clone()) {
+                        .Some(params) => mut_provider_id = saml_json_str(params, "providerId".clone()) ?? "".clone(),
+                        .None => (),
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    if mut_provider_id.is_empty() {
+        let params: Vec<OAuthParam> = oauthp_params_from_query(call.query.clone())
+        match oauthp_params_get(params, "providerId".clone()) {
+            .Some(found) => mut_provider_id = found,
+            .None => (),
+        }
+    }
+    mut_provider_id
+}
+
+priv fn saml_delete_session_with_logout(config: Config, token: str) -> () needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Client,
+} {
+    if token.is_empty() {
+        return
+    }
+    let plans: Vec<OAuthLogoutPlan> = try {
+        delete_session_by_token_with_config(config.clone(), token)?
+    } catch {
+        _ => Vec.new<OAuthLogoutPlan>(),
+    };
+    oauth_token_deliver_logout_plans(config, plans);
+}
+
 pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -3827,18 +4100,13 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     CacheSigner,
     VerificationHooks,
     VerificationCleanup,
+    http.Client,
 } {
     let settings: SsoSettings = call.config.sso.clone()
     if !settings.saml_enable_single_logout {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Single Logout is not enabled".clone())
+        return credential_error(400u16, "SINGLE_LOGOUT_NOT_ENABLED".clone(), "Single Logout is not enabled".clone())
     }
-    let mut_provider_id: str = "".clone()
-    for param in call.route_params.clone() {
-        if param.name == "providerId" {
-            mut_provider_id = param.value.clone()
-        }
-    }
-    let provider_id: str = mut_provider_id
+    let provider_id: str = saml_provider_id_from_call(call.clone())
     let base_url: str = auth_base_url(call.config.clone())
     let app_origin: str = saml_url_origin(base_url.clone()) ?? "".clone()
     let slo_path: str = "${app_origin}/sso/saml2/sp/slo/${provider_id}".clone()
@@ -3879,11 +4147,11 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     }
     let provider: std.json.Value = match sso_resolve_provider(call.config.clone(), provider_id.clone()) {
         .Some(value) => value,
-        .None => return credential_error(404u16, "NOT_FOUND".clone(), "SAML provider not found".clone()),
+        .None => return credential_error(404u16, "SAML_PROVIDER_NOT_FOUND".clone(), "SAML provider not found".clone()),
     };
     let parsed_saml: std.json.Value = match saml_config_from_row(provider.clone()) {
         .Some(value) => value,
-        .None => return credential_error(404u16, "NOT_FOUND".clone(), "SAML provider not found".clone()),
+        .None => return credential_error(404u16, "SAML_PROVIDER_NOT_FOUND".clone(), "SAML provider not found".clone()),
     };
     let idp: SamlIdpRuntime = match saml_idp_runtime(parsed_saml.clone(), settings.saml_max_metadata_size) {
         .Ok(value) => value,
@@ -3897,26 +4165,19 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
         let decoded_result: Result<str, str> = saml_decode_binding_message(response_value, binding.clone())
         let xml: str = match decoded_result {
             .Ok(value) => value,
-            .Err(_) => return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone()),
+            .Err(_) => return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone()),
         };
         let doc: SamlXmlDoc = match saml_xml_parse(xml.clone(), settings.saml_max_response_size, SAML_XML_MAX_DEPTH) {
             .Ok(value) => value,
-            .Err(_) => return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone()),
+            .Err(_) => return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone()),
         };
         let root: SamlXmlNode = doc.nodes[doc.root].clone()
         if root.local != "LogoutResponse".clone() || root.ns != SAML_NS_PROTOCOL.clone() {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
         }
         let sig_count: u64 = saml_direct_signature_count(doc.clone(), doc.root)
         if sig_count > 1u64 {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
-        }
-        if sig_count == 1u64 {
-            if !saml_dsig_verify_node(doc.clone(), doc.root, idp.certs.clone(), now_s) {
-                return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
-            }
-        } else if settings.saml_want_logout_response_signed {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
         }
         if binding == "redirect".clone() {
             let (present, valid): (bool, bool) = saml_verify_redirect_binding(
@@ -3926,23 +4187,43 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
                 now_s,
             );
             if present && !valid {
-                return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
+                return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
             }
             if !present && settings.saml_want_logout_response_signed {
-                return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
+                return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
             }
         }
-        // StatusCode check.
-        let mut_status_code: str = "".clone()
+        if sig_count == 1u64 {
+            if !saml_dsig_verify_node(doc.clone(), doc.root, idp.certs.clone(), now_s) {
+                return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
+            }
+        } else if binding == "post".clone() && settings.saml_want_logout_response_signed {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
+        }
+        // StatusCode check: require exactly one Status/StatusCode with Success.
         let status_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), doc.root, "Status".clone(), SAML_NS_PROTOCOL.clone())
-        if status_nodes.len() >= 1u64 {
-            let code_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), status_nodes[0u64].clone(), "StatusCode".clone(), SAML_NS_PROTOCOL.clone())
-            if code_nodes.len() >= 1u64 {
-                mut_status_code = saml_xml_attr(doc.nodes[code_nodes[0u64].clone()].clone(), "Value".clone()) ?? "".clone()
-            }
+        if status_nodes.len() != 1u64 {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
         }
-        if !mut_status_code.is_empty() && mut_status_code != SAML_STATUS_SUCCESS.clone() {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutResponse".clone())
+        let code_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), status_nodes[0u64].clone(), "StatusCode".clone(), SAML_NS_PROTOCOL.clone())
+        if code_nodes.len() != 1u64 {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
+        }
+        let status_code: str = match saml_xml_attr(doc.nodes[code_nodes[0u64].clone()].clone(), "Value".clone()) {
+            .Some(value) => value,
+            .None => return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone()),
+        };
+        if status_code != SAML_STATUS_SUCCESS.clone() {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
+        }
+        // LogoutResponse Issuer must match the configured IdP entity ID.
+        let issuer_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), doc.root, "Issuer".clone(), SAML_NS_ASSERTION.clone())
+        if issuer_nodes.len() != 1u64 {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
+        }
+        let response_issuer: str = saml_xml_text(doc.clone(), issuer_nodes[0u64].clone()).trim().clone()
+        if response_issuer != idp.entity_id {
+            return credential_error(400u16, "INVALID_LOGOUT_RESPONSE".clone(), "Invalid LogoutResponse".clone())
         }
         let in_response_to: str = saml_xml_attr(root, "InResponseTo".clone()) ?? "".clone()
         if !in_response_to.is_empty() {
@@ -3966,26 +4247,19 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     let decoded_result: Result<str, str> = saml_decode_binding_message(request_value, binding.clone())
     let xml: str = match decoded_result {
         .Ok(value) => value,
-        .Err(_) => return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone()),
+        .Err(_) => return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone()),
     };
     let doc: SamlXmlDoc = match saml_xml_parse(xml.clone(), settings.saml_max_response_size, SAML_XML_MAX_DEPTH) {
         .Ok(value) => value,
-        .Err(_) => return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone()),
+        .Err(_) => return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone()),
     };
     let root: SamlXmlNode = doc.nodes[doc.root].clone()
     if root.local != "LogoutRequest".clone() || root.ns != SAML_NS_PROTOCOL.clone() {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
+        return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
     }
     let sig_count: u64 = saml_direct_signature_count(doc.clone(), doc.root)
     if sig_count > 1u64 {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
-    }
-    if sig_count == 1u64 {
-        if !saml_dsig_verify_node(doc.clone(), doc.root, idp.certs.clone(), now_s) {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
-        }
-    } else if settings.saml_want_logout_request_signed {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
+        return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
     }
     if binding == "redirect".clone() {
         let (present, valid): (bool, bool) = saml_verify_redirect_binding(
@@ -3995,11 +4269,18 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
             now_s,
         );
         if present && !valid {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
+            return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
         }
         if !present && settings.saml_want_logout_request_signed {
-            return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
+            return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
         }
+    }
+    if sig_count == 1u64 {
+        if !saml_dsig_verify_node(doc.clone(), doc.root, idp.certs.clone(), now_s) {
+            return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
+        }
+    } else if binding == "post".clone() && settings.saml_want_logout_request_signed {
+        return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
     }
     let mut_name_id: str = "".clone()
     let name_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), doc.root, "NameID".clone(), SAML_NS_ASSERTION.clone())
@@ -4007,7 +4288,7 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
         mut_name_id = saml_xml_text(doc.clone(), name_nodes[0u64].clone()).trim().clone()
     }
     if mut_name_id.is_empty() {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Invalid LogoutRequest".clone())
+        return credential_error(400u16, "INVALID_LOGOUT_REQUEST".clone(), "Invalid LogoutRequest".clone())
     }
     let mut_session_index: str = "".clone()
     let session_nodes: Vec<u64> = saml_xml_child_elements(doc.clone(), doc.root, "SessionIndex".clone(), SAML_NS_PROTOCOL.clone())
@@ -4031,11 +4312,7 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
                         || stored_index.is_empty()
                         || mut_session_index == stored_index
                     if index_ok && !session_token.is_empty() {
-                        let _ = try {
-                            delete_session_by_token_with_config(call.config.clone(), session_token.clone())?
-                        } catch {
-                            _ => Vec.new<OAuthLogoutPlan>(),
-                        };
+                        saml_delete_session_with_logout(call.config.clone(), session_token.clone())
                         saml_delete_verification(
                             call.config.clone(),
                             "${SAML_SESSION_BY_ID_PREFIX}${session_id}".clone(),
@@ -4051,11 +4328,7 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     let current_pair: (Option<SessionContext>, Vec<Header>) = optional_session_context(call.clone())
     match current_pair.0 {
         .Some(ctx) => {
-            let _ = try {
-                delete_session_by_token_with_config(call.config.clone(), ctx.session.token.clone())?
-            } catch {
-                _ => Vec.new<OAuthLogoutPlan>(),
-            };
+            saml_delete_session_with_logout(call.config.clone(), ctx.session.token.clone())
         },
         .None => (),
     }
@@ -4074,8 +4347,8 @@ pub fn sso_saml_handle_slo(call: Call) -> Reply needs {
     };
     let request_id: str = saml_xml_attr(root, "ID".clone()) ?? "".clone()
     let sp_entity_id: str = sso_saml_sp_entity_id(parsed_saml.clone())
-    let in_response_attr: str = if request_id.is_empty() { "".clone() } else { " InResponseTo=\"${request_id}\"".clone() }
-    let response_xml: str = "<samlp:LogoutResponse xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${response_id}\" Version=\"2.0\" IssueInstant=\"${oauthp_iso_from_ms(now_ms)}\" Destination=\"${destination}\"${in_response_attr}><saml:Issuer>${sp_entity_id}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${SAML_STATUS_SUCCESS}\"></samlp:StatusCode></samlp:Status></samlp:LogoutResponse>".clone()
+    let in_response_attr: str = if request_id.is_empty() { "".clone() } else { " InResponseTo=\"${saml_escape_html(request_id.clone())}\"".clone() }
+    let response_xml: str = "<samlp:LogoutResponse xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${saml_escape_html(response_id.clone())}\" Version=\"2.0\" IssueInstant=\"${oauthp_iso_from_ms(now_ms)}\" Destination=\"${saml_escape_html(destination.clone())}\"${in_response_attr}><saml:Issuer>${saml_escape_html(sp_entity_id.clone())}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${SAML_STATUS_SUCCESS}\"></samlp:StatusCode></samlp:Status></samlp:LogoutResponse>".clone()
     let headers: Vec<Header> = expire_session_headers(call.config.cookies.clone())
     if binding == "post".clone() {
         let encoded: str = saml_b64_encode(std.bytes.of_str(response_xml).view_of())
@@ -4120,10 +4393,11 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
     CacheSigner,
     VerificationHooks,
     VerificationCleanup,
+    http.Client,
 } {
     let settings: SsoSettings = call.config.sso.clone()
     if !settings.saml_enable_single_logout {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "Single Logout is not enabled".clone())
+        return credential_error(400u16, "SINGLE_LOGOUT_NOT_ENABLED".clone(), "Single Logout is not enabled".clone())
     }
     let session_pair: Result<(SessionContext, Vec<Header>), Reply> = require_session_context(call.clone(), .Session)
     let ctx: SessionContext = match session_pair {
@@ -4138,27 +4412,21 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
         .Some(value) => if value.is_empty() { auth_base_url(call.config.clone()) } else { value },
         .None => auth_base_url(call.config.clone()),
     };
-    let mut_provider_id: str = "".clone()
-    for param in call.route_params.clone() {
-        if param.name == "providerId" {
-            mut_provider_id = param.value.clone()
-        }
-    }
-    let provider_id: str = mut_provider_id
+    let provider_id: str = saml_provider_id_from_call(call.clone())
     let provider: std.json.Value = match sso_resolve_provider(call.config.clone(), provider_id.clone()) {
         .Some(value) => value,
-        .None => return credential_error(404u16, "NOT_FOUND".clone(), "SAML provider not found".clone()),
+        .None => return credential_error(404u16, "SAML_PROVIDER_NOT_FOUND".clone(), "SAML provider not found".clone()),
     };
     let parsed_saml: std.json.Value = match saml_config_from_row(provider.clone()) {
         .Some(value) => value,
-        .None => return credential_error(404u16, "NOT_FOUND".clone(), "SAML provider not found".clone()),
+        .None => return credential_error(404u16, "SAML_PROVIDER_NOT_FOUND".clone(), "SAML provider not found".clone()),
     };
     let idp: SamlIdpRuntime = match saml_idp_runtime(parsed_saml.clone(), settings.saml_max_metadata_size) {
         .Ok(value) => value,
         .Err(err) => return error_reply(err),
     };
     if idp.slo_redirect is Option.None && idp.slo_post is Option.None {
-        return credential_error(400u16, "BAD_REQUEST".clone(), "IdP does not support Single Logout Service".clone())
+        return credential_error(400u16, "IDP_SLO_NOT_SUPPORTED".clone(), "IdP does not support Single Logout Service".clone())
     }
     let session: Session = ctx.session.clone()
     let lookup_key: str = "${SAML_SESSION_BY_ID_PREFIX}${session.id}".clone()
@@ -4239,17 +4507,17 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
     let sp_entity_id: str = sso_saml_sp_entity_id(parsed_saml.clone())
     let now_ms: i64 = oauthp_now_ms()
     let session_index_xml: str = match mut_session_index.clone() {
-        .Some(value) => "<samlp:SessionIndex>${value}</samlp:SessionIndex>".clone(),
+        .Some(value) => "<samlp:SessionIndex>${saml_escape_html(value)}</samlp:SessionIndex>".clone(),
         .None => "".clone(),
     };
-    let request_xml: str = "<samlp:LogoutRequest xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${logout_id}\" Version=\"2.0\" IssueInstant=\"${oauthp_iso_from_ms(now_ms)}\" Destination=\"${destination}\"><saml:Issuer>${sp_entity_id}</saml:Issuer><saml:NameID>${name_id}</saml:NameID>${session_index_xml}</samlp:LogoutRequest>".clone()
+    let request_xml: str = "<samlp:LogoutRequest xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${saml_escape_html(logout_id.clone())}\" Version=\"2.0\" IssueInstant=\"${oauthp_iso_from_ms(now_ms)}\" Destination=\"${saml_escape_html(destination.clone())}\"><saml:Issuer>${saml_escape_html(sp_entity_id.clone())}</saml:Issuer><saml:NameID>${saml_escape_html(name_id.clone())}</saml:NameID>${session_index_xml}</saml:LogoutRequest>".clone()
     let sp_key: Option<str> = saml_sp_signing_key(parsed_saml.clone())
     let sig_alg: str = saml_signature_algorithm_uri(parsed_saml.clone())
     let redirect_url: Result<str, AuthError> = saml_redirect_url_with_message(
         destination,
         "SAMLRequest".clone(),
         request_xml,
-        Option.None,
+        Option.Some(callback_url.clone()),
         sp_key,
         sig_alg,
     );
@@ -4280,11 +4548,7 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
         .None => (),
     }
     saml_delete_verification(call.config.clone(), lookup_key)
-    let _ = try {
-        delete_session_by_token_with_config(call.config.clone(), session.token.clone())?
-    } catch {
-        _ => Vec.new<OAuthLogoutPlan>(),
-    };
+    saml_delete_session_with_logout(call.config.clone(), session.token.clone())
     let headers: Vec<Header> = expire_session_headers(call.config.cookies.clone())
     oauth_redirect_reply(location, headers)
 }

@@ -124,6 +124,48 @@ priv fn saml_xml_find_from(input: str, start: u64, needle: str) -> Option<u64> {
     Option.None
 }
 
+priv fn saml_xml_normalize_input(input: str) -> str {
+    let start: u64 = if input.len >= 3u64
+        && input.byte(0u64) == 0xefu8
+        && input.byte(1u64) == 0xbbu8
+        && input.byte(2u64) == 0xbfu8
+    {
+        3u64
+    } else {
+        0u64
+    };
+    let out: str = ""
+    let mut_i: u64 = start
+    while mut_i < input.len {
+        let b: u8 = input.byte(mut_i)
+        if b == 13u8 {
+            out.push("\n".clone())
+            if mut_i + 1u64 < input.len && input.byte(mut_i + 1u64) == 10u8 {
+                mut_i += 1u64
+            }
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
+priv fn saml_xml_normalize_attr_whitespace(raw: str) -> str {
+    let out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < raw.len {
+        let b: u8 = raw.byte(mut_i)
+        if b == 9u8 || b == 10u8 || b == 13u8 {
+            std.text.push_byte(mut out, 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
 priv fn saml_xml_decode_entities(raw: str) -> Result<str, str> {
     let out: str = ""
     let i: u64 = 0u64
@@ -318,6 +360,7 @@ priv fn saml_xml_parse_element(
     let qname: str = name_result.0
     parser.pos = name_result.1
     let attrs: Vec<SamlXmlAttr> = Vec.new<SamlXmlAttr>()
+    let seen_attr_names: Vec<str> = Vec.new<str>()
     let ns_decls: Vec<SamlXmlNsDecl> = Vec.new<SamlXmlNsDecl>()
     let mut_self_closing: bool = false
     loop {
@@ -345,6 +388,10 @@ priv fn saml_xml_parse_element(
         }
         let attr_name_result: (str, u64) = saml_xml_read_name(parser.clone())?
         let attr_name: str = attr_name_result.0
+        if seen_attr_names.contains(attr_name.clone()) {
+            return Result.Err("XML duplicate attribute".clone())
+        }
+        seen_attr_names.push(attr_name.clone())
         parser.pos = saml_xml_skip_space(parser.input.clone(), attr_name_result.1)
         if parser.pos >= parser.input.len || parser.input.byte(parser.pos) != 61u8 {
             return Result.Err("XML attribute is missing '='".clone())
@@ -370,7 +417,8 @@ priv fn saml_xml_parse_element(
         }
         let raw_value: str = parser.input[value_start..parser.pos].clone()
         parser.pos += 1u64
-        let value: str = saml_xml_decode_entities(raw_value)?;
+        let normalized_raw: str = saml_xml_normalize_attr_whitespace(raw_value)
+        let value: str = saml_xml_decode_entities(normalized_raw)?;
         if attr_name == "xmlns" {
             ns_decls.push(SamlXmlNsDecl { prefix: "".clone(), uri: value })
         } else if attr_name.starts_with("xmlns:".clone()) {
@@ -381,29 +429,26 @@ priv fn saml_xml_parse_element(
             ns_decls.push(SamlXmlNsDecl { prefix: prefix, uri: value })
         } else {
             let parts: (str, str) = saml_xml_split_qname(attr_name.clone())
-            let mut_attr_ns: str = ""
-            if !parts.0.is_empty() {
-                match saml_xml_scope_lookup(scope.clone(), parts.0.clone()) {
-                    .Some(uri) => mut_attr_ns = uri,
-                    .None => match saml_xml_scope_lookup(
-                        saml_xml_scope_extend(scope.clone(), ns_decls.clone()),
-                        parts.0.clone(),
-                    ) {
-                        .Some(uri) => mut_attr_ns = uri,
-                        .None => return Result.Err("XML attribute namespace is unbound".clone()),
-                    },
-                }
-            }
             attrs.push(SamlXmlAttr {
                 name: attr_name,
                 prefix: parts.0,
                 local: parts.1,
-                ns: mut_attr_ns,
+                ns: "".clone(),
                 value: value,
             })
         }
     }
     let element_scope: SamlXmlScope = saml_xml_scope_extend(scope, ns_decls.clone())
+    let mut_attr_i: u64 = 0u64
+    while mut_attr_i < attrs.len() {
+        if !attrs[mut_attr_i].prefix.is_empty() {
+            match saml_xml_scope_lookup(element_scope.clone(), attrs[mut_attr_i].prefix.clone()) {
+                .Some(uri) => attrs[mut_attr_i].ns = uri,
+                .None => return Result.Err("XML attribute namespace is unbound".clone()),
+            }
+        }
+        mut_attr_i += 1u64
+    }
     let parts: (str, str) = saml_xml_split_qname(qname.clone())
     let mut_element_ns: str = ""
     match saml_xml_scope_lookup(element_scope.clone(), parts.0.clone()) {
@@ -525,17 +570,18 @@ pub fn saml_xml_parse(
     max_bytes: u64,
     max_depth: u64,
 ) -> Result<SamlXmlDoc, str> {
-    if input.is_empty() || input.len > max_bytes {
+    let normalized_input: str = saml_xml_normalize_input(input)
+    if normalized_input.is_empty() || normalized_input.len > max_bytes {
         return Result.Err("XML document is empty or exceeds size limit".clone())
     }
     // Reject DTD/ENTITY declarations and other declarations early.
-    if input.contains("<!DOCTYPE".clone()) || input.contains("<!ENTITY".clone())
-        || input.contains("<!ELEMENT".clone()) || input.contains("<!ATTLIST".clone())
+    if normalized_input.contains("<!DOCTYPE".clone()) || normalized_input.contains("<!ENTITY".clone())
+        || normalized_input.contains("<!ELEMENT".clone()) || normalized_input.contains("<!ATTLIST".clone())
     {
         return Result.Err("XML DTD declarations are not allowed".clone())
     }
     let mut_parser: SamlXmlParser = SamlXmlParser {
-        input: input.clone(),
+        input: normalized_input.clone(),
         pos: 0u64,
         nodes: Vec.new<SamlXmlNode>(),
         max_depth: max_depth,
@@ -544,7 +590,11 @@ pub fn saml_xml_parse(
     // Allow one leading XML declaration, reject any other processing instruction.
     mut_parser.pos = saml_xml_skip_space(mut_parser.input.clone(), mut_parser.pos)
     if saml_xml_starts_with_at(mut_parser.input.clone(), mut_parser.pos, "<?xml".clone()) {
-        match saml_xml_find_from(mut_parser.input.clone(), mut_parser.pos + 5u64, "?>".clone()) {
+        let after_name: u64 = mut_parser.pos + 5u64
+        if after_name >= mut_parser.input.len || !saml_xml_is_space(mut_parser.input.byte(after_name)) {
+            return Result.Err("XML processing instruction is not allowed".clone())
+        }
+        match saml_xml_find_from(mut_parser.input.clone(), after_name, "?>".clone()) {
             .Some(end) => mut_parser.pos = end + 2u64,
             .None => return Result.Err("XML declaration is not terminated".clone()),
         }
