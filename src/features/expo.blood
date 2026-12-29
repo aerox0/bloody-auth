@@ -1,0 +1,762 @@
+namespace bloody_auth
+
+// Expo feature implementing the pinned Better Auth v1.7.31 `@better-auth/expo`
+// server plugin:
+// - `expo_on_request`: copies `expo-origin` into `Origin` when `Origin` is
+//   absent and `disable_origin_override` is false (explicit `Origin` always
+//   wins over `expo-origin`).
+// - `expo_after_reply`:
+//   1. Records trusted HTTPS SSO authorization origins issued by `/sign-in/sso`
+//      under `expo-authorization-origin:<state>` (10-minute TTL).
+//   2. Appends `cookie=<Set-Cookie>` query param to trusted non-HTTP(S)
+//      custom-scheme redirects on `/callback*`, `/magic-link/verify*` and
+//      `/verify-email*` (skipping `/oauth-proxy-callback` and NEVER injecting
+//      cookies into untrusted custom-scheme redirects).
+// - `GET /expo-authorization-proxy`: validates HTTPS external provider
+//   authorization URLs (rejecting fragments, malformed URLs, non-HTTPS,
+//   same-origin, missing state, and unconfigured/unissued origins) and sets
+//   `oauth_state` (10 min unsigned) or `state` (5 min signed, only when the
+//   server holds a live `auth-state:<state>` record) before 302 redirect.
+
+pub const EXPO_ISSUED_ORIGIN_PREFIX: str = "expo-authorization-origin:"
+pub const EXPO_ISSUED_ORIGIN_TTL_SECONDS: u64 = 600u64
+pub const EXPO_OAUTH_STATE_MAX_AGE_SECONDS: u64 = 600u64
+pub const EXPO_STATE_MAX_AGE_SECONDS: u64 = 300u64
+
+pub fn expo_issued_origin_identifier(state: str) -> str {
+    "${EXPO_ISSUED_ORIGIN_PREFIX}${state}"
+}
+
+priv fn expo_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn expo_message_reply(status: u16, message: str) -> Reply {
+    let body: str = "{\"message\":${json_quote(message)}}"
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn expo_find_header(headers: Vec<Header>, name: str) -> Option<str> {
+    for header in headers {
+        if header.name.eq_ignore_ascii_case(name.clone()) {
+            return Option.Some(header.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn expo_url_scheme_lower(href: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < href.len {
+        if href.byte(i) == 58u8 {
+            if i == 0u64 {
+                return Option.None
+            }
+            let out: str = ""
+            let j: u64 = 0u64
+            while j < i {
+                let b: u8 = href.byte(j)
+                let lower: u8 = if b >= 65u8 && b <= 90u8 {
+                    b + 32u8
+                } else {
+                    b
+                };
+                std.text.push_byte(mut out, lower)
+                j += 1u64
+            }
+            return Option.Some(out)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn expo_decode_form(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn expo_query_param_first(query: str, target_key: str) -> Option<str> {
+    if query.is_empty() {
+        return Option.None
+    }
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = expo_decode_form(pair[0u64].clone())
+        if key == target_key {
+            let value: str = if pair.len() > 1u64 {
+                expo_decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            };
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+priv fn expo_url_query_string(url_text: str) -> str {
+    let mut_end: u64 = url_text.len
+    let mut_i: u64 = 0u64
+    while mut_i < url_text.len {
+        if url_text.byte(mut_i) == 35u8 {
+            mut_end = mut_i
+            break
+        }
+        mut_i += 1u64
+    }
+    let mut_q: Option<u64> = Option.None
+    let mut_j: u64 = 0u64
+    while mut_j < mut_end {
+        if url_text.byte(mut_j) == 63u8 {
+            mut_q = Option.Some(mut_j)
+            break
+        }
+        mut_j += 1u64
+    }
+    match mut_q {
+        .Some(pos) => url_text[pos + 1u64..mut_end].clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Replace or append a single query parameter on a parsed URL string, matching
+/// WHATWG `URL.searchParams.set(key, value); url.toString()`.
+pub fn expo_set_url_query_param(url_text: str, key: str, value: str) -> Option<str> {
+    let parsed: std.url.Url = try {
+        std.url.parse(url_text)?
+    } catch {
+        _ => return Option.None,
+    };
+    let href: str = parsed.href()
+    let mut_hash_at: Option<u64> = Option.None
+    let mut_i: u64 = 0u64
+    while mut_i < href.len {
+        if href.byte(mut_i) == 35u8 {
+            mut_hash_at = Option.Some(mut_i)
+            break
+        }
+        mut_i += 1u64
+    }
+    let (before_hash, fragment): (str, str) = match mut_hash_at {
+        .Some(at) => (href[0u64..at].clone(), href[at..href.len].clone()),
+        .None => (href, "".clone()),
+    };
+    let mut_q_at: Option<u64> = Option.None
+    let mut_j: u64 = 0u64
+    while mut_j < before_hash.len {
+        if before_hash.byte(mut_j) == 63u8 {
+            mut_q_at = Option.Some(mut_j)
+            break
+        }
+        mut_j += 1u64
+    }
+    let (base_part, existing_query): (str, str) = match mut_q_at {
+        .Some(at) => (
+            before_hash[0u64..at].clone(),
+            before_hash[at + 1u64..before_hash.len].clone(),
+        ),
+        .None => (before_hash, "".clone()),
+    };
+    let encoded_pair: str =
+        "${url_search_params_encode(key.clone())}=${url_search_params_encode(value)}"
+    let params: Vec<str> = Vec.new<str>()
+    let mut_replaced: bool = false
+    if !existing_query.is_empty() {
+        for part in existing_query.split("&") {
+            if part.is_empty() {
+                continue
+            }
+            let pair: Vec<str> = part.splitn("=", 2u64)
+            let k: str = expo_decode_form(pair[0u64].clone())
+            if k == key {
+                if !mut_replaced {
+                    params.push(encoded_pair.clone())
+                    mut_replaced = true
+                }
+            } else {
+                let v: str = if pair.len() > 1u64 {
+                    expo_decode_form(pair[1u64].clone())
+                } else {
+                    "".clone()
+                };
+                params.push(
+                    "${url_search_params_encode(k)}=${url_search_params_encode(v)}",
+                )
+            }
+        }
+    }
+    if !mut_replaced {
+        params.push(encoded_pair)
+    }
+    let joined: str = std.text.join(params, "&")
+    Option.Some("${base_part}?${joined}${fragment}")
+}
+
+priv fn expo_expiry_iso(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts,
+    };
+    format_iso_millis(added)
+}
+
+priv fn expo_verification_is_expired(row: Verification) -> bool needs { std.sys.Clock } {
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match session_timestamp_ms(row.expires_at.clone()) {
+        .Some(expires_ms) => expires_ms < now_ms,
+        .None => true,
+    }
+}
+
+priv fn expo_base_origin(config: Config) -> Option<str> {
+    let parsed: std.url.Url = try {
+        std.url.parse(config.origin.clone())?
+    } catch {
+        _ => return Option.None,
+    };
+    let origin: str = parsed.origin()
+    if origin == "null" {
+        Option.None
+    } else {
+        Option.Some(origin)
+    }
+}
+
+/// Before-request hook matching upstream `@better-auth/expo` `onRequest`:
+/// copies `expo-origin` into `Origin` only when `expo` is enabled,
+/// `disable_origin_override` is false, and no explicit `Origin` header is set.
+pub fn expo_on_request(config: Config, call: Call) -> Call {
+    if !config.features.expo
+        || !config.expo.enabled
+        || config.expo.disable_origin_override
+    {
+        return call.clone()
+    }
+    match call.origin.clone() {
+        .Some(existing) => if !existing.is_empty() {
+            return call.clone()
+        },
+        .None => (),
+    }
+    let expo_origin: str = match expo_find_header(
+        call.headers.clone(),
+        "expo-origin".clone(),
+    ) {
+        .Some(value) => if value.is_empty() {
+            return call.clone()
+        } else {
+            value
+        },
+        .None => return call.clone(),
+    };
+    let out: Call = call.clone()
+    out.origin = Option.Some(expo_origin.clone())
+    let out_headers: Vec<Header> = Vec.new<Header>()
+    for header in call.headers {
+        if !header.name.eq_ignore_ascii_case("origin".clone()) {
+            out_headers.push(header.clone())
+        }
+    }
+    out_headers.push(Header {
+        name: "Origin".clone(),
+        value: expo_origin,
+    })
+    out.headers = out_headers
+    out
+}
+
+priv fn expo_after_sso_sign_in(
+    call: Call,
+    reply: Reply,
+) -> () needs { sql.Db, VerificationHooks, std.sys.Clock, std.sys.Random } {
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        return
+    }
+    let root: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(reply.body.view_of())?
+    } catch {
+        _ => return,
+    };
+    let redirect_true: bool = match root.get_view("redirect") {
+        .Some(view) => match view.to_owned() {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    };
+    if !redirect_true {
+        return
+    }
+    let url_str: str = match root.get_view("url") {
+        .Some(view) => match view.to_owned() {
+            .Str { value } => value,
+            _ => return,
+        },
+        .None => return,
+    };
+    let parsed: std.url.Url = try {
+        std.url.parse(url_str.clone())?
+    } catch {
+        _ => return,
+    };
+    let href: str = parsed.href()
+    let scheme: str = expo_url_scheme_lower(href.clone()) ?? ""
+    if scheme != "https" {
+        return
+    }
+    let query_str: str = expo_url_query_string(href.clone())
+    let state: str = expo_query_param_first(query_str, "state".clone()) ?? ""
+    if state.is_empty() {
+        return
+    }
+    if !is_trusted_origin_url(call.clone(), href, false) {
+        return
+    }
+    let origin: str = parsed.origin()
+    if origin == "null" || origin.is_empty() {
+        return
+    }
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: expo_issued_origin_identifier(state),
+        value: origin,
+        expires_at: expo_expiry_iso(EXPO_ISSUED_ORIGIN_TTL_SECONDS),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    let _ = try {
+        let _ = save_verification_with_config(call.config.clone(), row)?
+        ()
+    } catch {
+        _ => (),
+    };
+}
+
+priv fn expo_after_deep_link_redirect(call: Call, move reply: Reply) -> Reply {
+    let location: str = match reply.header("Location".clone()) {
+        .Some(value) => value,
+        .None => return reply,
+    };
+    if location.contains("/oauth-proxy-callback".clone()) {
+        return reply
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(location.clone())?
+    } catch {
+        _ => return reply,
+    };
+    let scheme: str = expo_url_scheme_lower(parsed.href()) ?? ""
+    if scheme == "http" || scheme == "https" || scheme.is_empty() {
+        return reply
+    }
+    if !is_trusted_origin_url(call.clone(), location.clone(), false) {
+        return reply
+    }
+    let set_cookies: Vec<str> = Vec.new<str>()
+    for header in reply.headers {
+        if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+            set_cookies.push(header.value.clone())
+        }
+    }
+    if set_cookies.len() == 0u64 {
+        return reply
+    }
+    let joined_cookies: str = std.text.join(set_cookies, ", ")
+    match expo_set_url_query_param(location, "cookie".clone(), joined_cookies) {
+        .Some(updated) => reply.with_header("Location".clone(), updated),
+        .None => reply,
+    }
+}
+
+/// Global after hook for `@better-auth/expo`.
+pub fn expo_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { sql.Db, VerificationHooks, std.sys.Clock, std.sys.Random } {
+    if !call.config.features.expo || !call.config.expo.enabled {
+        return reply
+    }
+    let route_path: str = request_path(call.clone())
+    if route_path == "/sign-in/sso" {
+        expo_after_sso_sign_in(call, reply.clone())
+        return reply
+    }
+    if route_path.starts_with("/callback".clone())
+        || route_path.starts_with("/magic-link/verify".clone())
+        || route_path.starts_with("/verify-email".clone())
+    {
+        return expo_after_deep_link_redirect(call, reply)
+    }
+    reply
+}
+
+priv fn expo_provider_ids(config: Config) -> Vec<str> {
+    let ids: Vec<str> = Vec.new<str>()
+    if config.oauth.github is Option.Some { .. } {
+        ids.push("github".clone())
+    }
+    for entry in config.oauth.providers {
+        ids.push(entry.id.clone())
+    }
+    match config.oauth.fixture.clone() {
+        .Some(fixture) => ids.push(fixture.id.clone()),
+        .None => (),
+    }
+    if config.features.generic_oauth && config.generic_oauth.enabled {
+        for generic in config.generic_oauth.providers {
+            ids.push(generic.provider_id.clone())
+        }
+    }
+    ids
+}
+
+priv fn expo_is_provider_authorization_origin(
+    config: Config,
+    target_origin: str,
+    state: str,
+) -> bool needs { sql.Db, VerificationHooks, VerificationCleanup, std.sys.Clock, OAuthProviderService } {
+    if state.is_empty() {
+        return false
+    }
+    let base_url: str = join_path(config.origin.clone(), config.base_path.clone())
+    for provider_id in expo_provider_ids(config.clone()) {
+        match configured_provider(config.clone(), provider_id.clone()) {
+            .Some(provider) => {
+                let auth_input: Authorization = Authorization {
+                    state: "state".clone(),
+                    code_verifier: "code-verifier".clone(),
+                    scopes: Vec.new<str>(),
+                    redirect_uri: "${base_url}/callback/${provider_id}",
+                    login_hint: Option.None,
+                    additional_params: Vec.new<KeyValue>(),
+                    id_token_nonce: Option.None,
+                    display: Option.None,
+                }
+                let built: Option<str> = try {
+                    Option.Some(provider.authorize(auth_input)?)
+                } catch {
+                    _ => Option.None,
+                };
+                match built {
+                    .Some(provider_url_text) => {
+                        let parsed: Option<std.url.Url> = try {
+                            Option.Some(std.url.parse(provider_url_text)?)
+                        } catch {
+                            _ => Option.None,
+                        };
+                        match parsed {
+                            .Some(provider_url) => {
+                                if provider_url.origin() == target_origin {
+                                    return true
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let issued_opt: Option<Verification> = try {
+        find_verification_with_config(
+            config.clone(),
+            expo_issued_origin_identifier(state),
+        )?
+    } catch {
+        _ => Option.None,
+    };
+    match issued_opt {
+        .Some(row) => !expo_verification_is_expired(row.clone())
+            && row.value == target_origin,
+        .None => false,
+    }
+}
+
+priv fn expo_parse_proxy_query(
+    call: Call,
+) -> Result<(str, Option<str>), Reply> {
+    if call.context.trusted && call.query.is_empty() && !call.input.is_empty() {
+        let root: std.json.Value = try {
+            std.json.decode_bytes<std.json.Value>(
+                std.bytes.of_str(call.input.clone()).view_of(),
+            )?
+        } catch {
+            _ => return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[query] Invalid input: expected object".clone(),
+            )),
+        };
+        let auth_url: str = match root.get_view("authorizationURL") {
+            .Some(view) => match view.to_owned() {
+                .Str { value } => value,
+                _ => return Result.Err(credential_error(
+                    400u16,
+                    "VALIDATION_ERROR".clone(),
+                    "[query.authorizationURL] Invalid input: expected string".clone(),
+                )),
+            },
+            .None => return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[query.authorizationURL] Invalid input: expected string, received undefined".clone(),
+            )),
+        };
+        let oauth_state: Option<str> = match root.get_view("oauthState") {
+            .Some(view) => match view.to_owned() {
+                .Str { value } => Option.Some(value),
+                .Null => Option.None,
+                _ => return Result.Err(credential_error(
+                    400u16,
+                    "VALIDATION_ERROR".clone(),
+                    "[query.oauthState] Invalid input: expected string".clone(),
+                )),
+            },
+            .None => Option.None,
+        };
+        return Result.Ok((auth_url, oauth_state))
+    }
+    let auth_url_opt: Option<str> = expo_query_param_first(
+        call.query.clone(),
+        "authorizationURL".clone(),
+    )
+    let auth_url: str = match auth_url_opt {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[query.authorizationURL] Invalid input: expected string, received undefined".clone(),
+        )),
+    };
+    let oauth_state: Option<str> = expo_query_param_first(
+        call.query.clone(),
+        "oauthState".clone(),
+    )
+    Result.Ok((auth_url, oauth_state))
+}
+
+/// `GET /expo-authorization-proxy`.
+pub fn expo_authorization_proxy(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    OAuthProviderService,
+} {
+    let config: Config = call.config.clone()
+    let (authorization_url, oauth_state): (str, Option<str>) =
+        match expo_parse_proxy_query(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    if authorization_url.contains("#".clone()) {
+        return expo_message_reply(400u16, "Invalid authorizationURL".clone())
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(authorization_url.clone())?
+    } catch {
+        _ => return expo_message_reply(400u16, "Invalid authorizationURL".clone()),
+    };
+    let href: str = parsed.href()
+    let scheme: str = expo_url_scheme_lower(href.clone()) ?? ""
+    let target_origin: str = parsed.origin()
+    let base_origin: str = expo_base_origin(config.clone()) ?? ""
+    if scheme != "https"
+        || target_origin == "null"
+        || target_origin.is_empty()
+        || target_origin == base_origin
+    {
+        return expo_message_reply(400u16, "Invalid authorizationURL".clone())
+    }
+    let target_query: str = expo_url_query_string(href)
+    let state: str = expo_query_param_first(target_query, "state".clone()) ?? ""
+    if !expo_is_provider_authorization_origin(
+        config.clone(),
+        target_origin,
+        state.clone(),
+    ) {
+        return expo_message_reply(400u16, "Invalid authorizationURL".clone())
+    }
+    match oauth_state {
+        .Some(raw_oauth_state) => if !raw_oauth_state.is_empty() {
+            let attrs: CookieAttributes = CookieAttributes {
+                max_age: Option.Some(EXPO_OAUTH_STATE_MAX_AGE_SECONDS),
+                ..config.cookies.oauth_state_attributes.clone()
+            }
+            let cookie_header: Result<Header, AuthError> = try {
+                Result.Ok(serialize_cookie_header(
+                    config.cookies.clone(),
+                    config.cookies.oauth_state_name.clone(),
+                    encode_cookie_value(raw_oauth_state),
+                    attrs,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match cookie_header {
+                .Ok(header) => ctx_redirect(authorization_url, 302u16)
+                    .with_added_header(header.name, header.value),
+                .Err(err) => error_reply(err),
+            }
+        },
+        .None => (),
+    }
+    if state.is_empty() {
+        return expo_message_reply(400u16, "Unexpected error".clone())
+    }
+    let verification_opt: Option<Verification> = try {
+        find_verification_with_config(
+            config.clone(),
+            "auth-state:${state}",
+        )?
+    } catch {
+        _ => Option.None,
+    };
+    let live: bool = match verification_opt {
+        .Some(row) => !expo_verification_is_expired(row),
+        .None => false,
+    };
+    if !live {
+        return ctx_redirect(authorization_url, 302u16)
+    }
+    let signed_value: str = sign_cookie(state, config.cookies.secret.clone())
+    let state_attrs: CookieAttributes = CookieAttributes {
+        max_age: Option.Some(EXPO_STATE_MAX_AGE_SECONDS),
+        ..config.cookies.state_attributes.clone()
+    }
+    let cookie_header: Result<Header, AuthError> = try {
+        Result.Ok(serialize_cookie_header(
+            config.cookies.clone(),
+            config.cookies.state_name.clone(),
+            signed_value,
+            state_attrs,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match cookie_header {
+        .Ok(header) => ctx_redirect(authorization_url, 302u16)
+            .with_added_header(header.name, header.value),
+        .Err(err) => error_reply(err),
+    }
+}
+
+pub fn expo_operation(op_id: str) -> bool {
+    op_id == "expoAuthorizationProxy"
+}
+
+pub fn expo_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    OAuthProviderService,
+} fails { AuthError } {
+    if !call.config.features.expo || !call.config.expo.enabled {
+        fail expo_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    if op_id == "expoAuthorizationProxy" {
+        expo_authorization_proxy(call)
+    } else {
+        fail expo_error(404u16, "not_found".clone(), "not found".clone())
+    }
+}
+
+pub fn expo_handle(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    OAuthProviderService,
+} fails { AuthError } {
+    if !call.config.features.expo || !call.config.expo.enabled {
+        fail expo_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    let route_path: str = request_path(call.clone())
+    if call.method == http.Method.Get && route_path == "/expo-authorization-proxy" {
+        expo_authorization_proxy(call)
+    } else {
+        fail expo_error(404u16, "not_found".clone(), "not found".clone())
+    }
+}
+
+pub fn expo_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.expo || !config.expo.enabled {
+        fail expo_error(
+            400u16,
+            "invalid_config".clone(),
+            "expo feature is disabled".clone(),
+        )
+    }
+    let proxy_op: Operation = Operation {
+        id: "expoAuthorizationProxy".clone(),
+        method: .Get,
+        path: "/expo-authorization-proxy".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ExpoAuthorizationProxyInput".clone(),
+        output_type: "ExpoAuthorizationProxyOutput".clone(),
+        handler: .Builtin,
+        hide_metadata: true,
+        errors: [
+            ErrorSpec {
+                code: "BAD_REQUEST".clone(),
+                status: 400u16,
+                message: "Invalid JSON in request body".clone(),
+            },
+        ],
+        ..Operation.default("expoAuthorizationProxy", .Get, "/expo-authorization-proxy")
+    }
+    let proxy_input: PublicType = PublicType {
+        name: "ExpoAuthorizationProxyInput".clone(),
+        fields: [
+            PublicField {
+                name: "authorizationURL".clone(),
+                type_name: "str".clone(),
+                optional: false,
+            },
+            PublicField {
+                name: "oauthState".clone(),
+                type_name: "str".clone(),
+                optional: true,
+            },
+        ],
+    }
+    let proxy_output: PublicType = PublicType {
+        name: "ExpoAuthorizationProxyOutput".clone(),
+        fields: [
+            PublicField {
+                name: "status".clone(),
+                type_name: "u16".clone(),
+                optional: false,
+            },
+            PublicField {
+                name: "location".clone(),
+                type_name: "str".clone(),
+                optional: true,
+            },
+        ],
+    }
+    Feature {
+        name: "expo".clone(),
+        capabilities: [.Database, .Clock],
+        public_types: [proxy_input, proxy_output],
+        operations: [proxy_op],
+        ..Feature.new("expo")
+    }
+}

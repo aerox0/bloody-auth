@@ -1220,6 +1220,17 @@ export type ProfileCustomSessionConfig = {
   fields: ProfileCustomSessionField[];
 };
 
+export type ProfileExpoConfig = {
+  disableOriginOverride?: boolean;
+};
+
+export type ProfileElectronConfig = {
+  codeExpiresIn?: number;
+  redirectCookieExpiresIn?: number;
+  cookiePrefix?: string;
+  clientID?: string;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1234,6 +1245,8 @@ export type Profile = {
   genericOAuth?: ProfileGenericOAuthConfig;
   oauthPopup?: ProfileOAuthPopupConfig;
   oauthProxy?: ProfileOAuthProxyConfig;
+  expo?: ProfileExpoConfig;
+  electron?: ProfileElectronConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
@@ -1296,6 +1309,8 @@ const PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "expo",
+  "electron",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -1339,6 +1354,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "expo",
+  "electron",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -2837,6 +2854,94 @@ export function parseBearerConfig(value: unknown): ProfileBearerConfig {
       throw new TypeError("bearer.requireSignature must be a boolean");
     }
     config.requireSignature = value.requireSignature;
+  }
+  return config;
+}
+
+export function parseExpoConfig(value: unknown): ProfileExpoConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile expo must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["disableOriginOverride"]), "expo");
+  rejectCallbackValue(value, "expo");
+  const config: ProfileExpoConfig = {};
+  if (value.disableOriginOverride !== undefined) {
+    if (typeof value.disableOriginOverride !== "boolean") {
+      throw new TypeError("expo.disableOriginOverride must be a boolean");
+    }
+    config.disableOriginOverride = value.disableOriginOverride;
+  }
+  return config;
+}
+
+export function parseElectronConfig(value: unknown): ProfileElectronConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile electron must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "codeExpiresIn",
+      "redirectCookieExpiresIn",
+      "cookiePrefix",
+      "clientID",
+    ]),
+    "electron",
+  );
+  rejectCallbackValue(value, "electron");
+  const config: ProfileElectronConfig = {};
+  if (value.codeExpiresIn !== undefined) {
+    const codeExpiresIn = profilePositiveIntegerValue(
+      value.codeExpiresIn,
+      "electron.codeExpiresIn",
+    );
+    if (codeExpiresIn <= 0) {
+      throw new TypeError("electron.codeExpiresIn must be a positive integer");
+    }
+    if (codeExpiresIn > 34_560_000) {
+      throw new TypeError("electron.codeExpiresIn exceeds the cookie limit");
+    }
+    config.codeExpiresIn = codeExpiresIn;
+  }
+  if (value.redirectCookieExpiresIn !== undefined) {
+    const redirectCookieExpiresIn = profileNonNegativeInteger(
+      value.redirectCookieExpiresIn,
+      "electron.redirectCookieExpiresIn",
+    );
+    if (redirectCookieExpiresIn > 34_560_000) {
+      throw new TypeError(
+        "electron.redirectCookieExpiresIn exceeds the cookie limit",
+      );
+    }
+    config.redirectCookieExpiresIn = redirectCookieExpiresIn;
+  }
+  if (value.cookiePrefix !== undefined) {
+    const cookiePrefix = profileOptionText(
+      value.cookiePrefix,
+      "electron.cookiePrefix",
+      128,
+    );
+    if (
+      cookiePrefix.length === 0 ||
+      /[;,=\s\u0000-\u001f\u007f]/.test(cookiePrefix)
+    ) {
+      throw new TypeError("electron.cookiePrefix must be a cookie name token");
+    }
+    config.cookiePrefix = cookiePrefix;
+  }
+  if (value.clientID !== undefined) {
+    const clientID = profileOptionText(
+      value.clientID,
+      "electron.clientID",
+      128,
+    );
+    if (
+      clientID.length === 0 ||
+      /[;,=\s\u0000-\u001f\u007f]/.test(clientID)
+    ) {
+      throw new TypeError("electron.clientID must be a cookie name token");
+    }
+    config.clientID = clientID;
   }
   return config;
 }
@@ -11873,6 +11978,12 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oauthProxy !== undefined) {
     reference.oauthProxy = parseOAuthProxyConfig(profile.oauthProxy);
   }
+  if (profile.expo !== undefined) {
+    reference.expo = parseExpoConfig(profile.expo);
+  }
+  if (profile.electron !== undefined) {
+    reference.electron = parseElectronConfig(profile.electron);
+  }
   if (profile.bearer !== undefined) {
     reference.bearer = parseBearerConfig(profile.bearer);
   }
@@ -11978,6 +12089,8 @@ export function validateReferenceProfile(
   if (value.genericOAuth !== undefined) parseGenericOAuthConfig(value.genericOAuth);
   if (value.oauthPopup !== undefined) parseOAuthPopupConfig(value.oauthPopup);
   if (value.oauthProxy !== undefined) parseOAuthProxyConfig(value.oauthProxy);
+  if (value.expo !== undefined) parseExpoConfig(value.expo);
+  if (value.electron !== undefined) parseElectronConfig(value.electron);
   if (value.bearer !== undefined) parseBearerConfig(value.bearer);
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);

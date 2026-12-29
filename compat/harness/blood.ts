@@ -22,6 +22,8 @@ import {
   parseOneTapConfig,
   parseOAuthPopupConfig,
   parseOAuthProxyConfig,
+  parseExpoConfig,
+  parseElectronConfig,
   parseBearerConfig,
   parseOneTimeTokenConfig,
   parseApiKeyConfig,
@@ -3245,6 +3247,12 @@ function hostConfigToml(
     profile.oneTimeToken !== undefined
       ? parseOneTimeTokenConfig(profile.oneTimeToken)
       : undefined;
+  const expoConfig =
+    profile.expo !== undefined ? parseExpoConfig(profile.expo) : undefined;
+  const electronConfig =
+    profile.electron !== undefined
+      ? parseElectronConfig(profile.electron)
+      : undefined;
   const apiKeyConfig =
     profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
   const jwtConfig =
@@ -3690,6 +3698,8 @@ function hostConfigToml(
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
+    `expo = ${expoConfig !== undefined ? "true" : "false"}`,
+    `electron = ${electronConfig !== undefined ? "true" : "false"}`,
     `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
@@ -4185,6 +4195,25 @@ function hostConfigToml(
       : []),
     ...(oauthPopupEnabled
       ? ["", "[auth.oauth_popup]", "enabled = true"]
+      : []),
+    ...(expoConfig !== undefined
+      ? [
+          "",
+          "[auth.expo]",
+          "enabled = true",
+          `disable_origin_override = ${expoConfig.disableOriginOverride ? "true" : "false"}`,
+        ]
+      : []),
+    ...(electronConfig !== undefined
+      ? [
+          "",
+          "[auth.electron]",
+          "enabled = true",
+          `code_expires_in = ${electronConfig.codeExpiresIn ?? 300}`,
+          `redirect_cookie_expires_in = ${electronConfig.redirectCookieExpiresIn ?? 120}`,
+          `cookie_prefix = ${tomlString(electronConfig.cookiePrefix ?? "better-auth")}`,
+          `client_id = ${tomlString(electronConfig.clientID ?? "electron")}`,
+        ]
       : []),
     ...(bearerConfig !== undefined
       ? [
@@ -6514,33 +6543,45 @@ export async function startBlood(
           closed = true;
           effectListeners.clear();
           rejectPending(new Error("Blood peer is closed"));
+          const stopTasks: Array<Promise<void>> = [];
           if (resolvedProbe && !resolvedProbe.isExited()) {
-            try {
-              await resolvedProbe.writeLine(JSON.stringify({ kind: "shutdown" }));
-            } catch {
-              // The channel may already be closed.
-            }
-            const stopped = await Promise.race([
-              resolvedProbe.exitInfo().then(() => true),
-              delay(SHUTDOWN_GRACE_MS).then(() => false),
-            ]);
-            if (!stopped) {
-              await terminateProcess(resolvedProbe);
-            }
+            stopTasks.push(
+              (async () => {
+                try {
+                  await resolvedProbe.writeLine(
+                    JSON.stringify({ kind: "shutdown" }),
+                  );
+                } catch {
+                  // The channel may already be closed.
+                }
+                const stopped = await Promise.race([
+                  resolvedProbe.exitInfo().then(() => true),
+                  delay(SHUTDOWN_GRACE_MS).then(() => false),
+                ]);
+                if (!stopped) {
+                  await terminateProcess(resolvedProbe);
+                }
+              })(),
+            );
           }
           if (resolvedHost && !resolvedHost.isExited()) {
-            resolvedHost.child.kill("SIGTERM");
-            const stopped = await Promise.race([
-              resolvedHost.exitInfo().then(() => true),
-              delay(SHUTDOWN_GRACE_MS).then(() => false),
-            ]);
-            if (!stopped) {
-              await terminateProcess(resolvedHost);
-            }
+            stopTasks.push(
+              (async () => {
+                resolvedHost.child.kill("SIGTERM");
+                const stopped = await Promise.race([
+                  resolvedHost.exitInfo().then(() => true),
+                  delay(SHUTDOWN_GRACE_MS).then(() => false),
+                ]);
+                if (!stopped) {
+                  await terminateProcess(resolvedHost);
+                }
+              })(),
+            );
           }
-          for (const process of [...processes].reverse()) {
-            await terminateProcess(process);
-          }
+          await Promise.all(stopTasks);
+          await Promise.all(
+            [...processes].reverse().map((proc) => terminateProcess(proc)),
+          );
           await rm(directory, { recursive: true, force: true });
           if (peerRef) livePeers.delete(peerRef);
         })();

@@ -1,0 +1,328 @@
+namespace bloody_auth
+
+priv fn mobile_test_config(
+    expo_enabled: bool,
+    disable_origin_override: bool,
+    electron_enabled: bool,
+) -> Config {
+    let secret: str = "synthetic-mobile-unit-secret-0123456789abcdef"
+    Config {
+        origin: "http://127.0.0.1:3000".clone(),
+        base_path: "/api/auth".clone(),
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        trusted_origins: [
+            "myapp://".clone(),
+            "wildapp://*".clone(),
+            "https://trusted.example.test".clone(),
+        ],
+        features: Features {
+            expo: expo_enabled,
+            electron: electron_enabled,
+            ..Features.default()
+        },
+        expo: ExpoSettings {
+            enabled: expo_enabled,
+            disable_origin_override: disable_origin_override,
+        },
+        electron: ElectronSettings {
+            enabled: electron_enabled,
+            ..ElectronSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn mobile_test_call(
+    config: Config,
+    method: http.Method,
+    path: str,
+    origin: Option<str>,
+    headers: Vec<Header>,
+) -> Call {
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: "".clone(),
+        principal: Option.None,
+        policy: .Public,
+        context: TrustedContext.untrusted(),
+        origin: origin.clone(),
+        method: method,
+        path: join_path(config.base_path.clone(), path),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:3000".clone(),
+        remote_addr: "127.0.0.1".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: 0u64,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: request_policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        headers: headers.clone(),
+    }
+}
+
+priv layer MobileUnitDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+test "expo_on_request_preserves_explicit_origin_and_respects_disable_flag" {
+    let enabled: Config = mobile_test_config(true, false, false)
+    let call_fallback: Call = mobile_test_call(
+        enabled.clone(),
+        .Post,
+        "/sign-in/email".clone(),
+        Option.None,
+        [Header { name: "expo-origin".clone(), value: "myapp://".clone() }],
+    )
+    let overridden: Call = expo_on_request(enabled.clone(), call_fallback)
+    assert overridden.origin == Option.Some("myapp://".clone())
+
+    let call_explicit: Call = mobile_test_call(
+        enabled.clone(),
+        .Post,
+        "/sign-in/email".clone(),
+        Option.Some("https://trusted.example.test".clone()),
+        [
+            Header { name: "Origin".clone(), value: "https://trusted.example.test".clone() },
+            Header { name: "expo-origin".clone(), value: "evilapp://".clone() },
+        ],
+    )
+    let preserved: Call = expo_on_request(enabled.clone(), call_explicit)
+    assert preserved.origin == Option.Some("https://trusted.example.test".clone())
+
+    let disabled_override: Config = mobile_test_config(true, true, false)
+    let call_no_override: Call = mobile_test_call(
+        disabled_override.clone(),
+        .Post,
+        "/sign-in/email".clone(),
+        Option.None,
+        [Header { name: "expo-origin".clone(), value: "myapp://".clone() }],
+    )
+    let untouched: Call = expo_on_request(disabled_override, call_no_override)
+    assert untouched.origin is Option.None
+
+    let disabled_feature: Config = mobile_test_config(false, false, false)
+    let call_off: Call = mobile_test_call(
+        disabled_feature.clone(),
+        .Post,
+        "/sign-in/email".clone(),
+        Option.None,
+        [Header { name: "expo-origin".clone(), value: "myapp://".clone() }],
+    )
+    let off_result: Call = expo_on_request(disabled_feature, call_off)
+    assert off_result.origin is Option.None
+}
+
+test "expo_after_reply_injects_cookie_only_for_trusted_custom_scheme_redirects" {
+    let config: Config = mobile_test_config(true, false, false)
+    provide {
+        MobileUnitDb,
+        VerificationHooks.None,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+    } {
+        // Trusted custom scheme receives cookie param.
+        let trusted_call: Call = mobile_test_call(
+            config.clone(),
+            .Get,
+            "/callback/github".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+        let trusted_reply: Reply = ctx_redirect("myapp:///auth/done".clone(), 302u16)
+            .with_added_header("Set-Cookie".clone(), "better-auth.session_token=abc; Path=/".clone())
+        let trusted_after: Reply = expo_after_reply(trusted_call, trusted_reply)
+        let trusted_loc: str = trusted_after.header("Location".clone()) ?? ""
+        assert trusted_loc.starts_with("myapp:///auth/done?cookie=".clone())
+        assert trusted_loc.contains("better-auth.session_token".clone())
+
+        // Wildcard trusted custom scheme also receives cookie param.
+        let wild_call: Call = mobile_test_call(
+            config.clone(),
+            .Get,
+            "/magic-link/verify".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+        let wild_reply: Reply = ctx_redirect("wildapp:///dash?tab=1".clone(), 302u16)
+            .with_added_header("Set-Cookie".clone(), "better-auth.session_token=xyz; Path=/".clone())
+        let wild_after: Reply = expo_after_reply(wild_call, wild_reply)
+        let wild_loc: str = wild_after.header("Location".clone()) ?? ""
+        assert wild_loc.contains("tab=1".clone())
+        assert wild_loc.contains("cookie=".clone())
+
+        // Untrusted custom scheme NEVER receives cookie param!
+        let untrusted_call: Call = mobile_test_call(
+            config.clone(),
+            .Get,
+            "/callback/github".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+        let untrusted_reply: Reply = ctx_redirect("evilapp:///steal".clone(), 302u16)
+            .with_added_header("Set-Cookie".clone(), "better-auth.session_token=secret; Path=/".clone())
+        let untrusted_after: Reply = expo_after_reply(untrusted_call, untrusted_reply)
+        let untrusted_loc: str = untrusted_after.header("Location".clone()) ?? ""
+        assert untrusted_loc == "evilapp:///steal"
+        assert !untrusted_loc.contains("cookie=".clone())
+
+        // HTTPS redirect NEVER receives cookie param.
+        let https_call: Call = mobile_test_call(
+            config.clone(),
+            .Get,
+            "/verify-email".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+        let https_reply: Reply = ctx_redirect("https://trusted.example.test/ok".clone(), 302u16)
+            .with_added_header("Set-Cookie".clone(), "better-auth.session_token=secret; Path=/".clone())
+        let https_after: Reply = expo_after_reply(https_call, https_reply)
+        assert https_after.header("Location".clone()) == Option.Some("https://trusted.example.test/ok".clone())
+
+        // OAuth proxy callback URL is skipped.
+        let proxy_call: Call = mobile_test_call(
+            config.clone(),
+            .Get,
+            "/callback/github".clone(),
+            Option.None,
+            Vec.new<Header>(),
+        )
+        let proxy_reply: Reply = ctx_redirect("myapp:///oauth-proxy-callback?cookies=1".clone(), 302u16)
+            .with_added_header("Set-Cookie".clone(), "better-auth.session_token=secret; Path=/".clone())
+        let proxy_after: Reply = expo_after_reply(proxy_call, proxy_reply)
+        assert proxy_after.header("Location".clone()) == Option.Some("myapp:///oauth-proxy-callback?cookies=1".clone())
+    }
+}
+
+test "electron_pkce_hash_redirect_token_and_hook_matcher" {
+    // RFC 7636 Appendix B test vector:
+    // verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    // S256 challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert electron_pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone())
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert electron_hash_session_token("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".clone())
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert electron_verification_identifier("abc".clone()) == "electron:abc"
+    let encoded: str = electron_encode_redirect_token("id1".clone(), "st1".clone())
+    assert encoded.len % 4u64 == 0u64
+    assert !encoded.contains("+".clone())
+    assert !encoded.contains("/".clone())
+
+    assert electron_hook_matcher("/sign-in/email".clone())
+    assert electron_hook_matcher("/sign-up/email".clone())
+    assert electron_hook_matcher("/callback/github".clone())
+    assert electron_hook_matcher("/magic-link/verify".clone())
+    assert electron_hook_matcher("/verify-email".clone())
+    assert electron_hook_matcher("/email-otp/verify-email".clone())
+    assert electron_hook_matcher("/one-tap/callback".clone())
+    assert electron_hook_matcher("/passkey/verify-authentication".clone())
+    assert electron_hook_matcher("/phone-number/verify".clone())
+    assert !electron_hook_matcher("/get-session".clone())
+    assert !electron_hook_matcher("/electron/token".clone())
+}
+
+test "expo_and_electron_config_and_feature_validation" {
+    let valid: Config = mobile_test_config(true, false, true)
+    validate_config(valid.clone())?
+    let expo_feat: Feature = expo_feature(valid.clone())?
+    assert expo_feat.operations.len() == 1u64
+    assert expo_feat.operations[0u64].id == "expoAuthorizationProxy"
+    assert expo_feat.operations[0u64].path == "/expo-authorization-proxy"
+    assert expo_feat.operations[0u64].hide_metadata
+
+    let electron_feat: Feature = electron_feature(valid.clone())?
+    assert electron_feat.operations.len() == 3u64
+    assert electron_feat.operations[0u64].id == "electronInitOAuthProxy"
+    assert electron_feat.operations[1u64].id == "electronTransferUser"
+    assert electron_feat.operations[2u64].id == "electronToken"
+
+    // Disabled config rejects non-default options.
+    let bad_expo: Config = mobile_test_config(false, true, false)
+    let bad_expo_ok: bool = try {
+        validate_config(bad_expo)?
+        true
+    } catch {
+        _ => false,
+    };
+    assert !bad_expo_ok
+
+    // Invalid electron options rejected.
+    let zero_code_ttl: Config = Config {
+        electron: ElectronSettings {
+            code_expires_in: 0u64,
+            ..valid.electron.clone()
+        },
+        ..valid.clone()
+    }
+    let zero_ttl_ok: bool = try {
+        validate_config(zero_code_ttl)?
+        true
+    } catch {
+        _ => false,
+    };
+    assert !zero_ttl_ok
+
+    let bad_prefix: Config = Config {
+        electron: ElectronSettings {
+            cookie_prefix: "bad;prefix".clone(),
+            ..valid.electron.clone()
+        },
+        ..valid.clone()
+    }
+    let bad_prefix_ok: bool = try {
+        validate_config(bad_prefix)?
+        true
+    } catch {
+        _ => false,
+    };
+    assert !bad_prefix_ok
+
+    let bad_client_id: Config = Config {
+        electron: ElectronSettings {
+            client_id: "".clone(),
+            ..valid.electron.clone()
+        },
+        ..valid.clone()
+    }
+    let bad_client_ok: bool = try {
+        validate_config(bad_client_id)?
+        true
+    } catch {
+        _ => false,
+    };
+    assert !bad_client_ok
+}

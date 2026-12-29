@@ -1,0 +1,1591 @@
+namespace bloody_auth
+
+// Electron feature implementing the pinned Better Auth v1.7.31
+// `@better-auth/electron` server plugin:
+// - `GET /electron/init-oauth-proxy`: initiates social OAuth sign-in with
+//   `client_id`, `code_challenge`, `state` query params and forwards all
+//   Set-Cookie headers (including the signed `transfer_token` cookie).
+// - `POST /electron/transfer-user`: requires an authenticated session,
+//   generates a single-use PKCE-bound authorization code (`electron:<id>`),
+//   sets the readable redirect cookie `<cookiePrefix>.<clientID>`, and
+//   returns `{ url, redirect, electron_authorization_code }`.
+// - `POST /electron/token`: atomically consumes `electron:<token>` via
+//   `consume_verification_with_config`, verifies state + PKCE S256 verifier +
+//   active source session digest + live user, mints a fresh session and
+//   cookies, and returns `{ token, user }`.
+// - `electron_after_reply`: sets/refreshes/clears `transfer_token` signed
+//   cookie across auth flows and attaches the redirect cookie +
+//   `electron_authorization_code` on completed sign-ins/sign-ups.
+
+pub const ELECTRON_IDENTIFIER_PREFIX: str = "electron:"
+pub const ELECTRON_ID_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+pub const ELECTRON_ID_LENGTH: u64 = 32u64
+
+pub fn electron_verification_identifier(identifier: str) -> str {
+    "${ELECTRON_IDENTIFIER_PREFIX}${identifier}"
+}
+
+/// Upstream `hashSessionToken`: SHA-256 base64url without padding.
+pub fn electron_hash_session_token(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Upstream `generateCodeChallenge`: SHA-256 base64url without padding (S256).
+pub fn electron_pkce_s256(code_verifier: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(code_verifier)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Upstream `base64Url.encode(JSON.stringify({ identifier, state }))` with
+/// default padding enabled (`options.padding ?? true`).
+pub fn electron_encode_redirect_token(identifier: str, state: str) -> str {
+    let payload: str =
+        "{\"identifier\":${json_quote(identifier)},\"state\":${json_quote(state)}}"
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let unpadded: str = std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+    let rem: u64 = unpadded.len % 4u64
+    if rem == 0u64 {
+        return unpadded
+    }
+    let out: str = unpadded
+    let mut_pad: u64 = 4u64 - rem
+    while mut_pad > 0u64 {
+        std.text.push_byte(mut out, 61u8)
+        mut_pad -= 1u64
+    }
+    out
+}
+
+priv fn electron_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn electron_error_reply(status: u16, code: str, message: str) -> Reply {
+    error_reply(electron_error(status, code, message))
+}
+
+priv fn electron_message_reply(status: u16, message: str) -> Reply {
+    let body: str = "{\"message\":${json_quote(message)}}"
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn electron_prepend_headers(
+    move reply: Reply,
+    headers: Vec<Header>,
+) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+priv fn electron_append_headers(
+    move reply: Reply,
+    headers: Vec<Header>,
+) -> Reply {
+    let out: Reply = reply
+    for header in headers {
+        out.headers.push(header.clone())
+    }
+    out
+}
+
+priv fn electron_random_identifier() -> Result<str, AuthError> needs { std.sys.Random } {
+    let set_len: u64 = ELECTRON_ID_ALPHABET.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < ELECTRON_ID_LENGTH {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => return Result.Err(electron_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            )),
+        };
+        if chunk.len() == 0u64 {
+            return Result.Err(electron_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        }
+        for b in chunk {
+            if out.len >= ELECTRON_ID_LENGTH {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(
+                    mut out,
+                    ELECTRON_ID_ALPHABET.byte(value % set_len),
+                )
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn electron_expiry_iso(seconds: u64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts,
+    };
+    format_iso_millis(added)
+}
+
+priv fn electron_decode_form(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn electron_query_param(query: str, target_key: str) -> Option<str> {
+    if query.is_empty() {
+        return Option.None
+    }
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = electron_decode_form(pair[0u64].clone())
+        if key == target_key {
+            let value: str = if pair.len() > 1u64 {
+                electron_decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            };
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+priv fn electron_cookie_wire(call: Call) -> Option<str> {
+    match call.cookie.clone() {
+        .Some(wire) => Option.Some(wire),
+        .None => {
+            for header in call.headers {
+                if header.name.eq_ignore_ascii_case("cookie".clone()) {
+                    return Option.Some(header.value.clone())
+                }
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn electron_read_signed_cookie(
+    call: Call,
+    config: Config,
+    raw_name: str,
+) -> Option<str> {
+    let wire: str = match electron_cookie_wire(call) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let full_name: str = "${config.cookies.secure_prefix}${raw_name}"
+    let raw_val: str = match cookie_value(wire.clone(), full_name) {
+        .Some(v) => v,
+        .None => match cookie_value(wire, raw_name) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+    };
+    read_signed(raw_val, config.cookies.secret.clone())
+}
+
+priv fn electron_transfer_cookie_raw_name(config: Config) -> str {
+    auth_cookie_raw_name(config.cookies.clone(), "transfer_token".clone())
+}
+
+priv fn electron_redirect_cookie_raw_name(config: Config) -> str {
+    "${config.electron.cookie_prefix}.${config.electron.client_id}"
+}
+
+@derive(Eq)
+priv struct ElectronTransferPayload {
+    pub client_id: str,
+    pub code_challenge: str,
+    pub state: str,
+}
+
+priv fn electron_parse_transfer_payload_json(
+    text: str,
+) -> Option<ElectronTransferPayload> {
+    let root: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(
+            std.bytes.of_str(text).view_of(),
+        )?
+    } catch {
+        _ => return Option.None,
+    };
+    let client_id: str = match root.get_view("client_id") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => return Option.None,
+        },
+        .None => return Option.None,
+    };
+    let code_challenge: str = match root.get_view("code_challenge") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => return Option.None,
+        },
+        .None => return Option.None,
+    };
+    let state: str = match root.get_view("state") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => return Option.None,
+        },
+        .None => return Option.None,
+    };
+    if code_challenge.is_empty() || state.is_empty() {
+        return Option.None
+    }
+    Option.Some(ElectronTransferPayload {
+        client_id: client_id,
+        code_challenge: code_challenge,
+        state: state,
+    })
+}
+
+priv fn electron_parse_transfer_payload_query(
+    query: str,
+) -> Option<ElectronTransferPayload> {
+    let client_id: str = match electron_query_param(query.clone(), "client_id".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let code_challenge: str =
+        match electron_query_param(query.clone(), "code_challenge".clone()) {
+            .Some(v) => if v.is_empty() { return Option.None } else { v },
+            .None => return Option.None,
+        };
+    let state: str = match electron_query_param(query, "state".clone()) {
+        .Some(v) => if v.is_empty() { return Option.None } else { v },
+        .None => return Option.None,
+    };
+    Option.Some(ElectronTransferPayload {
+        client_id: client_id,
+        code_challenge: code_challenge,
+        state: state,
+    })
+}
+
+pub fn electron_hook_matcher(route_path: str) -> bool {
+    route_path.starts_with("/sign-in".clone())
+        || route_path.starts_with("/sign-up".clone())
+        || route_path.starts_with("/callback".clone())
+        || route_path.starts_with("/magic-link/verify".clone())
+        || route_path.starts_with("/email-otp/verify-email".clone())
+        || route_path.starts_with("/verify-email".clone())
+        || route_path.starts_with("/one-tap/callback".clone())
+        || route_path.starts_with("/passkey/verify-authentication".clone())
+        || route_path.starts_with("/phone-number/verify".clone())
+}
+
+/// Shared transfer helper matching upstream `handleTransfer`:
+/// creates `electron:<identifier>` verification row bound to user, source
+/// session SHA-256 digest, PKCE S256 challenge, and state; produces the
+/// non-HttpOnly redirect cookie `<cookiePrefix>.<clientID>`.
+priv fn electron_handle_transfer(
+    config: Config,
+    user_id: str,
+    session_token: str,
+    client_id: str,
+    state: str,
+    code_challenge: str,
+) -> Result<Option<(str, Header)>, Reply> needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if client_id != config.electron.client_id {
+        return Result.Ok(Option.None)
+    }
+    if state.is_empty() {
+        return Result.Err(electron_error_reply(
+            400u16,
+            "MISSING_STATE".clone(),
+            "state is required".clone(),
+        ))
+    }
+    if code_challenge.is_empty() {
+        return Result.Err(electron_error_reply(
+            400u16,
+            "MISSING_PKCE".clone(),
+            "pkce is required".clone(),
+        ))
+    }
+    let identifier: str = match electron_random_identifier() {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(error_reply(err)),
+    };
+    let source_hash: str = electron_hash_session_token(session_token)
+    let value_json: str =
+        "{\"userId\":${json_quote(user_id)},\"sourceSessionTokenHash\":${json_quote(source_hash)},\"codeChallenge\":${json_quote(code_challenge)},\"state\":${json_quote(state.clone())}}"
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: electron_verification_identifier(identifier.clone()),
+        value: value_json,
+        expires_at: electron_expiry_iso(config.electron.code_expires_in),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    let saved_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(config.clone(), row)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let saved_opt: Option<Verification> = match saved_result {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(error_reply(err)),
+    };
+    if saved_opt is Option.None {
+        return Result.Err(electron_error_reply(
+            500u16,
+            "FAILED_TO_CREATE_VERIFICATION".clone(),
+            "Unable to create verification".clone(),
+        ))
+    }
+    let redirect_token: str =
+        electron_encode_redirect_token(identifier.clone(), state)
+    let redirect_attrs: CookieAttributes = CookieAttributes {
+        max_age: Option.Some(config.electron.redirect_cookie_expires_in),
+        http_only: false,
+        ..config.cookies.session_attributes.clone()
+    }
+    let cookie_result: Result<Header, AuthError> = try {
+        Result.Ok(serialize_cookie_header(
+            config.cookies.clone(),
+            electron_redirect_cookie_raw_name(config),
+            encode_cookie_value(redirect_token),
+            redirect_attrs,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match cookie_result {
+        .Ok(header) => Result.Ok(Option.Some((identifier, header))),
+        .Err(err) => Result.Err(error_reply(err)),
+    }
+}
+
+priv fn electron_set_transfer_cookie_header(
+    config: Config,
+    value: str,
+    max_age: u64,
+) -> Option<Header> {
+    let raw_name: str = electron_transfer_cookie_raw_name(config.clone())
+    let attrs: CookieAttributes = CookieAttributes {
+        max_age: Option.Some(max_age),
+        ..config.cookies.session_attributes.clone()
+    }
+    let wire_value: str = if max_age == 0u64 && value.is_empty() {
+        "".clone()
+    } else {
+        sign_cookie(value, config.cookies.secret.clone())
+    };
+    try {
+        Option.Some(serialize_cookie_header(
+            config.cookies.clone(),
+            raw_name,
+            wire_value,
+            attrs,
+        )?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn electron_inject_code_into_json_body(
+    move reply: Reply,
+    identifier: str,
+) -> Reply {
+    if reply.status >= 300u16 && reply.status < 400u16 {
+        return reply
+    }
+    let body_text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    let trimmed: str = body_text.trim().clone()
+    if trimmed.len < 2u64
+        || trimmed.byte(0u64) != 123u8
+        || trimmed.byte(trimmed.len - 1u64) != 125u8
+    {
+        return reply
+    }
+    let extra: str =
+        "{\"electron_authorization_code\":${json_quote(identifier)}}"
+    let merged: Option<str> = try {
+        Option.Some(merge_json_objects(trimmed, extra)?)
+    } catch {
+        _ => Option.None,
+    };
+    match merged {
+        .Some(next_json) => {
+            reply.body = std.bytes.of_str(next_json)
+            reply
+        },
+        .None => reply,
+    }
+}
+
+priv fn electron_active_new_session(
+    config: Config,
+    reply: Reply,
+) -> Option<Session> needs { sql.Db, std.sys.Clock } {
+    let signed_cookie: str = match bearer_session_cookie_from_reply(
+        config.clone(),
+        reply,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let raw_token: str = match read_signed(
+        signed_cookie,
+        config.cookies.secret.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let session_opt: Option<Session> = try {
+        find_session_by_token_with_config(config, raw_token)?
+    } catch {
+        _ => Option.None,
+    };
+    let session: Session = match session_opt {
+        .Some(s) => s,
+        .None => return Option.None,
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    match session_timestamp_ms(session.expires_at.clone()) {
+        .Some(exp_ms) => if exp_ms > now_ms {
+            Option.Some(session)
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+/// Global after hook for `@better-auth/electron`.
+pub fn electron_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs { sql.Db, VerificationHooks, std.sys.Clock, std.sys.Random } {
+    let config: Config = call.config.clone()
+    if !config.features.electron || !config.electron.enabled {
+        return reply
+    }
+    let route_path: str = request_path(call.clone())
+    if !electron_hook_matcher(route_path.clone()) {
+        let new_session_opt: Option<Session> =
+            electron_active_new_session(config.clone(), reply.clone())
+        if new_session_opt is Option.None {
+            return reply
+        }
+        let pref_cookie_name: str =
+            "${config.electron.cookie_prefix}.transfer_token"
+        let existing_transfer: Option<str> = electron_read_signed_cookie(
+            call,
+            config.clone(),
+            pref_cookie_name,
+        )
+        return match existing_transfer {
+            .Some(value) => {
+                match electron_set_transfer_cookie_header(
+                    config.clone(),
+                    value,
+                    config.electron.code_expires_in,
+                ) {
+                    .Some(h) => reply.with_added_header(h.name, h.value),
+                    .None => reply,
+                }
+            },
+            .None => reply,
+        }
+    }
+
+    let mut_reply: Reply = reply
+    if (route_path.starts_with("/sign-in".clone())
+        || route_path.starts_with("/sign-up".clone()))
+    {
+        match electron_parse_transfer_payload_query(call.query.clone()) {
+            .Some(query_payload) => {
+                if query_payload.client_id == config.electron.client_id {
+                    let payload_json: str =
+                        "{\"client_id\":${json_quote(query_payload.client_id)},\"code_challenge\":${json_quote(query_payload.code_challenge)},\"state\":${json_quote(query_payload.state)}}"
+                    match electron_set_transfer_cookie_header(
+                        config.clone(),
+                        payload_json,
+                        config.electron.code_expires_in,
+                    ) {
+                        .Some(h) => {
+                            mut_reply = mut_reply.with_added_header(h.name, h.value)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let new_session: Session = match electron_active_new_session(
+        config.clone(),
+        mut_reply.clone(),
+    ) {
+        .Some(s) => s,
+        .None => return mut_reply,
+    };
+
+    let transfer_cookie_name: str = electron_transfer_cookie_raw_name(config.clone())
+    let transfer_cookie_val: Option<str> = electron_read_signed_cookie(
+        call.clone(),
+        config.clone(),
+        transfer_cookie_name,
+    )
+    match electron_set_transfer_cookie_header(config.clone(), "".clone(), 0u64) {
+        .Some(clear_h) => {
+            mut_reply = mut_reply.with_added_header(clear_h.name, clear_h.value)
+        },
+        .None => (),
+    }
+
+    let mut_payload: Option<ElectronTransferPayload> = Option.None
+    match transfer_cookie_val {
+        .Some(raw_json) => {
+            mut_payload = electron_parse_transfer_payload_json(raw_json)
+        },
+        .None => {
+            match electron_parse_transfer_payload_query(call.query.clone()) {
+                .Some(q) => if q.client_id == config.electron.client_id {
+                    mut_payload = Option.Some(q)
+                },
+                .None => (),
+            }
+        },
+    }
+    let payload: ElectronTransferPayload = match mut_payload {
+        .Some(v) => v,
+        .None => return mut_reply,
+    };
+    let transfer_result: Result<Option<(str, Header)>, Reply> =
+        electron_handle_transfer(
+            config.clone(),
+            new_session.user_id,
+            new_session.token,
+            payload.client_id,
+            payload.state,
+            payload.code_challenge,
+        )
+    match transfer_result {
+        .Err(err_reply) => err_reply,
+        .Ok(.None) => mut_reply,
+        .Ok(.Some((identifier, redirect_cookie))) => {
+            let with_cookie: Reply = mut_reply.with_added_header(
+                redirect_cookie.name,
+                redirect_cookie.value,
+            )
+            electron_inject_code_into_json_body(with_cookie, identifier)
+        },
+    }
+}
+
+priv fn electron_parse_init_oauth_query(
+    call: Call,
+) -> Result<(str, str, str), Reply> {
+    if call.context.trusted && call.query.is_empty() && !call.input.is_empty() {
+        let root: std.json.Value = try {
+            std.json.decode_bytes<std.json.Value>(
+                std.bytes.of_str(call.input.clone()).view_of(),
+            )?
+        } catch {
+            _ => return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                "[query] Invalid input: expected object".clone(),
+            )),
+        };
+        let errors: Vec<str> = Vec.new<str>()
+        let provider: str = match root.get_view("provider") {
+            .Some(v) => match v.to_owned() {
+                .Str { value } => if value.is_empty() {
+                    errors.push("[query.provider] Too small: expected string to have >=1 characters".clone())
+                    "".clone()
+                } else {
+                    value
+                },
+                _ => {
+                    errors.push("[query.provider] Invalid input: expected string".clone())
+                    "".clone()
+                },
+            },
+            .None => {
+                errors.push("[query.provider] Invalid input: expected string, received undefined".clone())
+                "".clone()
+            },
+        };
+        let state: str = match root.get_view("state") {
+            .Some(v) => match v.to_owned() {
+                .Str { value } => value,
+                _ => {
+                    errors.push("[query.state] Invalid input: expected string".clone())
+                    "".clone()
+                },
+            },
+            .None => {
+                errors.push("[query.state] Invalid input: expected string, received undefined".clone())
+                "".clone()
+            },
+        };
+        let code_challenge: str = match root.get_view("code_challenge") {
+            .Some(v) => match v.to_owned() {
+                .Str { value } => value,
+                _ => {
+                    errors.push("[query.code_challenge] Invalid input: expected string".clone())
+                    "".clone()
+                },
+            },
+            .None => {
+                errors.push("[query.code_challenge] Invalid input: expected string, received undefined".clone())
+                "".clone()
+            },
+        };
+        if errors.len() > 0u64 {
+            return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                join_errors(errors),
+            ))
+        }
+        return Result.Ok((provider, state, code_challenge))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let provider: str = match electron_query_param(call.query.clone(), "provider".clone()) {
+        .Some(v) => if v.is_empty() {
+            errors.push("[query.provider] Too small: expected string to have >=1 characters".clone())
+            "".clone()
+        } else {
+            v
+        },
+        .None => {
+            errors.push("[query.provider] Invalid input: expected string, received undefined".clone())
+            "".clone()
+        },
+    };
+    let state: str = match electron_query_param(call.query.clone(), "state".clone()) {
+        .Some(v) => v,
+        .None => {
+            errors.push("[query.state] Invalid input: expected string, received undefined".clone())
+            "".clone()
+        },
+    };
+    let code_challenge: str =
+        match electron_query_param(call.query.clone(), "code_challenge".clone()) {
+            .Some(v) => v,
+            .None => {
+                errors.push("[query.code_challenge] Invalid input: expected string, received undefined".clone())
+                "".clone()
+            },
+        };
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok((provider, state, code_challenge))
+}
+
+/// `GET /electron/init-oauth-proxy`.
+pub fn electron_init_oauth_proxy(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+    http.Client,
+} {
+    let config: Config = call.config.clone()
+    let (provider, state, code_challenge): (str, str, str) =
+        match electron_parse_init_oauth_query(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let parsed_base_origin: Option<str> = try {
+        Option.Some(std.url.parse(config.origin.clone())?.origin())
+    } catch {
+        _ => Option.None,
+    };
+    let base_origin: str = match parsed_base_origin {
+        .Some(o) => if o == "null" { config.origin.clone() } else { o },
+        .None => config.origin.clone(),
+    };
+    let inner_query: str =
+        "client_id=${url_search_params_encode(config.electron.client_id.clone())}&code_challenge=${url_search_params_encode(code_challenge)}&state=${url_search_params_encode(state)}"
+    let inner_body: str = "{\"provider\":${json_quote(provider)}}"
+    let inner_headers: Vec<Header> = Vec.new<Header>()
+    for header in call.headers {
+        if !header.name.eq_ignore_ascii_case("origin".clone())
+            && !header.name.eq_ignore_ascii_case("content-type".clone())
+        {
+            inner_headers.push(header.clone())
+        }
+    }
+    inner_headers.push(Header {
+        name: "Origin".clone(),
+        value: base_origin.clone(),
+    })
+    inner_headers.push(Header {
+        name: "Content-Type".clone(),
+        value: "application/json".clone(),
+    })
+    let inner_call: Call = Call {
+        input: inner_body.clone(),
+        method: http.Method.Post,
+        path: join_path(config.base_path.clone(), "/sign-in/social".clone()),
+        query: inner_query,
+        origin: Option.Some(base_origin),
+        content_type: Option.Some("application/json".clone()),
+        body_len: inner_body.len,
+        headers: inner_headers,
+        ..call.clone()
+    }
+    let raw_inner: Reply = oauth_begin(inner_call.clone())
+    let inner_reply: Reply =
+        session_after_reply(inner_call, raw_inner, Option.None)
+    if inner_reply.status >= 400u16 {
+        let mut_msg: str = "An unknown error occurred.".clone()
+        let parsed_err: Option<std.json.Value> = try {
+            Option.Some(std.json.decode_bytes<std.json.Value>(
+                inner_reply.body.view_of(),
+            )?)
+        } catch {
+            _ => Option.None,
+        };
+        match parsed_err {
+            .Some(v) => match v.get_view("message") {
+                .Some(m) => match m.to_owned() {
+                    .Str { value } => if !value.is_empty() {
+                        mut_msg = value
+                    },
+                    _ => (),
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        return electron_message_reply(500u16, mut_msg)
+    }
+    let forwarded_cookies: Vec<Header> = Vec.new<Header>()
+    for header in inner_reply.headers {
+        if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+            forwarded_cookies.push(header.clone())
+        }
+    }
+    let parsed_ok: Option<std.json.Value> = try {
+        Option.Some(std.json.decode_bytes<std.json.Value>(
+            inner_reply.body.view_of(),
+        )?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed_ok {
+        .Some(root) => {
+            let redirect_flag: bool = match root.get_view("redirect") {
+                .Some(v) => match v.to_owned() {
+                    .Bool { value } => value,
+                    _ => false,
+                },
+                .None => false,
+            };
+            let url_opt: Option<str> = match root.get_view("url") {
+                .Some(v) => match v.to_owned() {
+                    .Str { value } => if value.is_empty() {
+                        Option.None
+                    } else {
+                        Option.Some(value)
+                    },
+                    _ => Option.None,
+                },
+                .None => Option.None,
+            };
+            if redirect_flag {
+                match url_opt {
+                    .Some(redirect_url) => {
+                        let out: Reply = Reply.empty(302u16)
+                            .with_added_header("Location".clone(), redirect_url)
+                        return electron_append_headers(out, forwarded_cookies)
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let json_reply: Reply = Reply.bytes(200u16, inner_reply.body)
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    electron_append_headers(json_reply, forwarded_cookies)
+}
+
+priv fn electron_parse_transfer_user_input(
+    call: Call,
+) -> Result<(str, str, str, Option<str>), Reply> {
+    let trusted_json_mode: bool =
+        call.context.trusted && call.query.is_empty() && !call.input.is_empty()
+    let parsed_body: ParsedBody = if call.input.trim().is_empty() {
+        let empty_call: Call = Call {
+            input: "{}".clone(),
+            body_len: 2u64,
+            content_type: Option.Some("application/json".clone()),
+            ..call.clone()
+        }
+        match parse_json_credential_body(empty_call) {
+            .Ok(value) => value,
+            .Err(reply) => return Result.Err(reply),
+        }
+    } else {
+        match parse_json_credential_body(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return Result.Err(reply),
+        }
+    };
+    if !parsed_body.is_object {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${parsed_body.root_kind}".clone(),
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let cb_field: BodyField = parsed_body.field("callbackURL".clone())
+    let callback_url: Option<str> = match cb_field {
+        .Missing => Option.None,
+        .Text { value } => Option.Some(value),
+        other => {
+            errors.push(
+                "[body.callbackURL] Invalid input: expected string, received ${field_kind(other)}".clone(),
+            )
+            Option.None
+        },
+    };
+    if trusted_json_mode {
+        let cid_field: BodyField = parsed_body.field("client_id".clone())
+        let state_field: BodyField = parsed_body.field("state".clone())
+        let ch_field: BodyField = parsed_body.field("code_challenge".clone())
+        let client_id: str = match cid_field {
+            .Text { value } => value,
+            other => {
+                errors.push(
+                    "[query.client_id] Invalid input: expected string, received ${field_kind(other)}".clone(),
+                )
+                "".clone()
+            },
+        };
+        let state: str = match state_field {
+            .Text { value } => value,
+            other => {
+                errors.push(
+                    "[query.state] Invalid input: expected string, received ${field_kind(other)}".clone(),
+                )
+                "".clone()
+            },
+        };
+        let code_challenge: str = match ch_field {
+            .Text { value } => value,
+            other => {
+                errors.push(
+                    "[query.code_challenge] Invalid input: expected string, received ${field_kind(other)}".clone(),
+                )
+                "".clone()
+            },
+        };
+        if errors.len() > 0u64 {
+            return Result.Err(credential_error(
+                400u16,
+                "VALIDATION_ERROR".clone(),
+                join_errors(errors),
+            ))
+        }
+        return Result.Ok((client_id, state, code_challenge, callback_url))
+    }
+    let client_id: str = match electron_query_param(call.query.clone(), "client_id".clone()) {
+        .Some(v) => v,
+        .None => {
+            errors.push("[query.client_id] Invalid input: expected string, received undefined".clone())
+            "".clone()
+        },
+    };
+    let state: str = match electron_query_param(call.query.clone(), "state".clone()) {
+        .Some(v) => v,
+        .None => {
+            errors.push("[query.state] Invalid input: expected string, received undefined".clone())
+            "".clone()
+        },
+    };
+    let code_challenge: str =
+        match electron_query_param(call.query.clone(), "code_challenge".clone()) {
+            .Some(v) => v,
+            .None => {
+                errors.push("[query.code_challenge] Invalid input: expected string, received undefined".clone())
+                "".clone()
+            },
+        };
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok((client_id, state, code_challenge, callback_url))
+}
+
+/// `POST /electron/transfer-user`.
+pub fn electron_transfer_user(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let (client_id, state, code_challenge, callback_url): (str, str, str, Option<str>) =
+        match electron_parse_transfer_user_input(call.clone()) {
+            .Ok(v) => v,
+            .Err(reply) => return reply,
+        };
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Session)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let transfer: Result<Option<(str, Header)>, Reply> = electron_handle_transfer(
+        config,
+        context.user.id.clone(),
+        context.session.token.clone(),
+        client_id,
+        state,
+        code_challenge,
+    )
+    match transfer {
+        .Err(err_reply) => electron_prepend_headers(err_reply, session_headers),
+        .Ok(.None) => electron_prepend_headers(
+            electron_error_reply(
+                400u16,
+                "INVALID_CLIENT_ID".clone(),
+                "Invalid client ID".clone(),
+            ),
+            session_headers,
+        ),
+        .Ok(.Some((identifier, redirect_cookie))) => {
+            let (url_json, redirect_bool): (str, str) = match callback_url {
+                .Some(url_val) => if url_val.is_empty() {
+                    ("null".clone(), "false".clone())
+                } else {
+                    (json_quote(url_val), "true".clone())
+                },
+                .None => ("null".clone(), "false".clone()),
+            };
+            let body: str =
+                "{\"url\":${url_json},\"redirect\":${redirect_bool},\"electron_authorization_code\":${json_quote(identifier)}}"
+            let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body))
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+                .with_added_header(redirect_cookie.name, redirect_cookie.value)
+            electron_prepend_headers(reply, session_headers)
+        },
+    }
+}
+
+priv fn electron_parse_token_body(
+    call: Call,
+) -> Result<(str, str, str), Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let token_f: BodyField = body.field("token".clone())
+    let state_f: BodyField = body.field("state".clone())
+    let verifier_f: BodyField = body.field("code_verifier".clone())
+    let token: str = match token_f {
+        .Text { value } => if value.is_empty() {
+            errors.push("[body.token] Too small: expected string to have >=1 characters".clone())
+            "".clone()
+        } else {
+            value
+        },
+        other => {
+            errors.push("[body.token] Invalid input: expected string, received ${field_kind(other)}".clone())
+            "".clone()
+        },
+    };
+    let state: str = match state_f {
+        .Text { value } => if value.is_empty() {
+            errors.push("[body.state] Too small: expected string to have >=1 characters".clone())
+            "".clone()
+        } else {
+            value
+        },
+        other => {
+            errors.push("[body.state] Invalid input: expected string, received ${field_kind(other)}".clone())
+            "".clone()
+        },
+    };
+    let verifier: str = match verifier_f {
+        .Text { value } => if value.is_empty() {
+            errors.push("[body.code_verifier] Too small: expected string to have >=1 characters".clone())
+            "".clone()
+        } else {
+            value
+        },
+        other => {
+            errors.push("[body.code_verifier] Invalid input: expected string, received ${field_kind(other)}".clone())
+            "".clone()
+        },
+    };
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok((token, state, verifier))
+}
+
+@derive(Eq)
+priv struct ElectronTokenRecord {
+    pub user_id: str,
+    pub source_session_token_hash: str,
+    pub code_challenge: str,
+    pub state: str,
+}
+
+priv fn electron_parse_token_record(text: str) -> Option<ElectronTokenRecord> {
+    let root: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(
+            std.bytes.of_str(text).view_of(),
+        )?
+    } catch {
+        _ => return Option.None,
+    };
+    match root {
+        .Object { .. } => (),
+        _ => return Option.None,
+    }
+    let user_id: str = match root.get_view("userId") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    };
+    let source_hash: str = match root.get_view("sourceSessionTokenHash") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    };
+    let code_challenge: str = match root.get_view("codeChallenge") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    };
+    let state: str = match root.get_view("state") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value,
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    };
+    Option.Some(ElectronTokenRecord {
+        user_id: user_id,
+        source_session_token_hash: source_hash,
+        code_challenge: code_challenge,
+        state: state,
+    })
+}
+
+priv fn electron_session_headers(
+    call: Call,
+    config: Config,
+    session: Session,
+    user: User,
+) -> Result<Vec<Header>, AuthError> needs {
+    CacheSigner,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let had_marker: bool = request_has_dont_remember(
+        call.clone(),
+        config.cookies.clone(),
+    )
+    let effective_remember: bool = !had_marker
+    let headers: Vec<Header> = session_headers_with_marker(
+        session.token.clone(),
+        config.cookies.clone(),
+        effective_remember,
+        had_marker,
+    )
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cache_headers: Vec<Header> = set_session_cache_headers(
+        call,
+        config,
+        session,
+        user,
+        now_ms,
+        !effective_remember,
+        headers.clone(),
+    )?
+    let out: Vec<Header> = headers
+    for header in cache_headers {
+        out.push(header.clone())
+    }
+    Result.Ok(out)
+}
+
+/// `POST /electron/token`.
+pub fn electron_token(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let (token, state, code_verifier): (str, str, str) =
+        match electron_parse_token_body(call.clone()) {
+            .Ok(v) => v,
+            .Err(reply) => return reply,
+        };
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            electron_verification_identifier(token),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: Verification = match consumed_result {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return electron_error_reply(
+            404u16,
+            "INVALID_TOKEN".clone(),
+            "Invalid or expired token.".clone(),
+        ),
+        .Err(err) => return error_reply(err),
+    };
+    let record: ElectronTokenRecord = match electron_parse_token_record(row.value) {
+        .Some(v) => v,
+        .None => return electron_error_reply(
+            500u16,
+            "INVALID_TOKEN".clone(),
+            "Invalid or expired token.".clone(),
+        ),
+    };
+    if record.state != state {
+        return electron_error_reply(
+            400u16,
+            "STATE_MISMATCH".clone(),
+            "state mismatch".clone(),
+        )
+    }
+    if record.code_challenge.is_empty() {
+        return electron_error_reply(
+            400u16,
+            "MISSING_CODE_CHALLENGE".clone(),
+            "missing code challenge".clone(),
+        )
+    }
+    let computed_challenge: str = electron_pkce_s256(code_verifier)
+    if computed_challenge != record.code_challenge {
+        return electron_error_reply(
+            400u16,
+            "INVALID_CODE_VERIFIER".clone(),
+            "Invalid code verifier".clone(),
+        )
+    }
+    if record.source_session_token_hash.is_empty() || record.user_id.is_empty() {
+        return electron_error_reply(
+            404u16,
+            "INVALID_TOKEN".clone(),
+            "Invalid or expired token.".clone(),
+        )
+    }
+    let sessions_result: Result<Vec<Session>, AuthError> = try {
+        Result.Ok(list_sessions_by_user_with_config(
+            config.clone(),
+            record.user_id.clone(),
+            false,
+            "".clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let sessions: Vec<Session> = match sessions_result {
+        .Ok(v) => v,
+        .Err(err) => return error_reply(err),
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let mut_source_active: bool = false
+    for s in sessions {
+        let active: bool = match session_timestamp_ms(s.expires_at.clone()) {
+            .Some(exp_ms) => exp_ms > now_ms,
+            .None => false,
+        };
+        if active
+            && electron_hash_session_token(s.token.clone())
+                == record.source_session_token_hash
+        {
+            mut_source_active = true
+            break
+        }
+    }
+    if !mut_source_active {
+        return electron_error_reply(
+            404u16,
+            "INVALID_TOKEN".clone(),
+            "Invalid or expired token.".clone(),
+        )
+    }
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            record.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(u)) => u,
+        .Ok(.None) => return electron_error_reply(
+            500u16,
+            "USER_NOT_FOUND".clone(),
+            "User not found".clone(),
+        ),
+        .Err(err) => return error_reply(err),
+    };
+    let session_result: Result<Session, AuthError> = try {
+        Result.Ok(issue_session(user.id.clone(), call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(s) => s,
+        .Err(err) => {
+            if err.code == "BANNED_USER" {
+                return error_reply(err)
+            }
+            return electron_error_reply(
+                500u16,
+                "FAILED_TO_CREATE_SESSION".clone(),
+                "Failed to create session".clone(),
+            )
+        },
+    };
+    let headers_result: Result<Vec<Header>, AuthError> =
+        electron_session_headers(call, config.clone(), session.clone(), user.clone())
+    let headers: Vec<Header> = match headers_result {
+        .Ok(h) => h,
+        .Err(err) => return error_reply(err),
+    };
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config, user)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_json: str = match user_json_result {
+        .Ok(j) => j,
+        .Err(err) => return error_reply(err),
+    };
+    let body: str =
+        "{\"token\":${json_quote(session.token)},\"user\":${user_json}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    electron_append_headers(reply, headers)
+}
+
+pub fn electron_operation(op_id: str) -> bool {
+    op_id == "electronInitOAuthProxy"
+        || op_id == "electronTransferUser"
+        || op_id == "electronToken"
+}
+
+pub fn electron_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+    http.Client,
+} fails { AuthError } {
+    if !call.config.features.electron || !call.config.electron.enabled {
+        fail electron_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    if op_id == "electronInitOAuthProxy" {
+        electron_init_oauth_proxy(call)
+    } else if op_id == "electronTransferUser" {
+        electron_transfer_user(call)
+    } else if op_id == "electronToken" {
+        electron_token(call)
+    } else {
+        fail electron_error(404u16, "not_found".clone(), "not found".clone())
+    }
+}
+
+pub fn electron_handle(call: Call) -> Reply needs {
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    OAuthContext,
+    http.Client,
+} fails { AuthError } {
+    if !call.config.features.electron || !call.config.electron.enabled {
+        fail electron_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    let route_path: str = request_path(call.clone())
+    if call.method == http.Method.Get && route_path == "/electron/init-oauth-proxy" {
+        electron_init_oauth_proxy(call)
+    } else if call.method == http.Method.Post
+        && route_path == "/electron/transfer-user"
+    {
+        electron_transfer_user(call)
+    } else if call.method == http.Method.Post && route_path == "/electron/token" {
+        electron_token(call)
+    } else {
+        fail electron_error(404u16, "not_found".clone(), "not found".clone())
+    }
+}
+
+pub fn electron_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.electron || !config.electron.enabled {
+        fail electron_error(
+            400u16,
+            "invalid_config".clone(),
+            "electron feature is disabled".clone(),
+        )
+    }
+    let init_oauth_op: Operation = Operation {
+        id: "electronInitOAuthProxy".clone(),
+        method: .Get,
+        path: "/electron/init-oauth-proxy".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ElectronInitOAuthProxyInput".clone(),
+        output_type: "ElectronInitOAuthProxyOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INTERNAL_SERVER_ERROR".clone(),
+                status: 500u16,
+                message: "Internal Server Error".clone(),
+            },
+        ],
+        ..Operation.default(
+            "electronInitOAuthProxy",
+            .Get,
+            "/electron/init-oauth-proxy",
+        )
+    }
+    let transfer_op: Operation = Operation {
+        id: "electronTransferUser".clone(),
+        method: .Post,
+        path: "/electron/transfer-user".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "ElectronTransferUserInput".clone(),
+        output_type: "ElectronTransferUserOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_CLIENT_ID".clone(),
+                status: 400u16,
+                message: "Invalid client ID".clone(),
+            },
+            ErrorSpec {
+                code: "MISSING_STATE".clone(),
+                status: 400u16,
+                message: "state is required".clone(),
+            },
+            ErrorSpec {
+                code: "MISSING_PKCE".clone(),
+                status: 400u16,
+                message: "pkce is required".clone(),
+            },
+            ErrorSpec {
+                code: "UNAUTHORIZED".clone(),
+                status: 401u16,
+                message: "Unauthorized".clone(),
+            },
+            ErrorSpec {
+                code: "FAILED_TO_CREATE_VERIFICATION".clone(),
+                status: 500u16,
+                message: "Unable to create verification".clone(),
+            },
+        ],
+        ..Operation.default(
+            "electronTransferUser",
+            .Post,
+            "/electron/transfer-user",
+        )
+    }
+    let token_op: Operation = Operation {
+        id: "electronToken".clone(),
+        method: .Post,
+        path: "/electron/token".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ElectronTokenInput".clone(),
+        output_type: "ElectronTokenOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "INVALID_TOKEN".clone(),
+                status: 404u16,
+                message: "Invalid token".clone(),
+            },
+            ErrorSpec {
+                code: "STATE_MISMATCH".clone(),
+                status: 400u16,
+                message: "state mismatch".clone(),
+            },
+            ErrorSpec {
+                code: "MISSING_CODE_CHALLENGE".clone(),
+                status: 400u16,
+                message: "missing code challenge".clone(),
+            },
+            ErrorSpec {
+                code: "INVALID_CODE_VERIFIER".clone(),
+                status: 400u16,
+                message: "Invalid code verifier".clone(),
+            },
+            ErrorSpec {
+                code: "USER_NOT_FOUND".clone(),
+                status: 500u16,
+                message: "User not found".clone(),
+            },
+            ErrorSpec {
+                code: "FAILED_TO_CREATE_SESSION".clone(),
+                status: 500u16,
+                message: "Failed to create session".clone(),
+            },
+        ],
+        ..Operation.default("electronToken", .Post, "/electron/token")
+    }
+    let init_input: PublicType = PublicType {
+        name: "ElectronInitOAuthProxyInput".clone(),
+        fields: [
+            PublicField { name: "provider".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "state".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "code_challenge".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let init_output: PublicType = PublicType {
+        name: "ElectronInitOAuthProxyOutput".clone(),
+        fields: [
+            PublicField { name: "status".clone(), type_name: "u16".clone(), optional: false },
+            PublicField { name: "location".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let transfer_input: PublicType = PublicType {
+        name: "ElectronTransferUserInput".clone(),
+        fields: [
+            PublicField { name: "client_id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "state".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "code_challenge".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "callbackURL".clone(), type_name: "str".clone(), optional: true },
+        ],
+    }
+    let transfer_output: PublicType = PublicType {
+        name: "ElectronTransferUserOutput".clone(),
+        fields: [
+            PublicField { name: "url".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "electron_authorization_code".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let token_input: PublicType = PublicType {
+        name: "ElectronTokenInput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "state".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "code_verifier".clone(), type_name: "str".clone(), optional: false },
+        ],
+    }
+    let token_output: PublicType = PublicType {
+        name: "ElectronTokenOutput".clone(),
+        fields: [
+            PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "user".clone(), type_name: "SignUpUser".clone(), optional: false },
+        ],
+    }
+    Feature {
+        name: "electron".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [
+            init_input,
+            init_output,
+            transfer_input,
+            transfer_output,
+            token_input,
+            token_output,
+        ],
+        operations: [init_oauth_op, transfer_op, token_op],
+        ..Feature.new("electron")
+    }
+}

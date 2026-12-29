@@ -18,6 +18,8 @@ import {
   type ProfileEmailOtpConfig,
   type ProfileMagicLinkConfig,
   type ProfileBearerConfig,
+  type ProfileExpoConfig,
+  type ProfileElectronConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
@@ -83,10 +85,20 @@ export type Peer = {
 
 export const livePeers = new Set<Peer>();
 
+let cachedPinnedCloneRoot: Promise<string> | null = null;
+
 async function pinnedCloneRoot(): Promise<string> {
-  const pinned = await pin("../../better-auth");
-  validatePin(pinned);
-  return resolve(COMPAT_ROOT, "../../better-auth");
+  if (!cachedPinnedCloneRoot) {
+    cachedPinnedCloneRoot = (async () => {
+      const pinned = await pin("../../better-auth");
+      validatePin(pinned);
+      return resolve(COMPAT_ROOT, "../../better-auth");
+    })().catch((error: unknown) => {
+      cachedPinnedCloneRoot = null;
+      throw error;
+    });
+  }
+  return await cachedPinnedCloneRoot;
 }
 
 function databaseOption(
@@ -314,6 +326,75 @@ function referenceBearerPluginOptions(
   const options: Record<string, unknown> = {};
   if (config.requireSignature !== undefined) {
     options.requireSignature = config.requireSignature;
+  }
+  return options;
+}
+
+type ReferenceExpoFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceExpoFactory(): Promise<ReferenceExpoFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/expo/dist/index.js");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    expo?: ReferenceExpoFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.expo ??
+    (isRecord(loaded.default) && typeof loaded.default.expo === "function"
+      ? (loaded.default.expo as ReferenceExpoFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference expo plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceExpoPluginOptions(
+  config: ProfileExpoConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.disableOriginOverride !== undefined) {
+    options.disableOriginOverride = config.disableOriginOverride;
+  }
+  return options;
+}
+
+type ReferenceElectronFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceElectronFactory(): Promise<ReferenceElectronFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/electron/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    electron?: ReferenceElectronFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.electron ??
+    (isRecord(loaded.default) && typeof loaded.default.electron === "function"
+      ? (loaded.default.electron as ReferenceElectronFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference electron plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceElectronPluginOptions(
+  config: ProfileElectronConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.codeExpiresIn !== undefined) {
+    options.codeExpiresIn = config.codeExpiresIn;
+  }
+  if (config.redirectCookieExpiresIn !== undefined) {
+    options.redirectCookieExpiresIn = config.redirectCookieExpiresIn;
+  }
+  if (config.cookiePrefix !== undefined) {
+    options.cookiePrefix = config.cookiePrefix;
+  }
+  if (config.clientID !== undefined) {
+    options.clientID = config.clientID;
   }
   return options;
 }
@@ -3496,6 +3577,26 @@ export async function migrateReference(
           factory(referenceOneTimeTokenPluginOptions(config.oneTimeToken)),
         ];
       }
+      if (config.expo !== undefined) {
+        const factory = await loadReferenceExpoFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceExpoPluginOptions(config.expo)),
+        ];
+      }
+      if (config.electron !== undefined) {
+        const factory = await loadReferenceElectronFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceElectronPluginOptions(config.electron)),
+        ];
+      }
       if (config.apiKey !== undefined) {
         const factory = await loadReferenceApiKeyFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
@@ -4372,9 +4473,9 @@ const referenceIdleWorkers = new Map<string, ReferenceWorkerHandle[]>();
 const liveReferenceWorkers = new Set<ReferenceWorkerHandle>();
 const REFERENCE_POOL_MAX_IDLE = (() => {
   const raw = process.env.BLOODY_REFERENCE_POOL_SIZE;
-  if (raw === undefined || raw === "") return 2;
+  if (raw === undefined || raw === "") return 4;
   const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 2;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 4;
 })();
 let closingReferencePool = false;
 
@@ -7725,6 +7826,202 @@ async function runReferenceBearerDirect(
   }
 }
 
+async function runReferenceExpoDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("expo.facade.");
+  const prefix = isFacade ? "expo.facade." : "expo.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  if (suffix !== "expoAuthorizationProxy" && suffix !== "authorizationProxy") {
+    throw new Error(`Unknown expo direct operation: ${operation}`);
+  }
+  const method = authApi.expoAuthorizationProxy;
+  if (typeof method !== "function") {
+    throw new Error("Reference expoAuthorizationProxy API is unavailable");
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : {};
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, { query, headers, asResponse: true })) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const location = response.headers.get("location") ?? null;
+    const value =
+      status >= 300 && status < 400 ? { location } : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+async function runReferenceElectronDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("electron.facade.");
+  const prefix = isFacade ? "electron.facade." : "electron.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    electronInitOAuthProxy: "electronInitOAuthProxy",
+    initOAuthProxy: "electronInitOAuthProxy",
+    electronTransferUser: "electronTransferUser",
+    transferUser: "electronTransferUser",
+    electronToken: "electronToken",
+    token: "electronToken",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown electron direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : undefined;
+  const body = isRecord(input.body) ? input.body : undefined;
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (methodName === "electronInitOAuthProxy") {
+    args.query = query ?? {};
+  } else if (methodName === "electronTransferUser") {
+    args.query = query ?? {};
+    args.body = body ?? {};
+  } else {
+    args.body = body ?? {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const value =
+      status >= 300 && status < 400
+        ? { location: response.headers.get("location") ?? null }
+        : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceOneTimeTokenDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -10982,6 +11279,28 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const expoConfig = workerConfig.profile.expo;
+          if (expoConfig) {
+            const expoFactory = await loadReferenceExpoFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              expoFactory(referenceExpoPluginOptions(expoConfig)),
+            ];
+          }
+          const electronConfig = workerConfig.profile.electron;
+          if (electronConfig) {
+            const electronFactory = await loadReferenceElectronFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              electronFactory(referenceElectronPluginOptions(electronConfig)),
+            ];
+          }
           const apiKeyConfig = workerConfig.profile.apiKey;
           if (apiKeyConfig) {
             const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
@@ -11771,6 +12090,32 @@ async function runReferenceWorker(): Promise<void> {
               throw new Error("Reference peer is not initialized");
             }
             value = await runReferenceBearerDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("expo.facade.") ||
+              message.operation.startsWith("expo.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceExpoDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("electron.facade.") ||
+              message.operation.startsWith("electron.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceElectronDirect(
               authApi,
               message.operation,
               message.input,
